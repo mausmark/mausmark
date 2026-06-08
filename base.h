@@ -1,0 +1,186 @@
+// =============================================================================
+// Base Layer: types, memory (arena), sized strings, output sink.
+// Header-only; everything is `static inline` so it is safe to include from
+// multiple translation units (unity core + hosted test) with no duplicate
+// symbols and no -Wunused-function noise.
+// Freestanding-safe: depends only on <stdint.h> and <stddef.h>.
+// =============================================================================
+#ifndef BASE_H
+#define BASE_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+// -----------------------------------------------------------------------------
+// Types
+// -----------------------------------------------------------------------------
+typedef uint8_t  u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int8_t   i8;
+typedef int16_t  i16;
+typedef int32_t  i32;
+typedef int64_t  i64;
+typedef int32_t  b32;
+typedef ptrdiff_t isize;   // signed size: the project's canonical size type
+typedef size_t    usize;   // unsigned size: only at libc/sizeof boundaries
+
+// -----------------------------------------------------------------------------
+// Macros
+// -----------------------------------------------------------------------------
+#define countof(a) ((isize)(sizeof(a) / sizeof((a)[0])))
+#define assert(c)  do { if (!(c)) __builtin_trap(); } while (0)
+// S("literal") -> String with the literal's compile-time length (no off-by-one).
+#define S(s)       ((String){(u8 *)(s), (isize)(sizeof(s) - 1)})
+
+// -----------------------------------------------------------------------------
+// Memory
+// -----------------------------------------------------------------------------
+static inline void *mem_copy(void *dest, const void *src, isize n) {
+    u8 *d = (u8 *)dest;
+    const u8 *s = (const u8 *)src;
+    while (n-- > 0) *d++ = *s++;
+    return dest;
+}
+
+static inline void mem_zero(void *dest, isize n) {
+    u8 *d = (u8 *)dest;
+    while (n-- > 0) *d++ = 0;
+}
+
+// -----------------------------------------------------------------------------
+// Sized String
+// -----------------------------------------------------------------------------
+typedef struct {
+    u8 *data;
+    isize len;
+} String;
+
+static inline b32 str_eq(String a, String b) {
+    if (a.len != b.len) return 0;
+    for (isize i = 0; i < a.len; i++) {
+        if (a.data[i] != b.data[i]) return 0;
+    }
+    return 1;
+}
+
+static inline int str_ncmp(String a, String b, isize n) {
+    if (a.len < n || b.len < n) return (int)(a.len - b.len);
+    for (isize i = 0; i < n; i++) {
+        if (a.data[i] != b.data[i]) {
+            return (int)a.data[i] - (int)b.data[i];
+        }
+    }
+    return 0;
+}
+
+static inline b32 str_starts_with(String s, String prefix) {
+    if (s.len < prefix.len) return 0;
+    return str_ncmp(s, prefix, prefix.len) == 0;
+}
+
+static inline b32 str_ends_with(String s, String suffix) {
+    if (s.len < suffix.len) return 0;
+    String tail = {s.data + s.len - suffix.len, suffix.len};
+    return str_ncmp(tail, suffix, suffix.len) == 0;
+}
+
+static inline isize str_find_char(String s, u8 c) {
+    for (isize i = 0; i < s.len; i++) {
+        if (s.data[i] == c) return i;
+    }
+    return -1;
+}
+
+static inline String str_slice(String s, isize start, isize len) {
+    if (start >= s.len) return (String){0};
+    if (start + len > s.len) len = s.len - start;
+    return (String){s.data + start, len};
+}
+
+static inline String str_trim_left(String s) {
+    isize i = 0;
+    while (i < s.len && (s.data[i] == ' ' || s.data[i] == '\t')) i++;
+    return (String){s.data + i, s.len - i};
+}
+
+static inline String str_trim_right(String s) {
+    isize i = s.len;
+    while (i > 0 && (s.data[i-1] == ' ' || s.data[i-1] == '\t')) i--;
+    return (String){s.data, i};
+}
+
+static inline String str_trim(String s) {
+    return str_trim_right(str_trim_left(s));
+}
+
+// -----------------------------------------------------------------------------
+// Character classification
+// -----------------------------------------------------------------------------
+static inline b32 char_is_space(u8 c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+}
+static inline b32 char_is_digit(u8 c) { return c >= '0' && c <= '9'; }
+static inline b32 char_is_alpha(u8 c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+static inline b32 char_is_alnum(u8 c) { return char_is_alpha(c) || char_is_digit(c); }
+
+// -----------------------------------------------------------------------------
+// Arena (bump allocator, zero-is-initialization)
+// arena_alloc returns zeroed memory, so a zeroed struct is always a valid value.
+// -----------------------------------------------------------------------------
+typedef struct Arena {
+    u8 *base;
+    u8 *ptr;
+    isize size;
+} Arena;
+
+static inline Arena *arena_init(void *buf, isize size) {
+    Arena *a = (Arena *)buf;
+    a->base = (u8 *)buf + sizeof(Arena);
+    a->ptr  = a->base;
+    a->size = size - (isize)sizeof(Arena);
+    return a;
+}
+
+static inline void *arena_alloc(Arena *a, isize n) {
+    if (n < 0 || a->ptr + n > a->base + a->size) return NULL; // out of memory
+    void *p = a->ptr;
+    a->ptr += n;
+    mem_zero(p, n);
+    return p;
+}
+
+static inline void arena_reset(Arena *a) { a->ptr = a->base; }
+static inline isize arena_used(Arena *a) { return a->ptr - a->base; }
+
+// -----------------------------------------------------------------------------
+// Output sink: append-only byte buffer over caller-provided storage.
+// Writes past capacity are dropped and reported (b32 return).
+// -----------------------------------------------------------------------------
+typedef struct {
+    u8 *data;
+    isize len;
+    isize cap;
+} Buf;
+
+static inline Buf buf_make(void *storage, isize cap) {
+    return (Buf){(u8 *)storage, 0, cap};
+}
+
+static inline b32 buf_write(Buf *b, String s) {
+    if (b->len + s.len > b->cap) return 0;
+    mem_copy(b->data + b->len, s.data, s.len);
+    b->len += s.len;
+    return 1;
+}
+
+static inline b32 buf_byte(Buf *b, u8 c) {
+    if (b->len + 1 > b->cap) return 0;
+    b->data[b->len++] = c;
+    return 1;
+}
+
+#endif // BASE_H

@@ -5,10 +5,10 @@
 // =============================================================================
 
 TEST(string_eq) {
-    String a = {(const char *)"hello", 5};
-    String b = {(const char *)"hello", 5};
-    String c = {(const char *)"world", 5};
-    String d = {(const char *)"hello!", 6};
+    String a = {(u8 *)"hello", 5};
+    String b = {(u8 *)"hello", 5};
+    String c = {(u8 *)"world", 5};
+    String d = {(u8 *)"hello!", 6};
     
     ASSERT(str_eq(a, b) == 1);
     ASSERT(str_eq(a, c) == 0);
@@ -17,49 +17,49 @@ TEST(string_eq) {
 }
 
 TEST(string_slice) {
-    String s = {(const char *)"hello world", 11};
+    String s = {(u8 *)"hello world", 11};
     String slice1 = str_slice(s, 0, 5);
     String slice2 = str_slice(s, 6, 5);
     
-    ASSERT(str_eq(slice1, (String){(const char *)"hello", 5}) == 1);
-    ASSERT(str_eq(slice2, (String){(const char *)"world", 5}) == 1);
+    ASSERT(str_eq(slice1, (String){(u8 *)"hello", 5}) == 1);
+    ASSERT(str_eq(slice2, (String){(u8 *)"world", 5}) == 1);
     return 0;
 }
 
 TEST(string_trim) {
-    String s1 = {(const char *)"  hello  ", 9};
-    String s2 = {(const char *)"		hello		", 9};
+    String s1 = {(u8 *)"  hello  ", 9};
+    String s2 = {(u8 *)"		hello		", 9};
     
     String t1 = str_trim(s1);
     String t2 = str_trim(s2);
     
     ASSERT(t1.len == 5);
-    ASSERT(str_eq(t1, (String){(const char *)"hello", 5}) == 1);
+    ASSERT(str_eq(t1, (String){(u8 *)"hello", 5}) == 1);
     ASSERT(t2.len == 5);
-    ASSERT(str_eq(t2, (String){(const char *)"hello", 5}) == 1);
+    ASSERT(str_eq(t2, (String){(u8 *)"hello", 5}) == 1);
     return 0;
 }
 
 TEST(string_starts_with) {
-    String s = {(const char *)"hello world", 11};
+    String s = {(u8 *)"hello world", 11};
     
-    ASSERT(str_starts_with(s, (String){(const char *)"hello", 5}) == 1);
-    ASSERT(str_starts_with(s, (String){(const char *)"world", 5}) == 0);
-    ASSERT(str_starts_with(s, (String){(const char *)"hell", 4}) == 1);
+    ASSERT(str_starts_with(s, (String){(u8 *)"hello", 5}) == 1);
+    ASSERT(str_starts_with(s, (String){(u8 *)"world", 5}) == 0);
+    ASSERT(str_starts_with(s, (String){(u8 *)"hell", 4}) == 1);
     return 0;
 }
 
 TEST(string_ends_with) {
-    String s = {(const char *)"hello world", 11};
+    String s = {(u8 *)"hello world", 11};
     
-    ASSERT(str_ends_with(s, (String){(const char *)"world", 5}) == 1);
-    ASSERT(str_ends_with(s, (String){(const char *)"hello", 5}) == 0);
-    ASSERT(str_ends_with(s, (String){(const char *)"orld", 4}) == 1);
+    ASSERT(str_ends_with(s, (String){(u8 *)"world", 5}) == 1);
+    ASSERT(str_ends_with(s, (String){(u8 *)"hello", 5}) == 0);
+    ASSERT(str_ends_with(s, (String){(u8 *)"orld", 4}) == 1);
     return 0;
 }
 
 TEST(string_find_char) {
-    String s = {(const char *)"hello", 5};
+    String s = {(u8 *)"hello", 5};
     
     ASSERT(str_find_char(s, 'h') == 0);
     ASSERT(str_find_char(s, 'e') == 1);
@@ -90,9 +90,9 @@ TEST(char_classification) {
 
 TEST(parser_basic) {
     char arena_buf[4096];
-    String input = {(const char *)"# Hello\n\nWorld", 13};
+    String input = {(u8 *)"# Hello\n\nWorld", 13};
     
-    Node *doc = md_parse(input, arena_buf, sizeof(arena_buf));
+    Node *doc = md_parse(input, arena_buf, (isize)sizeof(arena_buf));
     ASSERT(doc != NULL);
     
     // For now, just check that parsing doesn't crash
@@ -104,7 +104,7 @@ TEST(parser_basic) {
 
 TEST(html_rendering) {
     char output[1024];
-    String input = {(const char *)"# Hello", 7};
+    String input = {(u8 *)"# Hello", 7};
     
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
@@ -122,7 +122,7 @@ TEST(html_rendering) {
 
 TEST(multiline_paragraph) {
     char output[1024];
-    String input = {(const char *)"Hello\nWorld", 11};
+    String input = {(u8 *)"Hello\nWorld", 11};
     
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
@@ -136,7 +136,7 @@ TEST(multiline_paragraph) {
 
 TEST(setext_header) {
     char output[1024];
-    String input = {(const char *)"Hello\n=====\nWorld", 17};
+    String input = {(u8 *)"Hello\n=====\nWorld", 17};
     
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
@@ -149,7 +149,7 @@ TEST(setext_header) {
 
 TEST(horizontal_rule) {
     char output[1024];
-    String input = {(const char *)"---\nWorld", 9};
+    String input = {(u8 *)"---\nWorld", 9};
     
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
@@ -162,7 +162,7 @@ TEST(horizontal_rule) {
 
 TEST(blockquote) {
     char output[1024];
-    String input = {(const char *)"> Hello\nWorld", 12};
+    String input = {(u8 *)"> Hello\nWorld", 12};
     
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
@@ -176,7 +176,7 @@ TEST(blockquote) {
 
 TEST(list) {
     char output[1024];
-    String input = {(const char *)"* Item 1\n* Item 2", 16};
+    String input = {(u8 *)"* Item 1\n* Item 2", 16};
     
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
@@ -189,7 +189,7 @@ TEST(list) {
 
 TEST(code_block) {
     char output[1024];
-    String input = {(const char *)"    code\ntext", 10};
+    String input = {(u8 *)"    code\ntext", 10};
     
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
@@ -202,7 +202,7 @@ TEST(code_block) {
 
 TEST(emphasis) {
     char output[1024];
-    String input = {(const char *)"*hello* world", 13};
+    String input = {(u8 *)"*hello* world", 13};
     
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
@@ -215,7 +215,7 @@ TEST(emphasis) {
 
 TEST(code_span) {
     char output[1024];
-    String input = {(const char *)"`code` text", 11};
+    String input = {(u8 *)"`code` text", 11};
     
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
@@ -228,7 +228,7 @@ TEST(code_span) {
 
 TEST(strong_emphasis) {
     char output[1024];
-    String input = {(const char *)"**bold** text", 14};
+    String input = {(u8 *)"**bold** text", 14};
     
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
