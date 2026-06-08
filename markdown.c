@@ -780,8 +780,8 @@ static Node *parse_inline(Parser *p, String text) {
             }
 
             if (i >= text.len || text.data[i] != ']') {
-                // No closing ], treat as text
-                i = saved_pos;
+                // No closing ], treat '[' as literal text and advance past it.
+                i = saved_pos + 1;
                 continue;
             }
 
@@ -827,8 +827,8 @@ static Node *parse_inline(Parser *p, String text) {
                 }
             }
 
-            // No valid link, treat as text
-            i = saved_pos;
+            // No valid link, treat '[' as literal text and advance past it.
+            i = saved_pos + 1;
             continue;
         }
 

@@ -240,6 +240,77 @@ TEST(strong_emphasis) {
 }
 
 // =============================================================================
+// Conformance check (informational, north-star)
+//
+// Feeds the official Markdown source through the engine and compares against a
+// curated snapshot of the rendered daringfireball page. Expected to FAIL until
+// the parser is built out; it does NOT contribute to the pass/fail count yet.
+// Fixtures are read relative to CWD, which is the repo root (build.sh runs
+// ./markdown_test from there).
+// TODO: flip to required (count toward `failed`) once it reaches green.
+// =============================================================================
+
+static char g_md_input[1 << 16];     // 64 KB  (source is ~28 KB)
+static char g_md_expected[1 << 17];  // 128 KB (golden is ~32 KB)
+static char g_md_output[1 << 19];    // 512 KB render target (avoid silent truncation)
+static char g_md_arena[4 << 20];     // 4 MB parse arena
+
+static long read_file(const char *path, char *buf, long cap) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    size_t n = fread(buf, 1, (size_t)cap, f);
+    fclose(f);
+    return (long)n;
+}
+
+// Print up to `max` bytes from p, rendering newlines/tabs visibly.
+static void print_escaped(const char *p, long avail, long max) {
+    for (long i = 0; i < max && i < avail; i++) {
+        char c = p[i];
+        if (c == '\n') fputs("\\n", stdout);
+        else if (c == '\t') fputs("\\t", stdout);
+        else putchar(c);
+    }
+}
+
+static void conformance_check(void) {
+    long in_len  = read_file("test/cases/syntax.text", g_md_input, (long)sizeof g_md_input);
+    long exp_len = read_file("test/cases/syntax.expected.html", g_md_expected, (long)sizeof g_md_expected);
+    if (in_len < 0 || exp_len < 0) {
+        printf("CONFORMANCE: SKIP (fixtures not found; run from repo root)\n");
+        return;
+    }
+
+    String input = {(u8 *)g_md_input, (isize)in_len};
+    Node *doc = md_parse(input, g_md_arena, (isize)sizeof g_md_arena);
+    if (!doc) {
+        printf("CONFORMANCE: FAIL (md_parse returned NULL)\n");
+        return;
+    }
+    md_render_html(doc, g_md_output, (int)sizeof g_md_output, MD_HTML_FRAGMENT);
+
+    long out_len = 0;
+    while (out_len < (long)sizeof g_md_output && g_md_output[out_len] != '\0') out_len++;
+
+    long n = out_len < exp_len ? out_len : exp_len;
+    long i = 0;
+    while (i < n && g_md_output[i] == g_md_expected[i]) i++;
+
+    if (i == out_len && out_len == exp_len) {
+        printf("CONFORMANCE: PASS (%ld bytes)\n", out_len);
+        return;
+    }
+
+    printf("CONFORMANCE: FAIL  matched %ld bytes; actual_len=%ld expected_len=%ld; first diff @ offset %ld\n",
+           i, out_len, exp_len, i);
+    printf("  expected: ");
+    print_escaped(g_md_expected + i, exp_len - i, 60);
+    printf("\n  actual:   ");
+    print_escaped(g_md_output + i, out_len - i, 60);
+    printf("\n");
+}
+
+// =============================================================================
 // Test Runner
 // =============================================================================
 
@@ -272,6 +343,7 @@ int run_all_tests(void) {
 
 int main(void) {
     int failed = run_all_tests();
+    conformance_check(); // informational; does not affect exit status yet
     if (failed) {
         fprintf(stderr, "\n=== %d tests FAILED ===\n", failed);
         return 1;
