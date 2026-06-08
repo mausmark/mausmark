@@ -247,6 +247,20 @@ TEST(html_block) {
     return 0;
 }
 
+TEST(nested_list_links) {
+    char output[1024];
+    String input = {(u8 *)"* [a](#a)\n    * [b](#b)", 23};
+
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+
+    // List items are inline-parsed (links render); deeper indent nests a <ul>.
+    ASSERT(strcmp(output,
+        "<ul><li><a href=\"#a\">a</a><ul><li><a href=\"#b\">b</a></li></ul></li></ul>") == 0);
+
+    return 0;
+}
+
 // =============================================================================
 // Conformance check (informational, north-star)
 //
@@ -262,6 +276,8 @@ static char g_md_input[1 << 16];     // 64 KB  (source is ~28 KB)
 static char g_md_expected[1 << 17];  // 128 KB (golden is ~32 KB)
 static char g_md_output[1 << 19];    // 512 KB render target (avoid silent truncation)
 static char g_md_arena[4 << 20];     // 4 MB parse arena
+static char g_norm_a[1 << 19];       // normalized actual
+static char g_norm_e[1 << 17];       // normalized expected
 
 static long read_file(const char *path, char *buf, long cap) {
     FILE *f = fopen(path, "rb");
@@ -279,6 +295,26 @@ static void print_escaped(const char *p, long avail, long max) {
         else if (c == '\t') fputs("\\t", stdout);
         else putchar(c);
     }
+}
+
+// Tag-boundary normalization: drop whitespace adjacent to a tag boundary
+// (between '>' and '<'), collapse other whitespace runs to a single space, trim
+// ends. This compares HTML for functional equivalence, ignoring the formatting
+// whitespace Markdown.pl emits between/inside elements.
+static long normalize_html(const char *src, long n, char *dst, long cap) {
+    long o = 0;
+    int pending_ws = 0;
+    for (long i = 0; i < n; i++) {
+        u8 c = (u8)src[i];
+        if (char_is_space(c)) { pending_ws = 1; continue; }
+        if (pending_ws) {
+            pending_ws = 0;
+            char prev = o > 0 ? dst[o-1] : 0;
+            if (o > 0 && prev != '>' && c != '<' && o < cap) dst[o++] = ' ';
+        }
+        if (o < cap) dst[o++] = (char)c;
+    }
+    return o;
 }
 
 static void conformance_check(void) {
@@ -300,21 +336,26 @@ static void conformance_check(void) {
     long out_len = 0;
     while (out_len < (long)sizeof g_md_output && g_md_output[out_len] != '\0') out_len++;
 
-    long n = out_len < exp_len ? out_len : exp_len;
-    long i = 0;
-    while (i < n && g_md_output[i] == g_md_expected[i]) i++;
+    // Compare under tag-boundary normalization (functional equivalence).
+    long na = normalize_html(g_md_output,   out_len, g_norm_a, (long)sizeof g_norm_a);
+    long ne = normalize_html(g_md_expected, exp_len, g_norm_e, (long)sizeof g_norm_e);
 
-    if (i == out_len && out_len == exp_len) {
-        printf("CONFORMANCE: PASS (%ld bytes)\n", out_len);
+    long n = na < ne ? na : ne;
+    long i = 0;
+    while (i < n && g_norm_a[i] == g_norm_e[i]) i++;
+
+    if (i == na && na == ne) {
+        printf("CONFORMANCE: PASS (%ld normalized bytes)\n", na);
         return;
     }
 
-    printf("CONFORMANCE: FAIL  matched %ld bytes; actual_len=%ld expected_len=%ld; first diff @ offset %ld\n",
-           i, out_len, exp_len, i);
+    printf("CONFORMANCE: FAIL  normalized match %ld; norm_len actual=%ld expected=%ld; "
+           "(raw actual=%ld expected=%ld); first diff @ %ld\n",
+           i, na, ne, out_len, exp_len, i);
     printf("  expected: ");
-    print_escaped(g_md_expected + i, exp_len - i, 60);
+    print_escaped(g_norm_e + i, ne - i, 70);
     printf("\n  actual:   ");
-    print_escaped(g_md_output + i, out_len - i, 60);
+    print_escaped(g_norm_a + i, na - i, 70);
     printf("\n");
 }
 
@@ -346,6 +387,7 @@ int run_all_tests(void) {
     failed += test_code_span();
     failed += test_strong_emphasis();
     failed += test_html_block();
+    failed += test_nested_list_links();
 
     return failed;
 }

@@ -246,33 +246,48 @@ static int parser_is_list_marker(String line) {
     return 0;
 }
 
-static Node *parse_list(Parser *p) {
+static int line_indent(String line) {
+    int i = 0;
+    while (i < line.len && line.data[i] == ' ') i++;
+    return i;
+}
+
+// Parse a list whose markers sit at `indent` spaces. Lines indented more begin a
+// nested list under the current item; less-indented lines end this list.
+static Node *parse_list_at(Parser *p, int indent) {
     Node *list = node_create(p->arena, NODE_LIST);
     if (!list) return NULL;
 
-    // Parse list items
     while (p->pos < p->input.len) {
         int line_start = p->pos;
         String line = parser_read_line(p);
 
-        if (parser_is_blank(line)) {
-            // Blank line ends the list
-            break;
-        }
-
-        if (!parser_is_list_marker(line)) {
-            // Non-list line ends the list: leave it for the dispatcher.
+        if (parser_is_blank(line) || !parser_is_list_marker(line)) {
+            // Not a list line: leave it for the caller / dispatcher.
             p->pos = line_start;
             break;
         }
 
-        // Parse list item
+        int ind = line_indent(line);
+        if (ind < indent) {
+            // Dedent: this line belongs to an ancestor list.
+            p->pos = line_start;
+            break;
+        }
+        if (ind > indent) {
+            // Deeper marker: nested list under the most recent item.
+            p->pos = line_start;
+            Node *sub = parse_list_at(p, ind);
+            if (list->last_child) node_append_child(list->last_child, sub);
+            else node_append_child(list, sub);
+            continue;
+        }
+
+        // Same level: a sibling item. Extract content after the marker.
         Node *item = node_create(p->arena, NODE_LIST_ITEM);
         if (!item) continue;
 
-        // Extract text from line (skip marker)
-        int start = 0;
-        while (start < line.len && char_is_space(line.data[start])) start++;
+        int start = ind;
         if (start < line.len && (line.data[start] == '*' || line.data[start] == '+' || line.data[start] == '-')) {
             start++;
         } else if (start < line.len && char_is_digit(line.data[start])) {
@@ -283,14 +298,19 @@ static Node *parse_list(Parser *p) {
 
         if (start < line.len) {
             String text = str_slice(line, start, line.len - start);
-            Node *text_node = node_create_text(p->arena, text);
-            if (text_node) node_append_child(item, text_node);
+            Node *content = parse_inline(p, text);
+            if (content) node_append_child(item, content);
         }
 
         node_append_child(list, item);
     }
 
     return list;
+}
+
+static Node *parse_list(Parser *p) {
+    String first = parser_peek_line(p);
+    return parse_list_at(p, line_indent(first));
 }
 
 static int parser_is_code_block(String line) {
@@ -672,9 +692,11 @@ static void render_node(Node *node, Buf *hb, MdHtmlMode mode) {
         case NODE_LINK:
             buf_write(hb, S("<a href=\""));
             html_escape(hb, node->link.url);
+            buf_byte(hb, '"');
             if (node->link.title.len > 0) {
-                buf_write(hb, S("\" title=\""));
+                buf_write(hb, S(" title=\""));
                 html_escape(hb, node->link.title);
+                buf_byte(hb, '"');
             }
             buf_byte(hb, '>');
             render_children(node, hb, mode);
