@@ -135,6 +135,7 @@ typedef struct Arena {
     u8 *base;
     u8 *ptr;
     isize size;
+    int oom; // sticky: set once any allocation fails, so callers can bail
 } Arena;
 
 static inline Arena *arena_init(void *buf, isize size) {
@@ -142,6 +143,7 @@ static inline Arena *arena_init(void *buf, isize size) {
     a->base = (u8 *)buf + sizeof(Arena);
     a->ptr  = a->base;
     a->size = size - (isize)sizeof(Arena);
+    a->oom  = 0;
     return a;
 }
 
@@ -152,7 +154,7 @@ static inline void *arena_alloc(Arena *a, isize n) {
     uintptr_t cur = (uintptr_t)a->ptr;
     uintptr_t aligned = (cur + (ALIGN - 1)) & ~(uintptr_t)(ALIGN - 1);
     isize pad = (isize)(aligned - cur);
-    if (a->ptr + pad + n > a->base + a->size) return NULL; // out of memory
+    if (a->ptr + pad + n > a->base + a->size) { a->oom = 1; return NULL; } // out of memory
     a->ptr += pad;
     void *p = a->ptr;
     a->ptr += n;

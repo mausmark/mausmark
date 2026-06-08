@@ -20,17 +20,6 @@ typedef enum {
 typedef struct Node Node;
 
 // =============================================================================
-// Benchmark
-// =============================================================================
-
-typedef struct {
-    double baseline_mbps;   // Memory copy speed in MB/s
-    double parse_time_sec;  // Parse time in seconds
-    double render_time_sec; // Render time in seconds
-    double ratio;           // parser_speed / baseline (lower = better)
-} MdBenchmark;
-
-// =============================================================================
 // Public API
 // =============================================================================
 
@@ -54,8 +43,5 @@ void md_render_html(Node *doc, char *output, int output_len, MdHtmlMode mode);
 
 // Free AST (no-op for arena allocation; kept for API stability).
 void md_free(Node *doc);
-
-// Run benchmark.
-void md_benchmark(String input, MdBenchmark *result);
 
 #endif // MARKDOWN_H

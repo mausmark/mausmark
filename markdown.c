@@ -268,6 +268,10 @@ static Node *parse_list_at(Parser *p, int indent) {
     if (!list) return NULL;
 
     while (p->pos < p->input.len) {
+        // Arena exhausted: the nested-list branch below resets pos and recurses
+        // without consuming input on failure, which would loop forever. Bail.
+        if (p->arena->oom) break;
+
         int line_start = p->pos;
         String line = parser_read_line(p);
 
@@ -614,6 +618,10 @@ Node *parser_parse(Parser *p) {
     collect_link_defs(p); // populate p->refs before inline parsing
 
     while (p->pos < p->input.len) {
+        // Arena exhausted: a block sub-parser may return NULL without consuming
+        // input, which would loop here forever. Bail instead.
+        if (p->arena->oom) break;
+
         int line_start = p->pos;
         String line = parser_read_line(p);
 
@@ -726,6 +734,7 @@ Node *parser_parse(Parser *p) {
         }
     }
 
+    if (p->arena->oom) return NULL; // input did not fit the arena
     return doc;
 }
 
@@ -912,6 +921,12 @@ static void render_node(Node *node, Buf *hb, MdHtmlMode mode) {
 
 static int char_is_punct(u8 c);
 
+// Bytes that open an inline construct; every other byte is plain text. Kept in
+// sync with the branch ladder below so the fast path can skip plain runs.
+static const u8 inline_special[256] = {
+    ['\\'] = 1, ['`'] = 1, ['['] = 1, ['*'] = 1, ['_'] = 1,
+};
+
 static Node *parse_inline(Parser *p, String text) {
     Node *root = node_create(p->arena, NODE_SPAN);
     if (!root) return NULL;
@@ -921,6 +936,14 @@ static Node *parse_inline(Parser *p, String text) {
 
     while (i < text.len) {
         u8 c = text.data[i];
+
+        // Fast path: skip a run of plain text in one tight loop. The pending run
+        // (from `start`) is flushed by whichever construct comes next, exactly as
+        // the per-byte fall-through did.
+        if (!inline_special[c]) {
+            do { i++; } while (i < text.len && !inline_special[text.data[i]]);
+            continue;
+        }
 
         // Handle escape sequences
         if (c == '\\') {

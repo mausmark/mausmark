@@ -2,19 +2,23 @@
 
 ## Project: Markdown Parser in C (no stdlib)
 
-### Build
-```bash
-./build.sh
-```
-
 ### Test
 ```bash
-./markdown_test
+./build.sh test     # build core + test harness, run markdown_test (default)
 ```
+
+### Benchmark
+```bash
+./build.sh bench [input-file]   # build core + bench harness, run markdown_bench
+```
+Defaults to `test/cases/syntax.text`. Times parse+render and reports throughput
+plus the ratio against a libc-memcpy baseline of the same (cache-resident) input.
+Target: <10x memcpy (see Key Constraints). Informational — always exits 0.
 
 ### Strict Mode (Lint + Sanitize)
 ```bash
-CC=clang SANITIZE=1 WERROR=1 ./build.sh
+CC=clang SANITIZE=1 WERROR=1 ./build.sh test
+CC=clang SANITIZE=1 WERROR=1 ./build.sh bench
 ```
 
 ---
@@ -36,7 +40,8 @@ CC=clang SANITIZE=1 WERROR=1 ./build.sh
 ├── markdown.c     # Core implementation
 └── test/
     ├── test.h     # Test utilities
-    ├── test.c     # Test runner + benchmark
+    ├── test.c     # Test runner
+    ├── bench.c    # Benchmark harness (hosted consumer, links core.o)
     └── cases/      # Test markdown files
 ```
 
@@ -66,15 +71,36 @@ match the curated golden `test/cases/syntax.expected.html`. Items below drive to
   newlines inside `<ul>`/`<blockquote>`. Conformance compares under tag-boundary normalization,
   so this is informational.
 
-Conformance workflow: `./build.sh` writes normalized, one-token-per-line snapshots to
+Conformance workflow: `./build.sh test` writes normalized, one-token-per-line snapshots to
 `/tmp/mm_expected.txt` and `/tmp/mm_actual.txt`; inspect with
 `git diff --no-index /tmp/mm_expected.txt /tmp/mm_actual.txt`.
+
+### Performance
+- ~386x slower than cache-resident memcpy on `syntax.text` (≈200 MB/s parse+render vs ≈78 GB/s
+  memcpy on M3 Pro), still far over the <10x target. Profiled: parse is ~65% of time, render
+  ~35%; within parse, ~95% is `parse_inline`'s per-byte loop. Confirmed linear (throughput flat
+  vs input size; falloff past ~4x is cache pressure, not algorithmic). Memory: 96-byte `Node`,
+  ~5.4x arena blowup (150KB for 27KB).
+- The <10x target stands as an aspirational stretch goal (kept by decision). Baseline is
+  L1-resident memcpy (~78 GB/s), so <10x means ≈7.8 GB/s — ~40x past today. No existing
+  AST-building parser reaches this (cmark/md4c are in the hundreds of MB/s); closing the gap is
+  expected to require rethinking the architecture, not incremental tuning. Not bounded to prior
+  art. Directions to explore (unproven): avoid the node-per-token AST (parse directly to output
+  or a flat token stream), SIMD/word-at-a-time scanning over plain runs, fewer/larger
+  allocations, single-pass block+inline. Profile each before committing.
+- Done this pass: `parse_inline` skips plain-text runs via a 256-byte `inline_special` table
+  (parse 305→408 MB/s, ~1.34x, output unchanged). `md_to_html` now heap-allocates an
+  input-sized arena (8x + 64KB floor) in the OS layer instead of a fixed 16KB stack buffer, so
+  it no longer returns -1 on real documents; the core stays freestanding (md_parse takes a
+  caller arena for no-malloc use).
 
 Done: HTML block passthrough; top-level `\n\n` separation; inline-parsed + nested lists with
 inline links; reference-style links + link definitions; paragraph line-joining; multi-line
 indented code blocks; `"` no longer escaped in body text (only attributes); fixed missing
 closing `"` in `<a href>`; arena allocations now aligned (UBSan); golden keeps header ids;
-conformance metric is tag-boundary-normalized git diff.
+conformance metric is tag-boundary-normalized git diff; arena exhaustion no longer hangs
+(sticky `Arena.oom` flag; block dispatch + `parse_list_at` bail, `md_parse` returns NULL);
+benchmark split into its own hosted harness (`test/bench.c`, `./build.sh bench`).
 
 ### Known bugs (from code review; numbering matches plan Pass 1)
 - #4 emphasis flanking uses `text.data[start-1]` instead of the char just before the delimiter.
