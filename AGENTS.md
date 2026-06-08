@@ -55,19 +55,26 @@ match the curated golden `test/cases/syntax.expected.html`. Items below drive to
 ### Goals / features
 - **SmartyPants-like typography**: curly quotes `“ ” ‘ ’`, em/en-dashes, ellipses. Dominant
   systemic divergence from the curated golden. Decide: emit it, or de-SmartyPants the golden.
-- **Reference-style links** (`[text][id]`, `[text][]`, `[id]`) + link reference definitions
-  (`[id]: url "title"`). Current conformance divergence (normalized offset ~1414): a reference
-  link renders as literal `[see the source...][src]` instead of `<a href="...">`. Needs a
-  document-global pass to collect definitions before resolving references.
+- **Multi-line blockquotes** (#5): blockquotes are still single-line — each `>` line becomes
+  its own `<blockquote>`. Should collect consecutive `>` lines into one blockquote and parse
+  the stripped content as blocks (inner `<p>`s). Dominant remaining structural diff.
+- **SmartyPants** (deferred by decision): curly quotes, em/en-dashes, ellipses. ~half the
+  remaining normalized diff. Decide later: emit in engine, or de-SmartyPants the golden.
 - Automatic links (`<http://…>`, `<email>`), images with title attribute, HTML entities,
-  ordered vs unordered lists (`<ol>` vs `<ul>`), multi-paragraph list items / blockquotes.
+  ordered vs unordered lists (`<ol>` vs `<ul>`), multi-paragraph list items.
 - **Whitespace granularity** (deferred strictness): trailing `\n` at document end, internal
-  newlines inside `<ul>`/`<blockquote>`. The conformance check now compares under
-  tag-boundary normalization, so this is informational rather than blocking.
+  newlines inside `<ul>`/`<blockquote>`. Conformance compares under tag-boundary normalization,
+  so this is informational.
+
+Conformance workflow: `./build.sh` writes normalized, one-token-per-line snapshots to
+`/tmp/mm_expected.txt` and `/tmp/mm_actual.txt`; inspect with
+`git diff --no-index /tmp/mm_expected.txt /tmp/mm_actual.txt`.
 
 Done: HTML block passthrough; top-level `\n\n` separation; inline-parsed + nested lists with
-inline links; fixed missing closing `"` in `<a href>` rendering; conformance metric switched
-to tag-boundary normalization.
+inline links; reference-style links + link definitions; paragraph line-joining; multi-line
+indented code blocks; `"` no longer escaped in body text (only attributes); fixed missing
+closing `"` in `<a href>`; arena allocations now aligned (UBSan); golden keeps header ids;
+conformance metric is tag-boundary-normalized git diff.
 
 ### Known bugs (from code review; numbering matches plan Pass 1)
 - #4 emphasis flanking uses `text.data[start-1]` instead of the char just before the delimiter.

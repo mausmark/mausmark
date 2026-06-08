@@ -146,7 +146,14 @@ static inline Arena *arena_init(void *buf, isize size) {
 }
 
 static inline void *arena_alloc(Arena *a, isize n) {
-    if (n < 0 || a->ptr + n > a->base + a->size) return NULL; // out of memory
+    if (n < 0) return NULL;
+    // Align the bump pointer so every allocation satisfies max alignment.
+    enum { ALIGN = 16 };
+    uintptr_t cur = (uintptr_t)a->ptr;
+    uintptr_t aligned = (cur + (ALIGN - 1)) & ~(uintptr_t)(ALIGN - 1);
+    isize pad = (isize)(aligned - cur);
+    if (a->ptr + pad + n > a->base + a->size) return NULL; // out of memory
+    a->ptr += pad;
     void *p = a->ptr;
     a->ptr += n;
     mem_zero(p, n);

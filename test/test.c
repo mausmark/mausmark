@@ -192,7 +192,7 @@ TEST(code_block) {
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
 
-    ASSERT(strcmp(output, "<pre><code>code</code></pre>\n\n<p>text</p>") == 0);
+    ASSERT(strcmp(output, "<pre><code>code\n</code></pre>\n\n<p>text</p>") == 0);
 
     return 0;
 }
@@ -261,6 +261,45 @@ TEST(nested_list_links) {
     return 0;
 }
 
+TEST(multiline_code_block) {
+    char output[1024];
+    String input = {(u8 *)"    a\n    b\n\ntext", 17};
+
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+
+    // Both indented lines belong to one block; the trailing blank ends it.
+    ASSERT(strcmp(output, "<pre><code>a\nb\n</code></pre>\n\n<p>text</p>") == 0);
+
+    return 0;
+}
+
+TEST(quotes_not_escaped) {
+    char output[1024];
+    String input = {(u8 *)"say \"hi\"", 8};
+
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+
+    // A double quote in body text is not escaped (only attributes escape it).
+    ASSERT(strcmp(output, "<p>say \"hi\"</p>") == 0);
+
+    return 0;
+}
+
+TEST(reference_link) {
+    char output[1024];
+    String input = {(u8 *)"see [a][1] now\n\n[1]: /u", 23};
+
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+
+    // [a][1] resolves against the definition; the definition line emits nothing.
+    ASSERT(strcmp(output, "<p>see <a href=\"/u\">a</a> now</p>") == 0);
+
+    return 0;
+}
+
 // =============================================================================
 // Conformance check (informational, north-star)
 //
@@ -287,14 +326,18 @@ static long read_file(const char *path, char *buf, long cap) {
     return (long)n;
 }
 
-// Print up to `max` bytes from p, rendering newlines/tabs visibly.
-static void print_escaped(const char *p, long avail, long max) {
-    for (long i = 0; i < max && i < avail; i++) {
-        char c = p[i];
-        if (c == '\n') fputs("\\n", stdout);
-        else if (c == '\t') fputs("\\t", stdout);
-        else putchar(c);
+// Write a normalized HTML buffer one token per line (newline before each '<'
+// and after each '>') so `git diff --no-index` aligns on real content changes.
+static void write_pretty(const char *path, const char *s, long n) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    for (long k = 0; k < n; k++) {
+        char c = s[k];
+        if (c == '<' && k > 0) fputc('\n', f);
+        fputc(c, f);
+        if (c == '>') fputc('\n', f);
     }
+    fclose(f);
 }
 
 // Tag-boundary normalization: drop whitespace adjacent to a tag boundary
@@ -340,23 +383,20 @@ static void conformance_check(void) {
     long na = normalize_html(g_md_output,   out_len, g_norm_a, (long)sizeof g_norm_a);
     long ne = normalize_html(g_md_expected, exp_len, g_norm_e, (long)sizeof g_norm_e);
 
-    long n = na < ne ? na : ne;
-    long i = 0;
-    while (i < n && g_norm_a[i] == g_norm_e[i]) i++;
+    write_pretty("/tmp/mm_expected.txt", g_norm_e, ne);
+    write_pretty("/tmp/mm_actual.txt",   g_norm_a, na);
 
-    if (i == na && na == ne) {
-        printf("CONFORMANCE: PASS (%ld normalized bytes)\n", na);
-        return;
+    if (na == ne) {
+        long i = 0;
+        while (i < na && g_norm_a[i] == g_norm_e[i]) i++;
+        if (i == na) {
+            printf("CONFORMANCE: PASS (%ld normalized bytes)\n", na);
+            return;
+        }
     }
 
-    printf("CONFORMANCE: FAIL  normalized match %ld; norm_len actual=%ld expected=%ld; "
-           "(raw actual=%ld expected=%ld); first diff @ %ld\n",
-           i, na, ne, out_len, exp_len, i);
-    printf("  expected: ");
-    print_escaped(g_norm_e + i, ne - i, 70);
-    printf("\n  actual:   ");
-    print_escaped(g_norm_a + i, na - i, 70);
-    printf("\n");
+    printf("CONFORMANCE: FAIL (normalized: expected %ld bytes, actual %ld). Diff:\n", ne, na);
+    printf("  git diff --no-index /tmp/mm_expected.txt /tmp/mm_actual.txt\n");
 }
 
 // =============================================================================
@@ -388,6 +428,9 @@ int run_all_tests(void) {
     failed += test_strong_emphasis();
     failed += test_html_block();
     failed += test_nested_list_links();
+    failed += test_multiline_code_block();
+    failed += test_quotes_not_escaped();
+    failed += test_reference_link();
 
     return failed;
 }

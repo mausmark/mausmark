@@ -17,6 +17,14 @@ typedef struct ParserInput {
     int line_start;
 } ParserInput;
 
+// Link reference definitions ([id]: url "title"), collected document-wide.
+typedef struct LinkRef {
+    String id;
+    String url;
+    String title;
+    struct LinkRef *next;
+} LinkRef;
+
 // Parser type needs to be defined before forward declarations
 typedef struct Parser {
     Arena *arena;
@@ -24,6 +32,7 @@ typedef struct Parser {
     int pos;
     int line;
     int line_start;
+    LinkRef *refs;   // head of collected link reference definitions
     // Inline state (reset at block boundaries)
     int in_emph;
     int in_strong;
@@ -327,30 +336,47 @@ static Node *parse_code_block(Parser *p) {
     Node *code_block = node_create(p->arena, NODE_CODE_BLOCK);
     if (!code_block) return NULL;
 
-    // Collect all consecutive lines that are code blocks
+    // Accumulate dedented lines (incl. interior blanks) into one buffer.
+    // Upper bound: the remaining input; the unused tail is reclaimed below.
+    isize cap = p->input.len - p->pos;
+    u8 *buf = arena_alloc(p->arena, cap);
+    isize len = 0;
+    int pending_blanks = 0; // blanks held until more code confirms continuation
+
     while (p->pos < p->input.len) {
         int line_start = p->pos;
         String line = parser_read_line(p);
 
+        if (parser_is_blank(line)) {
+            pending_blanks++; // may be interior (kept) or trailing (dropped)
+            continue;
+        }
         if (!parser_is_code_block(line)) {
-            // Non-code line ends the code block: leave it for the dispatcher.
+            // Non-code line ends the block; leave it for the dispatcher. Held
+            // blank lines were trailing -> dropped (block separation).
             p->pos = line_start;
             break;
         }
 
-        // Remove leading whitespace (4 spaces or tab)
-        int start = 0;
-        while (start < line.len && (line.data[start] == ' ' || line.data[start] == '\t')) {
-            start++;
-        }
+        // Interior blanks are part of the block: flush as empty lines.
+        while (pending_blanks > 0 && buf) { buf[len++] = '\n'; pending_blanks--; }
+        pending_blanks = 0;
 
-        // For now, just use the first line
-        if (code_block->raw_text.len == 0) {
-            code_block->raw_text = str_slice(line, start, line.len - start);
+        // Strip one indentation level: a tab, or up to 4 spaces.
+        int s = 0;
+        if (line.len > 0 && line.data[0] == '\t') s = 1;
+        else while (s < 4 && s < line.len && line.data[s] == ' ') s++;
+
+        if (buf) {
+            for (isize k = s; k < line.len; k++) buf[len++] = line.data[k];
+            buf[len++] = '\n';
         }
-        // TODO: Append subsequent lines
     }
 
+    if (buf) {
+        p->arena->ptr = buf + len; // reclaim the unused tail (buf was the last alloc)
+        code_block->raw_text = (String){buf, len};
+    }
     return code_block;
 }
 
@@ -426,6 +452,7 @@ Parser *parser_create(Arena *arena, String input) {
     p->pos = 0;
     p->line = 1;
     p->line_start = 0;
+    p->refs = NULL;
     p->in_emph = 0;
     p->in_strong = 0;
     p->in_code_span = 0;
@@ -482,11 +509,109 @@ Node *parse_setext_header(Parser *p, String line, int level) {
     return header;
 }
 
+// =============================================================================
+// Link reference definitions
+// =============================================================================
+
+static int ascii_lower(u8 c) { return (c >= 'A' && c <= 'Z') ? c + 32 : c; }
+
+static int str_eq_ci(String a, String b) {
+    if (a.len != b.len) return 0;
+    for (isize i = 0; i < a.len; i++) {
+        if (ascii_lower(a.data[i]) != ascii_lower(b.data[i])) return 0;
+    }
+    return 1;
+}
+
+// Parse "[id]: url \"title\"" (id up to 3 spaces indent). Returns 1 on match.
+static int parse_link_def(String line, String *id, String *url, String *title) {
+    int i = 0;
+    while (i < line.len && line.data[i] == ' ') i++;
+    if (i > 3) return 0; // 4+ spaces is an indented code block, not a definition
+    if (i >= line.len || line.data[i] != '[') return 0;
+    i++;
+    int id_start = i;
+    while (i < line.len && line.data[i] != ']') i++;
+    if (i >= line.len) return 0;
+    *id = str_slice(line, id_start, i - id_start);
+    i++; // ]
+    if (i >= line.len || line.data[i] != ':') return 0;
+    i++; // :
+    while (i < line.len && (line.data[i] == ' ' || line.data[i] == '\t')) i++;
+
+    int url_start, url_end;
+    if (i < line.len && line.data[i] == '<') {
+        i++;
+        url_start = i;
+        while (i < line.len && line.data[i] != '>') i++;
+        url_end = i;
+        if (i < line.len) i++;
+    } else {
+        url_start = i;
+        while (i < line.len && line.data[i] != ' ' && line.data[i] != '\t') i++;
+        url_end = i;
+    }
+    if (url_end == url_start) return 0; // empty url => not a definition
+    *url = str_slice(line, url_start, url_end - url_start);
+
+    while (i < line.len && (line.data[i] == ' ' || line.data[i] == '\t')) i++;
+    *title = (String){0};
+    if (i < line.len) {
+        u8 q = line.data[i];
+        if (q == '"' || q == '\'' || q == '(') {
+            u8 close = q == '(' ? ')' : q;
+            i++;
+            int ts = i;
+            while (i < line.len && line.data[i] != close) i++;
+            *title = str_slice(line, ts, i - ts);
+        }
+    }
+    return 1;
+}
+
+static int parser_is_link_def(String line) {
+    String id, url, title;
+    return parse_link_def(line, &id, &url, &title);
+}
+
+static LinkRef *lookup_ref(Parser *p, String id) {
+    for (LinkRef *r = p->refs; r; r = r->next) {
+        if (str_eq_ci(r->id, id)) return r;
+    }
+    return NULL;
+}
+
+// Pre-pass: scan the whole input and record every block-level link definition,
+// so references can resolve regardless of definition order.
+static void collect_link_defs(Parser *p) {
+    int pos = 0;
+    while (pos < p->input.len) {
+        int start = pos;
+        while (pos < p->input.len && p->input.data[pos] != '\n') pos++;
+        String line = {p->input.data + start, pos - start};
+        if (pos < p->input.len) pos++; // skip newline
+
+        String id, url, title;
+        if (parse_link_def(line, &id, &url, &title)) {
+            LinkRef *r = arena_alloc(p->arena, sizeof(LinkRef));
+            if (r) {
+                r->id = id;
+                r->url = url;
+                r->title = title;
+                r->next = p->refs;
+                p->refs = r;
+            }
+        }
+    }
+}
+
 Node *parser_parse(Parser *p) {
     Node *doc = node_create(p->arena, NODE_DOC);
     if (!doc) return NULL;
 
     Node *current_para = NULL;
+
+    collect_link_defs(p); // populate p->refs before inline parsing
 
     while (p->pos < p->input.len) {
         int line_start = p->pos;
@@ -494,6 +619,12 @@ Node *parser_parse(Parser *p) {
 
         if (parser_is_blank(line)) {
             // Blank line - end current paragraph
+            current_para = NULL;
+            continue;
+        }
+
+        // Link reference definitions produce no output (collected in the pre-pass).
+        if (parser_is_link_def(line)) {
             current_para = NULL;
             continue;
         }
@@ -576,10 +707,16 @@ Node *parser_parse(Parser *p) {
         }
 
         // Default: paragraph (accumulate lines until blank line)
+        int continuation = (current_para != NULL);
         if (!current_para) {
             current_para = node_create(p->arena, NODE_PARAGRAPH);
             if (!current_para) continue;
             node_append_child(doc, current_para);
+        }
+
+        // Wrapped source lines join with a newline (renders as whitespace).
+        if (continuation) {
+            node_append_child(current_para, node_create_text(p->arena, S("\n")));
         }
 
         // Append line to current paragraph
@@ -596,25 +733,29 @@ Node *parser_parse(Parser *p) {
 // HTML Renderer
 // =============================================================================
 
-static void html_escape(Buf *hb, String s) {
+// Escape body text: only &, <, > (a literal " is fine in text content).
+static void html_escape_text(Buf *hb, String s) {
     for (int i = 0; i < s.len; i++) {
         u8 c = s.data[i];
         switch (c) {
-            case '&':
-                buf_write(hb, S("&amp;"));
-                break;
-            case '<':
-                buf_write(hb, S("&lt;"));
-                break;
-            case '>':
-                buf_write(hb, S("&gt;"));
-                break;
-            case '"':
-                buf_write(hb, S("&quot;"));
-                break;
-            default:
-                buf_byte(hb, c);
-                break;
+            case '&': buf_write(hb, S("&amp;")); break;
+            case '<': buf_write(hb, S("&lt;"));  break;
+            case '>': buf_write(hb, S("&gt;"));  break;
+            default:  buf_byte(hb, c);           break;
+        }
+    }
+}
+
+// Escape an attribute value: like text, plus " (would otherwise close the attr).
+static void html_escape_attr(Buf *hb, String s) {
+    for (int i = 0; i < s.len; i++) {
+        u8 c = s.data[i];
+        switch (c) {
+            case '&': buf_write(hb, S("&amp;"));  break;
+            case '<': buf_write(hb, S("&lt;"));   break;
+            case '>': buf_write(hb, S("&gt;"));   break;
+            case '"': buf_write(hb, S("&quot;")); break;
+            default:  buf_byte(hb, c);            break;
         }
     }
 }
@@ -668,7 +809,7 @@ static void render_node(Node *node, Buf *hb, MdHtmlMode mode) {
             break;
 
         case NODE_TEXT:
-            html_escape(hb, node->raw_text);
+            html_escape_text(hb, node->raw_text);
             break;
 
         case NODE_EMPH:
@@ -685,17 +826,17 @@ static void render_node(Node *node, Buf *hb, MdHtmlMode mode) {
 
         case NODE_CODE_SPAN:
             buf_write(hb, S("<code>"));
-            html_escape(hb, node->raw_text);
+            html_escape_text(hb, node->raw_text);
             buf_write(hb, S("</code>"));
             break;
 
         case NODE_LINK:
             buf_write(hb, S("<a href=\""));
-            html_escape(hb, node->link.url);
+            html_escape_attr(hb, node->link.url);
             buf_byte(hb, '"');
             if (node->link.title.len > 0) {
                 buf_write(hb, S(" title=\""));
-                html_escape(hb, node->link.title);
+                html_escape_attr(hb, node->link.title);
                 buf_byte(hb, '"');
             }
             buf_byte(hb, '>');
@@ -705,12 +846,12 @@ static void render_node(Node *node, Buf *hb, MdHtmlMode mode) {
 
         case NODE_IMAGE:
             buf_write(hb, S("<img src=\""));
-            html_escape(hb, node->link.url);
+            html_escape_attr(hb, node->link.url);
             buf_write(hb, S("\" alt=\""));
-            html_escape(hb, node->raw_text);
+            html_escape_attr(hb, node->raw_text);
             if (node->link.title.len > 0) {
                 buf_write(hb, S("\" title=\""));
-                html_escape(hb, node->link.title);
+                html_escape_attr(hb, node->link.title);
             }
             buf_write(hb, S("\" />"));
             break;
@@ -721,7 +862,7 @@ static void render_node(Node *node, Buf *hb, MdHtmlMode mode) {
 
         case NODE_CODE_BLOCK:
             buf_write(hb, S("<pre><code>"));
-            html_escape(hb, node->raw_text);
+            html_escape_text(hb, node->raw_text);
             buf_write(hb, S("</code></pre>"));
             break;
 
@@ -871,16 +1012,40 @@ static Node *parse_inline(Parser *p, String text) {
             String link_text = str_slice(text, text_start, i - text_start);
             i++; // consume ]
 
-            // Check for reference link or inline link
-            if (i < text.len && text.data[i] == '[') {
-                // Reference link: [text][id]
-                i++; // consume [
-                while (i < text.len && text.data[i] != ']') {
-                    i++;
-                }
+            // Check for reference link or inline link. A reference allows an
+            // optional space between the bracket sets ("[text] [id]"); an inline
+            // link requires '(' immediately after the closing ']'.
+            int after_bracket = i;
+            while (after_bracket < text.len && text.data[after_bracket] == ' ') after_bracket++;
+            if (after_bracket < text.len && text.data[after_bracket] == '[') {
+                // Reference link: [text][id] / [text] [id]  (empty id => use the text)
+                i = after_bracket + 1; // consume optional spaces and the second '['
+                int id_start = i;
+                while (i < text.len && text.data[i] != ']') i++;
                 if (i < text.len && text.data[i] == ']') {
+                    String ref_id = str_slice(text, id_start, i - id_start);
+                    if (ref_id.len == 0) ref_id = link_text;
                     i++; // consume ]
-                    // TODO: Handle reference link
+                    LinkRef *r = lookup_ref(p, ref_id);
+                    if (r) {
+                        if (saved_pos > start) {
+                            node_append_child(root, node_create_text(p->arena, str_slice(text, start, saved_pos - start)));
+                        }
+                        Node *link = node_create(p->arena, is_image ? NODE_IMAGE : NODE_LINK);
+                        if (link) {
+                            if (is_image) {
+                                link->raw_text = link_text;
+                            } else {
+                                Node *t = node_create_text(p->arena, link_text);
+                                if (t) node_append_child(link, t);
+                            }
+                            link->link.url = r->url;
+                            link->link.title = r->title;
+                            node_append_child(root, link);
+                            start = i;
+                            continue;
+                        }
+                    }
                 }
             } else if (i < text.len && text.data[i] == '(') {
                 // Inline link: [text](url)
@@ -893,6 +1058,9 @@ static Node *parse_inline(Parser *p, String text) {
                     String url = str_slice(text, url_start, i - url_start);
                     i++; // consume )
 
+                    if (saved_pos > start) {
+                        node_append_child(root, node_create_text(p->arena, str_slice(text, start, saved_pos - start)));
+                    }
                     Node *link = node_create(p->arena, is_image ? NODE_IMAGE : NODE_LINK);
                     if (link) {
                         if (is_image) {
