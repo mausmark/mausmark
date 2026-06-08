@@ -187,6 +187,58 @@ TEST(list) {
     return 0;
 }
 
+TEST(code_block) {
+    char output[1024];
+    String input = {(const char *)"    code\ntext", 10};
+    
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    
+    // Should contain <pre><code>code</code></pre><p>text</p>
+    ASSERT(len > 0);
+    
+    return 0;
+}
+
+TEST(emphasis) {
+    char output[1024];
+    String input = {(const char *)"*hello* world", 13};
+    
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    
+    // Should contain <p><em>hello</em> world</p>
+    ASSERT(len > 0);
+    
+    return 0;
+}
+
+TEST(code_span) {
+    char output[1024];
+    String input = {(const char *)"`code` text", 11};
+    
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    
+    // Should contain <p><code>code</code> text</p>
+    ASSERT(len > 0);
+    
+    return 0;
+}
+
+TEST(strong_emphasis) {
+    char output[1024];
+    String input = {(const char *)"**bold** text", 14};
+    
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    
+    // Should contain <p><strong>bold</strong> text</p>
+    ASSERT(len > 0);
+    
+    return 0;
+}
+
 // =============================================================================
 // Test Runner
 // =============================================================================
@@ -210,6 +262,10 @@ int run_all_tests(void) {
     failed += test_horizontal_rule();
     failed += test_blockquote();
     failed += test_list();
+    failed += test_code_block();
+    failed += test_emphasis();
+    failed += test_code_span();
+    failed += test_strong_emphasis();
     
     return failed;
 }

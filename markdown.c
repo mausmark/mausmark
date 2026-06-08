@@ -175,7 +175,33 @@ typedef enum {
     NODE_CUSTOM,
 } NodeType;
 
-struct Node;
+struct Node {
+    NodeType type;
+    int level;              // header level, list nesting depth
+    String raw_text;       // for TEXT, CODE_SPAN, etc.
+    
+    // Children
+    struct Node *first_child;
+    struct Node *last_child;
+    struct Node *next_sibling;
+    
+    // Type-specific data
+    union {
+        struct {
+            String url;
+            String title;
+        } link;             // NODE_LINK, NODE_IMAGE
+        
+        String ref_id;      // NODE_LINK, NODE_IMAGE (reference style)
+        String html;        // NODE_HTML
+        struct {
+            String id;
+            String url;
+            String title;
+        } ref_def;          // For reference definitions (internal use)
+    };
+};
+
 Node *node_create(Arena *a, NodeType type);
 void node_append_child(Node *parent, Node *child);
 Node *node_create_text(Arena *a, String text);
@@ -194,6 +220,22 @@ static Node *parse_list(Parser *p);
 static Node *parse_code_block(Parser *p);
 static Node *parse_atx_header(Parser *p, String line);
 static Node *parse_setext_header(Parser *p, String line, int level);
+static Node *parse_inline(Parser *p, String text);
+
+// String Builder for inline parsing
+#define SB_CHUNK_SIZE 64
+
+typedef struct SbChunk {
+    char data[SB_CHUNK_SIZE];
+    struct SbChunk *next;
+    int len;
+} SbChunk;
+
+typedef struct {
+    SbChunk *head;
+    SbChunk *tail;
+    int total_len;
+} StringBuilder;
 
 String parser_peek_line(Parser *p) {
     int start = p->pos;
@@ -415,33 +457,6 @@ static Node *parse_code_block(Parser *p) {
 // AST Node Types
 // =============================================================================
 
-struct Node {
-    NodeType type;
-    int level;              // header level, list nesting depth
-    String raw_text;       // for TEXT, CODE_SPAN, etc.
-    
-    // Children
-    struct Node *first_child;
-    struct Node *last_child;
-    struct Node *next_sibling;
-    
-    // Type-specific data
-    union {
-        struct {
-            String url;
-            String title;
-        } link;             // NODE_LINK, NODE_IMAGE
-        
-        String ref_id;      // NODE_LINK, NODE_IMAGE (reference style)
-        String html;        // NODE_HTML
-        struct {
-            String id;
-            String url;
-            String title;
-        } ref_def;          // For reference definitions (internal use)
-    };
-};
-
 // Node creation and manipulation
 Node *node_create(Arena *a, NodeType type) {
     Node *n = arena_alloc(a, sizeof(Node));
@@ -604,6 +619,16 @@ Node *parser_parse(Parser *p) {
             continue;
         }
         
+        // Check for code block
+        if (parser_is_code_block(line)) {
+            Node *code_block = parse_code_block(p);
+            if (code_block) {
+                current_para = NULL;
+                node_append_child(doc, code_block);
+            }
+            continue;
+        }
+        
         // Check for ATX header
         if (line.len > 0 && line.data[0] == '#') {
             Node *header = parse_atx_header(p, line);
@@ -623,7 +648,7 @@ Node *parser_parse(Parser *p) {
         }
         
         // Append line to current paragraph
-        Node *text_node = node_create_text(p->arena, line);
+        Node *text_node = parse_inline(p, line);
         if (text_node) {
             node_append_child(current_para, text_node);
         }
@@ -822,6 +847,252 @@ static void render_node(Node *node, HtmlBuffer *hb, MdHtmlMode mode) {
             }
             break;
     }
+}
+
+// =============================================================================
+// Inline Parser
+// =============================================================================
+
+static int char_is_punct(char c);
+
+static Node *parse_inline(Parser *p, String text) {
+    Node *root = node_create(p->arena, NODE_TEXT);
+    if (!root) return NULL;
+    
+    int i = 0;
+    int start = 0;
+    
+    while (i < text.len) {
+        char c = text.data[i];
+        
+        // Handle escape sequences
+        if (c == '\\') {
+            // Add text before escape
+            if (i > start) {
+                node_append_child(root, node_create_text(p->arena, str_slice(text, start, i - start)));
+            }
+            i++;
+            if (i < text.len) {
+                // Add escaped character as text
+                start = i;
+                i++;
+            }
+            continue;
+        }
+        
+        // Handle code spans
+        if (c == '`') {
+            // Add text before code span
+            if (i > start) {
+                node_append_child(root, node_create_text(p->arena, str_slice(text, start, i - start)));
+            }
+            
+            // Parse code span
+            int backtick_count = 0;
+            while (i < text.len && text.data[i] == '`') {
+                backtick_count++;
+                i++;
+            }
+            
+            // Find closing backticks
+            int close_pos = i;
+            while (close_pos < text.len) {
+                if (text.data[close_pos] == '`') {
+                    int close_count = 0;
+                    int j = close_pos;
+                    while (j < text.len && text.data[j] == '`') {
+                        close_count++;
+                        j++;
+                    }
+                    if (close_count == backtick_count) {
+                        break;
+                    }
+                }
+                close_pos++;
+            }
+            
+            if (close_pos < text.len) {
+                // Found closing backticks
+                Node *code_span = node_create(p->arena, NODE_CODE_SPAN);
+                if (code_span) {
+                    code_span->raw_text = str_slice(text, i, close_pos - i);
+                    node_append_child(root, code_span);
+                }
+                i = close_pos + backtick_count;
+                start = i;
+            } else {
+                // No closing backticks, treat as text
+                start = i - backtick_count;
+            }
+            continue;
+        }
+        
+        // Handle links and images
+        if (c == '[') {
+            // Check for link or image
+            int saved_pos = i;
+            i++; // consume [
+            
+            // Check for image
+            int is_image = 0;
+            if (i < text.len && text.data[i] == '!') {
+                is_image = 1;
+                i++; // consume !
+            }
+            
+            // Parse link text
+            int text_start = i;
+            while (i < text.len && text.data[i] != ']') {
+                i++;
+            }
+            
+            if (i >= text.len || text.data[i] != ']') {
+                // No closing ], treat as text
+                i = saved_pos;
+                continue;
+            }
+            
+            String link_text = str_slice(text, text_start, i - text_start);
+            i++; // consume ]
+            
+            // Check for reference link or inline link
+            if (i < text.len && text.data[i] == '[') {
+                // Reference link: [text][id]
+                i++; // consume [
+                while (i < text.len && text.data[i] != ']') {
+                    i++;
+                }
+                if (i < text.len && text.data[i] == ']') {
+                    i++; // consume ]
+                    // TODO: Handle reference link
+                }
+            } else if (i < text.len && text.data[i] == '(') {
+                // Inline link: [text](url)
+                i++; // consume (
+                int url_start = i;
+                while (i < text.len && text.data[i] != ')') {
+                    i++;
+                }
+                if (i < text.len && text.data[i] == ')') {
+                    String url = str_slice(text, url_start, i - url_start);
+                    i++; // consume )
+                    
+                    Node *link = node_create(p->arena, is_image ? NODE_IMAGE : NODE_LINK);
+                    if (link) {
+                        if (is_image) {
+                            link->raw_text = link_text; // alt text for images
+                        } else {
+                            // Add link text as child
+                            Node *text_node = node_create_text(p->arena, link_text);
+                            if (text_node) node_append_child(link, text_node);
+                        }
+                        link->link.url = url;
+                        node_append_child(root, link);
+                        start = i;
+                        continue;
+                    }
+                }
+            }
+            
+            // No valid link, treat as text
+            i = saved_pos;
+            continue;
+        }
+        
+        // Handle emphasis and strong
+        if (c == '*' || c == '_') {
+            // Count consecutive delimiters
+            int count = 0;
+            while (i < text.len && (text.data[i] == '*' || text.data[i] == '_')) {
+                count++;
+                i++;
+            }
+            
+            // Check if it's a left-flanking delimiter
+            // (preceded by whitespace or punctuation, or at start)
+            int is_left_flanking = (start == 0) || 
+                char_is_space(text.data[start - 1]) || 
+                char_is_punct(text.data[start - 1]);
+            
+            if (is_left_flanking && count <= 2) {
+                // Add text before emphasis
+                if (start < i - count) {
+                    node_append_child(root, node_create_text(p->arena, str_slice(text, start, i - count - start)));
+                }
+                
+                // Parse emphasis/strong content
+                Node *container = node_create(p->arena, count == 1 ? NODE_EMPH : NODE_STRONG);
+                if (container) {
+                    // Find closing delimiter
+                    int close_pos = i;
+                    while (close_pos < text.len) {
+                        if (text.data[close_pos] == c) {
+                            int close_count = 0;
+                            int j = close_pos;
+                            while (j < text.len && text.data[j] == c) {
+                                close_count++;
+                                j++;
+                            }
+                            if (close_count == count) {
+                                // Check if it's right-flanking
+                                int is_right_flanking = (j >= text.len) || 
+                                    char_is_space(text.data[j]) || 
+                                    char_is_punct(text.data[j]);
+                                if (is_right_flanking) {
+                                    break;
+                                }
+                            }
+                        }
+                        close_pos++;
+                    }
+                    
+                    if (close_pos < text.len) {
+                        // Found closing delimiter
+                        // Parse content between delimiters
+                        Node *content = parse_inline(p, str_slice(text, i, close_pos - i));
+                        if (content) node_append_child(container, content);
+                        node_append_child(root, container);
+                        i = close_pos + count;
+                        start = i;
+                        continue;
+                    }
+                }
+                // No closing delimiter found, treat as text
+                i = start + count;
+                start = i;
+            } else {
+                // Not a left-flanking delimiter, treat as text
+                start = i;
+            }
+            continue;
+        }
+        
+        i++;
+    }
+    
+    // Add remaining text
+    if (start < text.len) {
+        node_append_child(root, node_create_text(p->arena, str_slice(text, start, text.len - start)));
+    }
+    
+    // If root has only one child which is TEXT, return that child
+    if (root->first_child && !root->first_child->next_sibling && root->first_child->type == NODE_TEXT) {
+        Node *child = root->first_child;
+        root->first_child = NULL;
+        // Can't free root here, just return child
+        return child;
+    }
+    
+    return root;
+}
+
+static int char_is_punct(char c) {
+    return c == '!' || c == '"' || c == '#' || c == '$' || c == '%' || 
+           c == '&' || c == '\'' || c == '(' || c == ')' || c == '*' || 
+           c == '+' || c == ',' || c == '-' || c == '.' || c == '/' || 
+           c == ':' || c == ';' || c == '<' || c == '=' || c == '>' || 
+           c == '?' || c == '@' || c == '[' || c == '\\' || c == ']' || 
+           c == '^' || c == '`' || c == '{' || c == '|' || c == '}' || c == '~';
 }
 
 // =============================================================================
