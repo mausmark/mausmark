@@ -162,41 +162,38 @@ TEST(horizontal_rule) {
 
 TEST(blockquote) {
     char output[1024];
-    String input = {(u8 *)"> Hello\nWorld", 12};
-    
+    String input = {(u8 *)"> Hello\nWorld", 13};
+
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    
-    // Should contain <blockquote><p>Hello</p></blockquote><p>World</p>
-    // For now, blockquote is parsed as a single line
-    ASSERT(len > 0);
-    
+
+    // Blockquote content is not yet wrapped in <p> (deferred #5).
+    ASSERT(strcmp(output, "<blockquote>Hello</blockquote><p>World</p>") == 0);
+
     return 0;
 }
 
 TEST(list) {
     char output[1024];
-    String input = {(u8 *)"* Item 1\n* Item 2", 16};
-    
+    String input = {(u8 *)"* Item 1\n* Item 2", 17};
+
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    
-    // Should contain <ul><li>Item 1</li><li>Item 2</li></ul>
-    ASSERT(len > 0);
-    
+
+    ASSERT(strcmp(output, "<ul><li>Item 1</li><li>Item 2</li></ul>") == 0);
+
     return 0;
 }
 
 TEST(code_block) {
     char output[1024];
-    String input = {(u8 *)"    code\ntext", 10};
-    
+    String input = {(u8 *)"    code\ntext", 13};
+
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    
-    // Should contain <pre><code>code</code></pre><p>text</p>
-    ASSERT(len > 0);
-    
+
+    ASSERT(strcmp(output, "<pre><code>code</code></pre><p>text</p>") == 0);
+
     return 0;
 }
 
@@ -206,10 +203,9 @@ TEST(emphasis) {
     
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    
-    // Should contain <p><em>hello</em> world</p>
-    ASSERT(len > 0);
-    
+
+    ASSERT(strcmp(output, "<p><em>hello</em> world</p>") == 0);
+
     return 0;
 }
 
@@ -219,23 +215,21 @@ TEST(code_span) {
     
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    
-    // Should contain <p><code>code</code> text</p>
-    ASSERT(len > 0);
-    
+
+    ASSERT(strcmp(output, "<p><code>code</code> text</p>") == 0);
+
     return 0;
 }
 
 TEST(strong_emphasis) {
     char output[1024];
-    String input = {(u8 *)"**bold** text", 14};
+    String input = {(u8 *)"**bold** text", 13};
     
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    
-    // Should contain <p><strong>bold</strong> text</p>
-    ASSERT(len > 0);
-    
+
+    ASSERT(strcmp(output, "<p><strong>bold</strong> text</p>") == 0);
+
     return 0;
 }
 

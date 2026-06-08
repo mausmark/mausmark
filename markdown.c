@@ -48,6 +48,7 @@ typedef enum {
     NODE_IMAGE,
     NODE_HTML,
     NODE_LINE_BREAK,
+    NODE_SPAN,   // inline container: renders children with no wrapping tag
     NODE_CUSTOM,
 } NodeType;
 
@@ -249,6 +250,7 @@ static Node *parse_list(Parser *p) {
 
     // Parse list items
     while (p->pos < p->input.len) {
+        int line_start = p->pos;
         String line = parser_read_line(p);
 
         if (parser_is_blank(line)) {
@@ -257,8 +259,8 @@ static Node *parse_list(Parser *p) {
         }
 
         if (!parser_is_list_marker(line)) {
-            // Non-list line ends the list
-            // Push the line back (need to handle this properly)
+            // Non-list line ends the list: leave it for the dispatcher.
+            p->pos = line_start;
             break;
         }
 
@@ -305,11 +307,12 @@ static Node *parse_code_block(Parser *p) {
 
     // Collect all consecutive lines that are code blocks
     while (p->pos < p->input.len) {
+        int line_start = p->pos;
         String line = parser_read_line(p);
 
         if (!parser_is_code_block(line)) {
-            // Non-code line ends the code block
-            // Push the line back (need to handle this properly)
+            // Non-code line ends the code block: leave it for the dispatcher.
+            p->pos = line_start;
             break;
         }
 
@@ -434,6 +437,7 @@ Node *parser_parse(Parser *p) {
     Node *current_para = NULL;
 
     while (p->pos < p->input.len) {
+        int line_start = p->pos;
         String line = parser_read_line(p);
 
         if (parser_is_blank(line)) {
@@ -466,6 +470,7 @@ Node *parser_parse(Parser *p) {
 
         // Check for blockquote
         if (parser_is_blockquote(line)) {
+            p->pos = line_start; // parse_blockquote re-reads from the matched line
             Node *blockquote = parse_blockquote(p);
             if (blockquote) {
                 current_para = NULL;
@@ -476,6 +481,7 @@ Node *parser_parse(Parser *p) {
 
         // Check for list
         if (parser_is_list_marker(line)) {
+            p->pos = line_start; // parse_list re-reads from the matched line
             Node *list = parse_list(p);
             if (list) {
                 current_para = NULL;
@@ -486,6 +492,7 @@ Node *parser_parse(Parser *p) {
 
         // Check for code block
         if (parser_is_code_block(line)) {
+            p->pos = line_start; // parse_code_block re-reads from the matched line
             Node *code_block = parse_code_block(p);
             if (code_block) {
                 current_para = NULL;
@@ -531,16 +538,16 @@ static void html_escape(Buf *hb, String s) {
         u8 c = s.data[i];
         switch (c) {
             case '&':
-                buf_write(hb, (String){(u8 *)"&amp;", 5});
+                buf_write(hb, S("&amp;"));
                 break;
             case '<':
-                buf_write(hb, (String){(u8 *)"&lt;", 4});
+                buf_write(hb, S("&lt;"));
                 break;
             case '>':
-                buf_write(hb, (String){(u8 *)"&gt;", 4});
+                buf_write(hb, S("&gt;"));
                 break;
             case '"':
-                buf_write(hb, (String){(u8 *)"&quot;", 6});
+                buf_write(hb, S("&quot;"));
                 break;
             default:
                 buf_byte(hb, c);
@@ -563,18 +570,18 @@ static void render_node(Node *node, Buf *hb, MdHtmlMode mode) {
     switch (node->type) {
         case NODE_DOC:
             if (mode == MD_HTML_FULL) {
-                buf_write(hb, (String){(u8 *)"<html><body>", 11});
+                buf_write(hb, S("<html><body>"));
             }
             render_children(node, hb, mode);
             if (mode == MD_HTML_FULL) {
-                buf_write(hb, (String){(u8 *)"</body></html>", 12});
+                buf_write(hb, S("</body></html>"));
             }
             break;
 
         case NODE_PARAGRAPH:
-            buf_write(hb, (String){(u8 *)"<p>", 3});
+            buf_write(hb, S("<p>"));
             render_children(node, hb, mode);
-            buf_write(hb, (String){(u8 *)"</p>", 4});
+            buf_write(hb, S("</p>"));
             break;
 
         case NODE_HEADER:
@@ -595,74 +602,74 @@ static void render_node(Node *node, Buf *hb, MdHtmlMode mode) {
             break;
 
         case NODE_EMPH:
-            buf_write(hb, (String){(u8 *)"<em>", 4});
+            buf_write(hb, S("<em>"));
             render_children(node, hb, mode);
-            buf_write(hb, (String){(u8 *)"</em>", 5});
+            buf_write(hb, S("</em>"));
             break;
 
         case NODE_STRONG:
-            buf_write(hb, (String){(u8 *)"<strong>", 8});
+            buf_write(hb, S("<strong>"));
             render_children(node, hb, mode);
-            buf_write(hb, (String){(u8 *)"</strong>", 9});
+            buf_write(hb, S("</strong>"));
             break;
 
         case NODE_CODE_SPAN:
-            buf_write(hb, (String){(u8 *)"<code>", 6});
+            buf_write(hb, S("<code>"));
             html_escape(hb, node->raw_text);
-            buf_write(hb, (String){(u8 *)"</code>", 7});
+            buf_write(hb, S("</code>"));
             break;
 
         case NODE_LINK:
-            buf_write(hb, (String){(u8 *)"<a href=\"", 9});
+            buf_write(hb, S("<a href=\""));
             html_escape(hb, node->link.url);
             if (node->link.title.len > 0) {
-                buf_write(hb, (String){(u8 *)"\" title=\"", 10});
+                buf_write(hb, S("\" title=\""));
                 html_escape(hb, node->link.title);
             }
             buf_byte(hb, '>');
             render_children(node, hb, mode);
-            buf_write(hb, (String){(u8 *)"</a>", 4});
+            buf_write(hb, S("</a>"));
             break;
 
         case NODE_IMAGE:
-            buf_write(hb, (String){(u8 *)"<img src=\"", 10});
+            buf_write(hb, S("<img src=\""));
             html_escape(hb, node->link.url);
-            buf_write(hb, (String){(u8 *)"\" alt=\"", 7});
+            buf_write(hb, S("\" alt=\""));
             html_escape(hb, node->raw_text);
             if (node->link.title.len > 0) {
-                buf_write(hb, (String){(u8 *)"\" title=\"", 10});
+                buf_write(hb, S("\" title=\""));
                 html_escape(hb, node->link.title);
             }
-            buf_write(hb, (String){(u8 *)"\" />", 4});
+            buf_write(hb, S("\" />"));
             break;
 
         case NODE_HR:
-            buf_write(hb, (String){(u8 *)"<hr />", 6});
+            buf_write(hb, S("<hr />"));
             break;
 
         case NODE_CODE_BLOCK:
-            buf_write(hb, (String){(u8 *)"<pre><code>", 10});
+            buf_write(hb, S("<pre><code>"));
             html_escape(hb, node->raw_text);
-            buf_write(hb, (String){(u8 *)"</code></pre>", 11});
+            buf_write(hb, S("</code></pre>"));
             break;
 
         case NODE_BLOCKQUOTE:
-            buf_write(hb, (String){(u8 *)"<blockquote>", 12});
+            buf_write(hb, S("<blockquote>"));
             render_children(node, hb, mode);
-            buf_write(hb, (String){(u8 *)"</blockquote>", 13});
+            buf_write(hb, S("</blockquote>"));
             break;
 
         case NODE_LIST:
             // TODO: ordered vs unordered
-            buf_write(hb, (String){(u8 *)"<ul>", 4});
+            buf_write(hb, S("<ul>"));
             render_children(node, hb, mode);
-            buf_write(hb, (String){(u8 *)"</ul>", 5});
+            buf_write(hb, S("</ul>"));
             break;
 
         case NODE_LIST_ITEM:
-            buf_write(hb, (String){(u8 *)"<li>", 4});
+            buf_write(hb, S("<li>"));
             render_children(node, hb, mode);
-            buf_write(hb, (String){(u8 *)"</li>", 5});
+            buf_write(hb, S("</li>"));
             break;
 
         case NODE_HTML:
@@ -670,7 +677,11 @@ static void render_node(Node *node, Buf *hb, MdHtmlMode mode) {
             break;
 
         case NODE_LINE_BREAK:
-            buf_write(hb, (String){(u8 *)"<br />", 6});
+            buf_write(hb, S("<br />"));
+            break;
+
+        case NODE_SPAN:
+            render_children(node, hb, mode);
             break;
 
         case NODE_CUSTOM:
@@ -689,7 +700,7 @@ static void render_node(Node *node, Buf *hb, MdHtmlMode mode) {
 static int char_is_punct(u8 c);
 
 static Node *parse_inline(Parser *p, String text) {
-    Node *root = node_create(p->arena, NODE_TEXT);
+    Node *root = node_create(p->arena, NODE_SPAN);
     if (!root) return NULL;
 
     int i = 0;

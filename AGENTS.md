@@ -44,3 +44,27 @@ CC=clang SANITIZE=1 WERROR=1 ./build.sh
 - Curly braces `{}` are reserved for custom functionality
 - AST is mutable - traverse and modify as needed
 - Use `NODE_CUSTOM` for extension nodes
+
+---
+
+## Backlog
+
+North-star: make the `syntax_doc` conformance test (in `test/test.c`, currently informational)
+match the curated golden `test/cases/syntax.expected.html`. Items below drive toward that.
+
+### Goals / features
+- **SmartyPants-like typography**: curly quotes `“ ” ‘ ’`, em/en-dashes, ellipses. Dominant
+  systemic divergence from the curated golden. Decide: emit it, or de-SmartyPants the golden.
+- **HTML block passthrough** + inter-block `\n\n` whitespace (the first real conformance
+  divergence — inline HTML is currently escaped into a `<p>`).
+- Reference-style links, automatic links, images with title attribute, HTML entities,
+  ordered vs unordered lists (`<ol>` vs `<ul>`).
+
+### Known bugs (from code review; numbering matches plan Pass 1)
+- #4 emphasis flanking uses `text.data[start-1]` instead of the char just before the delimiter.
+- #5 blockquote/list/code are single-line / first-line only; no inline parsing inside list items;
+  blockquote content not wrapped in `<p>`.
+- #6 dead code: `StringBuilder`/`SbChunk`, `ParserInput`, unused `Parser` inline-state fields.
+- #7 `md_render_html` truncates silently on a short buffer; no NUL on exact-full buffer.
+
+(#1 inline-dropped, #2 double-read dispatch, #3 wrong literal lengths fixed in Pass 3.)
