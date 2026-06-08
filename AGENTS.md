@@ -55,10 +55,16 @@ match the curated golden `test/cases/syntax.expected.html`. Items below drive to
 ### Goals / features
 - **SmartyPants-like typography**: curly quotes `“ ” ‘ ’`, em/en-dashes, ellipses. Dominant
   systemic divergence from the curated golden. Decide: emit it, or de-SmartyPants the golden.
-- **HTML block passthrough** + inter-block `\n\n` whitespace (the first real conformance
-  divergence — inline HTML is currently escaped into a `<p>`).
+- **Inline parsing inside list items** + **nested lists** + **links** (inline `[t](u)` and
+  reference). Current conformance divergence (offset ~506): the TOC list renders
+  `<li>[Overview](#overview)</li>` instead of nested `<ul>` with real `<a>` links.
 - Reference-style links, automatic links, images with title attribute, HTML entities,
   ordered vs unordered lists (`<ol>` vs `<ul>`).
+- **Whitespace granularity** (deferred strictness): trailing `\n` at document end, and
+  internal-element newlines (Markdown.pl puts `\n` after `<ul>`, between `<li>`s, etc.).
+  Top-level blocks are already separated by `\n\n`.
+
+Done: HTML block passthrough (verbatim, un-escaped) + top-level `\n\n` block separation.
 
 ### Known bugs (from code review; numbering matches plan Pass 1)
 - #4 emphasis flanking uses `text.data[start-1]` instead of the char just before the delimiter.

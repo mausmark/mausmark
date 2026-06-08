@@ -91,10 +91,12 @@ static int parser_is_hr(String line);
 static int parser_is_blockquote(String line);
 static int parser_is_list_marker(String line);
 static int parser_is_code_block(String line);
+static int parser_is_html_block(String line);
 static Node *parse_hr(Parser *p);
 static Node *parse_blockquote(Parser *p);
 static Node *parse_list(Parser *p);
 static Node *parse_code_block(Parser *p);
+static Node *parse_html_block(Parser *p);
 static Node *parse_atx_header(Parser *p, String line);
 static Node *parse_setext_header(Parser *p, String line, int level);
 static Node *parse_inline(Parser *p, String text);
@@ -332,6 +334,36 @@ static Node *parse_code_block(Parser *p) {
     return code_block;
 }
 
+// Block-level HTML: a line beginning at the left margin with '<' followed by a
+// tag-ish character. Original Markdown passes such a block through verbatim
+// (no escaping, no <p> wrap, no inline processing) until the next blank line.
+static int parser_is_html_block(String line) {
+    if (line.len < 2 || line.data[0] != '<') return 0;
+    u8 c = line.data[1];
+    return char_is_alpha(c) || c == '/' || c == '!';
+}
+
+static Node *parse_html_block(Parser *p) {
+    Node *html = node_create(p->arena, NODE_HTML);
+    if (!html) return NULL;
+
+    int start = p->pos;
+    int end = start;
+    while (p->pos < p->input.len) {
+        int line_start = p->pos;
+        String line = parser_read_line(p);
+        if (parser_is_blank(line)) {
+            // Blank line ends the block: leave it for the dispatcher.
+            p->pos = line_start;
+            break;
+        }
+        end = line_start + (int)line.len; // content end, excluding trailing newline
+    }
+
+    html->html = str_slice(p->input, start, end - start);
+    return html;
+}
+
 // =============================================================================
 // AST Node Types
 // =============================================================================
@@ -468,6 +500,17 @@ Node *parser_parse(Parser *p) {
             continue;
         }
 
+        // Check for block-level HTML (passed through verbatim)
+        if (parser_is_html_block(line)) {
+            p->pos = line_start;
+            Node *html = parse_html_block(p);
+            if (html) {
+                current_para = NULL;
+                node_append_child(doc, html);
+            }
+            continue;
+        }
+
         // Check for blockquote
         if (parser_is_blockquote(line)) {
             p->pos = line_start; // parse_blockquote re-reads from the matched line
@@ -568,15 +611,22 @@ static void render_node(Node *node, Buf *hb, MdHtmlMode mode) {
     if (!node) return;
 
     switch (node->type) {
-        case NODE_DOC:
+        case NODE_DOC: {
             if (mode == MD_HTML_FULL) {
                 buf_write(hb, S("<html><body>"));
             }
-            render_children(node, hb, mode);
+            // Top-level blocks are separated by a blank line (Markdown.pl style).
+            int first = 1;
+            for (Node *child = node->first_child; child; child = child->next_sibling) {
+                if (!first) buf_write(hb, S("\n\n"));
+                first = 0;
+                render_node(child, hb, mode);
+            }
             if (mode == MD_HTML_FULL) {
                 buf_write(hb, S("</body></html>"));
             }
             break;
+        }
 
         case NODE_PARAGRAPH:
             buf_write(hb, S("<p>"));

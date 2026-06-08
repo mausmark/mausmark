@@ -168,7 +168,7 @@ TEST(blockquote) {
     ASSERT(len > 0);
 
     // Blockquote content is not yet wrapped in <p> (deferred #5).
-    ASSERT(strcmp(output, "<blockquote>Hello</blockquote><p>World</p>") == 0);
+    ASSERT(strcmp(output, "<blockquote>Hello</blockquote>\n\n<p>World</p>") == 0);
 
     return 0;
 }
@@ -192,7 +192,7 @@ TEST(code_block) {
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
 
-    ASSERT(strcmp(output, "<pre><code>code</code></pre><p>text</p>") == 0);
+    ASSERT(strcmp(output, "<pre><code>code</code></pre>\n\n<p>text</p>") == 0);
 
     return 0;
 }
@@ -229,6 +229,20 @@ TEST(strong_emphasis) {
     ASSERT(len > 0);
 
     ASSERT(strcmp(output, "<p><strong>bold</strong> text</p>") == 0);
+
+    return 0;
+}
+
+TEST(html_block) {
+    char output[1024];
+    String input = {(u8 *)"<div>\n  hi\n</div>\n\ntext", 23};
+
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+
+    // Block-level HTML passes through verbatim (not escaped, not wrapped); the
+    // following paragraph is a separate block.
+    ASSERT(strcmp(output, "<div>\n  hi\n</div>\n\n<p>text</p>") == 0);
 
     return 0;
 }
@@ -331,7 +345,8 @@ int run_all_tests(void) {
     failed += test_emphasis();
     failed += test_code_span();
     failed += test_strong_emphasis();
-    
+    failed += test_html_block();
+
     return failed;
 }
 
