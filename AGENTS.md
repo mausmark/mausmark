@@ -54,26 +54,34 @@ CC=clang SANITIZE=1 WERROR=1 ./build.sh bench
 
 ## Backlog
 
-North-star: make the `syntax_doc` conformance test (in `test/test.c`, currently informational)
-match the curated golden `test/cases/syntax.expected.html`. Items below drive toward that.
+North-star: make the conformance checks (in `test/test.c`, informational) match the curated
+goldens. Two fixtures: `syntax` (the spec) and `tahoe` (a real DF article). Items below drive
+toward that.
 
 ### Goals / features
-- **SmartyPants-like typography**: curly quotes `“ ” ‘ ’`, em/en-dashes, ellipses. Dominant
-  systemic divergence from the curated golden. Decide: emit it, or de-SmartyPants the golden.
-- **Multi-line blockquotes** (#5): blockquotes are still single-line — each `>` line becomes
-  its own `<blockquote>`. Should collect consecutive `>` lines into one blockquote and parse
-  the stripped content as blocks (inner `<p>`s). Dominant remaining structural diff.
-- **SmartyPants** (deferred by decision): curly quotes, em/en-dashes, ellipses. ~half the
-  remaining normalized diff. Decide later: emit in engine, or de-SmartyPants the golden.
-- Automatic links (`<http://…>`, `<email>`), images with title attribute, HTML entities,
-  ordered vs unordered lists (`<ol>` vs `<ul>`), multi-paragraph list items.
+- **SmartyPants** (deferred by decision): curly quotes `“ ” ‘ ’`, em/en-dashes, ellipses.
+  Dominant remaining divergence in both docs. Decide later: emit in engine, or de-SmartyPants
+  the goldens.
+- **Inline HTML passthrough** (mid-paragraph `<a>…</a>` / `<img>`): currently escaped; should
+  pass through like block-level HTML. (tahoe.)
+- **Footnotes** (`[1]` refs + `<div class="footnotes">`): non-core DF/Extra extension; tahoe
+  uses them, rendered as `<sup>` links. Unsupported.
+- **Tab-indented code** (incl. inside blockquotes): `parser_is_code_block` only detects 4
+  spaces; a single tab should also start a code block. (tahoe blockquote.)
+- Shortcut reference links (`[text]` with a matching definition), automatic links
+  (`<http://…>`, `<email>`), images with title attribute, HTML entities, `<ol>` vs `<ul>`,
+  multi-paragraph list items.
 - **Whitespace granularity** (deferred strictness): trailing `\n` at document end, internal
   newlines inside `<ul>`/`<blockquote>`. Conformance compares under tag-boundary normalization,
   so this is informational.
 
-Conformance workflow: `./build.sh test` writes normalized, one-token-per-line snapshots to
-`/tmp/mm_expected.txt` and `/tmp/mm_actual.txt`; inspect with
-`git diff --no-index /tmp/mm_expected.txt /tmp/mm_actual.txt`.
+Conformance workflow: `./build.sh test` writes normalized, one-token-per-line snapshots per
+fixture to `/tmp/mm_<name>_{expected,actual}.txt`; inspect with e.g.
+`git diff --no-index /tmp/mm_syntax_expected.txt /tmp/mm_syntax_actual.txt` (or `mm_tahoe_*`).
+
+Done (this stream): multi-line blockquotes (consecutive `>` lines collected and parsed as
+nested blocks, lazy continuation, inner `<p>`s); blockquote marker indent capped at 3 spaces
+(4+ stays a code block); second conformance fixture (`tahoe`) + multi-doc harness.
 
 ### Performance
 - ~386x slower than cache-resident memcpy on `syntax.text` (≈200 MB/s parse+render vs ≈78 GB/s

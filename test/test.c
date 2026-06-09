@@ -162,13 +162,40 @@ TEST(horizontal_rule) {
 
 TEST(blockquote) {
     char output[1024];
-    String input = {(u8 *)"> Hello\nWorld", 13};
+    String input = {(u8 *)"> Hello\n\nWorld", 14};
 
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
 
-    // Blockquote content is not yet wrapped in <p> (deferred #5).
-    ASSERT(strcmp(output, "<blockquote>Hello</blockquote>\n\n<p>World</p>") == 0);
+    // Quoted content is parsed as blocks (wrapped in <p>); a blank line ends it.
+    ASSERT(strcmp(output, "<blockquote><p>Hello</p></blockquote>\n\n<p>World</p>") == 0);
+
+    return 0;
+}
+
+TEST(blockquote_multiparagraph) {
+    char output[1024];
+    String input = {(u8 *)"> a\n> b\n>\n> c", 13};
+
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+
+    // Lazy line join within a quoted paragraph; ">" alone separates paragraphs.
+    ASSERT(strcmp(output, "<blockquote><p>a\nb</p><p>c</p></blockquote>") == 0);
+
+    return 0;
+}
+
+TEST(blockquote_with_code) {
+    char output[1024];
+    String input = {(u8 *)"> text\n>\n>     code", 19};
+
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+
+    // Quoted content parses as blocks: a paragraph then an indented code block.
+    ASSERT(strcmp(output,
+        "<blockquote><p>text</p><pre><code>code\n</code></pre></blockquote>") == 0);
 
     return 0;
 }
@@ -360,18 +387,20 @@ static long normalize_html(const char *src, long n, char *dst, long cap) {
     return o;
 }
 
-static void conformance_check(void) {
-    long in_len  = read_file("test/cases/syntax.text", g_md_input, (long)sizeof g_md_input);
-    long exp_len = read_file("test/cases/syntax.expected.html", g_md_expected, (long)sizeof g_md_expected);
+// Render one fixture and compare (tag-boundary normalized) against its golden.
+// Writes /tmp/mm_<name>_{expected,actual}.txt for `git diff --no-index`.
+static void run_conformance(const char *name, const char *text_path, const char *expected_path) {
+    long in_len  = read_file(text_path, g_md_input, (long)sizeof g_md_input);
+    long exp_len = read_file(expected_path, g_md_expected, (long)sizeof g_md_expected);
     if (in_len < 0 || exp_len < 0) {
-        printf("CONFORMANCE: SKIP (fixtures not found; run from repo root)\n");
+        printf("CONFORMANCE[%s]: SKIP (fixtures not found; run from repo root)\n", name);
         return;
     }
 
     String input = {(u8 *)g_md_input, (isize)in_len};
     Node *doc = md_parse(input, g_md_arena, (isize)sizeof g_md_arena);
     if (!doc) {
-        printf("CONFORMANCE: FAIL (md_parse returned NULL)\n");
+        printf("CONFORMANCE[%s]: FAIL (md_parse returned NULL)\n", name);
         return;
     }
     md_render_html(doc, g_md_output, (int)sizeof g_md_output, MD_HTML_FRAGMENT);
@@ -379,24 +408,31 @@ static void conformance_check(void) {
     long out_len = 0;
     while (out_len < (long)sizeof g_md_output && g_md_output[out_len] != '\0') out_len++;
 
-    // Compare under tag-boundary normalization (functional equivalence).
     long na = normalize_html(g_md_output,   out_len, g_norm_a, (long)sizeof g_norm_a);
     long ne = normalize_html(g_md_expected, exp_len, g_norm_e, (long)sizeof g_norm_e);
 
-    write_pretty("/tmp/mm_expected.txt", g_norm_e, ne);
-    write_pretty("/tmp/mm_actual.txt",   g_norm_a, na);
+    char exp_file[64], act_file[64];
+    snprintf(exp_file, sizeof exp_file, "/tmp/mm_%s_expected.txt", name);
+    snprintf(act_file, sizeof act_file, "/tmp/mm_%s_actual.txt", name);
+    write_pretty(exp_file, g_norm_e, ne);
+    write_pretty(act_file, g_norm_a, na);
 
     if (na == ne) {
         long i = 0;
         while (i < na && g_norm_a[i] == g_norm_e[i]) i++;
         if (i == na) {
-            printf("CONFORMANCE: PASS (%ld normalized bytes)\n", na);
+            printf("CONFORMANCE[%s]: PASS (%ld normalized bytes)\n", name, na);
             return;
         }
     }
 
-    printf("CONFORMANCE: FAIL (normalized: expected %ld bytes, actual %ld). Diff:\n", ne, na);
-    printf("  git diff --no-index /tmp/mm_expected.txt /tmp/mm_actual.txt\n");
+    printf("CONFORMANCE[%s]: FAIL (normalized: expected %ld bytes, actual %ld). Diff:\n", name, ne, na);
+    printf("  git diff --no-index %s %s\n", exp_file, act_file);
+}
+
+static void conformance_check(void) {
+    run_conformance("syntax", "test/cases/syntax.text", "test/cases/syntax.expected.html");
+    run_conformance("tahoe",  "test/cases/tahoe.text",  "test/cases/tahoe.expected.html");
 }
 
 // =============================================================================
@@ -421,6 +457,8 @@ int run_all_tests(void) {
     failed += test_setext_header();
     failed += test_horizontal_rule();
     failed += test_blockquote();
+    failed += test_blockquote_multiparagraph();
+    failed += test_blockquote_with_code();
     failed += test_list();
     failed += test_code_block();
     failed += test_emphasis();

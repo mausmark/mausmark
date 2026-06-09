@@ -109,6 +109,7 @@ static Node *parse_html_block(Parser *p);
 static Node *parse_atx_header(Parser *p, String line);
 static Node *parse_setext_header(Parser *p, String line, int level);
 static Node *parse_inline(Parser *p, String text);
+static void parse_blocks(Parser *p, Node *parent);
 
 // String Builder for inline parsing
 #define SB_CHUNK_SIZE 64
@@ -196,31 +197,55 @@ Node *parse_hr(Parser *p) {
 }
 
 static int parser_is_blockquote(String line) {
-    if (line.len == 0) return 0;
-    // Check if line starts with > (possibly with leading spaces)
+    // A blockquote marker '>' may be indented up to 3 spaces; 4+ is a code block.
     int i = 0;
-    while (i < line.len && char_is_space(line.data[i])) i++;
-    if (i >= line.len) return 0;
-    return line.data[i] == '>';
+    while (i < 3 && i < line.len && line.data[i] == ' ') i++;
+    return i < line.len && line.data[i] == '>';
 }
 
 static Node *parse_blockquote(Parser *p) {
     Node *blockquote = node_create(p->arena, NODE_BLOCKQUOTE);
     if (!blockquote) return NULL;
 
-    // TODO: Parse blockquote content (can contain multiple blocks)
-    // For now, just parse the current line as text
-    String line = parser_read_line(p);
-    int start = 0;
-    // Skip leading > and spaces
-    while (start < line.len && char_is_space(line.data[start])) start++;
-    if (start < line.len && line.data[start] == '>') start++;
-    while (start < line.len && char_is_space(line.data[start])) start++;
+    // Collect the quoted lines, stripping one '>' marker (and an optional space)
+    // per line; non-'>' non-blank lines are lazy continuations. A blank line
+    // ends the blockquote. The stripped content is parsed as Markdown blocks.
+    isize cap = p->input.len - p->pos;
+    u8 *buf = arena_alloc(p->arena, cap);
+    isize len = 0;
 
-    if (start < line.len) {
-        String text = str_slice(line, start, line.len - start);
-        Node *text_node = node_create_text(p->arena, text);
-        if (text_node) node_append_child(blockquote, text_node);
+    while (p->pos < p->input.len) {
+        int line_start = p->pos;
+        String line = parser_read_line(p);
+
+        if (parser_is_blank(line)) {
+            p->pos = line_start; // blank line ends the blockquote; leave it
+            break;
+        }
+
+        int s = 0;
+        while (s < 3 && s < line.len && line.data[s] == ' ') s++;
+        if (s < line.len && line.data[s] == '>') {
+            s++;
+            if (s < line.len && line.data[s] == ' ') s++;
+        } else {
+            s = 0; // lazy continuation: keep the whole line
+        }
+
+        if (buf) {
+            for (isize k = s; k < line.len; k++) buf[len++] = line.data[k];
+            buf[len++] = '\n';
+        }
+    }
+
+    if (buf) {
+        p->arena->ptr = buf + len; // reclaim unused tail (buf was the last alloc)
+        Parser sub = *p;           // share arena + collected refs
+        sub.input = (String){buf, len};
+        sub.pos = 0;
+        sub.line = 1;
+        sub.line_start = 0;
+        parse_blocks(&sub, blockquote);
     }
 
     return blockquote;
@@ -609,13 +634,10 @@ static void collect_link_defs(Parser *p) {
     }
 }
 
-Node *parser_parse(Parser *p) {
-    Node *doc = node_create(p->arena, NODE_DOC);
-    if (!doc) return NULL;
-
+// Parse the block sequence of p->input into `parent`'s children. Used for the
+// document body and recursively for blockquote contents (sharing arena + refs).
+static void parse_blocks(Parser *p, Node *parent) {
     Node *current_para = NULL;
-
-    collect_link_defs(p); // populate p->refs before inline parsing
 
     while (p->pos < p->input.len) {
         // Arena exhausted: a block sub-parser may return NULL without consuming
@@ -642,7 +664,7 @@ Node *parser_parse(Parser *p) {
             Node *hr = parse_hr(p);
             if (hr) {
                 current_para = NULL;
-                node_append_child(doc, hr);
+                node_append_child(parent, hr);
             }
             continue;
         }
@@ -654,7 +676,7 @@ Node *parser_parse(Parser *p) {
             Node *header = parse_setext_header(p, line, setext_level);
             if (header) {
                 current_para = NULL;
-                node_append_child(doc, header);
+                node_append_child(parent, header);
             }
             continue;
         }
@@ -665,7 +687,7 @@ Node *parser_parse(Parser *p) {
             Node *html = parse_html_block(p);
             if (html) {
                 current_para = NULL;
-                node_append_child(doc, html);
+                node_append_child(parent, html);
             }
             continue;
         }
@@ -676,7 +698,7 @@ Node *parser_parse(Parser *p) {
             Node *blockquote = parse_blockquote(p);
             if (blockquote) {
                 current_para = NULL;
-                node_append_child(doc, blockquote);
+                node_append_child(parent, blockquote);
             }
             continue;
         }
@@ -687,7 +709,7 @@ Node *parser_parse(Parser *p) {
             Node *list = parse_list(p);
             if (list) {
                 current_para = NULL;
-                node_append_child(doc, list);
+                node_append_child(parent, list);
             }
             continue;
         }
@@ -698,7 +720,7 @@ Node *parser_parse(Parser *p) {
             Node *code_block = parse_code_block(p);
             if (code_block) {
                 current_para = NULL;
-                node_append_child(doc, code_block);
+                node_append_child(parent, code_block);
             }
             continue;
         }
@@ -709,7 +731,7 @@ Node *parser_parse(Parser *p) {
             if (header) {
                 // End current paragraph if any
                 current_para = NULL;
-                node_append_child(doc, header);
+                node_append_child(parent, header);
             }
             continue;
         }
@@ -719,7 +741,7 @@ Node *parser_parse(Parser *p) {
         if (!current_para) {
             current_para = node_create(p->arena, NODE_PARAGRAPH);
             if (!current_para) continue;
-            node_append_child(doc, current_para);
+            node_append_child(parent, current_para);
         }
 
         // Wrapped source lines join with a newline (renders as whitespace).
@@ -733,6 +755,14 @@ Node *parser_parse(Parser *p) {
             node_append_child(current_para, text_node);
         }
     }
+}
+
+Node *parser_parse(Parser *p) {
+    Node *doc = node_create(p->arena, NODE_DOC);
+    if (!doc) return NULL;
+
+    collect_link_defs(p); // populate p->refs before inline parsing
+    parse_blocks(p, doc);
 
     if (p->arena->oom) return NULL; // input did not fit the arena
     return doc;
