@@ -88,24 +88,31 @@ nested blocks, lazy continuation, inner `<p>`s); blockquote marker indent capped
 (4+ stays a code block); second conformance fixture (`tahoe`) + multi-doc harness.
 
 ### Performance
-- ~256x slower than cache-resident memcpy on `syntax.text` (≈362 MB/s parse+render vs ≈93 GB/s
-  memcpy on M3 Pro, median-of-5 harness), still far over the <10x target. Earlier profile
-  (~200 MB/s/386x) was on the old noisy harness. Profiled then: parse is ~65% of time, render
-  ~35%; within parse, ~95% is `parse_inline`'s per-byte loop. Confirmed linear (throughput flat
-  vs input size; falloff past ~4x is cache pressure, not algorithmic). Memory: 96-byte `Node`,
-  ~5.4x arena blowup (150KB for 27KB).
+- ~99x slower than cache-resident memcpy on `syntax.text` (≈885 MB/s parse+render, ~35x /
+  ≈2.24 GB/s on `tahoe.text`; memcpy ≈90 GB/s on M3 Pro, median-of-5 harness). Profile after
+  this pass (sample, top-of-stack): block-line dispatch `parser_parse` ~29%, `html_escape_text`
+  ~27%, `parse_inline` ~13%, `parse_link_def` ~13% (runs per line in both the collect pre-pass
+  and block dispatch — next candidate), classify pre-pass ~10%, `render_node` ~7%. Memory:
+  80-byte `Node`; classify bitmaps add 1.5x input to arena demand.
 - The <10x target stands as an aspirational stretch goal (kept by decision). Baseline is
-  L1-resident memcpy (~78 GB/s), so <10x means ≈7.8 GB/s — ~40x past today. No existing
-  AST-building parser reaches this (cmark/md4c are in the hundreds of MB/s); closing the gap is
-  expected to require rethinking the architecture, not incremental tuning. Not bounded to prior
-  art. Directions to explore (unproven): avoid the node-per-token AST (parse directly to output
-  or a flat token stream), SIMD/word-at-a-time scanning over plain runs, fewer/larger
-  allocations, single-pass block+inline. Profile each before committing.
-- Done this pass: `parse_inline` skips plain-text runs via a 256-byte `inline_special` table
-  (parse 305→408 MB/s, ~1.34x, output unchanged). `md_to_html` now heap-allocates an
-  input-sized arena (8x + 64KB floor) in the OS layer instead of a fixed 16KB stack buffer, so
-  it no longer returns -1 on real documents; the core stays freestanding (md_parse takes a
-  caller arena for no-malloc use).
+  L1-resident memcpy, so <10x means ≈7.8 GB/s — ~9x past today on syntax. Budget math: ~1 node
+  per 18.5 input bytes means node create/append/render-dispatch alone (~10 cycles each) exceeds
+  the 0.5 cycles/byte budget; getting under ~25x is expected to need fewer inline nodes
+  (lazy/on-demand inline AST, deferred by decision — reinterprets "AST fully exposed" as
+  block-eager / inline-on-demand).
+- Done this pass (2026-06-10, output byte-identical at every step; each step benched, <3%
+  steps reverted): run-flushing HTML escape (per-run buf_write, was per-byte; 365→415 MB/s);
+  SWAR 8-byte skip in `parse_inline` + NEON 16-byte nibble-classify on arm64 behind
+  `#if __aarch64__` with portable SWAR fallback (`load8`/`BCAST`/`HASZERO` in base.h);
+  classify pre-pass: one streaming NEON/scalar pass fills three position bitmaps (4 bits/byte,
+  u64 per 16 input bytes — `\n`, inline specials, escape candidates `&<>"`), then
+  `parser_read_line`/`parser_peek_line`/`collect_link_defs` jump line-to-line via ctz
+  (525→777 MB/s, the single largest step), `parse_inline` jumps delimiter-to-delimiter, and
+  the renderer jumps escape-to-escape (NODE_DOC carries `src` extent + bitmap; non-input-slice
+  strings fall back to word-at-a-time scan). Node 96→80 bytes (dropped unused `ref_def`/
+  `ref_id` union members; perf-neutral, less arena). Tried and reverted: extending the previous
+  paragraph TEXT slice through the source newline (~1.5-2%, below threshold). Skipped: widening
+  `mem_copy` (clang already vectorizes it inlined at buf_write sites — verified in disassembly).
 
 Done: HTML block passthrough; top-level `\n\n` separation; inline-parsed + nested lists with
 inline links; reference-style links + link definitions; paragraph line-joining; multi-line

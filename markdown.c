@@ -6,6 +6,17 @@
 
 #include "markdown.h"
 
+// NEON 16-byte scanning on arm64 (compiler header, freestanding-safe); other
+// targets use the portable SWAR path (base.h).
+#if defined(__aarch64__)
+#include <arm_neon.h>
+// Nibble mask of v: 0xF nibble per nonzero byte; ctz(m) >> 2 is the byte index.
+static inline u64 neon_nonzero_mask(uint8x16_t v) {
+    uint8x16_t t = vtstq_u8(v, v);
+    return vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(t), 4)), 0);
+}
+#endif
+
 // =============================================================================
 // Parser Input and Helper Functions
 // =============================================================================
@@ -26,7 +37,28 @@ typedef struct Parser {
     int line;
     int line_start;
     LinkRef *refs;   // head of collected link reference definitions
+
+    // Position bitmaps from the classify pre-pass: 4 bits per input byte, one
+    // u64 per 16 bytes (nibble i of word w is 0xF iff input byte w*16+i is in
+    // the class). Scanning jumps via ctz instead of re-reading bytes.
+    const u64 *nl_bits;   // '\n'
+    const u64 *sp_bits;   // inline specials (kept in sync with inline_special)
+    const u64 *esc_bits;  // & < > " (html escape candidates)
 } Parser;
+
+// First position >= pos whose bitmap nibble is set, or limit if none.
+static isize bits_next(const u64 *bm, isize pos, isize limit) {
+    if (pos >= limit) return limit;
+    isize w = pos >> 4;
+    u64 m = bm[w] & (~0ULL << ((pos & 15) << 2));
+    isize wlimit = (limit + 15) >> 4;
+    while (!m) {
+        if (++w >= wlimit) return limit;
+        m = bm[w];
+    }
+    isize r = (w << 4) + (__builtin_ctzll(m) >> 2);
+    return r < limit ? r : limit;
+}
 
 // Forward declarations for node functions
 typedef enum {
@@ -67,13 +99,13 @@ struct Node {
             String title;
         } link;             // NODE_LINK, NODE_IMAGE
 
-        String ref_id;      // NODE_LINK, NODE_IMAGE (reference style)
         String html;        // NODE_HTML
+
         struct {
-            String id;
-            String url;
-            String title;
-        } ref_def;          // For reference definitions (internal use)
+            const u8 *base; // input extent the AST slices point into
+            isize len;
+            const u64 *esc_bits; // escape-candidate bitmap (see Parser)
+        } src;              // NODE_DOC: render fast-path context
     };
 };
 
@@ -96,33 +128,19 @@ static Node *parse_atx_header(Parser *p, String line);
 static Node *parse_setext_header(Parser *p, String line, int level);
 static Node *parse_inline(Parser *p, String text);
 static void parse_blocks(Parser *p, Node *parent);
+static int classify_input(Parser *p);
 
 String parser_peek_line(Parser *p) {
     int start = p->pos;
-    int saved_pos = p->pos;
-    int saved_line = p->line;
-    int saved_line_start = p->line_start;
-
-    while (p->pos < p->input.len && p->input.data[p->pos] != '\n') {
-        p->pos++;
-    }
-    int len = p->pos - start;
-
-    // Restore state
-    p->pos = saved_pos;
-    p->line = saved_line;
-    p->line_start = saved_line_start;
-
-    return (String){p->input.data + start, len};
+    int end = (int)bits_next(p->nl_bits, start, p->input.len);
+    return (String){p->input.data + start, end - start};
 }
 
 String parser_read_line(Parser *p) {
     int start = p->pos;
-    while (p->pos < p->input.len && p->input.data[p->pos] != '\n') {
-        p->pos++;
-    }
+    p->pos = (int)bits_next(p->nl_bits, start, p->input.len);
     int len = p->pos - start;
-    if (p->pos < p->input.len && p->input.data[p->pos] == '\n') {
+    if (p->pos < p->input.len) {
         p->pos++; // consume newline
         p->line++;
         p->line_start = p->pos;
@@ -347,6 +365,7 @@ Parser *parser_create(Arena *arena, String input) {
     p->line = 1;
     p->line_start = 0;
     p->refs = NULL;
+    if (!classify_input(p)) return NULL; // bitmaps did not fit the arena
     return p;
 }
 
@@ -486,7 +505,7 @@ static void collect_link_defs(Parser *p) {
     int pos = 0;
     while (pos < p->input.len) {
         int start = pos;
-        while (pos < p->input.len && p->input.data[pos] != '\n') pos++;
+        pos = (int)bits_next(p->nl_bits, pos, p->input.len);
         String line = {p->input.data + start, pos - start};
         if (pos < p->input.len) pos++; // skip newline
 
@@ -697,6 +716,9 @@ static void parse_blocks(Parser *p, Node *parent) {
 Node *parser_parse(Parser *p) {
     Node *doc = node_create(p->arena, NODE_DOC);
     if (!doc) return NULL;
+    doc->src.base = p->input.data;
+    doc->src.len = p->input.len;
+    doc->src.esc_bits = p->esc_bits;
 
     collect_link_defs(p); // populate p->refs before inline parsing
     parse_blocks(p, doc);
@@ -709,11 +731,47 @@ Node *parser_parse(Parser *p) {
 // HTML Renderer
 // =============================================================================
 
+// Render fast-path context: when a String is a slice of the parsed input, the
+// pre-pass escape bitmap finds the next escape candidate without rescanning.
+typedef struct {
+    const u8 *base;
+    isize len;
+    const u64 *esc; // NULL disables the bitmap path
+} RenderSrc;
+
 // Escape body text: only &, <, > (a literal " is fine in text content).
-// Clean runs are flushed with one buf_write instead of a byte at a time.
-static void html_escape_text(Buf *hb, String s) {
+// Clean runs are flushed with one buf_write. Input slices jump candidate-to-
+// candidate via the bitmap (" hits there are false positives — plain bytes
+// here); other strings scan word-at-a-time.
+static void html_escape_text(Buf *hb, String s, const RenderSrc *src) {
+    int use_bits = src->esc && s.data >= src->base && s.data + s.len <= src->base + src->len;
+    isize base = use_bits ? s.data - src->base : 0;
     isize run = 0, i = 0;
     while (i < s.len) {
+        if (use_bits) {
+            i = bits_next(src->esc, base + i, base + s.len) - base;
+        } else {
+#if defined(__aarch64__)
+            while (i + 16 <= s.len) {
+                uint8x16_t x = vld1q_u8(s.data + i);
+                uint8x16_t sp = vorrq_u8(vorrq_u8(vceqq_u8(x, vdupq_n_u8('&')),
+                                                  vceqq_u8(x, vdupq_n_u8('<'))),
+                                         vceqq_u8(x, vdupq_n_u8('>')));
+                u64 m = neon_nonzero_mask(sp);
+                if (m) { i += __builtin_ctzll(m) >> 2; break; }
+                i += 16;
+            }
+#else
+            while (i + 8 <= s.len) {
+                u64 x = load8(s.data + i);
+                u64 m = HASZERO(x ^ BCAST('&')) | HASZERO(x ^ BCAST('<'))
+                      | HASZERO(x ^ BCAST('>'));
+                if (m) { i += __builtin_ctzll(m) >> 3; break; }
+                i += 8;
+            }
+#endif
+        }
+        if (i >= s.len) break;
         u8 c = s.data[i];
         if (c != '&' && c != '<' && c != '>') { i++; continue; }
         if (i > run) buf_write(hb, (String){s.data + run, i - run});
@@ -729,9 +787,36 @@ static void html_escape_text(Buf *hb, String s) {
 }
 
 // Escape an attribute value: like text, plus " (would otherwise close the attr).
-static void html_escape_attr(Buf *hb, String s) {
+static void html_escape_attr(Buf *hb, String s, const RenderSrc *src) {
+    int use_bits = src->esc && s.data >= src->base && s.data + s.len <= src->base + src->len;
+    isize base = use_bits ? s.data - src->base : 0;
     isize run = 0, i = 0;
     while (i < s.len) {
+        if (use_bits) {
+            i = bits_next(src->esc, base + i, base + s.len) - base;
+        } else {
+#if defined(__aarch64__)
+            while (i + 16 <= s.len) {
+                uint8x16_t x = vld1q_u8(s.data + i);
+                uint8x16_t sp = vorrq_u8(vorrq_u8(vceqq_u8(x, vdupq_n_u8('&')),
+                                                  vceqq_u8(x, vdupq_n_u8('<'))),
+                                         vorrq_u8(vceqq_u8(x, vdupq_n_u8('>')),
+                                                  vceqq_u8(x, vdupq_n_u8('"'))));
+                u64 m = neon_nonzero_mask(sp);
+                if (m) { i += __builtin_ctzll(m) >> 2; break; }
+                i += 16;
+            }
+#else
+            while (i + 8 <= s.len) {
+                u64 x = load8(s.data + i);
+                u64 m = HASZERO(x ^ BCAST('&')) | HASZERO(x ^ BCAST('<'))
+                      | HASZERO(x ^ BCAST('>')) | HASZERO(x ^ BCAST('"'));
+                if (m) { i += __builtin_ctzll(m) >> 3; break; }
+                i += 8;
+            }
+#endif
+        }
+        if (i >= s.len) break;
         u8 c = s.data[i];
         if (c != '&' && c != '<' && c != '>' && c != '"') { i++; continue; }
         if (i > run) buf_write(hb, (String){s.data + run, i - run});
@@ -747,15 +832,15 @@ static void html_escape_attr(Buf *hb, String s) {
     if (i > run) buf_write(hb, (String){s.data + run, i - run});
 }
 
-static void render_node(Node *node, Buf *hb, MdHtmlMode mode);
+static void render_node(Node *node, Buf *hb, MdHtmlMode mode, const RenderSrc *src);
 
-static void render_children(Node *node, Buf *hb, MdHtmlMode mode) {
+static void render_children(Node *node, Buf *hb, MdHtmlMode mode, const RenderSrc *src) {
     for (Node *child = node->first_child; child; child = child->next_sibling) {
-        render_node(child, hb, mode);
+        render_node(child, hb, mode, src);
     }
 }
 
-static void render_node(Node *node, Buf *hb, MdHtmlMode mode) {
+static void render_node(Node *node, Buf *hb, MdHtmlMode mode, const RenderSrc *src) {
     if (!node) return;
 
     switch (node->type) {
@@ -768,7 +853,7 @@ static void render_node(Node *node, Buf *hb, MdHtmlMode mode) {
             for (Node *child = node->first_child; child; child = child->next_sibling) {
                 if (!first) buf_write(hb, S("\n\n"));
                 first = 0;
-                render_node(child, hb, mode);
+                render_node(child, hb, mode, src);
             }
             if (mode == MD_HTML_FULL) {
                 buf_write(hb, S("</body></html>"));
@@ -778,7 +863,7 @@ static void render_node(Node *node, Buf *hb, MdHtmlMode mode) {
 
         case NODE_PARAGRAPH:
             buf_write(hb, S("<p>"));
-            render_children(node, hb, mode);
+            render_children(node, hb, mode, src);
             buf_write(hb, S("</p>"));
             break;
 
@@ -787,7 +872,7 @@ static void render_node(Node *node, Buf *hb, MdHtmlMode mode) {
             buf_byte(hb, 'h');
             buf_byte(hb, (u8)('0' + node->level));
             buf_byte(hb, '>');
-            render_children(node, hb, mode);
+            render_children(node, hb, mode, src);
             buf_byte(hb, '<');
             buf_byte(hb, '/');
             buf_byte(hb, 'h');
@@ -796,49 +881,49 @@ static void render_node(Node *node, Buf *hb, MdHtmlMode mode) {
             break;
 
         case NODE_TEXT:
-            html_escape_text(hb, node->raw_text);
+            html_escape_text(hb, node->raw_text, src);
             break;
 
         case NODE_EMPH:
             buf_write(hb, S("<em>"));
-            render_children(node, hb, mode);
+            render_children(node, hb, mode, src);
             buf_write(hb, S("</em>"));
             break;
 
         case NODE_STRONG:
             buf_write(hb, S("<strong>"));
-            render_children(node, hb, mode);
+            render_children(node, hb, mode, src);
             buf_write(hb, S("</strong>"));
             break;
 
         case NODE_CODE_SPAN:
             buf_write(hb, S("<code>"));
-            html_escape_text(hb, node->raw_text);
+            html_escape_text(hb, node->raw_text, src);
             buf_write(hb, S("</code>"));
             break;
 
         case NODE_LINK:
             buf_write(hb, S("<a href=\""));
-            html_escape_attr(hb, node->link.url);
+            html_escape_attr(hb, node->link.url, src);
             buf_byte(hb, '"');
             if (node->link.title.len > 0) {
                 buf_write(hb, S(" title=\""));
-                html_escape_attr(hb, node->link.title);
+                html_escape_attr(hb, node->link.title, src);
                 buf_byte(hb, '"');
             }
             buf_byte(hb, '>');
-            render_children(node, hb, mode);
+            render_children(node, hb, mode, src);
             buf_write(hb, S("</a>"));
             break;
 
         case NODE_IMAGE:
             buf_write(hb, S("<img src=\""));
-            html_escape_attr(hb, node->link.url);
+            html_escape_attr(hb, node->link.url, src);
             buf_write(hb, S("\" alt=\""));
-            html_escape_attr(hb, node->raw_text);
+            html_escape_attr(hb, node->raw_text, src);
             if (node->link.title.len > 0) {
                 buf_write(hb, S("\" title=\""));
-                html_escape_attr(hb, node->link.title);
+                html_escape_attr(hb, node->link.title, src);
             }
             buf_write(hb, S("\" />"));
             break;
@@ -852,30 +937,30 @@ static void render_node(Node *node, Buf *hb, MdHtmlMode mode) {
             buf_write(hb, S("<pre><code>"));
             if (node->first_child) {
                 for (Node *child = node->first_child; child; child = child->next_sibling) {
-                    html_escape_text(hb, child->raw_text);
+                    html_escape_text(hb, child->raw_text, src);
                 }
             } else {
-                html_escape_text(hb, node->raw_text);
+                html_escape_text(hb, node->raw_text, src);
             }
             buf_write(hb, S("</code></pre>"));
             break;
 
         case NODE_BLOCKQUOTE:
             buf_write(hb, S("<blockquote>"));
-            render_children(node, hb, mode);
+            render_children(node, hb, mode, src);
             buf_write(hb, S("</blockquote>"));
             break;
 
         case NODE_LIST:
             // TODO: ordered vs unordered
             buf_write(hb, S("<ul>"));
-            render_children(node, hb, mode);
+            render_children(node, hb, mode, src);
             buf_write(hb, S("</ul>"));
             break;
 
         case NODE_LIST_ITEM:
             buf_write(hb, S("<li>"));
-            render_children(node, hb, mode);
+            render_children(node, hb, mode, src);
             buf_write(hb, S("</li>"));
             break;
 
@@ -888,7 +973,7 @@ static void render_node(Node *node, Buf *hb, MdHtmlMode mode) {
             break;
 
         case NODE_SPAN:
-            render_children(node, hb, mode);
+            render_children(node, hb, mode, src);
             break;
 
         case NODE_CUSTOM:
@@ -912,6 +997,58 @@ static const u8 inline_special[256] = {
     ['\\'] = 1, ['`'] = 1, ['['] = 1, ['!'] = 1, ['*'] = 1, ['_'] = 1,
 };
 
+#if defined(__aarch64__)
+// The 6 specials split exactly by nibble pair: hi 2 -> {! *}, hi 5 -> {[ \ _},
+// hi 6 -> {`}; bit per hi-nibble group, AND of the two table lookups is nonzero
+// iff the byte is special (verified exact, no false positives).
+static const u8 inline_lo_nib[16] = {4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 2, 0, 0, 2};
+static const u8 inline_hi_nib[16] = {0, 0, 1, 0, 0, 2, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+#endif
+
+// Classify pre-pass: one streaming pass over the whole input fills the three
+// position bitmaps (see Parser). Returns 0 on arena exhaustion.
+static int classify_input(Parser *p) {
+    isize n = p->input.len;
+    isize words = (n + 15) >> 4;
+    if (words == 0) words = 1;
+    u64 *nl  = arena_alloc(p->arena, words * (isize)sizeof(u64));
+    u64 *sp  = arena_alloc(p->arena, words * (isize)sizeof(u64));
+    u64 *esc = arena_alloc(p->arena, words * (isize)sizeof(u64));
+    if (!nl || !sp || !esc) return 0;
+    const u8 *d = p->input.data;
+
+    isize i = 0;
+#if defined(__aarch64__)
+    uint8x16_t lo_tbl = vld1q_u8(inline_lo_nib);
+    uint8x16_t hi_tbl = vld1q_u8(inline_hi_nib);
+    for (; i + 16 <= n; i += 16) {
+        uint8x16_t x = vld1q_u8(d + i);
+        nl[i >> 4] = neon_nonzero_mask(vceqq_u8(x, vdupq_n_u8('\n')));
+        uint8x16_t s16 = vandq_u8(vqtbl1q_u8(lo_tbl, vandq_u8(x, vdupq_n_u8(0x0F))),
+                                  vqtbl1q_u8(hi_tbl, vshrq_n_u8(x, 4)));
+        sp[i >> 4] = neon_nonzero_mask(s16);
+        uint8x16_t e16 = vorrq_u8(vorrq_u8(vceqq_u8(x, vdupq_n_u8('&')),
+                                           vceqq_u8(x, vdupq_n_u8('<'))),
+                                  vorrq_u8(vceqq_u8(x, vdupq_n_u8('>')),
+                                           vceqq_u8(x, vdupq_n_u8('"'))));
+        esc[i >> 4] = neon_nonzero_mask(e16);
+    }
+#endif
+    // Tail (and the whole input on non-NEON targets), nibble at a time.
+    for (; i < n; i++) {
+        u64 sh = (u64)(i & 15) << 2;
+        u8 c = d[i];
+        if (c == '\n') nl[i >> 4] |= 0xFULL << sh;
+        if (inline_special[c]) sp[i >> 4] |= 0xFULL << sh;
+        if (c == '&' || c == '<' || c == '>' || c == '"') esc[i >> 4] |= 0xFULL << sh;
+    }
+
+    p->nl_bits = nl;
+    p->sp_bits = sp;
+    p->esc_bits = esc;
+    return 1;
+}
+
 static Node *parse_inline(Parser *p, String text) {
     Node *root = node_create(p->arena, NODE_SPAN);
     if (!root) return NULL;
@@ -925,17 +1062,29 @@ static Node *parse_inline(Parser *p, String text) {
     int depth = 0;
     Node *parent = root;
 
+    // text is normally a slice of the input, so the pre-pass special bitmap
+    // applies (jump delimiter-to-delimiter); anything else falls back to the
+    // per-byte table skip.
+    isize base = text.data - p->input.data;
+    int use_bits = text.data >= p->input.data &&
+                   text.data + text.len <= p->input.data + p->input.len;
+
     int i = 0;
     int start = 0;
 
     while (i < text.len) {
         u8 c = text.data[i];
 
-        // Fast path: skip a run of plain text in one tight loop. The pending run
-        // (from `start`) is flushed by whichever construct comes next, exactly as
-        // the per-byte fall-through did.
+        // Fast path: skip a run of plain text. The pending run (from `start`)
+        // is flushed by whichever construct comes next, exactly as the
+        // per-byte fall-through did.
         if (!inline_special[c]) {
-            do { i++; } while (i < text.len && !inline_special[text.data[i]]);
+            i++;
+            if (use_bits) {
+                i = (int)(bits_next(p->sp_bits, base + i, base + text.len) - base);
+            } else {
+                while (i < text.len && !inline_special[text.data[i]]) i++;
+            }
             continue;
         }
 
@@ -1223,7 +1372,13 @@ void md_free(Node *doc) {
 
 void md_render_html(Node *doc, char *output, int output_len, MdHtmlMode mode) {
     Buf hb = buf_make(output, output_len);
-    render_node(doc, &hb, mode);
+    RenderSrc src = {0};
+    if (doc && doc->type == NODE_DOC) {
+        src.base = doc->src.base;
+        src.len = doc->src.len;
+        src.esc = doc->src.esc_bits;
+    }
+    render_node(doc, &hb, mode, &src);
     if (hb.len < hb.cap) {
         output[hb.len] = '\0';
     }

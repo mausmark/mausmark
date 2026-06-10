@@ -37,6 +37,15 @@ typedef size_t    usize;   // unsigned size: only at libc/sizeof boundaries
 // -----------------------------------------------------------------------------
 // Memory
 // -----------------------------------------------------------------------------
+// Unaligned word load for SWAR scanning: compiles to a single ldur on arm64.
+typedef u64 __attribute__((aligned(1), may_alias)) u64u;
+static inline u64 load8(const u8 *p) { return *(const u64u *)p; }
+
+// SWAR byte-match: HASZERO(x ^ BCAST(c)) has bit 7 set in every byte of x
+// equal to c, and nowhere else (the & ~v term makes it exact for bytes >= 0x80).
+#define BCAST(c)   (0x0101010101010101ULL * (u64)(c))
+#define HASZERO(v) (((v) - 0x0101010101010101ULL) & ~(v) & 0x8080808080808080ULL)
+
 static inline void *mem_copy(void *dest, const void *src, isize n) {
     u8 *d = (u8 *)dest;
     const u8 *s = (const u8 *)src;
