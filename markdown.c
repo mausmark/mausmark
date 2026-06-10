@@ -710,30 +710,41 @@ Node *parser_parse(Parser *p) {
 // =============================================================================
 
 // Escape body text: only &, <, > (a literal " is fine in text content).
+// Clean runs are flushed with one buf_write instead of a byte at a time.
 static void html_escape_text(Buf *hb, String s) {
-    for (int i = 0; i < s.len; i++) {
+    isize run = 0, i = 0;
+    while (i < s.len) {
         u8 c = s.data[i];
+        if (c != '&' && c != '<' && c != '>') { i++; continue; }
+        if (i > run) buf_write(hb, (String){s.data + run, i - run});
         switch (c) {
             case '&': buf_write(hb, S("&amp;")); break;
             case '<': buf_write(hb, S("&lt;"));  break;
             case '>': buf_write(hb, S("&gt;"));  break;
-            default:  buf_byte(hb, c);           break;
         }
+        i++;
+        run = i;
     }
+    if (i > run) buf_write(hb, (String){s.data + run, i - run});
 }
 
 // Escape an attribute value: like text, plus " (would otherwise close the attr).
 static void html_escape_attr(Buf *hb, String s) {
-    for (int i = 0; i < s.len; i++) {
+    isize run = 0, i = 0;
+    while (i < s.len) {
         u8 c = s.data[i];
+        if (c != '&' && c != '<' && c != '>' && c != '"') { i++; continue; }
+        if (i > run) buf_write(hb, (String){s.data + run, i - run});
         switch (c) {
             case '&': buf_write(hb, S("&amp;"));  break;
             case '<': buf_write(hb, S("&lt;"));   break;
             case '>': buf_write(hb, S("&gt;"));   break;
             case '"': buf_write(hb, S("&quot;")); break;
-            default:  buf_byte(hb, c);            break;
         }
+        i++;
+        run = i;
     }
+    if (i > run) buf_write(hb, (String){s.data + run, i - run});
 }
 
 static void render_node(Node *node, Buf *hb, MdHtmlMode mode);
