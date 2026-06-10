@@ -90,7 +90,7 @@ TEST(char_classification) {
 
 TEST(parser_basic) {
     char arena_buf[4096];
-    String input = {(u8 *)"# Hello\n\nWorld", 13};
+    String input = S("# Hello\n\nWorld");
     
     Node *doc = md_parse(input, arena_buf, (isize)sizeof(arena_buf));
     ASSERT(doc != NULL);
@@ -104,7 +104,7 @@ TEST(parser_basic) {
 
 TEST(html_rendering) {
     char output[1024];
-    String input = {(u8 *)"# Hello", 7};
+    String input = S("# Hello");
     
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
@@ -122,7 +122,7 @@ TEST(html_rendering) {
 
 TEST(multiline_paragraph) {
     char output[1024];
-    String input = {(u8 *)"Hello\nWorld", 11};
+    String input = S("Hello\nWorld");
     
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
@@ -136,7 +136,7 @@ TEST(multiline_paragraph) {
 
 TEST(setext_header) {
     char output[1024];
-    String input = {(u8 *)"Hello\n=====\nWorld", 17};
+    String input = S("Hello\n=====\nWorld");
     
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
@@ -149,7 +149,7 @@ TEST(setext_header) {
 
 TEST(horizontal_rule) {
     char output[1024];
-    String input = {(u8 *)"---\nWorld", 9};
+    String input = S("---\nWorld");
     
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
@@ -162,7 +162,7 @@ TEST(horizontal_rule) {
 
 TEST(blockquote) {
     char output[1024];
-    String input = {(u8 *)"> Hello\n\nWorld", 14};
+    String input = S("> Hello\n\nWorld");
 
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
@@ -175,7 +175,7 @@ TEST(blockquote) {
 
 TEST(blockquote_multiparagraph) {
     char output[1024];
-    String input = {(u8 *)"> a\n> b\n>\n> c", 13};
+    String input = S("> a\n> b\n>\n> c");
 
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
@@ -188,7 +188,7 @@ TEST(blockquote_multiparagraph) {
 
 TEST(blockquote_with_code) {
     char output[1024];
-    String input = {(u8 *)"> text\n>\n>     code", 19};
+    String input = S("> text\n>\n>     code");
 
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
@@ -202,7 +202,7 @@ TEST(blockquote_with_code) {
 
 TEST(list) {
     char output[1024];
-    String input = {(u8 *)"* Item 1\n* Item 2", 17};
+    String input = S("* Item 1\n* Item 2");
 
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
@@ -214,7 +214,7 @@ TEST(list) {
 
 TEST(code_block) {
     char output[1024];
-    String input = {(u8 *)"    code\ntext", 13};
+    String input = S("    code\ntext");
 
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
@@ -226,7 +226,7 @@ TEST(code_block) {
 
 TEST(emphasis) {
     char output[1024];
-    String input = {(u8 *)"*hello* world", 13};
+    String input = S("*hello* world");
     
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
@@ -238,7 +238,7 @@ TEST(emphasis) {
 
 TEST(code_span) {
     char output[1024];
-    String input = {(u8 *)"`code` text", 11};
+    String input = S("`code` text");
     
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
@@ -250,7 +250,7 @@ TEST(code_span) {
 
 TEST(strong_emphasis) {
     char output[1024];
-    String input = {(u8 *)"**bold** text", 13};
+    String input = S("**bold** text");
     
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
@@ -262,7 +262,7 @@ TEST(strong_emphasis) {
 
 TEST(html_block) {
     char output[1024];
-    String input = {(u8 *)"<div>\n  hi\n</div>\n\ntext", 23};
+    String input = S("<div>\n  hi\n</div>\n\ntext");
 
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
@@ -276,7 +276,7 @@ TEST(html_block) {
 
 TEST(nested_list_links) {
     char output[1024];
-    String input = {(u8 *)"* [a](#a)\n    * [b](#b)", 23};
+    String input = S("* [a](#a)\n    * [b](#b)");
 
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
@@ -290,7 +290,7 @@ TEST(nested_list_links) {
 
 TEST(multiline_code_block) {
     char output[1024];
-    String input = {(u8 *)"    a\n    b\n\ntext", 17};
+    String input = S("    a\n    b\n\ntext");
 
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
@@ -303,7 +303,7 @@ TEST(multiline_code_block) {
 
 TEST(quotes_not_escaped) {
     char output[1024];
-    String input = {(u8 *)"say \"hi\"", 8};
+    String input = S("say \"hi\"");
 
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
@@ -316,7 +316,7 @@ TEST(quotes_not_escaped) {
 
 TEST(reference_link) {
     char output[1024];
-    String input = {(u8 *)"see [a][1] now\n\n[1]: /u", 23};
+    String input = S("see [a][1] now\n\n[1]: /u");
 
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
@@ -324,6 +324,149 @@ TEST(reference_link) {
     // [a][1] resolves against the definition; the definition line emits nothing.
     ASSERT(strcmp(output, "<p>see <a href=\"/u\">a</a> now</p>") == 0);
 
+    return 0;
+}
+
+// =============================================================================
+// Bug regression tests (added red-first; numbering matches the review plan)
+// =============================================================================
+
+TEST(image_inline) { // B1: real syntax is ![alt](url), not [!alt](url)
+    char output[1024];
+    String input = S("![alt](/u)");
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(strcmp(output, "<p><img src=\"/u\" alt=\"alt\" /></p>") == 0);
+    return 0;
+}
+
+TEST(trailing_backslash) { // B2: must not duplicate the flushed run
+    char output[1024];
+    String input = S("ab\\");
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(strcmp(output, "<p>ab\\</p>") == 0);
+    return 0;
+}
+
+TEST(unclosed_emphasis_literal) { // B3: unmatched '*' stays literal
+    char output[1024];
+    String input = S("a*b");
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(strcmp(output, "<p>a*b</p>") == 0);
+    return 0;
+}
+
+TEST(triple_emphasis) { // B4: *** must not be silently deleted
+    char output[1024];
+    String input = S("***bold***");
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(strcmp(output, "<p><strong><em>bold</em></strong></p>") == 0);
+    return 0;
+}
+
+TEST(mixed_delimiters_nest) { // B5: '*' and '_' are distinct runs
+    char output[1024];
+    String input = S("_*a*_");
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(strcmp(output, "<p><em><em>a</em></em></p>") == 0);
+    return 0;
+}
+
+TEST(indented_list_marker_is_code) { // B6: 4-space indent wins over list marker
+    char output[1024];
+    String input = S("    * item");
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(strcmp(output, "<pre><code>* item\n</code></pre>") == 0);
+    return 0;
+}
+
+TEST(setext_only_after_paragraph) { // B7: '---' after a list line is an hr
+    char output[1024];
+    String input = S("* a\n---");
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(strcmp(output, "<ul><li>a</li></ul>\n\n<hr />") == 0);
+    return 0;
+}
+
+TEST(link_def_false_positive) { // B8: prose shaped like a def must survive
+    char output[1024];
+    String input = S("[word]: rest of sentence");
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(strcmp(output, "<p>[word]: rest of sentence</p>") == 0);
+    return 0;
+}
+
+TEST(inline_link_title) { // B9: title must not leak into href
+    char output[1024];
+    String input = S("see [a](/u \"t\")");
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(strcmp(output, "<p>see <a href=\"/u\" title=\"t\">a</a></p>") == 0);
+    return 0;
+}
+
+TEST(header_inline_content) { // B10: headers parse inline constructs
+    char output[1024];
+    String input = S("# *T*");
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(strcmp(output, "<h1><em>T</em></h1>") == 0);
+    return 0;
+}
+
+TEST(header_closing_hashes) { // B10: trailing '#' run is stripped
+    char output[1024];
+    String input = S("## T ##");
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(strcmp(output, "<h2>T</h2>") == 0);
+    return 0;
+}
+
+// Large/adversarial inputs: md_to_html must provision enough memory (B11, the
+// mmap arena) and the parser must not recurse per nesting level (loop rewrite).
+static char g_big_in[1 << 20];
+static char g_big_out[4 << 20];
+
+TEST(node_dense_input) { // B11: 64KB of tiny list items
+    isize n = 0;
+    while (n + 4 <= (isize)(64 * 1024)) {
+        g_big_in[n++] = '*'; g_big_in[n++] = ' ';
+        g_big_in[n++] = 'a'; g_big_in[n++] = '\n';
+    }
+    String input = {(u8 *)g_big_in, n};
+    int len = md_to_html(input, g_big_out, sizeof(g_big_out), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(strncmp(g_big_out, "<ul><li>a</li>", 14) == 0);
+    return 0;
+}
+
+TEST(deep_blockquote_nesting) { // 50k '>' markers: no per-level recursion/recopy
+    isize depth = 50 * 1000;
+    for (isize k = 0; k < depth; k++) g_big_in[k] = '>';
+    g_big_in[depth] = 'x';
+    String input = {(u8 *)g_big_in, depth + 1};
+    int len = md_to_html(input, g_big_out, sizeof(g_big_out), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(strncmp(g_big_out, "<blockquote>", 12) == 0);
+    return 0;
+}
+
+TEST(deep_emphasis_nesting) { // "*a"*10k + "*": no per-level recursion
+    isize pairs = 10 * 1000;
+    isize n = 0;
+    for (isize k = 0; k < pairs; k++) { g_big_in[n++] = '*'; g_big_in[n++] = 'a'; }
+    g_big_in[n++] = '*';
+    String input = {(u8 *)g_big_in, n};
+    int len = md_to_html(input, g_big_out, sizeof(g_big_out), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
     return 0;
 }
 
@@ -469,6 +612,22 @@ int run_all_tests(void) {
     failed += test_multiline_code_block();
     failed += test_quotes_not_escaped();
     failed += test_reference_link();
+
+    // Bug regression tests (red until the corresponding fixes land)
+    failed += test_image_inline();
+    failed += test_trailing_backslash();
+    failed += test_unclosed_emphasis_literal();
+    failed += test_triple_emphasis();
+    failed += test_mixed_delimiters_nest();
+    failed += test_indented_list_marker_is_code();
+    failed += test_setext_only_after_paragraph();
+    failed += test_link_def_false_positive();
+    failed += test_inline_link_title();
+    failed += test_header_inline_content();
+    failed += test_header_closing_hashes();
+    failed += test_node_dense_input();
+    failed += test_deep_blockquote_nesting();
+    failed += test_deep_emphasis_nesting();
 
     return failed;
 }

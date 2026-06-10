@@ -111,10 +111,37 @@ conformance metric is tag-boundary-normalized git diff; arena exhaustion no long
 benchmark split into its own hosted harness (`test/bench.c`, `./build.sh bench`).
 
 ### Known bugs (from code review; numbering matches plan Pass 1)
-- #4 emphasis flanking uses `text.data[start-1]` instead of the char just before the delimiter.
-- #5 blockquote/list/code are single-line / first-line only; no inline parsing inside list items;
-  blockquote content not wrapped in `<p>`.
-- #6 dead code: `StringBuilder`/`SbChunk`, `ParserInput`, unused `Parser` inline-state fields.
-- #7 `md_render_html` truncates silently on a short buffer; no NUL on exact-full buffer.
+- #7 `md_render_html` truncates silently on a short buffer; no NUL on exact-full buffer
+  (`md_to_html` then returns `output_len`, indistinguishable from an exact fit).
 
-(#1 inline-dropped, #2 double-read dispatch, #3 wrong literal lengths fixed in Pass 3.)
+(#1 inline-dropped, #2 double-read dispatch, #3 wrong literal lengths fixed in Pass 3.
+#4 flanking, #5 blockquote blocks, #6 dead code fixed in the bug-fix pass below.)
+
+### Limitations / footguns (review findings, not yet addressed)
+- Lists, HTML blocks and setext headers are recognized at quote depth 0 only; inside
+  blockquotes the blocks are paragraphs, indented code, hr, ATX headers.
+- Link definitions inside blockquotes are skipped but not collected (refs don't resolve).
+- Parser positions are `int`: inputs >= 2GB break (also `str_ncmp`'s truncating cast).
+- No URL sanitization (`javascript:` passes through) — fine for trusted input only.
+- Nesting caps (degrade to literal text beyond): blockquotes 64, lists 32, emphasis 32.
+
+### Done: bug-fix pass (2026-06-09, red-first; one regression test per fix in test/test.c)
+- Inline parser rewritten as a single loop with an explicit delimiter stack (no recursion):
+  `![alt](url)` image syntax (was `[!alt]`); trailing backslash no longer duplicates the line;
+  unmatched `*` stays literal (was deleted + quadratic rescan); `***x***` -> strong+em (was
+  deleted); `*`/`_` runs never counted together; flanking checked against the byte before the
+  run (#4); inline link/image titles `[a](/u "t")` parsed (was leaking into href);
+  `_` added to char_is_punct; dead `StringBuilder`/`ParserInput`/inline-state fields removed (#6).
+- Block parser rewritten as one line loop with an explicit blockquote stack (no recursion, no
+  per-level content recopy — `>`-markers stripped where the line lies); indented code
+  accumulates as child slices of the input (render concatenates; zero copies); iterative
+  nested lists; 4-space-indented list markers are code, not lists; setext check moved after
+  block checks (`* a\n---` is list+hr); strict link defs (prose like `[w]: rest of sentence`
+  no longer swallowed); headers inline-parse their content and ATX strips closing `#` run.
+- `md_to_html` arena is now an anonymous mmap reservation (max(64MB, 128x input)); pages
+  commit on first touch, so node-dense inputs no longer hit OOM and idle reserve costs
+  nothing. Core stays freestanding (mmap lives in os.c).
+- `arena_init` aligns the header and rejects too-small buffers (returns NULL);
+  `str_slice` clamps negative len.
+- Conformance: syntax diff 1027 -> 696 lines; tahoe unchanged (byte-identical output).
+  Bench: 203 -> 225 MB/s on syntax.text.

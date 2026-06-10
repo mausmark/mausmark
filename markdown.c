@@ -10,13 +10,6 @@
 // Parser Input and Helper Functions
 // =============================================================================
 
-typedef struct ParserInput {
-    String input;
-    int pos;
-    int line;
-    int line_start;
-} ParserInput;
-
 // Link reference definitions ([id]: url "title"), collected document-wide.
 typedef struct LinkRef {
     String id;
@@ -33,10 +26,6 @@ typedef struct Parser {
     int line;
     int line_start;
     LinkRef *refs;   // head of collected link reference definitions
-    // Inline state (reset at block boundaries)
-    int in_emph;
-    int in_strong;
-    int in_code_span;
 } Parser;
 
 // Forward declarations for node functions
@@ -97,34 +86,16 @@ static String parser_read_line(Parser *p);
 static int parser_is_blank(String line);
 static int parser_is_setext_underline(String line);
 static int parser_is_hr(String line);
-static int parser_is_blockquote(String line);
 static int parser_is_list_marker(String line);
 static int parser_is_code_block(String line);
 static int parser_is_html_block(String line);
 static Node *parse_hr(Parser *p);
-static Node *parse_blockquote(Parser *p);
 static Node *parse_list(Parser *p);
-static Node *parse_code_block(Parser *p);
 static Node *parse_html_block(Parser *p);
 static Node *parse_atx_header(Parser *p, String line);
 static Node *parse_setext_header(Parser *p, String line, int level);
 static Node *parse_inline(Parser *p, String text);
 static void parse_blocks(Parser *p, Node *parent);
-
-// String Builder for inline parsing
-#define SB_CHUNK_SIZE 64
-
-typedef struct SbChunk {
-    char data[SB_CHUNK_SIZE];
-    struct SbChunk *next;
-    int len;
-} SbChunk;
-
-typedef struct {
-    SbChunk *head;
-    SbChunk *tail;
-    int total_len;
-} StringBuilder;
 
 String parser_peek_line(Parser *p) {
     int start = p->pos;
@@ -155,10 +126,6 @@ String parser_read_line(Parser *p) {
         p->pos++; // consume newline
         p->line++;
         p->line_start = p->pos;
-        // Reset inline state at block boundaries
-        p->in_emph = 0;
-        p->in_strong = 0;
-        p->in_code_span = 0;
     }
     return (String){p->input.data + start, len};
 }
@@ -196,61 +163,6 @@ Node *parse_hr(Parser *p) {
     return hr;
 }
 
-static int parser_is_blockquote(String line) {
-    // A blockquote marker '>' may be indented up to 3 spaces; 4+ is a code block.
-    int i = 0;
-    while (i < 3 && i < line.len && line.data[i] == ' ') i++;
-    return i < line.len && line.data[i] == '>';
-}
-
-static Node *parse_blockquote(Parser *p) {
-    Node *blockquote = node_create(p->arena, NODE_BLOCKQUOTE);
-    if (!blockquote) return NULL;
-
-    // Collect the quoted lines, stripping one '>' marker (and an optional space)
-    // per line; non-'>' non-blank lines are lazy continuations. A blank line
-    // ends the blockquote. The stripped content is parsed as Markdown blocks.
-    isize cap = p->input.len - p->pos;
-    u8 *buf = arena_alloc(p->arena, cap);
-    isize len = 0;
-
-    while (p->pos < p->input.len) {
-        int line_start = p->pos;
-        String line = parser_read_line(p);
-
-        if (parser_is_blank(line)) {
-            p->pos = line_start; // blank line ends the blockquote; leave it
-            break;
-        }
-
-        int s = 0;
-        while (s < 3 && s < line.len && line.data[s] == ' ') s++;
-        if (s < line.len && line.data[s] == '>') {
-            s++;
-            if (s < line.len && line.data[s] == ' ') s++;
-        } else {
-            s = 0; // lazy continuation: keep the whole line
-        }
-
-        if (buf) {
-            for (isize k = s; k < line.len; k++) buf[len++] = line.data[k];
-            buf[len++] = '\n';
-        }
-    }
-
-    if (buf) {
-        p->arena->ptr = buf + len; // reclaim unused tail (buf was the last alloc)
-        Parser sub = *p;           // share arena + collected refs
-        sub.input = (String){buf, len};
-        sub.pos = 0;
-        sub.line = 1;
-        sub.line_start = 0;
-        parse_blocks(&sub, blockquote);
-    }
-
-    return blockquote;
-}
-
 static int parser_is_list_marker(String line) {
     if (line.len == 0) return 0;
 
@@ -286,42 +198,48 @@ static int line_indent(String line) {
     return i;
 }
 
-// Parse a list whose markers sit at `indent` spaces. Lines indented more begin a
-// nested list under the current item; less-indented lines end this list.
-static Node *parse_list_at(Parser *p, int indent) {
-    Node *list = node_create(p->arena, NODE_LIST);
-    if (!list) return NULL;
+// Parse consecutive list-marker lines into a list. Nesting is an explicit stack
+// keyed by marker indent (no recursion): a deeper marker pushes a nested list
+// under the most recent item; a shallower one pops back to its level.
+static Node *parse_list(Parser *p) {
+    enum { LIST_MAX = 32 };
+    struct { Node *list; int indent; } open[LIST_MAX];
+    int depth;
 
-    while (p->pos < p->input.len) {
-        // Arena exhausted: the nested-list branch below resets pos and recurses
-        // without consuming input on failure, which would loop forever. Bail.
-        if (p->arena->oom) break;
+    Node *top = node_create(p->arena, NODE_LIST);
+    if (!top) return NULL;
+    open[0].list = top;
+    open[0].indent = line_indent(parser_peek_line(p));
+    depth = 1;
 
+    while (p->pos < p->input.len && !p->arena->oom) {
         int line_start = p->pos;
         String line = parser_read_line(p);
 
         if (parser_is_blank(line) || !parser_is_list_marker(line)) {
-            // Not a list line: leave it for the caller / dispatcher.
+            // Not a list line: leave it for the dispatcher.
             p->pos = line_start;
             break;
         }
 
         int ind = line_indent(line);
-        if (ind < indent) {
-            // Dedent: this line belongs to an ancestor list.
-            p->pos = line_start;
+        while (depth > 1 && ind < open[depth - 1].indent) depth--; // dedent
+        if (ind < open[0].indent) {
+            p->pos = line_start; // belongs to whatever follows this list
             break;
         }
-        if (ind > indent) {
-            // Deeper marker: nested list under the most recent item.
-            p->pos = line_start;
-            Node *sub = parse_list_at(p, ind);
-            if (list->last_child) node_append_child(list->last_child, sub);
-            else node_append_child(list, sub);
-            continue;
+        if (ind > open[depth - 1].indent && depth < LIST_MAX) {
+            Node *sub = node_create(p->arena, NODE_LIST);
+            if (!sub) break;
+            Node *enclosing = open[depth - 1].list;
+            if (enclosing->last_child) node_append_child(enclosing->last_child, sub);
+            else node_append_child(enclosing, sub);
+            open[depth].list = sub;
+            open[depth].indent = ind;
+            depth++;
         }
 
-        // Same level: a sibling item. Extract content after the marker.
+        // A sibling item at the current level. Extract content after the marker.
         Node *item = node_create(p->arena, NODE_LIST_ITEM);
         if (!item) continue;
 
@@ -340,15 +258,10 @@ static Node *parse_list_at(Parser *p, int indent) {
             if (content) node_append_child(item, content);
         }
 
-        node_append_child(list, item);
+        node_append_child(open[depth - 1].list, item);
     }
 
-    return list;
-}
-
-static Node *parse_list(Parser *p) {
-    String first = parser_peek_line(p);
-    return parse_list_at(p, line_indent(first));
+    return top;
 }
 
 static int parser_is_code_block(String line) {
@@ -359,54 +272,6 @@ static int parser_is_code_block(String line) {
         if (line.data[i] != ' ' && line.data[i] != '\t') return 0;
     }
     return 1;
-}
-
-static Node *parse_code_block(Parser *p) {
-    Node *code_block = node_create(p->arena, NODE_CODE_BLOCK);
-    if (!code_block) return NULL;
-
-    // Accumulate dedented lines (incl. interior blanks) into one buffer.
-    // Upper bound: the remaining input; the unused tail is reclaimed below.
-    isize cap = p->input.len - p->pos;
-    u8 *buf = arena_alloc(p->arena, cap);
-    isize len = 0;
-    int pending_blanks = 0; // blanks held until more code confirms continuation
-
-    while (p->pos < p->input.len) {
-        int line_start = p->pos;
-        String line = parser_read_line(p);
-
-        if (parser_is_blank(line)) {
-            pending_blanks++; // may be interior (kept) or trailing (dropped)
-            continue;
-        }
-        if (!parser_is_code_block(line)) {
-            // Non-code line ends the block; leave it for the dispatcher. Held
-            // blank lines were trailing -> dropped (block separation).
-            p->pos = line_start;
-            break;
-        }
-
-        // Interior blanks are part of the block: flush as empty lines.
-        while (pending_blanks > 0 && buf) { buf[len++] = '\n'; pending_blanks--; }
-        pending_blanks = 0;
-
-        // Strip one indentation level: a tab, or up to 4 spaces.
-        int s = 0;
-        if (line.len > 0 && line.data[0] == '\t') s = 1;
-        else while (s < 4 && s < line.len && line.data[s] == ' ') s++;
-
-        if (buf) {
-            for (isize k = s; k < line.len; k++) buf[len++] = line.data[k];
-            buf[len++] = '\n';
-        }
-    }
-
-    if (buf) {
-        p->arena->ptr = buf + len; // reclaim the unused tail (buf was the last alloc)
-        code_block->raw_text = (String){buf, len};
-    }
-    return code_block;
 }
 
 // Block-level HTML: a line beginning at the left margin with '<' followed by a
@@ -482,9 +347,6 @@ Parser *parser_create(Arena *arena, String input) {
     p->line = 1;
     p->line_start = 0;
     p->refs = NULL;
-    p->in_emph = 0;
-    p->in_strong = 0;
-    p->in_code_span = 0;
     return p;
 }
 
@@ -499,7 +361,7 @@ Node *parse_atx_header(Parser *p, String line) {
         level++;
     }
 
-    // Skip closing hashes
+    // Skip extra leading hashes (7+ caps at h6)
     int i = level;
     while (i < line.len && line.data[i] == '#') i++;
 
@@ -510,11 +372,14 @@ Node *parse_atx_header(Parser *p, String line) {
     if (!header) return NULL;
     header->level = level;
 
-    // Parse inline content
-    if (i < line.len) {
-        String text = str_slice(line, i, line.len - i);
-        Node *text_node = node_create_text(p->arena, text);
-        if (text_node) node_append_child(header, text_node);
+    // Drop the optional closing hash run: "## T ##" -> "T".
+    String text = str_trim_right(str_slice(line, i, line.len - i));
+    while (text.len > 0 && text.data[text.len - 1] == '#') text.len--;
+    text = str_trim_right(text);
+
+    if (text.len > 0) {
+        Node *content = parse_inline(p, text);
+        if (content) node_append_child(header, content);
     }
 
     return header;
@@ -526,10 +391,10 @@ Node *parse_setext_header(Parser *p, String line, int level) {
     if (!header) return NULL;
     header->level = level;
 
-    // Parse inline content from line
-    if (line.len > 0) {
-        Node *text_node = node_create_text(p->arena, line);
-        if (text_node) node_append_child(header, text_node);
+    String text = str_trim(line);
+    if (text.len > 0) {
+        Node *content = parse_inline(p, text);
+        if (content) node_append_child(header, content);
     }
 
     // Consume the underline line
@@ -586,14 +451,19 @@ static int parse_link_def(String line, String *id, String *url, String *title) {
     while (i < line.len && (line.data[i] == ' ' || line.data[i] == '\t')) i++;
     *title = (String){0};
     if (i < line.len) {
+        // Anything after the url must be a properly closed title; otherwise the
+        // line is prose that merely looks like a definition.
         u8 q = line.data[i];
-        if (q == '"' || q == '\'' || q == '(') {
-            u8 close = q == '(' ? ')' : q;
-            i++;
-            int ts = i;
-            while (i < line.len && line.data[i] != close) i++;
-            *title = str_slice(line, ts, i - ts);
-        }
+        if (q != '"' && q != '\'' && q != '(') return 0;
+        u8 close = q == '(' ? ')' : q;
+        i++;
+        int ts = i;
+        while (i < line.len && line.data[i] != close) i++;
+        if (i >= line.len) return 0; // unterminated title
+        *title = str_slice(line, ts, i - ts);
+        i++;
+        while (i < line.len && (line.data[i] == ' ' || line.data[i] == '\t')) i++;
+        if (i < line.len) return 0; // trailing garbage
     }
     return 1;
 }
@@ -634,125 +504,192 @@ static void collect_link_defs(Parser *p) {
     }
 }
 
-// Parse the block sequence of p->input into `parent`'s children. Used for the
-// document body and recursively for blockquote contents (sharing arena + refs).
+// Parse the block sequence of p->input into `parent`'s children. One pass, one
+// line at a time. Blockquote nesting is an explicit stack (no recursion, no
+// content recopy: each line's '>' markers are stripped where it lies). Indented
+// code accumulates as child text slices of the input (the renderer concatenates
+// them). Inside blockquotes the recognized blocks are paragraphs, indented
+// code, hr and ATX headers; lists, HTML blocks and setext headers apply at
+// quote depth 0 only (TODO).
 static void parse_blocks(Parser *p, Node *parent) {
-    Node *current_para = NULL;
+    enum { BQ_MAX = 64 }; // deeper '>' runs stay literal content
+    Node *bq[BQ_MAX];     // chain of open blockquotes, outermost first
+    int bqd = 0;
+    Node *para = NULL;    // open paragraph, if any
+    Node *code = NULL;    // open indented code block, if any
+    int code_blanks = 0;  // blanks held until more code confirms continuation
 
     while (p->pos < p->input.len) {
-        // Arena exhausted: a block sub-parser may return NULL without consuming
-        // input, which would loop here forever. Bail instead.
+        // Arena exhausted: sub-parsers may return NULL without consuming input,
+        // which would loop here forever. Bail instead.
         if (p->arena->oom) break;
 
         int line_start = p->pos;
-        String line = parser_read_line(p);
+        String raw = parser_read_line(p);
+
+        // Strip blockquote markers: per level up to 3 spaces, '>', optional ' '.
+        int qd = 0;
+        isize off = 0;
+        while (qd < BQ_MAX) {
+            isize s = off, sp = 0;
+            while (sp < 3 && s < raw.len && raw.data[s] == ' ') { s++; sp++; }
+            if (s >= raw.len || raw.data[s] != '>') break;
+            s++;
+            if (s < raw.len && raw.data[s] == ' ') s++;
+            off = s;
+            qd++;
+        }
+        String line = {raw.data + off, raw.len - off};
 
         if (parser_is_blank(line)) {
-            // Blank line - end current paragraph
-            current_para = NULL;
+            para = NULL;
+            if (qd < bqd) {
+                // A blank line (or one with fewer markers) closes deeper quotes.
+                bqd = qd;
+                code = NULL;
+                code_blanks = 0;
+            } else if (code) {
+                code_blanks++; // interior (kept) or trailing (dropped) blank
+            }
             continue;
         }
+
+        // Lazy continuation: a non-blank line with fewer markers than the open
+        // quote chain joins the open paragraph.
+        if (qd < bqd && para) {
+            node_append_child(para, node_create_text(p->arena, S("\n")));
+            Node *t = parse_inline(p, line);
+            if (t) node_append_child(para, t);
+            continue;
+        }
+
+        // Close / open quote levels to match this line's markers.
+        if (qd != bqd) {
+            para = NULL;
+            code = NULL;
+            code_blanks = 0;
+            if (qd < bqd) bqd = qd;
+            while (bqd < qd) {
+                Node *b = node_create(p->arena, NODE_BLOCKQUOTE);
+                if (!b) break;
+                node_append_child(bqd > 0 ? bq[bqd - 1] : parent, b);
+                bq[bqd] = b;
+                bqd++;
+            }
+        }
+        Node *cur = bqd > 0 ? bq[bqd - 1] : parent;
+
+        // Indented code: start or continue an open block.
+        if (parser_is_code_block(line)) {
+            para = NULL;
+            if (!code) {
+                code = node_create(p->arena, NODE_CODE_BLOCK);
+                if (!code) continue;
+                node_append_child(cur, code);
+                code_blanks = 0;
+            }
+            // Interior blanks are part of the block: flush as empty lines.
+            while (code_blanks > 0) {
+                node_append_child(code, node_create_text(p->arena, S("\n")));
+                code_blanks--;
+            }
+
+            // Strip one indentation level: a tab, or up to 4 spaces.
+            isize s = 0;
+            if (line.data[0] == '\t') s = 1;
+            else while (s < 4 && s < line.len && line.data[s] == ' ') s++;
+
+            // The trailing newline can come straight from the source bytes
+            // (parser_read_line stops only at '\n'); the last line may lack it.
+            String chunk = {line.data + s, line.len - s};
+            if (line.data + line.len < p->input.data + p->input.len) {
+                chunk.len++;
+                node_append_child(code, node_create_text(p->arena, chunk));
+            } else {
+                node_append_child(code, node_create_text(p->arena, chunk));
+                node_append_child(code, node_create_text(p->arena, S("\n")));
+            }
+            continue;
+        }
+        code = NULL; // any other content ends an open code block
+        code_blanks = 0;
 
         // Link reference definitions produce no output (collected in the pre-pass).
         if (parser_is_link_def(line)) {
-            current_para = NULL;
+            para = NULL;
             continue;
         }
 
-        // Check for horizontal rule
         if (parser_is_hr(line)) {
             Node *hr = parse_hr(p);
             if (hr) {
-                current_para = NULL;
-                node_append_child(parent, hr);
+                para = NULL;
+                node_append_child(cur, hr);
             }
             continue;
         }
 
-        // Check for Setext header: peek at next line
-        String next_line = parser_peek_line(p);
-        int setext_level = parser_is_setext_underline(next_line);
-        if (setext_level > 0) {
-            Node *header = parse_setext_header(p, line, setext_level);
-            if (header) {
-                current_para = NULL;
-                node_append_child(parent, header);
-            }
-            continue;
-        }
-
-        // Check for block-level HTML (passed through verbatim)
-        if (parser_is_html_block(line)) {
+        // Block-level HTML (passed through verbatim); top level only.
+        if (bqd == 0 && parser_is_html_block(line)) {
             p->pos = line_start;
             Node *html = parse_html_block(p);
             if (html) {
-                current_para = NULL;
-                node_append_child(parent, html);
+                para = NULL;
+                node_append_child(cur, html);
             }
             continue;
         }
 
-        // Check for blockquote
-        if (parser_is_blockquote(line)) {
-            p->pos = line_start; // parse_blockquote re-reads from the matched line
-            Node *blockquote = parse_blockquote(p);
-            if (blockquote) {
-                current_para = NULL;
-                node_append_child(parent, blockquote);
-            }
-            continue;
-        }
-
-        // Check for list
-        if (parser_is_list_marker(line)) {
+        // Lists; top level only. 4+ spaces of indent is a code block, not a
+        // list, so a marker there never reaches this check.
+        if (bqd == 0 && line_indent(line) < 4 && parser_is_list_marker(line)) {
             p->pos = line_start; // parse_list re-reads from the matched line
             Node *list = parse_list(p);
             if (list) {
-                current_para = NULL;
-                node_append_child(parent, list);
+                para = NULL;
+                node_append_child(cur, list);
             }
             continue;
         }
 
-        // Check for code block
-        if (parser_is_code_block(line)) {
-            p->pos = line_start; // parse_code_block re-reads from the matched line
-            Node *code_block = parse_code_block(p);
-            if (code_block) {
-                current_para = NULL;
-                node_append_child(parent, code_block);
+        // Setext header: an underline promotes a would-be paragraph line. The
+        // check sits after the block checks so '---' after e.g. a list line
+        // stays an hr (the peeked line carries its quote markers, hence top
+        // level only).
+        if (bqd == 0) {
+            int setext_level = parser_is_setext_underline(parser_peek_line(p));
+            if (setext_level > 0) {
+                Node *header = parse_setext_header(p, line, setext_level);
+                if (header) {
+                    para = NULL;
+                    node_append_child(cur, header);
+                }
+                continue;
             }
-            continue;
         }
 
-        // Check for ATX header
-        if (line.len > 0 && line.data[0] == '#') {
+        // ATX header
+        if (line.data[0] == '#') {
             Node *header = parse_atx_header(p, line);
             if (header) {
-                // End current paragraph if any
-                current_para = NULL;
-                node_append_child(parent, header);
+                para = NULL;
+                node_append_child(cur, header);
             }
             continue;
         }
 
-        // Default: paragraph (accumulate lines until blank line)
-        int continuation = (current_para != NULL);
-        if (!current_para) {
-            current_para = node_create(p->arena, NODE_PARAGRAPH);
-            if (!current_para) continue;
-            node_append_child(parent, current_para);
+        // Paragraph: open or continue; wrapped source lines join with a
+        // newline (renders as whitespace).
+        if (para) {
+            node_append_child(para, node_create_text(p->arena, S("\n")));
+        } else {
+            para = node_create(p->arena, NODE_PARAGRAPH);
+            if (!para) continue;
+            node_append_child(cur, para);
         }
-
-        // Wrapped source lines join with a newline (renders as whitespace).
-        if (continuation) {
-            node_append_child(current_para, node_create_text(p->arena, S("\n")));
-        }
-
-        // Append line to current paragraph
         Node *text_node = parse_inline(p, line);
         if (text_node) {
-            node_append_child(current_para, text_node);
+            node_append_child(para, text_node);
         }
     }
 }
@@ -900,8 +837,15 @@ static void render_node(Node *node, Buf *hb, MdHtmlMode mode) {
             break;
 
         case NODE_CODE_BLOCK:
+            // Content is either child text slices (parser) or raw_text (custom AST).
             buf_write(hb, S("<pre><code>"));
-            html_escape_text(hb, node->raw_text);
+            if (node->first_child) {
+                for (Node *child = node->first_child; child; child = child->next_sibling) {
+                    html_escape_text(hb, child->raw_text);
+                }
+            } else {
+                html_escape_text(hb, node->raw_text);
+            }
             buf_write(hb, S("</code></pre>"));
             break;
 
@@ -954,12 +898,21 @@ static int char_is_punct(u8 c);
 // Bytes that open an inline construct; every other byte is plain text. Kept in
 // sync with the branch ladder below so the fast path can skip plain runs.
 static const u8 inline_special[256] = {
-    ['\\'] = 1, ['`'] = 1, ['['] = 1, ['*'] = 1, ['_'] = 1,
+    ['\\'] = 1, ['`'] = 1, ['['] = 1, ['!'] = 1, ['*'] = 1, ['_'] = 1,
 };
 
 static Node *parse_inline(Parser *p, String text) {
     Node *root = node_create(p->arena, NODE_SPAN);
     if (!root) return NULL;
+
+    // Open emphasis containers: an explicit stack instead of recursion, so
+    // nesting depth is bounded by EMPH_MAX, not the C stack. Entries still open
+    // at the end of the block close implicitly (AGENTS.md inline rule). A run of
+    // 3 pushes <strong><em>; deeper runs stay literal.
+    enum { EMPH_MAX = 32 };
+    struct { Node *node; u8 ch; int count; } open[EMPH_MAX];
+    int depth = 0;
+    Node *parent = root;
 
     int i = 0;
     int start = 0;
@@ -977,15 +930,16 @@ static Node *parse_inline(Parser *p, String text) {
 
         // Handle escape sequences
         if (c == '\\') {
-            // Add text before escape
-            if (i > start) {
-                node_append_child(root, node_create_text(p->arena, str_slice(text, start, i - start)));
-            }
-            i++;
-            if (i < text.len) {
-                // Add escaped character as text
+            if (i + 1 < text.len) {
+                // Add text before escape; the escaped char becomes literal text.
+                if (i > start) {
+                    node_append_child(parent, node_create_text(p->arena, str_slice(text, start, i - start)));
+                }
+                i++;
                 start = i;
                 i++;
+            } else {
+                i++; // trailing backslash: literal, stays in the pending run
             }
             continue;
         }
@@ -994,7 +948,7 @@ static Node *parse_inline(Parser *p, String text) {
         if (c == '`') {
             // Add text before code span
             if (i > start) {
-                node_append_child(root, node_create_text(p->arena, str_slice(text, start, i - start)));
+                node_append_child(parent, node_create_text(p->arena, str_slice(text, start, i - start)));
             }
 
             // Parse code span
@@ -1026,7 +980,7 @@ static Node *parse_inline(Parser *p, String text) {
                 Node *code_span = node_create(p->arena, NODE_CODE_SPAN);
                 if (code_span) {
                     code_span->raw_text = str_slice(text, i, close_pos - i);
-                    node_append_child(root, code_span);
+                    node_append_child(parent, code_span);
                 }
                 i = close_pos + backtick_count;
                 start = i;
@@ -1037,18 +991,15 @@ static Node *parse_inline(Parser *p, String text) {
             continue;
         }
 
-        // Handle links and images
-        if (c == '[') {
-            // Check for link or image
+        // Handle links and images: [text](url) and ![alt](url)
+        if (c == '[' || (c == '!' && i + 1 < text.len && text.data[i + 1] == '[')) {
             int saved_pos = i;
-            i++; // consume [
-
-            // Check for image
             int is_image = 0;
-            if (i < text.len && text.data[i] == '!') {
+            if (c == '!') {
                 is_image = 1;
                 i++; // consume !
             }
+            i++; // consume [
 
             // Parse link text
             int text_start = i;
@@ -1082,7 +1033,7 @@ static Node *parse_inline(Parser *p, String text) {
                     LinkRef *r = lookup_ref(p, ref_id);
                     if (r) {
                         if (saved_pos > start) {
-                            node_append_child(root, node_create_text(p->arena, str_slice(text, start, saved_pos - start)));
+                            node_append_child(parent, node_create_text(p->arena, str_slice(text, start, saved_pos - start)));
                         }
                         Node *link = node_create(p->arena, is_image ? NODE_IMAGE : NODE_LINK);
                         if (link) {
@@ -1094,25 +1045,39 @@ static Node *parse_inline(Parser *p, String text) {
                             }
                             link->link.url = r->url;
                             link->link.title = r->title;
-                            node_append_child(root, link);
+                            node_append_child(parent, link);
                             start = i;
                             continue;
                         }
                     }
                 }
             } else if (i < text.len && text.data[i] == '(') {
-                // Inline link: [text](url)
+                // Inline link: [text](url) or [text](url "title")
                 i++; // consume (
                 int url_start = i;
                 while (i < text.len && text.data[i] != ')') {
                     i++;
                 }
                 if (i < text.len && text.data[i] == ')') {
-                    String url = str_slice(text, url_start, i - url_start);
+                    String inside = str_slice(text, url_start, i - url_start);
                     i++; // consume )
 
+                    // Split an optional quoted title off the url.
+                    String url = inside;
+                    String title = {0};
+                    isize sp = 0;
+                    while (sp < inside.len && inside.data[sp] != ' ' && inside.data[sp] != '\t') sp++;
+                    if (sp < inside.len) {
+                        String rest = str_trim((String){inside.data + sp, inside.len - sp});
+                        u8 q = rest.len >= 2 ? rest.data[0] : 0;
+                        if ((q == '"' || q == '\'') && rest.data[rest.len - 1] == q) {
+                            url = (String){inside.data, sp};
+                            title = (String){rest.data + 1, rest.len - 2};
+                        }
+                    }
+
                     if (saved_pos > start) {
-                        node_append_child(root, node_create_text(p->arena, str_slice(text, start, saved_pos - start)));
+                        node_append_child(parent, node_create_text(p->arena, str_slice(text, start, saved_pos - start)));
                     }
                     Node *link = node_create(p->arena, is_image ? NODE_IMAGE : NODE_LINK);
                     if (link) {
@@ -1124,7 +1089,8 @@ static Node *parse_inline(Parser *p, String text) {
                             if (text_node) node_append_child(link, text_node);
                         }
                         link->link.url = url;
-                        node_append_child(root, link);
+                        link->link.title = title;
+                        node_append_child(parent, link);
                         start = i;
                         continue;
                     }
@@ -1136,80 +1102,72 @@ static Node *parse_inline(Parser *p, String text) {
             continue;
         }
 
-        // Handle emphasis and strong
+        // Handle emphasis and strong: delimiter runs of one char ('*' or '_',
+        // never mixed). A run closes the innermost matching open container, or
+        // opens a new one; otherwise it stays literal inside the pending text.
         if (c == '*' || c == '_') {
-            // Count consecutive delimiters
+            int run_start = i;
             int count = 0;
-            while (i < text.len && (text.data[i] == '*' || text.data[i] == '_')) {
+            while (i < text.len && text.data[i] == c) {
                 count++;
                 i++;
             }
 
-            // Check if it's a left-flanking delimiter
-            // (preceded by whitespace or punctuation, or at start)
-            int is_left_flanking = (start == 0) ||
-                char_is_space(text.data[start - 1]) ||
-                char_is_punct(text.data[start - 1]);
+            u8 prev = run_start > 0 ? text.data[run_start - 1] : 0;
+            u8 next = i < text.len ? text.data[i] : 0;
+            int can_close = depth > 0 && open[depth - 1].ch == c &&
+                open[depth - 1].count <= count &&
+                run_start > 0 && !char_is_space(prev) &&
+                (i >= text.len || char_is_space(next) || char_is_punct(next));
+            int can_open = (run_start == 0 || char_is_space(prev) || char_is_punct(prev)) &&
+                i < text.len && !char_is_space(next);
 
-            if (is_left_flanking && count <= 2) {
-                // Add text before emphasis
-                if (start < i - count) {
-                    node_append_child(root, node_create_text(p->arena, str_slice(text, start, i - count - start)));
+            if (can_close) {
+                if (run_start > start) {
+                    node_append_child(parent, node_create_text(p->arena, str_slice(text, start, run_start - start)));
                 }
-
-                // Parse emphasis/strong content
-                Node *container = node_create(p->arena, count == 1 ? NODE_EMPH : NODE_STRONG);
-                if (container) {
-                    // Find closing delimiter
-                    int close_pos = i;
-                    while (close_pos < text.len) {
-                        if (text.data[close_pos] == c) {
-                            int close_count = 0;
-                            int j = close_pos;
-                            while (j < text.len && text.data[j] == c) {
-                                close_count++;
-                                j++;
-                            }
-                            if (close_count == count) {
-                                // Check if it's right-flanking
-                                int is_right_flanking = (j >= text.len) ||
-                                    char_is_space(text.data[j]) ||
-                                    char_is_punct(text.data[j]);
-                                if (is_right_flanking) {
-                                    break;
-                                }
-                            }
-                        }
-                        close_pos++;
-                    }
-
-                    if (close_pos < text.len) {
-                        // Found closing delimiter
-                        // Parse content between delimiters
-                        Node *content = parse_inline(p, str_slice(text, i, close_pos - i));
-                        if (content) node_append_child(container, content);
-                        node_append_child(root, container);
-                        i = close_pos + count;
-                        start = i;
-                        continue;
+                int remaining = count;
+                while (remaining > 0 && depth > 0 && open[depth - 1].ch == c &&
+                       open[depth - 1].count <= remaining) {
+                    remaining -= open[depth - 1].count;
+                    depth--;
+                }
+                parent = depth > 0 ? open[depth - 1].node : root;
+                start = i - remaining; // unmatched leftover delimiters stay literal
+            } else if (can_open && count <= 3 && depth + 2 <= EMPH_MAX) {
+                if (run_start > start) {
+                    node_append_child(parent, node_create_text(p->arena, str_slice(text, start, run_start - start)));
+                }
+                if (count >= 2) {
+                    Node *strong = node_create(p->arena, NODE_STRONG);
+                    if (strong) {
+                        node_append_child(parent, strong);
+                        open[depth].node = strong; open[depth].ch = c; open[depth].count = 2;
+                        depth++;
+                        parent = strong;
                     }
                 }
-                // No closing delimiter found, treat as text
-                i = start + count;
-                start = i;
-            } else {
-                // Not a left-flanking delimiter, treat as text
+                if (count != 2) {
+                    Node *em = node_create(p->arena, NODE_EMPH);
+                    if (em) {
+                        node_append_child(parent, em);
+                        open[depth].node = em; open[depth].ch = c; open[depth].count = 1;
+                        depth++;
+                        parent = em;
+                    }
+                }
                 start = i;
             }
+            // else: not a delimiter here — the run stays in the pending text
             continue;
         }
 
         i++;
     }
 
-    // Add remaining text
+    // Add remaining text; containers still open close implicitly here.
     if (start < text.len) {
-        node_append_child(root, node_create_text(p->arena, str_slice(text, start, text.len - start)));
+        node_append_child(parent, node_create_text(p->arena, str_slice(text, start, text.len - start)));
     }
 
     // If root has only one child which is TEXT, return that child
@@ -1229,7 +1187,7 @@ static int char_is_punct(u8 c) {
            c == '+' || c == ',' || c == '-' || c == '.' || c == '/' ||
            c == ':' || c == ';' || c == '<' || c == '=' || c == '>' ||
            c == '?' || c == '@' || c == '[' || c == '\\' || c == ']' ||
-           c == '^' || c == '`' || c == '{' || c == '|' || c == '}' || c == '~';
+           c == '^' || c == '_' || c == '`' || c == '{' || c == '|' || c == '}' || c == '~';
 }
 
 // =============================================================================

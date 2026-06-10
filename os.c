@@ -12,23 +12,28 @@
 #include "markdown.h"
 #include "markdown.c"
 
-#include <stdlib.h>
+#include <sys/mman.h>
 
 // Convenience entry: provision an arena, parse, render. Buffer-size policy is an
-// OS-layer decision (this is the libc/allocation boundary; the core stays
-// freestanding). The AST runs several times the source size, so a fixed stack
-// arena would either overflow the stack on large inputs or fail on small ones;
-// instead size a heap arena from the input. Callers wanting a fixed/no-malloc
-// buffer can use md_parse + md_render_html with their own arena directly.
+// OS-layer decision (this is the syscall boundary; the core stays freestanding).
+// The arena is an anonymous mmap reservation sized for the worst-case AST
+// blowup: pages commit lazily on first touch, so physical memory tracks what
+// the parse actually allocates, not the reservation. Callers wanting a
+// fixed/no-syscall buffer can use md_parse + md_render_html with their own
+// arena directly.
 int md_to_html(String input, char *output, int output_len, MdHtmlMode mode) {
-    // 8x the input covers the observed ~5.4x AST blowup with margin; the 64KB
-    // floor covers per-parse fixed overhead for small inputs.
-    isize arena_size = (isize)input.len * 8 + (64 * 1024);
-    void *arena_buf = malloc((size_t)arena_size);
-    if (!arena_buf) return -1;
+    // Worst case is node-dense input (one ~3-node line per few bytes), well
+    // above the ~5.4x blowup of prose; 128x covers it. Address space is cheap.
+    isize floor_size = (isize)64 * 1024 * 1024;
+    isize arena_size = input.len * 128 + (64 * 1024);
+    if (arena_size < floor_size) arena_size = floor_size;
+
+    void *arena_buf = mmap(NULL, (size_t)arena_size, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (arena_buf == MAP_FAILED) return -1;
 
     Node *doc = md_parse(input, arena_buf, arena_size);
-    if (!doc) { free(arena_buf); return -1; }
+    if (!doc) { munmap(arena_buf, (size_t)arena_size); return -1; }
 
     md_render_html(doc, output, output_len, mode);
 
@@ -36,6 +41,6 @@ int md_to_html(String input, char *output, int output_len, MdHtmlMode mode) {
     int len = 0;
     while (len < output_len && output[len] != '\0') len++;
 
-    free(arena_buf);
+    munmap(arena_buf, (size_t)arena_size);
     return len;
 }

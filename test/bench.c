@@ -2,9 +2,9 @@
 // mirroring the test runner. Measures parse+render throughput against a
 // memory-copy baseline. Target: parser within 10x of memcpy speed (AGENTS.md).
 //
-// It calls md_parse / md_render_html directly (not md_to_html) so it can supply
-// an arena sized for the workload; md_to_html's fixed 16KB stack arena is too
-// small for documents of this size.
+// It calls md_parse / md_render_html directly (not md_to_html) so the timed
+// loop reuses one allocation instead of paying md_to_html's per-call
+// mmap/munmap of a fresh arena.
 #include "../markdown.h"
 #include <stdio.h>
 #include <stdlib.h>

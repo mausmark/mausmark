@@ -94,7 +94,8 @@ static inline isize str_find_char(String s, u8 c) {
 }
 
 static inline String str_slice(String s, isize start, isize len) {
-    if (start >= s.len) return (String){0};
+    if (start < 0 || start >= s.len) return (String){0};
+    if (len < 0) len = 0;
     if (start + len > s.len) len = s.len - start;
     return (String){s.data + start, len};
 }
@@ -138,11 +139,17 @@ typedef struct Arena {
     int oom; // sticky: set once any allocation fails, so callers can bail
 } Arena;
 
+// Returns NULL if buf cannot hold an aligned Arena header plus any payload.
 static inline Arena *arena_init(void *buf, isize size) {
-    Arena *a = (Arena *)buf;
-    a->base = (u8 *)buf + sizeof(Arena);
+    enum { ARENA_ALIGN = 16 };
+    uintptr_t raw = (uintptr_t)buf;
+    uintptr_t aligned = (raw + (ARENA_ALIGN - 1)) & ~(uintptr_t)(ARENA_ALIGN - 1);
+    isize pad = (isize)(aligned - raw);
+    if (!buf || size < pad + (isize)sizeof(Arena) + ARENA_ALIGN) return NULL;
+    Arena *a = (Arena *)aligned;
+    a->base = (u8 *)aligned + sizeof(Arena);
     a->ptr  = a->base;
-    a->size = size - (isize)sizeof(Arena);
+    a->size = size - pad - (isize)sizeof(Arena);
     a->oom  = 0;
     return a;
 }
