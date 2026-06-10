@@ -5,16 +5,32 @@
 // It calls md_parse / md_render_html directly (not md_to_html) so the timed
 // loop reuses one allocation instead of paying md_to_html's per-call
 // mmap/munmap of a fresh arena.
+//
+// Methodology: monotonic wall clock; per-rep iteration counts calibrated so
+// each rep runs ~TARGET_SEC (the calibration loop doubles as warmup, for the
+// memcpy phase too); REPS repetitions with median/best/worst reported and the
+// ratio taken from medians. Core migration and frequency noise on heterogeneous
+// CPUs only average out over long runs — single short samples are not
+// comparable run to run.
 #include "../markdown.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
-#define ITERS  200
-#define WARMUP 20
+#define REPS       5
+#define TARGET_SEC 0.25
 
-static double cpu_sec(void) { return (double)clock() / (double)CLOCKS_PER_SEC; }
+static double now_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static int cmp_double(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
 
 // Read a whole file into a malloc'd buffer. Returns length, or -1 on error.
 static long read_file(const char *path, char **out) {
@@ -56,42 +72,83 @@ int main(int argc, char **argv) {
     md_render_html(doc, out, out_cap, MD_HTML_FRAGMENT);
 
     volatile u32 sink = 0;
+    double mb = (double)n / (1024.0 * 1024.0);
 
-    for (int i = 0; i < WARMUP; i++) {
-        Node *d = md_parse(input, arena, arena_size);
-        md_render_html(d, out, out_cap, MD_HTML_FRAGMENT);
+    // Parse phase: calibrate iterations to ~TARGET_SEC per rep (doubles as
+    // warmup), then measure REPS reps.
+    long parse_iters = 1;
+    for (;;) {
+        double t0 = now_sec();
+        for (long i = 0; i < parse_iters; i++) {
+            Node *d = md_parse(input, arena, arena_size);
+            md_render_html(d, out, out_cap, MD_HTML_FRAGMENT);
+            sink += (u32)(u8)out[0];
+        }
+        double dt = now_sec() - t0;
+        if (dt >= 0.05) {
+            parse_iters = (long)((double)parse_iters * (TARGET_SEC / dt)) + 1;
+            break;
+        }
+        parse_iters *= 2;
     }
 
-    double t0 = cpu_sec();
-    for (int i = 0; i < ITERS; i++) {
-        Node *d = md_parse(input, arena, arena_size);
-        md_render_html(d, out, out_cap, MD_HTML_FRAGMENT);
-        sink += (u32)(u8)out[0];
+    double parse_mbps[REPS];
+    for (int r = 0; r < REPS; r++) {
+        double t0 = now_sec();
+        for (long i = 0; i < parse_iters; i++) {
+            Node *d = md_parse(input, arena, arena_size);
+            md_render_html(d, out, out_cap, MD_HTML_FRAGMENT);
+            sink += (u32)(u8)out[0];
+        }
+        double dt = now_sec() - t0;
+        if (dt <= 0.0) dt = 1e-9;
+        parse_mbps[r] = mb * (double)parse_iters / dt;
     }
-    double dt = cpu_sec() - t0;
-    if (dt <= 0.0) dt = 1e-9;
 
     // Baseline: libc memcpy of the same input (cache-resident), so the parser is
     // compared against copying the exact bytes it processes. The asm barrier
     // marks the destination as observed so the compiler cannot elide the copy.
-    double b0 = cpu_sec();
-    for (int i = 0; i < ITERS; i++) {
-        memcpy(cp, src, (size_t)n);
-        __asm__ volatile("" : : "r"(cp) : "memory");
+    long base_iters = 1;
+    for (;;) {
+        double t0 = now_sec();
+        for (long i = 0; i < base_iters; i++) {
+            memcpy(cp, src, (size_t)n);
+            __asm__ volatile("" : : "r"(cp) : "memory");
+        }
+        double dt = now_sec() - t0;
+        if (dt >= 0.05) {
+            base_iters = (long)((double)base_iters * (TARGET_SEC / dt)) + 1;
+            break;
+        }
+        base_iters *= 2;
     }
-    double bdt = cpu_sec() - b0;
-    if (bdt <= 0.0) bdt = 1e-9;
 
-    double mb = (double)n * (double)ITERS / (1024.0 * 1024.0);
-    double parse_mbps = mb / dt;
-    double base_mbps = mb / bdt;
-    double ratio = base_mbps / parse_mbps;
+    double base_mbps[REPS];
+    for (int r = 0; r < REPS; r++) {
+        double t0 = now_sec();
+        for (long i = 0; i < base_iters; i++) {
+            memcpy(cp, src, (size_t)n);
+            __asm__ volatile("" : : "r"(cp) : "memory");
+        }
+        double dt = now_sec() - t0;
+        if (dt <= 0.0) dt = 1e-9;
+        base_mbps[r] = mb * (double)base_iters / dt;
+    }
+
+    qsort(parse_mbps, REPS, sizeof(double), cmp_double);
+    qsort(base_mbps, REPS, sizeof(double), cmp_double);
+    double parse_med = parse_mbps[REPS / 2];
+    double base_med = base_mbps[REPS / 2];
+    double ratio = base_med / parse_med;
 
     printf("input:        %ld bytes (%s)\n", n, path);
-    printf("iterations:   %d\n", ITERS);
-    printf("parse+render: %.2f MB/s (%.3f us/doc)\n", parse_mbps, dt / (double)ITERS * 1e6);
-    printf("memcpy:       %.2f MB/s (same input)\n", base_mbps);
-    printf("ratio:        %.2fx (target <10x) %s\n", ratio, ratio < 10.0 ? "OK" : "OVER TARGET");
+    printf("reps:         %d x %ld iters (~%.0f ms each)\n", REPS, parse_iters, TARGET_SEC * 1e3);
+    printf("parse+render: %.2f MB/s median (%.2f..%.2f), %.3f us/doc\n",
+           parse_med, parse_mbps[0], parse_mbps[REPS - 1], mb / parse_med * 1e6);
+    printf("memcpy:       %.2f MB/s median (%.2f..%.2f), same input\n",
+           base_med, base_mbps[0], base_mbps[REPS - 1]);
+    printf("ratio:        %.2fx of median memcpy (target <10x) %s\n",
+           ratio, ratio < 10.0 ? "OK" : "OVER TARGET");
 
     (void)sink;
     free(cp); free(out); free(arena); free(src);

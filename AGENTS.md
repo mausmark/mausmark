@@ -13,7 +13,11 @@
 ```
 Defaults to `test/cases/syntax.text`. Times parse+render and reports throughput
 plus the ratio against a libc-memcpy baseline of the same (cache-resident) input.
+Monotonic clock; iteration counts calibrated to ~250 ms per rep (calibration =
+warmup); median of 5 reps with min..max spread, ratio from medians. Run-to-run
+spread is ~2% for parse, more for memcpy (core/frequency migration).
 Target: <10x memcpy (see Key Constraints). Informational — always exits 0.
+Numbers from sanitized builds are not comparable.
 
 ### Strict Mode (Lint + Sanitize)
 ```bash
@@ -84,8 +88,9 @@ nested blocks, lazy continuation, inner `<p>`s); blockquote marker indent capped
 (4+ stays a code block); second conformance fixture (`tahoe`) + multi-doc harness.
 
 ### Performance
-- ~386x slower than cache-resident memcpy on `syntax.text` (≈200 MB/s parse+render vs ≈78 GB/s
-  memcpy on M3 Pro), still far over the <10x target. Profiled: parse is ~65% of time, render
+- ~256x slower than cache-resident memcpy on `syntax.text` (≈362 MB/s parse+render vs ≈93 GB/s
+  memcpy on M3 Pro, median-of-5 harness), still far over the <10x target. Earlier profile
+  (~200 MB/s/386x) was on the old noisy harness. Profiled then: parse is ~65% of time, render
   ~35%; within parse, ~95% is `parse_inline`'s per-byte loop. Confirmed linear (throughput flat
   vs input size; falloff past ~4x is cache pressure, not algorithmic). Memory: 96-byte `Node`,
   ~5.4x arena blowup (150KB for 27KB).
@@ -144,4 +149,7 @@ benchmark split into its own hosted harness (`test/bench.c`, `./build.sh bench`)
 - `arena_init` aligns the header and rejects too-small buffers (returns NULL);
   `str_slice` clamps negative len.
 - Conformance: syntax diff 1027 -> 696 lines; tahoe unchanged (byte-identical output).
-  Bench: 203 -> 225 MB/s on syntax.text.
+- Bench harness made sound (monotonic clock, time-targeted reps, median-of-5; the old
+  fixed-200-iteration cpu-clock setup had ~30%+ run-to-run swing in the ratio and
+  understated the parser ~60% via cold short runs). Current numbers on M3 Pro,
+  syntax.text: ~362 MB/s parse+render median, ~93 GB/s memcpy, ratio ~256x.
