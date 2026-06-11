@@ -64,17 +64,14 @@ toward that.
 
 ### Goals / features
 - **SmartyPants** (deferred by decision): curly quotes `“ ” ‘ ’`, em/en-dashes, ellipses.
-  Dominant remaining divergence in both docs. Decide later: emit in engine, or de-SmartyPants
-  the goldens.
+  Now the only divergence in syntax besides autolinks (42 of 43 remaining hunks). Decide
+  later: emit in engine, or de-SmartyPants the goldens.
 - **Inline HTML passthrough** (mid-paragraph `<a>…</a>` / `<img>`): currently escaped; should
   pass through like block-level HTML. (tahoe.)
 - **Footnotes** (`[1]` refs + `<div class="footnotes">`): non-core DF/Extra extension; tahoe
   uses them, rendered as `<sup>` links. Unsupported.
-- **Tab-indented code** (incl. inside blockquotes): `parser_is_code_block` only detects 4
-  spaces; a single tab should also start a code block. (tahoe blockquote.)
 - Shortcut reference links (`[text]` with a matching definition), automatic links
-  (`<http://…>`, `<email>`), images with title attribute, HTML entities, `<ol>` vs `<ul>`,
-  multi-paragraph list items.
+  (`<http://…>`, `<email>` with entity obfuscation — the last non-SmartyPants syntax hunk).
 - **Whitespace granularity** (deferred strictness): trailing `\n` at document end, internal
   newlines inside `<ul>`/`<blockquote>`. Conformance compares under tag-boundary normalization,
   so this is informational.
@@ -83,17 +80,54 @@ Conformance workflow: `./build.sh test` writes normalized, one-token-per-line sn
 fixture to `/tmp/mm_<name>_{expected,actual}.txt`; inspect with e.g.
 `git diff --no-index /tmp/mm_syntax_expected.txt /tmp/mm_syntax_actual.txt` (or `mm_tahoe_*`).
 
-Done (this stream): multi-line blockquotes (consecutive `>` lines collected and parsed as
+Done (this stream, 2026-06-11): unified container-stack block parser — blockquotes, lists
+and items in one stack; per line, prefix scanners (`scan_quote_marker`, `scan_indent_unit`
+4sp/1tab, speculative `scan_list_marker`) match against the open containers, deficit =
+sibling item / lazy continuation / close, surplus opens. Replaced `parse_list` + the
+separate `bq[]` stack. Falls out: hanging-indent + lazy item continuation, blank-separated
+items as one list with loose/tight `<p>` wrapping (stamped on list pop), multi-paragraph
+items, blockquote/code/HTML blocks inside items, lists/setext/HTML inside blockquotes,
+tab-indented code. Quick fixes (each red-first): `<ol>` vs `<ul>` (`list_meta.ordered`),
+hard breaks (2+ trailing spaces → ` <br />`, Markdown.pl-style), HTML entity passthrough
+(`&copy;`/`&#169;`/`&#xA9;` literal in text/attrs, escaped in code), code-span one-space
+delimiter strip, link-def title on next line, paragraph leading-space trim. New rule:
+indented line mid-paragraph is a continuation, not code (Markdown.pl needs a blank first).
+Conformance: syntax 696 → 450 diff lines (rest is SmartyPants + email autolink), tahoe
+178 → 167. Perf: the feature pass alone cost ~2-3% (A/B-measured; setext peek gated on
+first/last byte, match_prefix skipped at depth 0); paragraph batching (top level: runs of
+non-block-starter lines jump newline-to-newline via the nl bitmap and inline-parse as one
+slice; hard-break tails and possible-setext successors excluded) recovered it and more —
+syntax ~889 → ~1011 MB/s net (~86x memcpy), tahoe ~2204 → ~2206 (even). Batching verified
+byte-identical on both fixtures with the path toggled.
+
+Whole-graf paragraphs (same day, follow-up; per-line inline parsing judged a bug — it
+implicitly closed emphasis at each newline): paragraphs now accumulate line slices in a
+`Para` accumulator and inline-parse ONCE at close. Adjacent source lines merge into one
+slice (the gap byte is exactly the join `\n`), so plain top-level paragraphs — including
+the bulk-batched runs — stay zero-copy with bitmap fast paths; only prefix-stripped grafs
+(quote/item lines) concatenate into the arena at close (`para_flush`), where parse_inline
+and the render escape fall back to their SWAR/word-scan paths. Hard breaks moved to a
+post-pass over the inline tree (`para_break_pass`), matching Markdown.pl's order
+(emphasis first, then ` {2,}\n` → ` <br />\n`), so a break can sit inside an emphasis
+span; trim is graf-level (leading of first line, trailing of last — interior leading
+spaces are now content, as in Markdown.pl). Tests: `emphasis_across_lines`,
+`emphasis_across_hard_break`. Conformance counts unchanged (450/167), normalized outputs
+identical. Perf: syntax ~1014 MB/s (no change), tahoe ~2100 (-3-4% — the graf copy for
+quote-heavy text, `para_flush` ~2.4% of profile); possible claw-back: classify copied
+grafs into scoped bitmaps.
+
+Earlier: multi-line blockquotes (consecutive `>` lines collected and parsed as
 nested blocks, lazy continuation, inner `<p>`s); blockquote marker indent capped at 3 spaces
 (4+ stays a code block); second conformance fixture (`tahoe`) + multi-doc harness.
 
 ### Performance
-- ~99x slower than cache-resident memcpy on `syntax.text` (≈885 MB/s parse+render, ~35x /
-  ≈2.24 GB/s on `tahoe.text`; memcpy ≈90 GB/s on M3 Pro, median-of-5 harness). Profile after
-  this pass (sample, top-of-stack): block-line dispatch `parser_parse` ~29%, `html_escape_text`
-  ~27%, `parse_inline` ~13%, `parse_link_def` ~13% (runs per line in both the collect pre-pass
-  and block dispatch — next candidate), classify pre-pass ~10%, `render_node` ~7%. Memory:
-  80-byte `Node`; classify bitmaps add 1.5x input to arena demand.
+- ~86x slower than cache-resident memcpy on `syntax.text` (≈1011 MB/s parse+render, ~36x /
+  ≈2.21 GB/s on `tahoe.text`; memcpy ≈87 GB/s on M3 Pro, median-of-5 harness). Post-rework
+  profile (sample, top-of-stack, syntax): `parser_parse` (block dispatch) ~38%,
+  `html_escape_text` ~26%, `parse_inline` ~12%, `render_node` ~8%, classify ~7%,
+  `match_prefix` ~3%, `parse_link_def` ~2% (the '[' pre-filter removed its per-line cost) —
+  numbers predate the batching step, which cut the dispatch share. Memory: 80-byte `Node`;
+  classify bitmaps add 1.5x input to arena demand; list items add one NODE_PARAGRAPH each.
 - The <10x target stands as an aspirational stretch goal (kept by decision). Baseline is
   L1-resident memcpy, so <10x means ≈7.8 GB/s — ~9x past today on syntax. Budget math: ~1 node
   per 18.5 input bytes means node create/append/render-dispatch alone (~10 cycles each) exceeds
@@ -130,12 +164,13 @@ benchmark split into its own hosted harness (`test/bench.c`, `./build.sh bench`)
 #4 flanking, #5 blockquote blocks, #6 dead code fixed in the bug-fix pass below.)
 
 ### Limitations / footguns (review findings, not yet addressed)
-- Lists, HTML blocks and setext headers are recognized at quote depth 0 only; inside
-  blockquotes the blocks are paragraphs, indented code, hr, ATX headers.
 - Link definitions inside blockquotes are skipped but not collected (refs don't resolve).
 - Parser positions are `int`: inputs >= 2GB break (also `str_ncmp`'s truncating cast).
 - No URL sanitization (`javascript:` passes through) — fine for trusted input only.
-- Nesting caps (degrade to literal text beyond): blockquotes 64, lists 32, emphasis 32.
+- Nesting caps (degrade to literal text beyond): containers (quotes+lists) 96 combined,
+  emphasis 32.
+- Mid-paragraph list start: a marker line interrupts an open paragraph (Markdown.pl wants
+  a blank line first); kept for now, note in the dispatcher.
 
 ### Done: bug-fix pass (2026-06-09, red-first; one regression test per fix in test/test.c)
 - Inline parser rewritten as a single loop with an explicit delimiter stack (no recursion):

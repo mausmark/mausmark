@@ -471,6 +471,155 @@ TEST(deep_emphasis_nesting) { // "*a"*10k + "*": no per-level recursion
 }
 
 // =============================================================================
+// Spec gap fixes (added red-first; syntax.text features)
+// =============================================================================
+
+static int check_html(const char *in, const char *expected) {
+    char output[4096];
+    String input = {(u8 *)in, (int)strlen(in)};
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    if (len <= 0) {
+        fprintf(stderr, "md_to_html failed for: %s\n", in);
+        return 1;
+    }
+    if (strcmp(output, expected) != 0) {
+        fprintf(stderr, "input:    %s\nexpected: %s\nactual:   %s\n", in, expected, output);
+        return 1;
+    }
+    return 0;
+}
+
+TEST(list_hanging_indent) {
+    return check_html("* a\n    b", "<ul><li>a\nb</li></ul>");
+}
+
+TEST(list_lazy_continuation) {
+    return check_html("* a\nb", "<ul><li>a\nb</li></ul>");
+}
+
+TEST(list_blank_separated_one_list) {
+    return check_html("* a\n\n* b",
+                      "<ul><li><p>a</p></li><li><p>b</p></li></ul>");
+}
+
+TEST(list_multi_paragraph_item) {
+    return check_html("* a\n\n    b",
+                      "<ul><li><p>a</p><p>b</p></li></ul>");
+}
+
+TEST(code_in_list_item) {
+    return check_html("* a\n\n        c",
+                      "<ul><li><p>a</p><pre><code>c\n</code></pre></li></ul>");
+}
+
+TEST(quote_in_list_item) {
+    return check_html("* a\n    > q",
+                      "<ul><li>a<blockquote><p>q</p></blockquote></li></ul>");
+}
+
+TEST(list_in_blockquote) {
+    return check_html("> * a\n> * b",
+                      "<blockquote><ul><li>a</li><li>b</li></ul></blockquote>");
+}
+
+TEST(setext_in_blockquote) {
+    return check_html("> T\n> ---", "<blockquote><h2>T</h2></blockquote>");
+}
+
+TEST(tab_code_block) {
+    return check_html("\tcode", "<pre><code>code\n</code></pre>");
+}
+
+TEST(hr_not_list) {
+    return check_html("* * *", "<hr />");
+}
+
+TEST(indented_para_continuation) { // no blank line => continuation, not code;
+    // interior leading spaces are content (Markdown.pl trims the graf only)
+    return check_html("a\n    b", "<p>a\n    b</p>");
+}
+
+// Whole-graf inline semantics (Markdown.pl): the paragraph is inline-parsed
+// as one unit, so emphasis spans wrapped lines; hard breaks are placed after
+// emphasis matching, so a break can sit inside an emphasis span.
+
+TEST(emphasis_across_lines) {
+    return check_html("p\nx *a\nb* y",
+                      "<p>p\nx <em>a\nb</em> y</p>");
+}
+
+TEST(emphasis_across_hard_break) {
+    return check_html("p\nx *a  \nb* y",
+                      "<p>p\nx <em>a <br />\nb</em> y</p>");
+}
+
+TEST(quote_para_leading_trim) { // '>   text' == '> text'
+    char output[1024];
+    String input = S(">   text\n> y");
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(strcmp(output, "<blockquote><p>text\ny</p></blockquote>") == 0);
+    return 0;
+}
+
+TEST(hard_line_break) { // 2+ trailing spaces -> <br />
+    char output[1024];
+    String input = S("a  \nb \nc");
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    // Markdown.pl: s/ {2,}\n/ <br \/>\n/ — one space kept before the tag;
+    // a single trailing space is not a break and stays.
+    ASSERT(strcmp(output, "<p>a <br />\nb \nc</p>") == 0);
+    return 0;
+}
+
+TEST(ordered_list_ol) { // digit markers render <ol>
+    char output[1024];
+    String input = S("1. a\n2. b");
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(strcmp(output, "<ol><li>a</li><li>b</li></ol>") == 0);
+    return 0;
+}
+
+TEST(link_def_next_line_title) { // title may sit alone on the following line
+    char output[1024];
+    String input = S("see [a][1]\n\n[1]: /u\n    \"t\"");
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(strcmp(output, "<p>see <a href=\"/u\" title=\"t\">a</a></p>") == 0);
+    return 0;
+}
+
+TEST(entity_passthrough) { // &copy; / &#169; / &#xA9; stay literal in body text
+    char output[1024];
+    String input = S("AT&T &copy; &#169; &#xA9; a&b &bogus &;");
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(strcmp(output,
+        "<p>AT&amp;T &copy; &#169; &#xA9; a&amp;b &amp;bogus &amp;;</p>") == 0);
+    return 0;
+}
+
+TEST(entity_in_code_escaped) { // code contexts always escape '&'
+    char output[1024];
+    String input = S("`&copy;`");
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(strcmp(output, "<p><code>&amp;copy;</code></p>") == 0);
+    return 0;
+}
+
+TEST(code_span_space_strip) { // `` ` `` -> <code>`</code>
+    char output[1024];
+    String input = S("a `` ` `` b");
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(strcmp(output, "<p>a <code>`</code> b</p>") == 0);
+    return 0;
+}
+
+// =============================================================================
 // Conformance check (informational, north-star)
 //
 // Feeds the official Markdown source through the engine and compares against a
@@ -628,6 +777,27 @@ int run_all_tests(void) {
     failed += test_node_dense_input();
     failed += test_deep_blockquote_nesting();
     failed += test_deep_emphasis_nesting();
+
+    failed += test_code_span_space_strip();
+    failed += test_entity_passthrough();
+    failed += test_entity_in_code_escaped();
+    failed += test_link_def_next_line_title();
+    failed += test_ordered_list_ol();
+    failed += test_hard_line_break();
+    failed += test_quote_para_leading_trim();
+    failed += test_list_hanging_indent();
+    failed += test_list_lazy_continuation();
+    failed += test_list_blank_separated_one_list();
+    failed += test_list_multi_paragraph_item();
+    failed += test_code_in_list_item();
+    failed += test_quote_in_list_item();
+    failed += test_list_in_blockquote();
+    failed += test_setext_in_blockquote();
+    failed += test_tab_code_block();
+    failed += test_hr_not_list();
+    failed += test_indented_para_continuation();
+    failed += test_emphasis_across_lines();
+    failed += test_emphasis_across_hard_break();
 
     return failed;
 }
