@@ -32,8 +32,14 @@ case "$cmd" in
         $CC $CFLAGS core.o test/bench.o -o markdown_bench
         ./markdown_bench ${2:+"$2"}
         ;;
+    cli)
+        build_core
+        # CLI: hosted consumer; markdown (file arg or stdin) -> HTML on stdout.
+        $CC $CFLAGS -c cli.c -o cli.o
+        $CC $CFLAGS core.o cli.o -o mausmark
+        ;;
     *)
-        echo "usage: $0 [test|bench [input-file]]" >&2
+        echo "usage: $0 [test|bench [input-file]|cli]" >&2
         exit 2
         ;;
 esac

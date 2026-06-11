@@ -3,3 +3,4 @@
 **/*.o
 markdown_test
 markdown_bench
+mausmark

@@ -19,6 +19,12 @@ spread is ~2% for parse, more for memcpy (core/frequency migration).
 Target: <10x memcpy (see Key Constraints). Informational — always exits 0.
 Numbers from sanitized builds are not comparable.
 
+### CLI
+```bash
+./build.sh cli                       # build core + cli, produces ./mausmark
+./mausmark [--full] [file]           # markdown from file arg or stdin -> HTML on stdout
+```
+
 ### Strict Mode (Lint + Sanitize)
 ```bash
 CC=clang SANITIZE=1 WERROR=1 ./build.sh test
@@ -42,6 +48,7 @@ CC=clang SANITIZE=1 WERROR=1 ./build.sh bench
 ├── build.sh       # Build script
 ├── markdown.h     # Public API
 ├── markdown.c     # Core implementation
+├── cli.c          # CLI: markdown (file/stdin) -> HTML stdout (`./build.sh cli` -> ./mausmark)
 └── test/
     ├── test.h     # Test utilities
     ├── test.c     # Test runner
@@ -79,6 +86,17 @@ toward that.
 Conformance workflow: `./build.sh test` writes normalized, one-token-per-line snapshots per
 fixture to `/tmp/mm_<name>_{expected,actual}.txt`; inspect with e.g.
 `git diff --no-index /tmp/mm_syntax_expected.txt /tmp/mm_syntax_actual.txt` (or `mm_tahoe_*`).
+
+Live-feed spot check (2026-06-11): ran `<permalink>.text` for the 6 full articles in
+`daringfireball.net/feeds/articles` through `./mausmark` vs each entry's feed `<content>`
+(tag-boundary normalized). None matched; divergences fall entirely into the known set —
+SmartyPants (~⅓ of diffs), unresolved shortcut/reference links (`[text]` left literal,
+dominant residual), inline-HTML mis-handling (bug #8 below), footnotes. No new syntax class
+surfaced beyond bug #8. Caveat for anyone scripting this into a fixture: the DF `.text`
+source is NOT the published body — it prepends a setext title + indented `By / URL / date`
+byline block and appends a `★ Tagged: …` footer, neither of which appear in the page/feed
+HTML; and some entries ship only a teaser stub (`…enjoy this article on its own webpage`)
+in `<content>`, not the article. Strip the preamble/footer and skip teasers before comparing.
 
 Done (this stream, 2026-06-11): unified container-stack block parser — blockquotes, lists
 and items in one stack; per line, prefix scanners (`scan_quote_marker`, `scan_indent_unit`
@@ -159,6 +177,15 @@ benchmark split into its own hosted harness (`test/bench.c`, `./build.sh bench`)
 ### Known bugs (from code review; numbering matches plan Pass 1)
 - #7 `md_render_html` truncates silently on a short buffer; no NUL on exact-full buffer
   (`md_to_html` then returns `output_len`, indistinguishable from an exact fit).
+- #8 HTML-block detection keys on a leading `<` only, not the tag name: a block whose
+  first line starts with an *inline*-level tag (`<b>`, `<sup>`, `<a>`, `<img>`, ...) is
+  misclassified as an HTML block and passed through verbatim with NO `<p>`/`<blockquote><p>`
+  wrapping. Markdown.pl gates passthrough on block-level tags only and wraps inline-led
+  paragraphs normally. Repro: `> <b>Bold lead.</b> Then text.` yields `<blockquote><b>...`
+  (no `<p>`); `> Plain line.` correctly yields `<blockquote><p>...`. Two sides of the same
+  inline-HTML gap: leading inline tag → wrongly treated as block; mid-paragraph inline tag
+  (e.g. a `<sup>` footnote marker) → wrongly escaped (`&lt;sup&gt;`). Found via the DF
+  live-feed conformance run (2026-06-11).
 
 (#1 inline-dropped, #2 double-read dispatch, #3 wrong literal lengths fixed in Pass 3.
 #4 flanking, #5 blockquote blocks, #6 dead code fixed in the bug-fix pass below.)
