@@ -619,6 +619,41 @@ TEST(code_span_space_strip) { // `` ` `` -> <code>`</code>
     return 0;
 }
 
+TEST(autolink_url) { // <scheme:...> -> link with the url as visible text
+    return check_html("see <http://example.com/> now",
+                      "<p>see <a href=\"http://example.com/\">http://example.com/</a> now</p>");
+}
+
+TEST(autolink_email) { // <addr@domain> -> mailto link, literal label
+    return check_html("mail <me@example.com> ok",
+                      "<p>mail <a href=\"mailto:me@example.com\">me@example.com</a> ok</p>");
+}
+
+TEST(inline_html_passthrough) { // inline tags pass verbatim; content still parsed
+    return check_html("a <b>*c*</b> and <sup id=\"x\">1</sup> end",
+                      "<p>a <b><em>c</em></b> and <sup id=\"x\">1</sup> end</p>");
+}
+
+TEST(inline_html_lead_in_blockquote) { // #8: inline-led line still gets <p> wrap
+    return check_html("> <b>Lead.</b> Then text.",
+                      "<blockquote><p><b>Lead.</b> Then text.</p></blockquote>");
+}
+
+TEST(angle_not_tag_escaped) { // '<' not opening a tag stays escaped literal
+    return check_html("a < b and 3 < 4",
+                      "<p>a &lt; b and 3 &lt; 4</p>");
+}
+
+TEST(inline_html_quoted_attr) { // '>' inside a quoted attribute is tag content
+    return check_html("x <a title=\"a > b\">link</a> y",
+                      "<p>x <a title=\"a > b\">link</a> y</p>");
+}
+
+TEST(inline_html_unclosed_quote) { // unterminated attr quote: not a tag, escape
+    return check_html("x <a title=\"oops y",
+                      "<p>x &lt;a title=\"oops y</p>");
+}
+
 // =============================================================================
 // Conformance check (informational, north-star)
 //
@@ -779,6 +814,13 @@ int run_all_tests(void) {
     failed += test_deep_emphasis_nesting();
 
     failed += test_code_span_space_strip();
+    failed += test_autolink_url();
+    failed += test_autolink_email();
+    failed += test_inline_html_passthrough();
+    failed += test_inline_html_lead_in_blockquote();
+    failed += test_angle_not_tag_escaped();
+    failed += test_inline_html_quoted_attr();
+    failed += test_inline_html_unclosed_quote();
     failed += test_entity_passthrough();
     failed += test_entity_in_code_escaped();
     failed += test_link_def_next_line_title();

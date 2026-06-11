@@ -229,13 +229,36 @@ static int scan_list_marker(String s, int off, int *ordered) {
     return i - off;
 }
 
-// Block-level HTML: a line beginning at the left margin with '<' followed by a
-// tag-ish character. Original Markdown passes such a block through verbatim
+// Markdown.pl's block-level tag set ($g_block_tags). A line that opens with one
+// of these (or a closing form) starts an HTML block; a line led by any other tag
+// (inline-level: <a>, <b>, <sup>, <img>, ...) is a normal paragraph whose tags
+// pass through via the inline parser. Compared case-insensitively.
+static int str_eq_ci(String a, String b);
+static int is_block_html_tag(String name) {
+    static const String tags[] = {
+        S("p"), S("div"), S("blockquote"), S("pre"), S("table"), S("dl"),
+        S("ol"), S("ul"), S("address"), S("script"), S("noscript"), S("form"),
+        S("fieldset"), S("iframe"), S("math"), S("ins"), S("del"),
+        S("h1"), S("h2"), S("h3"), S("h4"), S("h5"), S("h6"), S("hr"),
+    };
+    for (isize k = 0; k < (isize)(sizeof(tags) / sizeof(tags[0])); k++) {
+        if (str_eq_ci(name, tags[k])) return 1;
+    }
+    return 0;
+}
+
+// Block-level HTML: a line at the left margin opening with '<' + a block-level
+// tag name (or '<!' comment/declaration). Such a block passes through verbatim
 // (no escaping, no <p> wrap, no inline processing) until the next blank line.
 static int parser_is_html_block(String line) {
     if (line.len < 2 || line.data[0] != '<') return 0;
-    u8 c = line.data[1];
-    return char_is_alpha(c) || c == '/' || c == '!';
+    int i = 1;
+    if (line.data[i] == '!') return 1; // comment / declaration
+    if (line.data[i] == '/') i++;      // closing tag
+    int s = i;
+    while (i < line.len && char_is_alnum(line.data[i])) i++;
+    if (i == s) return 0;
+    return is_block_html_tag(str_slice(line, s, i - s));
 }
 
 static Node *parse_html_block(Parser *p) {
@@ -1278,15 +1301,16 @@ static int char_is_punct(u8 c);
 // Bytes that open an inline construct; every other byte is plain text. Kept in
 // sync with the branch ladder below so the fast path can skip plain runs.
 static const u8 inline_special[256] = {
-    ['\\'] = 1, ['`'] = 1, ['['] = 1, ['!'] = 1, ['*'] = 1, ['_'] = 1,
+    ['\\'] = 1, ['`'] = 1, ['['] = 1, ['!'] = 1, ['*'] = 1, ['_'] = 1, ['<'] = 1,
 };
 
 #if defined(__aarch64__)
-// The 6 specials split exactly by nibble pair: hi 2 -> {! *}, hi 5 -> {[ \ _},
-// hi 6 -> {`}; bit per hi-nibble group, AND of the two table lookups is nonzero
-// iff the byte is special (verified exact, no false positives).
-static const u8 inline_lo_nib[16] = {4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 2, 0, 0, 2};
-static const u8 inline_hi_nib[16] = {0, 0, 1, 0, 0, 2, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+// The 7 specials split exactly by nibble pair: hi 2 -> {! *}, hi 3 -> {<},
+// hi 5 -> {[ \ _}, hi 6 -> {`}; bit per hi-nibble group, AND of the two table
+// lookups is nonzero iff the byte is special. '<' (0x3C) uses bit 8 in both
+// lo[12] and hi[3] — the only byte carrying bit 8 in both, so still exact.
+static const u8 inline_lo_nib[16] = {4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 10, 0, 0, 2};
+static const u8 inline_hi_nib[16] = {0, 0, 1, 8, 0, 2, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 #endif
 
 // Classify pre-pass: one streaming pass over the whole input fills the three
@@ -1438,6 +1462,101 @@ static Node *parse_inline(Parser *p, String text) {
                 // No closing backticks, treat as text
                 start = i - backtick_count;
             }
+            continue;
+        }
+
+        // Autolinks: <scheme:...> (http/https/ftp) and <addr@domain>. The span
+        // may not contain whitespace or '<'; an email gets a "mailto:" href and
+        // its literal text as the visible label. A non-matching '<' stays literal
+        // (the renderer escapes it to &lt;).
+        if (c == '<') {
+            int j = i + 1;
+            int has_at = 0, has_colon = 0;
+            while (j < text.len) {
+                u8 b = text.data[j];
+                if (b == '>' || b == '<' || b == ' ' || b == '\t' || b == '\n') break;
+                if (b == '@') has_at = 1;
+                if (b == ':') has_colon = 1;
+                j++;
+            }
+            if (j < text.len && text.data[j] == '>' && j > i + 1) {
+                String inside = str_slice(text, i + 1, j - (i + 1));
+                int is_url = has_colon &&
+                             (str_starts_with(inside, S("http:")) ||
+                              str_starts_with(inside, S("https:")) ||
+                              str_starts_with(inside, S("ftp:")));
+                int is_email = !is_url && has_at && !has_colon;
+                if (is_url || is_email) {
+                    if (i > start) {
+                        node_append_child(parent, node_create_text(p->arena, str_slice(text, start, i - start)));
+                    }
+                    Node *link = node_create(p->arena, NODE_LINK);
+                    if (link) {
+                        if (is_email) {
+                            isize n = 7 + inside.len;
+                            u8 *url = arena_alloc(p->arena, n);
+                            if (url) {
+                                mem_copy(url, "mailto:", 7);
+                                mem_copy(url + 7, inside.data, inside.len);
+                                link->link.url = (String){url, n};
+                            }
+                        } else {
+                            link->link.url = inside;
+                        }
+                        Node *t = node_create_text(p->arena, inside);
+                        if (t) node_append_child(link, t);
+                        node_append_child(parent, link);
+                        i = j + 1;
+                        start = i;
+                        continue;
+                    }
+                }
+            }
+            // Inline HTML passthrough: <tag ...>, </tag>, <tag/>, or <!-- ... -->.
+            // Markdown.pl protects the tag itself verbatim; content between an
+            // open and close tag is still parsed (so we emit just the tag span).
+            int k = -1;
+            if (i + 3 < text.len && text.data[i + 1] == '!' &&
+                text.data[i + 2] == '-' && text.data[i + 3] == '-') {
+                int e = i + 4;
+                while (e + 2 < text.len &&
+                       !(text.data[e] == '-' && text.data[e + 1] == '-' && text.data[e + 2] == '>')) e++;
+                if (e + 2 < text.len) k = e + 3; // past "-->"
+            } else {
+                int t = i + 1;
+                if (t < text.len && text.data[t] == '/') t++;
+                if (t < text.len && char_is_alpha(text.data[t])) {
+                    t++;
+                    while (t < text.len && char_is_alnum(text.data[t])) t++;
+                    int e = t;
+                    while (e < text.len && text.data[e] != '>' && text.data[e] != '<') {
+                        u8 q = text.data[e];
+                        if (q == '"' || q == '\'') { // quoted attr value: '>'/'<' inside is content
+                            e++;
+                            while (e < text.len && text.data[e] != q) e++;
+                            if (e >= text.len) break; // unclosed quote: not a tag
+                        }
+                        e++;
+                    }
+                    if (e < text.len && text.data[e] == '>') k = e + 1; // past '>'
+                }
+            }
+            if (k > 0) {
+                if (i > start) {
+                    node_append_child(parent, node_create_text(p->arena, str_slice(text, start, i - start)));
+                }
+                Node *raw = node_create(p->arena, NODE_HTML);
+                if (raw) {
+                    raw->html = str_slice(text, i, k - i);
+                    node_append_child(parent, raw);
+                    i = k;
+                    start = i;
+                    continue;
+                }
+            }
+
+            // Not an autolink or tag: leave '<' in the pending run, advance one byte.
+            i++;
             continue;
         }
 

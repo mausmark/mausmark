@@ -71,14 +71,12 @@ toward that.
 
 ### Goals / features
 - **SmartyPants** (deferred by decision): curly quotes `“ ” ‘ ’`, em/en-dashes, ellipses.
-  Now the only divergence in syntax besides autolinks (42 of 43 remaining hunks). Decide
-  later: emit in engine, or de-SmartyPants the goldens.
-- **Inline HTML passthrough** (mid-paragraph `<a>…</a>` / `<img>`): currently escaped; should
-  pass through like block-level HTML. (tahoe.)
+  Now the sole syntax-fixture divergence (every remaining hunk). Decide later: emit in
+  engine, or de-SmartyPants the goldens.
 - **Footnotes** (`[1]` refs + `<div class="footnotes">`): non-core DF/Extra extension; tahoe
-  uses them, rendered as `<sup>` links. Unsupported.
-- Shortcut reference links (`[text]` with a matching definition), automatic links
-  (`<http://…>`, `<email>` with entity obfuscation — the last non-SmartyPants syntax hunk).
+  uses them, rendered as `<sup>` links. Unsupported — dominant tahoe residual now.
+- Shortcut reference links (`[text]` with a matching definition) — `[means]`-style refs in
+  tahoe still left literal.
 - **Whitespace granularity** (deferred strictness): trailing `\n` at document end, internal
   newlines inside `<ul>`/`<blockquote>`. Conformance compares under tag-boundary normalization,
   so this is informational.
@@ -97,6 +95,28 @@ source is NOT the published body — it prepends a setext title + indented `By /
 byline block and appends a `★ Tagged: …` footer, neither of which appear in the page/feed
 HTML; and some entries ship only a teaser stub (`…enjoy this article on its own webpage`)
 in `<content>`, not the article. Strip the preamble/footer and skip teasers before comparing.
+
+Done (2026-06-12): autolinks + inline-HTML passthrough / bug #8. Autolinks — `<` is now
+an inline special (added to `inline_special` + the arm64 nibble masks: bit 8 in lo[12]/hi[3],
+the only byte carrying it in both, so still exact). `parse_inline` matches `<scheme:…>`
+(http/https/ftp) → link with the URL as visible text, and `<addr@domain>` → `mailto:` href
+(built in the arena) with the literal address as label. No entity obfuscation (the golden's
+only live email link is plain; the obfuscated example sits inside a code block). Tests:
+`autolink_url`, `autolink_email`. Note: the syntax fixture's email hunk is unreachable — it
+renders a *bare* `"address@example.com"` (no angle brackets) as a link, which vanilla
+Markdown.pl does not do; golden anomaly. Bug #8 (both sides): `parser_is_html_block` now
+gates on Markdown.pl's `$g_block_tags` set (`is_block_html_tag`) + `<!` comments, so a line
+led by an inline tag (`<a> <b> <sup> <img>`) is a normal paragraph, not a verbatim block;
+and `parse_inline`'s `<` handler passes inline tags/comments through verbatim as a childless
+NODE_HTML (content between tags still parsed — Markdown.pl protects only the tag). Fixes the
+`> <b>Lead.</b>`-gets-no-`<p>` repro and the mid-paragraph `&lt;sup&gt;` escaping (tahoe now
+has zero `&lt;` in output). Tests: `inline_html_passthrough`, `inline_html_lead_in_blockquote`,
+`angle_not_tag_escaped`. Review follow-up: the tag scan skips quoted attribute
+values (`"…"`/`'…'`), so `>`/`<` inside a quote is content, matching Markdown.pl's
+tokenizer; an unclosed quote means not-a-tag (escaped). Tests:
+`inline_html_quoted_attr`, `inline_html_unclosed_quote`. Conformance: syntax unchanged (residue is pure SmartyPants now),
+tahoe residue down to footnotes + one shortcut-ref link. Perf: syntax ~1038 MB/s (flat),
+tahoe ~2014 (-4%, inherent — `parse_inline` now stops at every `<` on a tag-dense doc).
 
 Done (this stream, 2026-06-11): unified container-stack block parser — blockquotes, lists
 and items in one stack; per line, prefix scanners (`scan_quote_marker`, `scan_indent_unit`
@@ -177,18 +197,10 @@ benchmark split into its own hosted harness (`test/bench.c`, `./build.sh bench`)
 ### Known bugs (from code review; numbering matches plan Pass 1)
 - #7 `md_render_html` truncates silently on a short buffer; no NUL on exact-full buffer
   (`md_to_html` then returns `output_len`, indistinguishable from an exact fit).
-- #8 HTML-block detection keys on a leading `<` only, not the tag name: a block whose
-  first line starts with an *inline*-level tag (`<b>`, `<sup>`, `<a>`, `<img>`, ...) is
-  misclassified as an HTML block and passed through verbatim with NO `<p>`/`<blockquote><p>`
-  wrapping. Markdown.pl gates passthrough on block-level tags only and wraps inline-led
-  paragraphs normally. Repro: `> <b>Bold lead.</b> Then text.` yields `<blockquote><b>...`
-  (no `<p>`); `> Plain line.` correctly yields `<blockquote><p>...`. Two sides of the same
-  inline-HTML gap: leading inline tag → wrongly treated as block; mid-paragraph inline tag
-  (e.g. a `<sup>` footnote marker) → wrongly escaped (`&lt;sup&gt;`). Found via the DF
-  live-feed conformance run (2026-06-11).
 
 (#1 inline-dropped, #2 double-read dispatch, #3 wrong literal lengths fixed in Pass 3.
-#4 flanking, #5 blockquote blocks, #6 dead code fixed in the bug-fix pass below.)
+#4 flanking, #5 blockquote blocks, #6 dead code fixed in the bug-fix pass below.
+#8 inline-HTML gap fixed 2026-06-12 — see the Done note above.)
 
 ### Limitations / footguns (review findings, not yet addressed)
 - Link definitions inside blockquotes are skipped but not collected (refs don't resolve).
