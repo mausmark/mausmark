@@ -96,6 +96,21 @@ byline block and appends a `★ Tagged: …` footer, neither of which appear in 
 HTML; and some entries ship only a teaser stub (`…enjoy this article on its own webpage`)
 in `<content>`, not the article. Strip the preamble/footer and skip teasers before comparing.
 
+Done (2026-06-17): HTML block spans interior blank lines. `parse_html_block` no
+longer terminates at the first blank line; a named block element runs through its
+matching `</tag>` (Markdown.pl `_HashHTMLBlocks` liberal pass), so the tahoe
+footnotes `<div class="footnotes">…</div>` (blank lines between `<ol>`/`<li>`/`<p>`)
+passes through verbatim instead of being split into `<p>`-wrapped re-parsed
+fragments. Closer is matched anywhere on the opening line (`<h2 …>x</h2>`) but only
+at line-start on later lines (skips scanning long content lines); comments (`<!`)
+and closeless `<hr>` still terminate at the next blank; unterminated blocks fall
+back to first-blank. Tests: `html_block_interior_blank`, `html_comment_blank_terminated`.
+Conformance: tahoe residue now SmartyPants + bare `[text]` shortcut refs only
+(the latter not a Markdown.pl 1.0.1 feature — confirmed against the upstream
+source; out of conformance scope). Perf: tahoe ~+5% (raw slice replaces the inline
+re-parse of footnote text), syntax flat (~1028 MB/s). Container-path HTML blocks
+(`htmlb`, depth>0) still split on blanks — unexercised by the goldens; TODO.
+
 Done (2026-06-12): autolinks + inline-HTML passthrough / bug #8. Autolinks — `<` is now
 an inline special (added to `inline_special` + the arm64 nibble masks: bit 8 in lo[12]/hi[3],
 the only byte carrying it in both, so still exact). `parse_inline` matches `<scheme:…>`

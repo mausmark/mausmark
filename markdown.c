@@ -234,6 +234,7 @@ static int scan_list_marker(String s, int off, int *ordered) {
 // (inline-level: <a>, <b>, <sup>, <img>, ...) is a normal paragraph whose tags
 // pass through via the inline parser. Compared case-insensitively.
 static int str_eq_ci(String a, String b);
+static int ascii_lower(u8 c);
 static int is_block_html_tag(String name) {
     static const String tags[] = {
         S("p"), S("div"), S("blockquote"), S("pre"), S("table"), S("dl"),
@@ -249,7 +250,9 @@ static int is_block_html_tag(String name) {
 
 // Block-level HTML: a line at the left margin opening with '<' + a block-level
 // tag name (or '<!' comment/declaration). Such a block passes through verbatim
-// (no escaping, no <p> wrap, no inline processing) until the next blank line.
+// (no escaping, no <p> wrap, no inline processing). A named block element runs
+// through its matching </tag> (spanning interior blank lines); a comment or a
+// closeless tag (e.g. <hr>) terminates at the next blank line.
 static int parser_is_html_block(String line) {
     if (line.len < 2 || line.data[0] != '<') return 0;
     int i = 1;
@@ -261,21 +264,75 @@ static int parser_is_html_block(String line) {
     return is_block_html_tag(str_slice(line, s, i - s));
 }
 
+// Match a closing tag "</name>" (case-insensitive) at position i.
+static int close_tag_at(String line, int i, String name) {
+    if (i + 2 + (int)name.len >= line.len + 1) return 0;
+    if (line.data[i] != '<' || line.data[i + 1] != '/') return 0;
+    int j = i + 2, k = 0;
+    while (j < line.len && k < name.len &&
+           ascii_lower(line.data[j]) == ascii_lower(name.data[k])) { j++; k++; }
+    return k == name.len && j < line.len && line.data[j] == '>';
+}
+
+// Find a closing "</name>". On the opening line the closer may sit anywhere
+// (e.g. <h2 id=...>x</h2>); on later lines it sits at the start (after optional
+// indent), as in Markdown.pl's nested-block pass — which lets us skip scanning
+// long content lines for a closer they don't carry.
+static int line_has_close_tag(String line, String name, int anywhere) {
+    if (!anywhere) {
+        int i = 0;
+        while (i < line.len && (line.data[i] == ' ' || line.data[i] == '\t')) i++;
+        return close_tag_at(line, i, name);
+    }
+    for (int i = 0; i + 2 + (int)name.len < line.len + 1; i++) {
+        if (close_tag_at(line, i, name)) return 1;
+    }
+    return 0;
+}
+
 static Node *parse_html_block(Parser *p) {
     Node *html = node_create(p->arena, NODE_HTML);
     if (!html) return NULL;
 
     int start = p->pos;
+
+    // Opening tag name (the first line is already validated). A named element
+    // spans interior blank lines until its </tag> closer (Markdown.pl's
+    // _HashHTMLBlocks liberal pass); a comment ('<!') or a closeless tag (<hr>)
+    // has no closer, so it terminates at the next blank line.
+    String first = parser_peek_line(p);
+    String name = {0};
+    int has_close = 0;
+    if (first.len >= 2 && first.data[1] != '!') {
+        int i = 1;
+        if (first.data[i] == '/') i++;
+        int s = i;
+        while (i < first.len && char_is_alnum(first.data[i])) i++;
+        name = str_slice(first, s, i - s);
+        has_close = !str_eq_ci(name, S("hr"));
+    }
+
     int end = start;
+    int found = 0;
+    int opening = 1;
+    int blank_end = -1, blank_pos = -1; // first-blank fallback when no closer
     while (p->pos < p->input.len) {
         int line_start = p->pos;
         String line = parser_read_line(p);
         if (parser_is_blank(line)) {
-            // Blank line ends the block: leave it for the dispatcher.
-            p->pos = line_start;
-            break;
+            if (!has_close) { p->pos = line_start; break; }
+            if (blank_end < 0) { blank_end = end; blank_pos = line_start; }
+            continue; // interior blank: keep scanning for the closer
         }
         end = line_start + (int)line.len; // content end, excluding trailing newline
+        if (has_close && line_has_close_tag(line, name, opening)) { found = 1; break; }
+        opening = 0;
+    }
+    // Closer never appeared: fall back to blank-line termination rather than
+    // swallowing the rest of the document.
+    if (has_close && !found && blank_end >= 0) {
+        end = blank_end;
+        p->pos = blank_pos;
     }
 
     html->html = str_slice(p->input, start, end - start);

@@ -274,6 +274,35 @@ TEST(html_block) {
     return 0;
 }
 
+TEST(html_block_interior_blank) {
+    char output[1024];
+    // A named block element spans interior blank lines through its </tag>
+    // (Markdown.pl _HashHTMLBlocks); it must not be split into <p>-wrapped
+    // re-parsed fragments at the first blank line.
+    String input = S("<div>\n<ol>\n\n<li>a</li>\n\n</ol>\n</div>\n\ntext");
+
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(strcmp(output,
+        "<div>\n<ol>\n\n<li>a</li>\n\n</ol>\n</div>\n\n<p>text</p>") == 0);
+
+    return 0;
+}
+
+TEST(html_comment_blank_terminated) {
+    char output[1024];
+    // A comment has no closing tag form: it terminates at the next blank line
+    // (not swallowing the rest of the document).
+    String input = S("para\n\n<!-- c -->\n\nbar");
+
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(strcmp(output,
+        "<p>para</p>\n\n<!-- c -->\n\n<p>bar</p>") == 0);
+
+    return 0;
+}
+
 TEST(nested_list_links) {
     char output[1024];
     String input = S("* [a](#a)\n    * [b](#b)");
@@ -792,6 +821,8 @@ int run_all_tests(void) {
     failed += test_code_span();
     failed += test_strong_emphasis();
     failed += test_html_block();
+    failed += test_html_block_interior_blank();
+    failed += test_html_comment_blank_terminated();
     failed += test_nested_list_links();
     failed += test_multiline_code_block();
     failed += test_quotes_not_escaped();
