@@ -1332,6 +1332,12 @@ static const u8 inline_special[256] = {
 // lo[12] and hi[3] — the only byte carrying bit 8 in both, so still exact.
 static const u8 inline_lo_nib[16] = {4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 10, 0, 0, 2};
 static const u8 inline_hi_nib[16] = {0, 0, 1, 8, 0, 2, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+// Escape candidates & < > " split by nibble pair: hi 2 -> {" &} (lo 2,6),
+// hi 3 -> {< >} (lo C,E); bit per hi-nibble group, AND of the two lookups is
+// nonzero iff the byte is one of the four. Same trick as inline_*_nib, so the
+// classify pass derives esc with 2 table lookups + AND instead of 4 compares.
+static const u8 esc_lo_nib[16] = {0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 2, 0};
+static const u8 esc_hi_nib[16] = {0, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 #endif
 
 // Classify pre-pass: one streaming pass over the whole input fills the three
@@ -1350,16 +1356,16 @@ static int classify_input(Parser *p) {
 #if defined(__aarch64__)
     uint8x16_t lo_tbl = vld1q_u8(inline_lo_nib);
     uint8x16_t hi_tbl = vld1q_u8(inline_hi_nib);
+    uint8x16_t elo_tbl = vld1q_u8(esc_lo_nib);
+    uint8x16_t ehi_tbl = vld1q_u8(esc_hi_nib);
     for (; i + 16 <= n; i += 16) {
         uint8x16_t x = vld1q_u8(d + i);
+        uint8x16_t lon = vandq_u8(x, vdupq_n_u8(0x0F));
+        uint8x16_t hin = vshrq_n_u8(x, 4);
         nl[i >> 4] = neon_nonzero_mask(vceqq_u8(x, vdupq_n_u8('\n')));
-        uint8x16_t s16 = vandq_u8(vqtbl1q_u8(lo_tbl, vandq_u8(x, vdupq_n_u8(0x0F))),
-                                  vqtbl1q_u8(hi_tbl, vshrq_n_u8(x, 4)));
+        uint8x16_t s16 = vandq_u8(vqtbl1q_u8(lo_tbl, lon), vqtbl1q_u8(hi_tbl, hin));
         sp[i >> 4] = neon_nonzero_mask(s16);
-        uint8x16_t e16 = vorrq_u8(vorrq_u8(vceqq_u8(x, vdupq_n_u8('&')),
-                                           vceqq_u8(x, vdupq_n_u8('<'))),
-                                  vorrq_u8(vceqq_u8(x, vdupq_n_u8('>')),
-                                           vceqq_u8(x, vdupq_n_u8('"'))));
+        uint8x16_t e16 = vandq_u8(vqtbl1q_u8(elo_tbl, lon), vqtbl1q_u8(ehi_tbl, hin));
         esc[i >> 4] = neon_nonzero_mask(e16);
     }
 #endif
