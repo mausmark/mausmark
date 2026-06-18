@@ -550,22 +550,26 @@ static LinkRef *lookup_ref(Parser *p, String id) {
 // Pre-pass: scan the whole input and record every block-level link definition,
 // so references can resolve regardless of definition order.
 static void collect_link_defs(Parser *p) {
-    int pos = 0;
-    while (pos < p->input.len) {
-        int start = pos;
-        pos = (int)bits_next(p->nl_bits, pos, p->input.len);
-        String line = {p->input.data + start, pos - start};
-        if (pos < p->input.len) pos++; // skip newline
+    // A definition must open with '[' at a line start (<=3 leading spaces).
+    // Jump '['-to-'[' via the inline-special bitmap rather than walking every
+    // line: prose is ~1 special per few hundred bytes vs one bits_next per
+    // line, and almost every hit here is a non-'[' special or a mid-line '['
+    // that the line-start gate rejects in a couple of byte loads.
+    u8 *d = p->input.data;
+    isize len = p->input.len;
+    isize i = 0;
+    while ((i = bits_next(p->sp_bits, i, len)) < len) {
+        if (d[i] != '[') { i++; continue; }
+        // Line-start gate: only spaces between '[' and the preceding newline/BOL.
+        isize bs = i;
+        while (bs > 0 && d[bs - 1] == ' ') bs--;
+        if (bs != 0 && d[bs - 1] != '\n') { i = bits_next(p->nl_bits, i, len) + 1; continue; }
 
-        // Cheap pre-filter ('[' within the first 4 bytes) before paying for the
-        // next-line peek; parse_link_def runs on every line here.
-        int li = 0;
-        while (li < line.len && li < 4 && line.data[li] == ' ') li++;
-        if (li >= line.len || line.data[li] != '[') continue;
-
-        int next_start = pos;
-        int next_end = (int)bits_next(p->nl_bits, next_start, p->input.len);
-        String next = {p->input.data + next_start, next_end - next_start};
+        isize le = bits_next(p->nl_bits, i, len);
+        String line = {d + bs, le - bs};
+        isize ns = le < len ? le + 1 : le;
+        isize ne = bits_next(p->nl_bits, ns, len);
+        String next = {d + ns, ne - ns};
 
         String id, url, title;
         int used_next;
@@ -578,7 +582,9 @@ static void collect_link_defs(Parser *p) {
                 r->next = p->refs;
                 p->refs = r;
             }
-            if (used_next) pos = next_end < p->input.len ? next_end + 1 : next_end;
+            i = used_next ? (ne < len ? ne + 1 : ne) : (le < len ? le + 1 : le);
+        } else {
+            i = le < len ? le + 1 : le; // no other line-start '[' on this line
         }
     }
 }
@@ -588,6 +594,20 @@ static void collect_link_defs(Parser *p) {
 static const u8 block_starter[256] = {
     ['\n'] = 1, [' '] = 1, ['\t'] = 1, ['#'] = 1, ['>'] = 1, ['<'] = 1,
     ['['] = 1, ['*'] = 1, ['+'] = 1, ['-'] = 1, ['='] = 1, ['_'] = 1,
+    ['0'] = 1, ['1'] = 1, ['2'] = 1, ['3'] = 1, ['4'] = 1,
+    ['5'] = 1, ['6'] = 1, ['7'] = 1, ['8'] = 1, ['9'] = 1,
+};
+
+// First-byte gate for the per-line block cascade (link def / hr / HTML block /
+// list marker / ATX). A line whose first post-prefix byte is not here cannot
+// fire any of them (leading-space forms still begin with ' '); it is a
+// paragraph and skips the cascade with one load. Decider-bytes still run the
+// scalar scanners that read the follow-on bytes. NOT here on purpose: '\t'
+// (only indented code, checked separately), '=' / '>' (consumed before the
+// cascade), '\n' (blank, handled earlier).
+static const u8 line_dispatch[256] = {
+    [' '] = 1, ['['] = 1, ['#'] = 1, ['<'] = 1,
+    ['*'] = 1, ['+'] = 1, ['-'] = 1, ['_'] = 1,
     ['0'] = 1, ['1'] = 1, ['2'] = 1, ['3'] = 1, ['4'] = 1,
     ['5'] = 1, ['6'] = 1, ['7'] = 1, ['8'] = 1, ['9'] = 1,
 };
@@ -891,6 +911,12 @@ dispatch:;
         code = NULL; // any other content ends an open code block
         code_blanks = 0;
 
+        // First-byte gate: only decider bytes can open a link def / hr / HTML
+        // block / list (a prose line opening with anything else skips the whole
+        // cascade). Setext + ATX stay outside — setext keys on the next line, so
+        // it must run for every first byte; ATX self-gates on '#'.
+        if (line_dispatch[(u8)rest.data[0]]) {
+
         // Link reference definitions produce no output (collected in the pre-pass).
         // '[' pre-filter avoids the next-line peek on ordinary lines.
         {
@@ -957,6 +983,8 @@ dispatch:;
                 goto dispatch;
             }
         }
+
+        } // end first-byte cascade gate
 
         // Setext header: an underline on the next line (same containers)
         // promotes this would-be paragraph line. The check sits after the

@@ -85,6 +85,19 @@ Conformance workflow: `./build.sh test` writes normalized, one-token-per-line sn
 fixture to `/tmp/mm_<name>_{expected,actual}.txt`; inspect with e.g.
 `git diff --no-index /tmp/mm_syntax_expected.txt /tmp/mm_syntax_actual.txt` (or `mm_tahoe_*`).
 
+External reference points (informational, one-off measured 2026-06-18, M3 Pro — NOT goals):
+- **Speed vs cmark 0.31.2** (same input, same harness): ~8–18x faster — syntax 8.2x, tahoe 7.9x,
+  mobydick 17.6x. Caveat: cmark mallocs+frees its AST/output per call while our bench reuses one
+  arena, so cmark's number includes allocation (the mobydick gap is partly allocator, not parsing).
+- **CommonMark 0.31.2 spec**: ~45% pass (293/652) via `commonmark-spec` `spec_tests.py --program
+  ./mausmark`. We target Markdown.pl 1.0.1, so this only shows distance. Divergence is concentrated,
+  not uniform: block skeleton is largely CommonMark-shaped (indented code 92%, paragraphs 88%,
+  thematic breaks 79%, block quotes 72%, ATX/setext 67%), while failures cluster in features we
+  don't implement (fenced code 10% — not a Markdown.pl construct; a triple-backtick fence parses as
+  an inline code span here) and areas CommonMark specs far more richly (links 30%, HTML blocks 30%,
+  entities 29%,
+  backslash escapes 23%, link ref defs 11%, emphasis flanking 52%).
+
 Live-feed spot check (2026-06-11): ran `<permalink>.text` for the 6 full articles in
 `daringfireball.net/feeds/articles` through `./mausmark` vs each entry's feed `<content>`
 (tag-boundary normalized). None matched; divergences fall entirely into the known set —
@@ -187,6 +200,83 @@ is not the bottleneck and was already vectorized; on link-dense input the per-li
 the smaller node) — this pass is simplification + memory, not speed.
 
 ### Performance
+
+#### Planned next (block-dispatch compute reduction — branchless/hardware-aware, NO precompute)
+Target: block dispatch is the hotspot on prose — ~45% self-time ≈ ~13.5x memcpy on `mobydick.text`
+(decomposition by ×memcpy: dispatch ~13.5x, classify ~6.9x, render ~4.2x, inline ~3.9x). It is
+NOT a floor: "read input once to find boundaries" is the info floor (~1x), the rest is branchy
+scalar compute that is reducible *in place*. Do NOT re-try precomputing block boundaries into a
+stored bitmap — `bol` and the `stop` bitmap both lost (the store + extra classify traffic exceeds
+the dispatch saving; see the reverted notes below). The 45% splits two ways (measured via a
+counter in `parse_blocks`): ~1679 lines hit the full per-line predicate cascade, ~13269 lines go
+through the bulk-run line scan.
+- **Experiment 1 — branchless first-byte dispatch. DONE (2026-06-18, kept by decision despite
+  sub-3%).** Added `line_dispatch[256]`: the link-def/hr/HTML-block/list-marker cascade now sits
+  behind one first-byte lookup; a prose line (first byte not a decider) skips the whole cascade.
+  Setext + ATX stay outside the gate (setext keys on the *next* line so must run for every first
+  byte; ATX self-gates on '#'), preserving order. It is a necessary-condition *gate*, not a
+  classifier — decider bytes still run the scalar scanners (the "first bytes" cases: `>`+space vs
+  `<tag`, the `1234. ` digit run, full-line hr). Byte-identical on all three fixtures, ASan/UBSan
+  clean. Gains: syntax +0.6%, tahoe +1.6%, mobydick +2.6% — real and consistent (new>base every
+  paired run) but below the 3% threshold, because the cascade scanners were already first-byte-gated
+  and inlined; the table only removes redundant compares on the smaller (~1679-line) share. SIMD
+  per-line classify rejected (analysis): prefix is 1-10 bytes, follow-on is data-dependent branchy,
+  and it re-reads bytes the classify pre-pass already streamed — the existing SWAR/NEON lives in the
+  classify pass and `parse_inline`, where it amortizes; per-line vector setup loses to the scalar gate.
+- **Experiment 2 — re-attack the word-parallel blank scan (bigger share).** The bulk-run line scan
+  (`bits_next` per line, ~13269 lines) is the larger cost. A word-at-a-time scan of the `nl` bitmap
+  for `\n\n` (`next_empty_line`: `nl[w] & (nl[w]<<4)` + word-boundary carry) MEASURED +7.8% on
+  mobydick — that scan is the right hardware win. It was reverted only because correctness needs
+  two rare quirks handled — (a) whitespace-only blank lines (they must still separate paragraphs;
+  the source has 4 in syntax, 2 in mobydick), (b) interior hard breaks (a content line ending in
+  two spaces mid-paragraph → `<br/>`; `emphasis_across_hard_break` enforces this) — and paying for
+  them with a stored `stop` bitmap cost −8…−11% (classify traffic dominated). The open task: keep
+  the word-parallel scan, verify the two quirks with cheap INLINE checks only at the handful of
+  candidate stops (~1 per paragraph), NOT a per-byte precomputed bitmap.
+  - **Exp 2a tried + REVERTED (2026-06-18): inlining the per-line walk is not the lever.** Replaced
+    the per-line `bits_next` call with an inlined nl-bitmap word walk (carry `m` across lines, pop
+    each `\n` nibble via ctz, clear the whole nibble), exact same stop conditions → byte-identical.
+    Result: mobydick +0.8%, syntax −0.5%, tahoe −1.3% (net-negative; tahoe's short runs pay the
+    per-bulk-entry `w`/`m` setup). The call/branch overhead was NOT the cost — the compiler already
+    inlines `bits_next`; the **nl-bitmap word traffic to locate every newline is the floor**.
+  - **The conflict that blocks the +7.8% (measured this pass).** The +7.8% jump's speed came from
+    NOT visiting interior newlines — but `mobydick.text` has **103 real interior hard breaks**
+    (`  \n` → `<br/>`, vs 0 in syntax/tahoe; 138 `  +$` lines, ~129 interior, 103 surviving trim).
+    Detecting them requires inspecting bytes at each interior newline, so the jump's speed and
+    correctness are in direct conflict; the whitespace-blank quirk is genuinely rare (2) but hard
+    breaks are not. Only viable path left: relocate hard-break detection out of the bulk run into a
+    bitmap-jumping `para_break_pass` (today byte-scans, flag-gated) that always runs on multi-line
+    top-level grafs, freeing the bulk run for the pure word-parallel `\n\n` jump. This *relocates*
+    the ~13269 per-newline visits rather than removing them; nets only if para_break's per-newline
+    cost (2 byte loads) beats the bulk run's (bits_next + block_starter + setext). Uncertain, and
+    the family has reverted twice — defer to the lazy/on-demand inline AST (fewer nodes) as the
+    realer lever. Dispatch over flat prose looks at its structural floor, per the conservation law.
+- Method (both): build separate old/new bench binaries and A/B alternate (run-to-run noise is ~2%+
+  and thermal drift is real — single runs mislead); require byte-identical output on `syntax`,
+  `tahoe`, and `mobydick` (LF) via `./mausmark <fixture> | diff`; pass `CC=clang SANITIZE=1
+  ./build.sh test`; revert any step <3% or that regresses (project discipline). Fixture note:
+  `mobydick.text` is LF (CR stripped) — CRLF mis-merges paragraphs because `\r` is not in
+  `block_starter`. The hard serial limit: line N+1 depends on line N, and container state
+  (lists/quotes) is a sequential state machine; the room is the top-level no-container prose path.
+
+#### Done (2026-06-18) — the big one: `collect_link_defs` was scanning the whole document for nothing
+Re-profiling (`sample` on a release+`-g` bench, mobydick) showed `collect_link_defs` (inlined into
+`parser_parse`) at **~202 samples — as much as the entire bulk dispatch** — on a fixture with ZERO
+link definitions. It walked all 14948 lines via one `bits_next` per line (a full pass over the `nl`
+bitmap) just to apply a `[`-at-line-start pre-filter. Fix: a link def must open with `[` at a line
+start, and `[` is in `sp_bits`, so jump `[`-to-`[` via the inline-special bitmap instead of per-line.
+Outer loop drops from ~14948 line iterations to ~the special count (mobydick: 2734 specials, only 27
+of them `[`, 0 at line start — nearly all are one-byte skips). Line-start gate is a backward space-only
+scan to a `\n`/BOL (≤4 bytes for real candidates, 1 for mid-line `[`); `parse_link_def` re-validates
+the ≤3-space bound, so behaviour is unchanged. Byte-identical on all three fixtures, ASan/UBSan clean.
+**A/B: mobydick +14.8%, syntax +5.2%, tahoe +1.4%** (cumulative with Exp 1 vs pristine HEAD: ~+15% /
+~+6.8% / ~+2.9%). `collect_link_defs` dropped to **0 samples**. Lesson for the whole codebase: prefer a
+bitmap jump (`bits_next` over `sp/nl/esc`) to a per-line/per-byte walk whenever a rare trigger byte
+gates the work — the same shape may lurk elsewhere. Post-fix profile (mobydick) is balanced: render
+`render_node`+`html_escape` ~230, `parse_blocks` ~290, `para_flush`/`parse_inline` ~178, each now
+reading one bitmap (esc/nl/sp ≈450KB) once — no single egregious waste remains; render is near its
+traffic floor (read esc_bits + text, write output).
+
 - ~86x slower than cache-resident memcpy on `syntax.text` (≈1011 MB/s parse+render, ~36x /
   ≈2.21 GB/s on `tahoe.text`; memcpy ≈87 GB/s on M3 Pro, median-of-5 harness). Post-rework
   profile (sample, top-of-stack, syntax): `parser_parse` (block dispatch) ~38%,
@@ -202,6 +292,30 @@ the smaller node) — this pass is simplification + memory, not speed.
   the 0.5 cycles/byte budget; getting under ~25x is expected to need fewer inline nodes
   (lazy/on-demand inline AST, deferred by decision — reinterprets "AST fully exposed" as
   block-eager / inline-on-demand).
+- Done (2026-06-18, prose pass; output byte-identical on both fixtures): added a third fixture
+  `mobydick.text` (~898 KB LF, 14948 hard-wrapped prose lines, assembled from the `/chapter` dir
+  of github.com/axoplasm/Moby-Dick; CR stripped — the source is CRLF and `\r` is not a
+  block_starter, which mis-merges paragraphs) — baseline ~30x memcpy / ~2.3-2.7 GB/s (noisy).
+  Profile (sample, top-of-stack): block dispatch `parser_parse` ~45% (bulk-paragraph fast path
+  covers 89% of lines), classify ~23%, render `html_escape` ~14% (near floor — escapes are nearly
+  absent, the text is curly-quoted: 0 `<`, 2 `&`), `parse_inline` ~13%. Kept step: `esc`
+  classification now derives `&<>"` from a nibble-pair table (2 tbl + AND, like `inline_*_nib`)
+  instead of 4 compares + 3 ORs (~+1.8% mobydick, flat syntax).
+- Tried and REVERTED twice (do not re-attempt — both are the same wall): turning the per-line
+  bulk-paragraph scan into a precomputed-bitmap jump. (1) A `bol` block-starter-line bitmap:
+  +0.9% mobydick / −5.4% syntax. (2) Redefining the top-level paragraph as "runs to the next
+  blank line, nothing else interrupts; whole-chunk setext at flush" (a deliberate Markdown.pl
+  deviation — a mid-paragraph `>`/list/`#`/`<` becomes literal text, needs a blank line to start
+  a block) plus a `stop` bitmap (`\n` whose next byte ≤ ' ', or preceded by 2 spaces) to jump
+  paragraph-at-a-time. The semantic change alone is correct + byte-identical on all three fixtures
+  but PERF-NEUTRAL (the old bulk run already scanned to the blank line via `block_starter['\n']`).
+  The bitmap jump works (it drops block dispatch below classify in the profile) but the `stop`
+  bitmap's classify cost — 2 extra NEON compares, 2 stores, a derivation pass — nets −8 to −11%
+  across all fixtures. The bitmap-free `nl`-only jump was +7.8% but wrong (drops whitespace-only
+  blank lines and interior hard breaks; fails `emphasis_across_hard_break`). Conservation law:
+  the per-line block-boundary work can be moved into the classify pass, but precomputing + storing
+  it there costs more than scanning inline. Block dispatch over prose is at its structural floor;
+  the only remaining lever is fewer inline nodes (the deferred lazy-inline-AST).
 - Done this pass (2026-06-10, output byte-identical at every step; each step benched, <3%
   steps reverted): run-flushing HTML escape (per-run buf_write, was per-byte; 365→415 MB/s);
   SWAR 8-byte skip in `parse_inline` + NEON 16-byte nibble-classify on arm64 behind
