@@ -1,0 +1,96 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>mausmark — wasm demo</title>
+<style>
+  body { font: 14px/1.5 system-ui, sans-serif; margin: 0; height: 100vh;
+         display: grid; grid-template-rows: auto 1fr; }
+  header { padding: 8px 12px; border-bottom: 1px solid #ccc; display: flex;
+           gap: 12px; align-items: center; }
+  header b { font-weight: 600; }
+  main { display: grid; grid-template-columns: 1fr 1fr; min-height: 0; }
+  textarea { border: 0; border-right: 1px solid #ccc; padding: 12px; resize: none;
+             font: 13px/1.5 ui-monospace, monospace; outline: none; }
+  #out { padding: 12px; overflow: auto; }
+  #out :first-child { margin-top: 0; }
+  #stat { margin-left: auto; color: #666; font-variant-numeric: tabular-nums; }
+</style>
+<header>
+  <b>mausmark</b>
+  <label><input type="checkbox" id="full"> full document</label>
+  <span id="stat"></span>
+</header>
+<main>
+  <textarea id="in" spellcheck="false"># mausmark
+
+A freestanding C markdown parser, compiled to **WebAssembly**.
+
+- no stdlib
+- bring-your-own arena
+- *fast*
+
+> Type on the left; HTML renders on the right.
+
+[See the source](https://example.com).
+</textarea>
+  <div id="out"></div>
+</main>
+
+<script type="module">
+// Minimal glue: the wasm module owns no allocator — JS lays out input, output
+// and arena buffers in linear memory above __heap_base (end of static data),
+// mirroring the project's "caller provides the buffer" design.
+// instantiateStreaming needs an application/wasm MIME; fall back to a buffer
+// instantiate so this works under any static file server (e.g. python -m http.server).
+async function load() {
+  try { return (await WebAssembly.instantiateStreaming(fetch('mausmark.wasm'), {})).instance; }
+  catch {
+    const buf = await (await fetch('mausmark.wasm')).arrayBuffer();
+    return (await WebAssembly.instantiate(buf, {})).instance;
+  }
+}
+const ex = (await load()).exports;
+const heapBase = ex.__heap_base.value;
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+const align = n => (n + 15) & ~15;
+
+function convert(md, full) {
+  const bytes = enc.encode(md);
+  const inLen = bytes.length;
+  const inPtr = align(heapBase);
+  const outCap = inLen * 8 + 65536;
+  const outPtr = align(inPtr + inLen);
+  const arenaSize = Math.max(inLen * 128 + 65536, 64 * 1024 * 1024);
+  const arenaPtr = align(outPtr + outCap);
+
+  const needed = arenaPtr + arenaSize;
+  const have = ex.memory.buffer.byteLength;
+  if (needed > have) ex.memory.grow(Math.ceil((needed - have) / 65536));
+
+  new Uint8Array(ex.memory.buffer, inPtr, inLen).set(bytes);
+  const n = ex.mm_convert(inPtr, inLen, outPtr, outCap, arenaPtr, arenaSize, full ? 0 : 1);
+  if (n < 0) return null;
+  return dec.decode(new Uint8Array(ex.memory.buffer, outPtr, n));
+}
+
+const inEl = document.getElementById('in');
+const outEl = document.getElementById('out');
+const fullEl = document.getElementById('full');
+const statEl = document.getElementById('stat');
+
+function render() {
+  const t = performance.now();
+  // NOTE: no URL sanitization in the parser — fine for this local demo's own
+  // input. For untrusted markdown, run the output through a sanitizer first.
+  const html = convert(inEl.value, fullEl.checked);
+  const ms = (performance.now() - t).toFixed(2);
+  if (html === null) { outEl.textContent = '(parse failed)'; return; }
+  if (fullEl.checked) { outEl.textContent = html; }   // show raw <html> markup
+  else { outEl.innerHTML = html; }
+  statEl.textContent = `${inEl.value.length} B → ${html.length} B · ${ms} ms`;
+}
+
+inEl.addEventListener('input', render);
+fullEl.addEventListener('change', render);
+render();
+</script>

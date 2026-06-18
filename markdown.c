@@ -82,41 +82,43 @@ typedef enum {
     NODE_CUSTOM,
 } NodeType;
 
+// Boxed payloads kept off the Node so the common nodes (TEXT/EMPH/PARAGRAPH/…)
+// stay small: only LINK/IMAGE and the single NODE_DOC pay the extra allocation.
+typedef struct {
+    String url;
+    String title;
+} LinkData;                 // NODE_LINK, NODE_IMAGE
+
+typedef struct {
+    const u8 *base;         // input extent the AST slices point into
+    isize len;
+    const u64 *esc_bits;    // escape-candidate bitmap (see Parser)
+} DocSrc;                   // NODE_DOC: render fast-path context
+
 struct Node {
     NodeType type;
-    int level;              // header level, list nesting depth
-    String raw_text;       // for TEXT, CODE_SPAN, etc.
+    int level;              // header level (NODE_HEADER)
+    String raw_text;        // TEXT, CODE_SPAN, IMAGE alt, NODE_HTML slice, CUSTOM
 
     // Children
     struct Node *first_child;
     struct Node *last_child;
     struct Node *next_sibling;
 
-    // Type-specific data
+    // Type-specific data (8 bytes: boxed pointers or the inline list flags)
     union {
-        struct {
-            String url;
-            String title;
-        } link;             // NODE_LINK, NODE_IMAGE
-
-        String html;        // NODE_HTML
-
+        LinkData *link;     // NODE_LINK, NODE_IMAGE
+        DocSrc   *src;      // NODE_DOC
         struct {
             int ordered;
             int loose;      // blank-separated items: <p>-wrap item content
-        } list_meta;        // NODE_LIST, NODE_LIST_ITEM (loose only)
-
-        struct {
-            const u8 *base; // input extent the AST slices point into
-            isize len;
-            const u64 *esc_bits; // escape-candidate bitmap (see Parser)
-        } src;              // NODE_DOC: render fast-path context
+        } list_meta;        // NODE_LIST, NODE_LIST_ITEM
     };
 };
 
-Node *node_create(Arena *a, NodeType type);
-void node_append_child(Node *parent, Node *child);
-Node *node_create_text(Arena *a, String text);
+static Node *node_create(Arena *a, NodeType type);
+static void node_append_child(Node *parent, Node *child);
+static Node *node_create_text(Arena *a, String text);
 
 static String parser_peek_line(Parser *p);
 static String parser_read_line(Parser *p);
@@ -124,7 +126,6 @@ static int parser_is_blank(String line);
 static int parser_is_setext_underline(String line);
 static int parser_is_hr(String line);
 static int parser_is_html_block(String line);
-static Node *parse_hr(Parser *p);
 static Node *parse_html_block(Parser *p);
 static Node *parse_atx_header(Parser *p, String line);
 static Node *parse_setext_header(Parser *p, String line, int level);
@@ -175,12 +176,6 @@ int parser_is_hr(String line) {
         if (line.data[i] != c && !char_is_space(line.data[i])) return 0;
     }
     return 1;
-}
-
-Node *parse_hr(Parser *p) {
-    Node *hr = node_create(p->arena, NODE_HR);
-    if (!hr) return NULL;
-    return hr;
 }
 
 // Line-prefix scanners for the container stack. Original Markdown uses a
@@ -335,7 +330,7 @@ static Node *parse_html_block(Parser *p) {
         p->pos = blank_pos;
     }
 
-    html->html = str_slice(p->input, start, end - start);
+    html->raw_text = str_slice(p->input, start, end - start);
     return html;
 }
 
@@ -345,14 +340,14 @@ static Node *parse_html_block(Parser *p) {
 
 // Node creation and manipulation. Arena memory is zeroed (zero-is-init), so a
 // fresh node already has empty String fields and NULL children — set only type.
-Node *node_create(Arena *a, NodeType type) {
+static Node *node_create(Arena *a, NodeType type) {
     Node *n = arena_alloc(a, sizeof(Node));
     if (!n) return NULL;
     n->type = type;
     return n;
 }
 
-void node_append_child(Node *parent, Node *child) {
+static void node_append_child(Node *parent, Node *child) {
     if (!parent || !child) return;
     if (!parent->first_child) {
         parent->first_child = child;
@@ -363,10 +358,18 @@ void node_append_child(Node *parent, Node *child) {
     }
 }
 
-Node *node_create_text(Arena *a, String text) {
+static Node *node_create_text(Arena *a, String text) {
     Node *n = node_create(a, NODE_TEXT);
     if (n) n->raw_text = text;
     return n;
+}
+
+// Attach a boxed LinkData to a LINK/IMAGE node. Returns it (zeroed), or NULL on
+// arena exhaustion — the node then renders with an empty href/src.
+static LinkData *node_link_data(Arena *a, Node *n) {
+    LinkData *ld = arena_alloc(a, sizeof(LinkData));
+    n->link = ld;
+    return ld;
 }
 
 // =============================================================================
@@ -386,10 +389,7 @@ Parser *parser_create(Arena *arena, String input) {
     return p;
 }
 
-static Node *parse_atx_header(Parser *p, String line);
-static Node *parse_setext_header(Parser *p, String line, int level);
-
-Node *parse_atx_header(Parser *p, String line) {
+static Node *parse_atx_header(Parser *p, String line) {
     if (line.len == 0 || line.data[0] != '#') return NULL;
 
     int level = 0;
@@ -421,7 +421,7 @@ Node *parse_atx_header(Parser *p, String line) {
     return header;
 }
 
-Node *parse_setext_header(Parser *p, String line, int level) {
+static Node *parse_setext_header(Parser *p, String line, int level) {
     // line is the text line, level is 1 (===) or 2 (---)
     Node *header = node_create(p->arena, NODE_HEADER);
     if (!header) return NULL;
@@ -907,7 +907,7 @@ dispatch:;
         }
 
         if (parser_is_hr(rest)) {
-            Node *hr = parse_hr(p);
+            Node *hr = node_create(p->arena, NODE_HR);
             if (hr) {
                 para_flush(p, &para);
                 node_append_child(cur, hr);
@@ -1038,9 +1038,12 @@ dispatch:;
 Node *parser_parse(Parser *p) {
     Node *doc = node_create(p->arena, NODE_DOC);
     if (!doc) return NULL;
-    doc->src.base = p->input.data;
-    doc->src.len = p->input.len;
-    doc->src.esc_bits = p->esc_bits;
+    DocSrc *ds = arena_alloc(p->arena, sizeof(DocSrc));
+    if (!ds) return NULL;
+    ds->base = p->input.data;
+    ds->len = p->input.len;
+    ds->esc_bits = p->esc_bits;
+    doc->src = ds;
 
     collect_link_defs(p); // populate p->refs before inline parsing
     parse_blocks(p, doc);
@@ -1085,57 +1088,14 @@ static isize entity_len(String s, isize i) {
     return j + 1 - i;
 }
 
-// Escape body text: only &, <, > (a literal " is fine in text content).
-// Clean runs are flushed with one buf_write. Input slices jump candidate-to-
-// candidate via the bitmap (" hits there are false positives — plain bytes
-// here); other strings scan word-at-a-time. keep_entities leaves complete
-// HTML entities untouched (body text and attrs); code contexts pass 0.
-static void html_escape_text(Buf *hb, String s, const RenderSrc *src, int keep_entities) {
-    int use_bits = src->esc && s.data >= src->base && s.data + s.len <= src->base + src->len;
-    isize base = use_bits ? s.data - src->base : 0;
-    isize run = 0, i = 0;
-    while (i < s.len) {
-        if (use_bits) {
-            i = bits_next(src->esc, base + i, base + s.len) - base;
-        } else {
-#if defined(__aarch64__)
-            while (i + 16 <= s.len) {
-                uint8x16_t x = vld1q_u8(s.data + i);
-                uint8x16_t sp = vorrq_u8(vorrq_u8(vceqq_u8(x, vdupq_n_u8('&')),
-                                                  vceqq_u8(x, vdupq_n_u8('<'))),
-                                         vceqq_u8(x, vdupq_n_u8('>')));
-                u64 m = neon_nonzero_mask(sp);
-                if (m) { i += __builtin_ctzll(m) >> 2; break; }
-                i += 16;
-            }
-#else
-            while (i + 8 <= s.len) {
-                u64 x = load8(s.data + i);
-                u64 m = HASZERO(x ^ BCAST('&')) | HASZERO(x ^ BCAST('<'))
-                      | HASZERO(x ^ BCAST('>'));
-                if (m) { i += __builtin_ctzll(m) >> 3; break; }
-                i += 8;
-            }
-#endif
-        }
-        if (i >= s.len) break;
-        u8 c = s.data[i];
-        if (c != '&' && c != '<' && c != '>') { i++; continue; }
-        if (c == '&' && keep_entities && entity_len(s, i)) { i++; continue; } // stays in the run
-        if (i > run) buf_write(hb, (String){s.data + run, i - run});
-        switch (c) {
-            case '&': buf_write(hb, S("&amp;")); break;
-            case '<': buf_write(hb, S("&lt;"));  break;
-            case '>': buf_write(hb, S("&gt;"));  break;
-        }
-        i++;
-        run = i;
-    }
-    if (i > run) buf_write(hb, (String){s.data + run, i - run});
-}
-
-// Escape an attribute value: like text, plus " (would otherwise close the attr).
-static void html_escape_attr(Buf *hb, String s, const RenderSrc *src, int keep_entities) {
+// Escape HTML specials, flushing clean runs in one buf_write. Always escapes
+// &, <, >; quote!=0 also escapes " (body text leaves a literal " — it only
+// closes an attribute). Input slices jump candidate-to-candidate via the esc
+// bitmap (which marks all of & < > "; in text context the " hits are false
+// positives, treated as plain); other strings scan word/vector-at-a-time.
+// keep_entities leaves complete HTML entities untouched (text/attrs); code
+// contexts pass 0.
+static void html_escape(Buf *hb, String s, const RenderSrc *src, int quote, int keep_entities) {
     int use_bits = src->esc && s.data >= src->base && s.data + s.len <= src->base + src->len;
     isize base = use_bits ? s.data - src->base : 0;
     isize run = 0, i = 0;
@@ -1166,7 +1126,7 @@ static void html_escape_attr(Buf *hb, String s, const RenderSrc *src, int keep_e
         }
         if (i >= s.len) break;
         u8 c = s.data[i];
-        if (c != '&' && c != '<' && c != '>' && c != '"') { i++; continue; }
+        if (c != '&' && c != '<' && c != '>' && !(quote && c == '"')) { i++; continue; }
         if (c == '&' && keep_entities && entity_len(s, i)) { i++; continue; } // stays in the run
         if (i > run) buf_write(hb, (String){s.data + run, i - run});
         switch (c) {
@@ -1230,7 +1190,7 @@ static void render_node(Node *node, Buf *hb, MdHtmlMode mode, const RenderSrc *s
             break;
 
         case NODE_TEXT:
-            html_escape_text(hb, node->raw_text, src, 1);
+            html_escape(hb, node->raw_text, src, 0, 1);
             break;
 
         case NODE_EMPH:
@@ -1247,35 +1207,39 @@ static void render_node(Node *node, Buf *hb, MdHtmlMode mode, const RenderSrc *s
 
         case NODE_CODE_SPAN:
             buf_write(hb, S("<code>"));
-            html_escape_text(hb, node->raw_text, src, 0);
+            html_escape(hb, node->raw_text, src, 0, 0);
             buf_write(hb, S("</code>"));
             break;
 
-        case NODE_LINK:
+        case NODE_LINK: {
+            LinkData ld = node->link ? *node->link : (LinkData){0};
             buf_write(hb, S("<a href=\""));
-            html_escape_attr(hb, node->link.url, src, 1);
+            html_escape(hb, ld.url, src, 1, 1);
             buf_byte(hb, '"');
-            if (node->link.title.len > 0) {
+            if (ld.title.len > 0) {
                 buf_write(hb, S(" title=\""));
-                html_escape_attr(hb, node->link.title, src, 1);
+                html_escape(hb, ld.title, src, 1, 1);
                 buf_byte(hb, '"');
             }
             buf_byte(hb, '>');
             render_children(node, hb, mode, src);
             buf_write(hb, S("</a>"));
             break;
+        }
 
-        case NODE_IMAGE:
+        case NODE_IMAGE: {
+            LinkData ld = node->link ? *node->link : (LinkData){0};
             buf_write(hb, S("<img src=\""));
-            html_escape_attr(hb, node->link.url, src, 1);
+            html_escape(hb, ld.url, src, 1, 1);
             buf_write(hb, S("\" alt=\""));
-            html_escape_attr(hb, node->raw_text, src, 1);
-            if (node->link.title.len > 0) {
+            html_escape(hb, node->raw_text, src, 1, 1);
+            if (ld.title.len > 0) {
                 buf_write(hb, S("\" title=\""));
-                html_escape_attr(hb, node->link.title, src, 1);
+                html_escape(hb, ld.title, src, 1, 1);
             }
             buf_write(hb, S("\" />"));
             break;
+        }
 
         case NODE_HR:
             buf_write(hb, S("<hr />"));
@@ -1286,10 +1250,10 @@ static void render_node(Node *node, Buf *hb, MdHtmlMode mode, const RenderSrc *s
             buf_write(hb, S("<pre><code>"));
             if (node->first_child) {
                 for (Node *child = node->first_child; child; child = child->next_sibling) {
-                    html_escape_text(hb, child->raw_text, src, 0);
+                    html_escape(hb, child->raw_text, src, 0, 0);
                 }
             } else {
-                html_escape_text(hb, node->raw_text, src, 0);
+                html_escape(hb, node->raw_text, src, 0, 0);
             }
             buf_write(hb, S("</code></pre>"));
             break;
@@ -1328,7 +1292,7 @@ static void render_node(Node *node, Buf *hb, MdHtmlMode mode, const RenderSrc *s
                     buf_write(hb, child->raw_text);
                 }
             } else {
-                buf_write(hb, node->html);
+                buf_write(hb, node->raw_text);
             }
             break;
 
@@ -1548,17 +1512,18 @@ static Node *parse_inline(Parser *p, String text) {
                         node_append_child(parent, node_create_text(p->arena, str_slice(text, start, i - start)));
                     }
                     Node *link = node_create(p->arena, NODE_LINK);
-                    if (link) {
+                    LinkData *ld = link ? node_link_data(p->arena, link) : NULL;
+                    if (link && ld) {
                         if (is_email) {
                             isize n = 7 + inside.len;
                             u8 *url = arena_alloc(p->arena, n);
                             if (url) {
                                 mem_copy(url, "mailto:", 7);
                                 mem_copy(url + 7, inside.data, inside.len);
-                                link->link.url = (String){url, n};
+                                ld->url = (String){url, n};
                             }
                         } else {
-                            link->link.url = inside;
+                            ld->url = inside;
                         }
                         Node *t = node_create_text(p->arena, inside);
                         if (t) node_append_child(link, t);
@@ -1604,7 +1569,7 @@ static Node *parse_inline(Parser *p, String text) {
                 }
                 Node *raw = node_create(p->arena, NODE_HTML);
                 if (raw) {
-                    raw->html = str_slice(text, i, k - i);
+                    raw->raw_text = str_slice(text, i, k - i);
                     node_append_child(parent, raw);
                     i = k;
                     start = i;
@@ -1662,15 +1627,16 @@ static Node *parse_inline(Parser *p, String text) {
                             node_append_child(parent, node_create_text(p->arena, str_slice(text, start, saved_pos - start)));
                         }
                         Node *link = node_create(p->arena, is_image ? NODE_IMAGE : NODE_LINK);
-                        if (link) {
+                        LinkData *ld = link ? node_link_data(p->arena, link) : NULL;
+                        if (link && ld) {
                             if (is_image) {
                                 link->raw_text = link_text;
                             } else {
                                 Node *t = node_create_text(p->arena, link_text);
                                 if (t) node_append_child(link, t);
                             }
-                            link->link.url = r->url;
-                            link->link.title = r->title;
+                            ld->url = r->url;
+                            ld->title = r->title;
                             node_append_child(parent, link);
                             start = i;
                             continue;
@@ -1706,7 +1672,8 @@ static Node *parse_inline(Parser *p, String text) {
                         node_append_child(parent, node_create_text(p->arena, str_slice(text, start, saved_pos - start)));
                     }
                     Node *link = node_create(p->arena, is_image ? NODE_IMAGE : NODE_LINK);
-                    if (link) {
+                    LinkData *ld = link ? node_link_data(p->arena, link) : NULL;
+                    if (link && ld) {
                         if (is_image) {
                             link->raw_text = link_text; // alt text for images
                         } else {
@@ -1714,8 +1681,8 @@ static Node *parse_inline(Parser *p, String text) {
                             Node *text_node = node_create_text(p->arena, link_text);
                             if (text_node) node_append_child(link, text_node);
                         }
-                        link->link.url = url;
-                        link->link.title = title;
+                        ld->url = url;
+                        ld->title = title;
                         node_append_child(parent, link);
                         start = i;
                         continue;
@@ -1839,10 +1806,10 @@ void md_free(Node *doc) {
 void md_render_html(Node *doc, char *output, int output_len, MdHtmlMode mode) {
     Buf hb = buf_make(output, output_len);
     RenderSrc src = {0};
-    if (doc && doc->type == NODE_DOC) {
-        src.base = doc->src.base;
-        src.len = doc->src.len;
-        src.esc = doc->src.esc_bits;
+    if (doc && doc->type == NODE_DOC && doc->src) {
+        src.base = doc->src->base;
+        src.len = doc->src->len;
+        src.esc = doc->src->esc_bits;
     }
     render_node(doc, &hb, mode, &src);
     if (hb.len < hb.cap) {

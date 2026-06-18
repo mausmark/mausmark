@@ -1,0 +1,33 @@
+// =============================================================================
+// WASM os-layer — unity build root for the browser, sibling to os.c.
+//
+// Like os.c, this includes the feature layer (markdown.c) and is the only place
+// allowed to make platform decisions. There is no mmap here: linear memory IS
+// the heap. Memory layout is owned by the JS caller, which reads __heap_base to
+// find the end of static data, grows the WebAssembly.Memory as needed, and lays
+// out input / output / arena buffers above it. The core stays freestanding;
+// this layer only carves buffers and calls md_parse + md_render_html.
+// =============================================================================
+
+#include "markdown.h"
+#include "markdown.c"
+
+// Convert markdown (in[0..in_len]) to HTML in out (cap out_cap), using arena as
+// scratch. All three buffers are placed by JS in linear memory. Returns the
+// number of HTML bytes written, or -1 on parse failure / arena exhaustion.
+//
+// NOTE: no URL sanitization (javascript: passes through). Trusted input only;
+// sanitize the output (e.g. DOMPurify) before innerHTML on untrusted markdown.
+__attribute__((export_name("mm_convert")))
+int mm_convert(char *in, int in_len, char *out, int out_cap,
+               void *arena, int arena_size, int mode) {
+    String input = {(u8 *)in, (isize)in_len};
+    Node *doc = md_parse(input, arena, (isize)arena_size);
+    if (!doc) return -1;
+    md_render_html(doc, out, out_cap, (MdHtmlMode)mode);
+
+    // Length of the NUL-terminated rendered output (matches os.c convention).
+    int len = 0;
+    while (len < out_cap && out[len] != '\0') len++;
+    return len;
+}

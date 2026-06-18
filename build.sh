@@ -38,6 +38,22 @@ case "$cmd" in
         $CC $CFLAGS -c cli.c -o cli.o
         $CC $CFLAGS core.o cli.o -o mausmark
         ;;
+    wasm)
+        # Browser build: wasm.c is a sibling os-layer (unity TU, no mmap).
+        # Apple clang ships no wasm backend; use Homebrew llvm + lld.
+        WASM_CC=${WASM_CC:-$(brew --prefix llvm)/bin/clang}
+        WASM_LD_DIR=${WASM_LD_DIR:-$(brew --prefix lld)/bin}
+        # -mbulk-memory: lower struct/loop mem ops to wasm memory.copy/fill
+        # instructions instead of libc memcpy/memset calls (we have no libc).
+        # Exports: mm_convert (the entry) + __heap_base (end of static data, so
+        # JS knows where free linear memory starts).
+        PATH="$WASM_LD_DIR:$PATH" "$WASM_CC" \
+            -O2 -Wall -Wextra -I. \
+            --target=wasm32 -nostdlib -ffreestanding -mbulk-memory \
+            -Wl,--no-entry -Wl,--export=__heap_base \
+            wasm.c -o web/mausmark.wasm
+        ls -l web/mausmark.wasm
+        ;;
     *)
         echo "usage: $0 [test|bench [input-file]|cli]" >&2
         exit 2

@@ -173,14 +173,29 @@ Earlier: multi-line blockquotes (consecutive `>` lines collected and parsed as
 nested blocks, lazy continuation, inner `<p>`s); blockquote marker indent capped at 3 spaces
 (4+ stays a code block); second conformance fixture (`tahoe`) + multi-doc harness.
 
+Done (2026-06-17, simplification pass; output byte-identical on both fixtures, ASan+UBSan
+clean): made `node_create`/`node_append_child`/`node_create_text` `static` (were extern but
+never in the header — internal linkage lets the unity TU inline them); dropped the `parse_hr`
+wrapper, a duplicate forward-decl pair, and dead base.h helpers (`arena_reset`, `arena_used`,
+`str_ncmp` — `str_starts_with`/`str_ends_with` now compare bytes directly); merged
+`html_escape_text`/`html_escape_attr` into one `html_escape(…, quote, …)` (the esc bitmap
+already marks `"`, so the slice fast path is shared). Net −40 lines. `Node` 80→56 bytes:
+LINK/IMAGE `{url,title}` and the NODE_DOC `{base,len,esc_bits}` render context are boxed into
+separate arena allocs (union is now an 8-byte pointer / the inline list flags), NODE_HTML
+reuses `raw_text`. Arena demand −12% syntax / −6% tahoe. Throughput flat on both (node alloc
+is not the bottleneck and was already vectorized; on link-dense input the per-link box offsets
+the smaller node) — this pass is simplification + memory, not speed.
+
 ### Performance
 - ~86x slower than cache-resident memcpy on `syntax.text` (≈1011 MB/s parse+render, ~36x /
   ≈2.21 GB/s on `tahoe.text`; memcpy ≈87 GB/s on M3 Pro, median-of-5 harness). Post-rework
   profile (sample, top-of-stack, syntax): `parser_parse` (block dispatch) ~38%,
   `html_escape_text` ~26%, `parse_inline` ~12%, `render_node` ~8%, classify ~7%,
   `match_prefix` ~3%, `parse_link_def` ~2% (the '[' pre-filter removed its per-line cost) —
-  numbers predate the batching step, which cut the dispatch share. Memory: 80-byte `Node`;
-  classify bitmaps add 1.5x input to arena demand; list items add one NODE_PARAGRAPH each.
+  numbers predate the batching step, which cut the dispatch share. Memory: 56-byte `Node`
+  (LINK/IMAGE url+title and the NODE_DOC render context are boxed off the node; NODE_HTML
+  reuses `raw_text`); classify bitmaps add 1.5x input to arena demand; list items add one
+  NODE_PARAGRAPH each.
 - The <10x target stands as an aspirational stretch goal (kept by decision). Baseline is
   L1-resident memcpy, so <10x means ≈7.8 GB/s — ~9x past today on syntax. Budget math: ~1 node
   per 18.5 input bytes means node create/append/render-dispatch alone (~10 cycles each) exceeds

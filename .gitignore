@@ -4,3 +4,4 @@
 markdown_test
 markdown_bench
 mausmark
+web/*.wasm

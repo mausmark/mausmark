@@ -74,25 +74,21 @@ static inline b32 str_eq(String a, String b) {
     return 1;
 }
 
-static inline int str_ncmp(String a, String b, isize n) {
-    if (a.len < n || b.len < n) return (int)(a.len - b.len);
-    for (isize i = 0; i < n; i++) {
-        if (a.data[i] != b.data[i]) {
-            return (int)a.data[i] - (int)b.data[i];
-        }
-    }
-    return 0;
-}
-
 static inline b32 str_starts_with(String s, String prefix) {
     if (s.len < prefix.len) return 0;
-    return str_ncmp(s, prefix, prefix.len) == 0;
+    for (isize i = 0; i < prefix.len; i++) {
+        if (s.data[i] != prefix.data[i]) return 0;
+    }
+    return 1;
 }
 
 static inline b32 str_ends_with(String s, String suffix) {
     if (s.len < suffix.len) return 0;
-    String tail = {s.data + s.len - suffix.len, suffix.len};
-    return str_ncmp(tail, suffix, suffix.len) == 0;
+    u8 *tail = s.data + s.len - suffix.len;
+    for (isize i = 0; i < suffix.len; i++) {
+        if (tail[i] != suffix.data[i]) return 0;
+    }
+    return 1;
 }
 
 static inline isize str_find_char(String s, u8 c) {
@@ -177,9 +173,6 @@ static inline void *arena_alloc(Arena *a, isize n) {
     mem_zero(p, n);
     return p;
 }
-
-static inline void arena_reset(Arena *a) { a->ptr = a->base; }
-static inline isize arena_used(Arena *a) { return a->ptr - a->base; }
 
 // -----------------------------------------------------------------------------
 // Output sink: append-only byte buffer over caller-provided storage.
