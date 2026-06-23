@@ -201,6 +201,57 @@ the smaller node) — this pass is simplification + memory, not speed.
 
 ### Performance
 
+#### Done (2026-06-23) — 1-bit classify bitmaps + word-parallel blank scan (resolves Exp 2); SoA AST ruled out
+Three landed changes + two ruled-out directions, all A/B'd vs pristine HEAD on a 5-phase
+bench (parse-only / render-only / parse+render / memcpy + classify-only isolation), median-of-5,
+byte-identical except the one intended semantic change below. New fixture `mobydick-hard.md`
+(1.2 MB, 19343 lines ≈ 63 B/line — `mobydick.md` soft-wrapped at ~80 cols, single trailing
+space per wrap, so it exercises the per-line scanner ~3x harder than the long-line `.md`).
+
+1. **Classify bitmaps 4-bit → 1-bit packing.** The `nl`/`sp`/`esc` position bitmaps were a
+   nibble (4 bits) per byte, one u64 per 16 input bytes. Repacked to 1 bit/byte, one u64 per
+   64 bytes: `bits_next` now `>>6`/`&63`/`ctz` (was `>>4`/`<<2`/`ctz>>2`), classify writes 4x
+   fewer words, every scan reads 4x fewer. New `neon_bitmask` (vtst→vand bitsel→2×vaddv) packs
+   16 lanes→16 bits; `neon_nonzero_mask` (nibble, single vshrn) stays for `html_escape`'s local
+   scan. **Bug caught only by the CLI-vs-HEAD output diff, not the test suite:** the first cut
+   did `v & bitsel` directly, but `sp`/`esc` lanes come from table-lookup ANDs (arbitrary nonzero,
+   not 0x00/0xFF) — must `vtstq_u8` to normalize first (`nl` was fine, it's `vceqq`). A/B: +5-6%
+   parse+render broadly, 4x less bitmap memory. Lesson: the flat-vs-flat correctness gate can't
+   catch a parse bug (same parse feeds both); diff the CLI against a pristine-HEAD build.
+2. **Blank-line-delimited block model + word-parallel scan (this IS Exp 2, now shipped).** The
+   top-level bulk-paragraph run no longer interrupts on a glued block starter — a paragraph runs
+   to the next blank line (Markdown.pl semantics); a `# h`/list/`>` with no blank line before it
+   is paragraph text. Block-leading headers/lists still parse (first line of a block, handled
+   before the paragraph opens); single-line setext likewise. The run scan keeps the `nl` bitmap
+   word state `(w, m)` across lines (ctz+pop, no per-line `bits_next` call) and does the two rare
+   correctness checks INLINE per newline — hard break (`d[e-1]==' ' && d[e-2]==' '`) and
+   whitespace-only blank line — exactly the "cheap inline checks at candidate stops" the open Exp 2
+   task called for. **Why this paid off where Exp 2a (+0.8%) reverted: the 1-bit packing.** The
+   word walk now covers 64 input bytes per nl-word instead of 16, so the per-newline-visit floor
+   the conservation-law note hit is 4x cheaper — the inline walk that was net-neutral on 4-bit
+   bitmaps is a clear win on 1-bit. A/B vs HEAD (cumulative with #1): mobydick-hard +18%,
+   mobydick.text +17%, mobydick.md +4% (long lines barely use the bulk run), syntax flat.
+   Semantic change is the only non-byte-identical output: `mobydick.text` scene-break lines
+   (`* * *` glued after a paragraph) that HEAD turned into spurious nested `<ul>` now stay text.
+   syntax/tahoe byte-identical → conformance counts unchanged.
+3. **SoA AST ruled out (measured, NO-GO).** Flattened the pointer tree to struct-of-arrays
+   (`type[]` u8, `skip[]` i32 preorder-subtree-end, `text[]`) + an index-walking renderer behind
+   `#ifdef MD_FLAT_PROTO`. Render from flat arrays is byte-identical but **1.00x** vs the pointer
+   walk on all corpora: node working set is small (mobydick ~8.5k nodes × 56 B ≈ 460 KB, L2-resident)
+   and the arena already lays nodes out near-preorder-contiguous, so there are no pointer-chase
+   misses for SoA to remove. Render is also only ~18-22% of parse+render. Scaffolding kept gated
+   off; do not re-attempt for speed.
+
+**classify is the floor, and it is compute/latency-bound — not the table lookups.** Isolated via a
+`md_classify_only` bench phase: classify runs a constant ~8 GB/s (~140 µs on 1.2 MB ≈ 10x memcpy),
+~50% of parse on prose. Proven NOT micro-optimizable: swapping the movemask (vaddv ↔ vshrn+scalar
+gather) is neutral, and computing only `nl` vs all three classes is neutral (the table lookups and
+extra movemasks hide under the per-16-byte load→bitmask→pack latency). This caps parse+render near
+~16x memcpy regardless of the rest. The only lever past it is reading the input ONCE (single-pass
+fusion of classify into parse — today it's 2-3 full passes: classify, block-scan, inline), which is
+the deferred lazy/on-demand-inline-AST rewrite. Bench infra added this pass (kept): parse/render
+split, `md_classify_only`, `MAUSMARK_PROF` env-gated tight parse loop for `sample`/`xctrace`.
+
 #### Planned next (block-dispatch compute reduction — branchless/hardware-aware, NO precompute)
 Target: block dispatch is the hotspot on prose — ~45% self-time ≈ ~13.5x memcpy on `mobydick.text`
 (decomposition by ×memcpy: dispatch ~13.5x, classify ~6.9x, render ~4.2x, inline ~3.9x). It is
@@ -223,6 +274,9 @@ through the bulk-run line scan.
   per-line classify rejected (analysis): prefix is 1-10 bytes, follow-on is data-dependent branchy,
   and it re-reads bytes the classify pre-pass already streamed — the existing SWAR/NEON lives in the
   classify pass and `parse_inline`, where it amortizes; per-line vector setup loses to the scalar gate.
+- **Experiment 2 — RESOLVED 2026-06-23 (see Done above).** Shipped as the 1-bit packing + the
+  inline-checked word-parallel scan; the 1-bit repack is what made the per-newline floor cheap
+  enough. Original analysis kept below for context.
 - **Experiment 2 — re-attack the word-parallel blank scan (bigger share).** The bulk-run line scan
   (`bits_next` per line, ~13269 lines) is the larger cost. A word-at-a-time scan of the `nl` bitmap
   for `\n\n` (`next_empty_line`: `nl[w] & (nl[w]<<4)` + word-boundary carry) MEASURED +7.8% on
@@ -301,6 +355,11 @@ traffic floor (read esc_bits + text, write output).
   absent, the text is curly-quoted: 0 `<`, 2 `&`), `parse_inline` ~13%. Kept step: `esc`
   classification now derives `&<>"` from a nibble-pair table (2 tbl + AND, like `inline_*_nib`)
   instead of 4 compares + 3 ORs (~+1.8% mobydick, flat syntax).
+- UPDATE 2026-06-23: the conclusion below ("structural floor") was for the **4-bit** bitmaps +
+  a precomputed `stop` bitmap. With **1-bit** bitmaps the bitmap-free word-parallel scan + inline
+  hard-break/whitespace checks shipped at +17-18% on wrapped prose (see Done 2026-06-23). The
+  precomputed-`stop`-bitmap path below is still a wall (storing it costs more than scanning); what
+  changed is the packing, not the storage verdict.
 - Tried and REVERTED twice (do not re-attempt — both are the same wall): turning the per-line
   bulk-paragraph scan into a precomputed-bitmap jump. (1) A `bol` block-starter-line bitmap:
   +0.9% mobydick / −5.4% syntax. (2) Redefining the top-level paragraph as "runs to the next
@@ -352,8 +411,9 @@ benchmark split into its own hosted harness (`test/bench.c`, `./build.sh bench`)
 - No URL sanitization (`javascript:` passes through) — fine for trusted input only.
 - Nesting caps (degrade to literal text beyond): containers (quotes+lists) 96 combined,
   emphasis 32.
-- Mid-paragraph list start: a marker line interrupts an open paragraph (Markdown.pl wants
-  a blank line first); kept for now, note in the dispatcher.
+- Mid-paragraph block interruption: REMOVED 2026-06-23. A top-level paragraph runs to the next
+  blank line; a glued marker/heading/quote (no blank line before it) is paragraph text, matching
+  Markdown.pl's blank-line-delimited model. Block-leading blocks (first line of a block) still parse.
 
 ### Done: bug-fix pass (2026-06-09, red-first; one regression test per fix in test/test.c)
 - Inline parser rewritten as a single loop with an explicit delimiter stack (no recursion):

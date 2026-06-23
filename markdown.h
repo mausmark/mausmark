@@ -44,4 +44,30 @@ void md_render_html(Node *doc, char *output, int output_len, MdHtmlMode mode);
 // Free AST (no-op for arena allocation; kept for API stability).
 void md_free(Node *doc);
 
+// =============================================================================
+// Stage-1 SoA prototype (measurement scaffolding; removed when Stage 2 lands).
+// Flattens the pointer tree into preorder arrays so the render-side win of a
+// struct-of-arrays layout can be measured in isolation before the direct-build
+// conversion is committed.
+// =============================================================================
+// Node count (DFS) and sizeof(Node), for the AoS-vs-SoA memory model.
+isize md_node_count(Node *doc);
+isize md_node_size(void);
+
+// Bench helper: run only the classify pre-pass (cost isolation).
+int md_classify_only(String input, void *arena_buf, isize arena_size);
+
+// Flat SoA render path: measurement scaffolding, gated out of normal builds.
+// The layout did not speed up render (Stage-1 ceiling result); kept behind the
+// flag for reproducibility. Enable with -DMD_FLAT_PROTO.
+#ifdef MD_FLAT_PROTO
+typedef struct MdFlat MdFlat;
+
+// Flatten doc into SoA arrays carved from scratch. NULL if scratch too small.
+MdFlat *md_flatten(Node *doc, void *scratch, isize scratch_size);
+
+// Render from the flat arrays. Output must match md_render_html byte-for-byte.
+void md_render_flat(MdFlat *f, char *output, int output_len, MdHtmlMode mode);
+#endif
+
 #endif // MARKDOWN_H

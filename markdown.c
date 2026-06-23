@@ -15,6 +15,15 @@ static inline u64 neon_nonzero_mask(uint8x16_t v) {
     uint8x16_t t = vtstq_u8(v, v);
     return vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(t), 4)), 0);
 }
+// 1-bit-per-byte mask: bit i set iff lane i is nonzero (0xFF). Lane order
+// matches address order, so ctz(mask) is the byte index. Used for the classify
+// bitmaps; neon_nonzero_mask stays for html_escape's local nibble scan.
+static inline u16 neon_bitmask(uint8x16_t v) {
+    static const u8 bitsel[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    uint8x16_t t = vtstq_u8(v, v); // normalize any nonzero lane to 0xFF first
+    uint8x16_t m = vandq_u8(t, vld1q_u8(bitsel));
+    return (u16)(vaddv_u8(vget_low_u8(m)) | (vaddv_u8(vget_high_u8(m)) << 8));
+}
 #endif
 
 // =============================================================================
@@ -38,9 +47,9 @@ typedef struct Parser {
     int line_start;
     LinkRef *refs;   // head of collected link reference definitions
 
-    // Position bitmaps from the classify pre-pass: 4 bits per input byte, one
-    // u64 per 16 bytes (nibble i of word w is 0xF iff input byte w*16+i is in
-    // the class). Scanning jumps via ctz instead of re-reading bytes.
+    // Position bitmaps from the classify pre-pass: 1 bit per input byte, one
+    // u64 per 64 bytes (bit i of word w is set iff input byte w*64+i is in the
+    // class). Scanning jumps via ctz instead of re-reading bytes.
     const u64 *nl_bits;   // '\n'
     const u64 *sp_bits;   // inline specials (kept in sync with inline_special)
     const u64 *esc_bits;  // & < > " (html escape candidates)
@@ -49,14 +58,14 @@ typedef struct Parser {
 // First position >= pos whose bitmap nibble is set, or limit if none.
 static isize bits_next(const u64 *bm, isize pos, isize limit) {
     if (pos >= limit) return limit;
-    isize w = pos >> 4;
-    u64 m = bm[w] & (~0ULL << ((pos & 15) << 2));
-    isize wlimit = (limit + 15) >> 4;
+    isize w = pos >> 6;
+    u64 m = bm[w] & (~0ULL << (pos & 63));
+    isize wlimit = (limit + 63) >> 6;
     while (!m) {
         if (++w >= wlimit) return limit;
         m = bm[w];
     }
-    isize r = (w << 4) + (__builtin_ctzll(m) >> 2);
+    isize r = (w << 6) + __builtin_ctzll(m);
     return r < limit ? r : limit;
 }
 
@@ -1031,29 +1040,43 @@ dispatch:;
         }
         para_append(p, &para, rest);
 
-        // Bulk paragraph run (top level): jump newline-to-newline over plain
-        // continuation lines and extend the graf in one step — one block
-        // decision for the whole run instead of one per line. Excluded (left
-        // to the per-line path): block-starter first bytes and lines whose
-        // successor could be a setext underline.
-        if (depth == 0) {
-            isize s = p->pos, run_start = p->pos, e_last = -1;
-            while (s < p->input.len) {
-                if (block_starter[p->input.data[s]]) break;
-                isize e = bits_next(p->nl_bits, s, p->input.len);
-                if (e - s >= 2 && p->input.data[e - 1] == ' ' && p->input.data[e - 2] == ' ') {
-                    para.hard_break = 1;
+        // Bulk paragraph run (top level): a paragraph runs to the next blank
+        // line. Original Markdown is blank-line-delimited, so a glued block
+        // starter (e.g. "text\n# h") does NOT interrupt — it is paragraph text.
+        // Block-leading headers/lists still parse: they are the first line of a
+        // block and are handled above before the paragraph opens. A setext
+        // underline only promotes a single first line (the check above), so it
+        // is absorbed as text here too. The whole run extends the graf in one
+        // step instead of one block decision per line.
+        if (depth == 0 && p->pos < p->input.len) {
+            u8 *d = p->input.data;
+            isize len = p->input.len;
+            const u64 *nl = p->nl_bits;
+            isize wlimit = (len + 63) >> 6;
+            isize run_start = p->pos, e_last = -1, ls = p->pos;
+            // Maintain the newline-bitmap scan state across lines so each line
+            // boundary is a ctz/pop, not a fresh bits_next call.
+            isize w = p->pos >> 6;
+            u64 m = nl[w] & (~0ULL << (p->pos & 63));
+            while (ls < len) {
+                u8 fc = d[ls];
+                if (fc == '\n') break;                 // empty blank line ends the paragraph
+                if (fc == ' ' || fc == '\t') {         // whitespace-only line also ends it
+                    isize j = ls;
+                    while (j < len && (d[j] == ' ' || d[j] == '\t')) j++;
+                    if (j >= len || d[j] == '\n') break;
                 }
-                if (e + 1 < p->input.len) {
-                    u8 nb2 = p->input.data[e + 1];
-                    if (nb2 == '=' || nb2 == '-') break;
-                }
+                while (m == 0 && ++w < wlimit) m = nl[w];
+                if (m == 0) { e_last = len; break; }    // no more newlines: run to EOF
+                isize e = (w << 6) + (isize)__builtin_ctzll(m);
+                m &= m - 1;
+                if (e - ls >= 2 && d[e - 1] == ' ' && d[e - 2] == ' ') para.hard_break = 1;
                 e_last = e;
-                s = e < p->input.len ? e + 1 : e;
+                ls = e + 1;
             }
             if (e_last >= 0) {
-                p->pos = (int)(e_last < p->input.len ? e_last + 1 : e_last);
-                String run = {p->input.data + run_start, e_last - run_start};
+                p->pos = (int)(e_last < len ? e_last + 1 : e_last);
+                String run = {d + run_start, e_last - run_start};
                 para_append(p, &para, run);
             }
         }
@@ -1342,6 +1365,214 @@ static void render_node(Node *node, Buf *hb, MdHtmlMode mode, const RenderSrc *s
 }
 
 // =============================================================================
+// Stage-1 SoA prototype (measurement scaffolding).
+// Preorder flatten of the pointer tree into struct-of-arrays, plus an
+// index-walking renderer, to isolate the render-side cost of pointer-chasing
+// fat nodes. The flat render must produce byte-identical output. Removed once
+// the Stage-2 direct-build conversion lands.
+// =============================================================================
+
+isize md_node_size(void) { return (isize)sizeof(Node); }
+
+isize md_node_count(Node *doc) {
+    if (!doc) return 0;
+    isize n = 1;
+    for (Node *c = doc->first_child; c; c = c->next_sibling) n += md_node_count(c);
+    return n;
+}
+
+// The flat SoA render path below is measurement scaffolding only (compiled in
+// with -DMD_FLAT_PROTO). The SoA layout did not speed up render — see the
+// Stage-1 ceiling measurement — so it stays gated out of normal builds.
+#ifdef MD_FLAT_PROTO
+struct MdFlat {
+    isize       n;
+    u8         *type;   // NodeType, 1 byte
+    i32        *skip;   // one past subtree end; first_child = i+1 iff skip[i] > i+1
+    i32        *aux;    // header level, or (list ordered?2:0)|(loose?1:0)
+    String     *text;   // raw_text slice
+    LinkData  **link;   // LINK/IMAGE payload, else NULL
+    RenderSrc   src;
+};
+
+static void flat_emit(struct MdFlat *f, isize *cur, Node *node) {
+    isize idx = (*cur)++;
+    f->type[idx] = (u8)node->type;
+    f->text[idx] = node->raw_text;
+    i32 aux = 0;
+    if (node->type == NODE_HEADER) {
+        aux = node->level;
+    } else if (node->type == NODE_LIST || node->type == NODE_LIST_ITEM) {
+        aux = (node->list_meta.ordered ? 2 : 0) | (node->list_meta.loose ? 1 : 0);
+    }
+    f->aux[idx] = aux;
+    f->link[idx] = (node->type == NODE_LINK || node->type == NODE_IMAGE) ? node->link : NULL;
+    for (Node *c = node->first_child; c; c = c->next_sibling) flat_emit(f, cur, c);
+    f->skip[idx] = (i32)*cur;
+}
+
+MdFlat *md_flatten(Node *doc, void *scratch, isize scratch_size) {
+    Arena *a = arena_init(scratch, scratch_size);
+    if (!a || !doc) return NULL;
+    isize n = md_node_count(doc);
+    struct MdFlat *f = arena_alloc(a, (isize)sizeof(struct MdFlat));
+    if (!f) return NULL;
+    f->n    = n;
+    f->type = arena_alloc(a, n * (isize)sizeof(u8));
+    f->skip = arena_alloc(a, n * (isize)sizeof(i32));
+    f->aux  = arena_alloc(a, n * (isize)sizeof(i32));
+    f->text = arena_alloc(a, n * (isize)sizeof(String));
+    f->link = arena_alloc(a, n * (isize)sizeof(LinkData *));
+    if (a->oom) return NULL;
+    f->src = (RenderSrc){0};
+    if (doc->type == NODE_DOC && doc->src) {
+        f->src.base = doc->src->base;
+        f->src.len  = doc->src->len;
+        f->src.esc  = doc->src->esc_bits;
+    }
+    isize cur = 0;
+    flat_emit(f, &cur, doc);
+    return f;
+}
+
+static int flat_has_children(const struct MdFlat *f, i32 i) { return f->skip[i] > i + 1; }
+
+static void rflat_node(const struct MdFlat *f, i32 i, Buf *hb, MdHtmlMode mode, const RenderSrc *src);
+
+static void rflat_children(const struct MdFlat *f, i32 i, Buf *hb, MdHtmlMode mode, const RenderSrc *src) {
+    for (i32 j = i + 1; j < f->skip[i]; j = f->skip[j]) rflat_node(f, j, hb, mode, src);
+}
+
+static void rflat_node(const struct MdFlat *f, i32 i, Buf *hb, MdHtmlMode mode, const RenderSrc *src) {
+    switch (f->type[i]) {
+        case NODE_DOC: {
+            if (mode == MD_HTML_FULL) buf_write(hb, S("<html><body>"));
+            int first = 1;
+            for (i32 j = i + 1; j < f->skip[i]; j = f->skip[j]) {
+                if (!first) buf_write(hb, S("\n\n"));
+                first = 0;
+                rflat_node(f, j, hb, mode, src);
+            }
+            if (mode == MD_HTML_FULL) buf_write(hb, S("</body></html>"));
+            break;
+        }
+        case NODE_PARAGRAPH:
+            buf_write(hb, S("<p>"));
+            rflat_children(f, i, hb, mode, src);
+            buf_write(hb, S("</p>"));
+            break;
+        case NODE_HEADER:
+            buf_byte(hb, '<'); buf_byte(hb, 'h'); buf_byte(hb, (u8)('0' + f->aux[i])); buf_byte(hb, '>');
+            rflat_children(f, i, hb, mode, src);
+            buf_byte(hb, '<'); buf_byte(hb, '/'); buf_byte(hb, 'h'); buf_byte(hb, (u8)('0' + f->aux[i])); buf_byte(hb, '>');
+            break;
+        case NODE_TEXT:
+            html_escape(hb, f->text[i], src, 0, 1);
+            break;
+        case NODE_EMPH:
+            buf_write(hb, S("<em>"));
+            rflat_children(f, i, hb, mode, src);
+            buf_write(hb, S("</em>"));
+            break;
+        case NODE_STRONG:
+            buf_write(hb, S("<strong>"));
+            rflat_children(f, i, hb, mode, src);
+            buf_write(hb, S("</strong>"));
+            break;
+        case NODE_CODE_SPAN:
+            buf_write(hb, S("<code>"));
+            html_escape(hb, f->text[i], src, 0, 0);
+            buf_write(hb, S("</code>"));
+            break;
+        case NODE_LINK: {
+            LinkData ld = f->link[i] ? *f->link[i] : (LinkData){0};
+            buf_write(hb, S("<a href=\""));
+            html_escape(hb, ld.url, src, 1, 1);
+            buf_byte(hb, '"');
+            if (ld.title.len > 0) {
+                buf_write(hb, S(" title=\""));
+                html_escape(hb, ld.title, src, 1, 1);
+                buf_byte(hb, '"');
+            }
+            buf_byte(hb, '>');
+            rflat_children(f, i, hb, mode, src);
+            buf_write(hb, S("</a>"));
+            break;
+        }
+        case NODE_IMAGE: {
+            LinkData ld = f->link[i] ? *f->link[i] : (LinkData){0};
+            buf_write(hb, S("<img src=\""));
+            html_escape(hb, ld.url, src, 1, 1);
+            buf_write(hb, S("\" alt=\""));
+            html_escape(hb, f->text[i], src, 1, 1);
+            if (ld.title.len > 0) {
+                buf_write(hb, S("\" title=\""));
+                html_escape(hb, ld.title, src, 1, 1);
+            }
+            buf_write(hb, S("\" />"));
+            break;
+        }
+        case NODE_HR:
+            buf_write(hb, S("<hr />"));
+            break;
+        case NODE_CODE_BLOCK:
+            buf_write(hb, S("<pre><code>"));
+            if (flat_has_children(f, i)) {
+                for (i32 j = i + 1; j < f->skip[i]; j = f->skip[j]) html_escape(hb, f->text[j], src, 0, 0);
+            } else {
+                html_escape(hb, f->text[i], src, 0, 0);
+            }
+            buf_write(hb, S("</code></pre>"));
+            break;
+        case NODE_BLOCKQUOTE:
+            buf_write(hb, S("<blockquote>"));
+            rflat_children(f, i, hb, mode, src);
+            buf_write(hb, S("</blockquote>"));
+            break;
+        case NODE_LIST:
+            buf_write(hb, (f->aux[i] & 2) ? S("<ol>") : S("<ul>"));
+            rflat_children(f, i, hb, mode, src);
+            buf_write(hb, (f->aux[i] & 2) ? S("</ol>") : S("</ul>"));
+            break;
+        case NODE_LIST_ITEM:
+            buf_write(hb, S("<li>"));
+            if (f->aux[i] & 1) {
+                rflat_children(f, i, hb, mode, src);
+            } else {
+                for (i32 j = i + 1; j < f->skip[i]; j = f->skip[j]) {
+                    if (f->type[j] == NODE_PARAGRAPH) rflat_children(f, j, hb, mode, src);
+                    else rflat_node(f, j, hb, mode, src);
+                }
+            }
+            buf_write(hb, S("</li>"));
+            break;
+        case NODE_HTML:
+            if (flat_has_children(f, i)) {
+                for (i32 j = i + 1; j < f->skip[i]; j = f->skip[j]) buf_write(hb, f->text[j]);
+            } else {
+                buf_write(hb, f->text[i]);
+            }
+            break;
+        case NODE_LINE_BREAK:
+            buf_write(hb, S("<br />"));
+            break;
+        case NODE_SPAN:
+            rflat_children(f, i, hb, mode, src);
+            break;
+        case NODE_CUSTOM:
+            if (f->text[i].len > 0) buf_write(hb, f->text[i]);
+            break;
+    }
+}
+
+void md_render_flat(MdFlat *f, char *output, int output_len, MdHtmlMode mode) {
+    Buf hb = buf_make(output, output_len);
+    if (f && f->n > 0) rflat_node(f, 0, &hb, mode, &f->src);
+    if (hb.len < hb.cap) output[hb.len] = '\0';
+}
+#endif // MD_FLAT_PROTO
+
+// =============================================================================
 // Inline Parser
 // =============================================================================
 
@@ -1372,7 +1603,7 @@ static const u8 esc_hi_nib[16] = {0, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 // position bitmaps (see Parser). Returns 0 on arena exhaustion.
 static int classify_input(Parser *p) {
     isize n = p->input.len;
-    isize words = (n + 15) >> 4;
+    isize words = (n + 63) >> 6;
     if (words == 0) words = 1;
     u64 *nl  = arena_alloc(p->arena, words * (isize)sizeof(u64));
     u64 *sp  = arena_alloc(p->arena, words * (isize)sizeof(u64));
@@ -1386,24 +1617,32 @@ static int classify_input(Parser *p) {
     uint8x16_t hi_tbl = vld1q_u8(inline_hi_nib);
     uint8x16_t elo_tbl = vld1q_u8(esc_lo_nib);
     uint8x16_t ehi_tbl = vld1q_u8(esc_hi_nib);
-    for (; i + 16 <= n; i += 16) {
-        uint8x16_t x = vld1q_u8(d + i);
-        uint8x16_t lon = vandq_u8(x, vdupq_n_u8(0x0F));
-        uint8x16_t hin = vshrq_n_u8(x, 4);
-        nl[i >> 4] = neon_nonzero_mask(vceqq_u8(x, vdupq_n_u8('\n')));
-        uint8x16_t s16 = vandq_u8(vqtbl1q_u8(lo_tbl, lon), vqtbl1q_u8(hi_tbl, hin));
-        sp[i >> 4] = neon_nonzero_mask(s16);
-        uint8x16_t e16 = vandq_u8(vqtbl1q_u8(elo_tbl, lon), vqtbl1q_u8(ehi_tbl, hin));
-        esc[i >> 4] = neon_nonzero_mask(e16);
+    // 64 bytes per word: four 16-byte lanes packed into one u64 per bitmap.
+    for (; i + 64 <= n; i += 64) {
+        u64 nlw = 0, spw = 0, escw = 0;
+        for (int k = 0; k < 64; k += 16) {
+            uint8x16_t x = vld1q_u8(d + i + k);
+            uint8x16_t lon = vandq_u8(x, vdupq_n_u8(0x0F));
+            uint8x16_t hin = vshrq_n_u8(x, 4);
+            u64 nlm = neon_bitmask(vceqq_u8(x, vdupq_n_u8('\n')));
+            u64 spm = neon_bitmask(vandq_u8(vqtbl1q_u8(lo_tbl, lon), vqtbl1q_u8(hi_tbl, hin)));
+            u64 escm = neon_bitmask(vandq_u8(vqtbl1q_u8(elo_tbl, lon), vqtbl1q_u8(ehi_tbl, hin)));
+            nlw  |= nlm  << k;
+            spw  |= spm  << k;
+            escw |= escm << k;
+        }
+        nl[i >> 6]  = nlw;
+        sp[i >> 6]  = spw;
+        esc[i >> 6] = escw;
     }
 #endif
-    // Tail (and the whole input on non-NEON targets), nibble at a time.
+    // Tail (and the whole input on non-NEON targets), one bit per byte.
     for (; i < n; i++) {
-        u64 sh = (u64)(i & 15) << 2;
+        u64 bit = 1ULL << (i & 63);
         u8 c = d[i];
-        if (c == '\n') nl[i >> 4] |= 0xFULL << sh;
-        if (inline_special[c]) sp[i >> 4] |= 0xFULL << sh;
-        if (c == '&' || c == '<' || c == '>' || c == '"') esc[i >> 4] |= 0xFULL << sh;
+        if (c == '\n') nl[i >> 6] |= bit;
+        if (inline_special[c]) sp[i >> 6] |= bit;
+        if (c == '&' || c == '<' || c == '>' || c == '"') esc[i >> 6] |= bit;
     }
 
     p->nl_bits = nl;
@@ -1830,6 +2069,14 @@ Node *md_parse(String input, void *arena_buf, isize arena_size) {
 
     Node *doc = parser_parse(p);
     return doc;
+}
+
+// Bench helper: run only the classify pre-pass, to isolate its cost from the
+// rest of parse. parser_create's other work is a single small arena_alloc.
+int md_classify_only(String input, void *arena_buf, isize arena_size) {
+    Arena *arena = arena_init(arena_buf, arena_size);
+    if (!arena) return 0;
+    return parser_create(arena, input) != NULL;
 }
 
 void md_free(Node *doc) {
