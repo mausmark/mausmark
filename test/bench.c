@@ -100,9 +100,17 @@ int main(int argc, char **argv) {
     if (!doc) { fprintf(stderr, "bench: parse failed (arena too small for %ld bytes)\n", n); return 1; }
     md_render_html(doc, out, out_cap, MD_HTML_FRAGMENT);
 
-    // Profiling mode: tight parse loop for an external sampler (sample/xctrace).
-    if (getenv("MAUSMARK_PROF")) {
-        for (;;) { Node *d = md_parse(input, arena, arena_size); g_sink += d ? 1u : 0u; }
+    // Profiling mode: tight parse loop for an external sampler (samply/sample/
+    // xctrace). MAUSMARK_PROF is an iteration count (0 or non-numeric => run
+    // forever); a finite count lets the process exit so the sampler saves.
+    {
+        const char *prof = getenv("MAUSMARK_PROF");
+        if (prof) {
+            long reps = atol(prof);
+            if (reps <= 0) for (;;) { Node *d = md_parse(input, arena, arena_size); g_sink += d ? 1u : 0u; }
+            for (long i = 0; i < reps; i++) { Node *d = md_parse(input, arena, arena_size); g_sink += d ? 1u : 0u; }
+            return 0;
+        }
     }
 
     // Node stats.

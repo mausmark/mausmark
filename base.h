@@ -159,7 +159,11 @@ static inline Arena *arena_init(void *buf, isize size) {
     return a;
 }
 
-static inline void *arena_alloc(Arena *a, isize n) {
+// Bump without zeroing. The caller must fully initialize the returned bytes
+// before any read — the arena reuses dirty memory across resets, so the
+// contents are whatever the previous parse left. Use arena_alloc unless you
+// overwrite every byte (e.g. a buffer written in full before it is read).
+static inline void *arena_alloc_nozero(Arena *a, isize n) {
     if (n < 0) return NULL;
     // Align the bump pointer so every allocation satisfies max alignment.
     enum { ALIGN = 16 };
@@ -170,7 +174,12 @@ static inline void *arena_alloc(Arena *a, isize n) {
     a->ptr += pad;
     void *p = a->ptr;
     a->ptr += n;
-    mem_zero(p, n);
+    return p;
+}
+
+static inline void *arena_alloc(Arena *a, isize n) {
+    void *p = arena_alloc_nozero(a, n);
+    if (p) mem_zero(p, n);
     return p;
 }
 

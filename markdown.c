@@ -21,14 +21,25 @@ static inline u64 neon_nonzero_mask(uint8x16_t v) {
     uint8x16_t t = vtstq_u8(v, v);
     return vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(t), 4)), 0);
 }
-// 1-bit-per-byte mask: bit i set iff lane i is nonzero (0xFF). Lane order
-// matches address order, so ctz(mask) is the byte index. Used for the classify
-// bitmaps; neon_nonzero_mask stays for html_escape's local nibble scan.
-static inline u16 neon_bitmask(uint8x16_t v) {
+// 1-bit-per-byte mask over a full 64-byte block: v0..v3 are the four 16-byte
+// lanes (bytes 0-15, 16-31, 32-47, 48-63); result bit j is set iff lane byte j
+// is nonzero. Matches the scalar 1ULL<<(i&63) layout, so bits_next is unchanged.
+// A vpaddq tree reduces all four vectors with a single SIMD->GPR extract, vs the
+// per-lane vaddv+fmov this replaces. vtstq normalizes class lanes (the sp/esc
+// tables yield single-bit masks, not 0xFF) before applying the bit weights.
+static inline u64 neon_movemask64(uint8x16_t v0, uint8x16_t v1,
+                                  uint8x16_t v2, uint8x16_t v3) {
     static const u8 bitsel[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
-    uint8x16_t t = vtstq_u8(v, v); // normalize any nonzero lane to 0xFF first
-    uint8x16_t m = vandq_u8(t, vld1q_u8(bitsel));
-    return (u16)(vaddv_u8(vget_low_u8(m)) | (vaddv_u8(vget_high_u8(m)) << 8));
+    uint8x16_t bm = vld1q_u8(bitsel);
+    uint8x16_t t0 = vandq_u8(vtstq_u8(v0, v0), bm);
+    uint8x16_t t1 = vandq_u8(vtstq_u8(v1, v1), bm);
+    uint8x16_t t2 = vandq_u8(vtstq_u8(v2, v2), bm);
+    uint8x16_t t3 = vandq_u8(vtstq_u8(v3, v3), bm);
+    uint8x16_t s0 = vpaddq_u8(t0, t1); // pairwise add: [sums(t0) | sums(t1)]
+    uint8x16_t s1 = vpaddq_u8(t2, t3);
+    s0 = vpaddq_u8(s0, s1);
+    s0 = vpaddq_u8(s0, s0);
+    return vgetq_lane_u64(vreinterpretq_u64_u8(s0), 0);
 }
 #endif
 
@@ -1611,9 +1622,12 @@ static int classify_input(Parser *p) {
     isize n = p->input.len;
     isize words = (n + 63) >> 6;
     if (words == 0) words = 1;
-    u64 *nl  = arena_alloc(p->arena, words * (isize)sizeof(u64));
-    u64 *sp  = arena_alloc(p->arena, words * (isize)sizeof(u64));
-    u64 *esc = arena_alloc(p->arena, words * (isize)sizeof(u64));
+    // No zero-init: every word is written below before it is read. The NEON
+    // path writes full words with '='; only the words the '|=' tail loop touches
+    // are zeroed (see below). The scalar path zeroes all words up front.
+    u64 *nl  = arena_alloc_nozero(p->arena, words * (isize)sizeof(u64));
+    u64 *sp  = arena_alloc_nozero(p->arena, words * (isize)sizeof(u64));
+    u64 *esc = arena_alloc_nozero(p->arena, words * (isize)sizeof(u64));
     if (!nl || !sp || !esc) return 0;
     const u8 *d = p->input.data;
 
@@ -1623,24 +1637,31 @@ static int classify_input(Parser *p) {
     uint8x16_t hi_tbl = vld1q_u8(inline_hi_nib);
     uint8x16_t elo_tbl = vld1q_u8(esc_lo_nib);
     uint8x16_t ehi_tbl = vld1q_u8(esc_hi_nib);
-    // 64 bytes per word: four 16-byte lanes packed into one u64 per bitmap.
+    // 64 bytes per word: classify four 16-byte lanes, then one bulk movemask
+    // per bitmap turns all four into a u64 with a single SIMD->GPR extract.
+    uint8x16_t nlc = vdupq_n_u8('\n');
     for (; i + 64 <= n; i += 64) {
-        u64 nlw = 0, spw = 0, escw = 0;
-        for (int k = 0; k < 64; k += 16) {
-            uint8x16_t x = vld1q_u8(d + i + k);
+        uint8x16_t nlv[4], spv[4], escv[4];
+        for (int k = 0; k < 4; k++) {
+            uint8x16_t x = vld1q_u8(d + i + (k << 4));
             uint8x16_t lon = vandq_u8(x, vdupq_n_u8(0x0F));
             uint8x16_t hin = vshrq_n_u8(x, 4);
-            u64 nlm = neon_bitmask(vceqq_u8(x, vdupq_n_u8('\n')));
-            u64 spm = neon_bitmask(vandq_u8(vqtbl1q_u8(lo_tbl, lon), vqtbl1q_u8(hi_tbl, hin)));
-            u64 escm = neon_bitmask(vandq_u8(vqtbl1q_u8(elo_tbl, lon), vqtbl1q_u8(ehi_tbl, hin)));
-            nlw  |= nlm  << k;
-            spw  |= spm  << k;
-            escw |= escm << k;
+            nlv[k]  = vceqq_u8(x, nlc);
+            spv[k]  = vandq_u8(vqtbl1q_u8(lo_tbl, lon), vqtbl1q_u8(hi_tbl, hin));
+            escv[k] = vandq_u8(vqtbl1q_u8(elo_tbl, lon), vqtbl1q_u8(ehi_tbl, hin));
         }
-        nl[i >> 6]  = nlw;
-        sp[i >> 6]  = spw;
-        esc[i >> 6] = escw;
+        nl[i >> 6]  = neon_movemask64(nlv[0], nlv[1], nlv[2], nlv[3]);
+        sp[i >> 6]  = neon_movemask64(spv[0], spv[1], spv[2], spv[3]);
+        esc[i >> 6] = neon_movemask64(escv[0], escv[1], escv[2], escv[3]);
     }
+    // SIMD wrote every full word with '='; the '|=' tail loop only touches words
+    // from (i>>6) on (one partial word, or word 0 when n==0). Zero just those.
+    for (isize w = i >> 6; w < words; w++) { nl[w] = 0; sp[w] = 0; esc[w] = 0; }
+#else
+    // Scalar path runs the whole input through the '|=' tail loop; zero all words.
+    mem_zero(nl,  words * (isize)sizeof(u64));
+    mem_zero(sp,  words * (isize)sizeof(u64));
+    mem_zero(esc, words * (isize)sizeof(u64));
 #endif
     // Tail (and the whole input on non-NEON targets), one bit per byte.
     for (; i < n; i++) {
