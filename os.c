@@ -7,7 +7,14 @@
 // Today it only provisions the arena for the md_to_html convenience entry; file
 // IO and a CLI main would live here when added. The benchmark is a separate
 // hosted harness (test/bench.c), like the test runner.
+//
+// Amalgamation unit: the hosted consumers (cli.c, test/test.c, test/bench.c)
+// each #include this to form a single translation unit, so calls into the core
+// (md_to_html, md_parse, ...) inline into the consumer instead of crossing an
+// object-file boundary. The guard keeps a double include within a TU a no-op.
 // =============================================================================
+#ifndef OS_C
+#define OS_C
 
 #include "markdown.h"
 #include "markdown.c"
@@ -44,3 +51,5 @@ int md_to_html(String input, char *output, int output_len, MdHtmlMode mode) {
     munmap(arena_buf, (size_t)arena_size);
     return len;
 }
+
+#endif // OS_C

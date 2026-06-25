@@ -2,7 +2,13 @@
 // Markdown Parser — feature layer.
 // Depends only on base.h. Pure: takes an arena, returns/renders an AST.
 // Platform/IO (buffer provisioning, md_to_html) lives in os.c.
+//
+// This is an amalgamation unit: it is #included into a platform root (os.c,
+// wasm.c) to form one translation unit per binary. The guard makes a double
+// include within a TU a no-op rather than a duplicate-definition error.
 // =============================================================================
+#ifndef MARKDOWN_C
+#define MARKDOWN_C
 
 #include "markdown.h"
 
@@ -142,13 +148,13 @@ static Node *parse_inline(Parser *p, String text);
 static void parse_blocks(Parser *p, Node *parent);
 static int classify_input(Parser *p);
 
-String parser_peek_line(Parser *p) {
+static String parser_peek_line(Parser *p) {
     int start = p->pos;
     int end = (int)bits_next(p->nl_bits, start, p->input.len);
     return (String){p->input.data + start, end - start};
 }
 
-String parser_read_line(Parser *p) {
+static String parser_read_line(Parser *p) {
     int start = p->pos;
     p->pos = (int)bits_next(p->nl_bits, start, p->input.len);
     int len = p->pos - start;
@@ -160,14 +166,14 @@ String parser_read_line(Parser *p) {
     return (String){p->input.data + start, len};
 }
 
-int parser_is_blank(String line) {
+static int parser_is_blank(String line) {
     for (int i = 0; i < line.len; i++) {
         if (!char_is_space(line.data[i])) return 0;
     }
     return 1;
 }
 
-int parser_is_setext_underline(String line) {
+static int parser_is_setext_underline(String line) {
     if (line.len < 3) return 0;
     u8 c = line.data[0];
     if (c != '=' && c != '-') return 0;
@@ -177,7 +183,7 @@ int parser_is_setext_underline(String line) {
     return c == '=' ? 1 : 2; // 1 for h1 (=), 2 for h2 (-)
 }
 
-int parser_is_hr(String line) {
+static int parser_is_hr(String line) {
     if (line.len < 3) return 0;
     u8 c = line.data[0];
     if (c != '-' && c != '*' && c != '_') return 0;
@@ -385,7 +391,7 @@ static LinkData *node_link_data(Arena *a, Node *n) {
 // Parser
 // =============================================================================
 
-Parser *parser_create(Arena *arena, String input) {
+static Parser *parser_create(Arena *arena, String input) {
     Parser *p = arena_alloc(arena, sizeof(Parser));
     if (!p) return NULL;
     p->arena = arena;
@@ -1086,7 +1092,7 @@ dispatch:;
     while (depth > 0) cont_pop(stk, &depth); // stamp loose on still-open lists
 }
 
-Node *parser_parse(Parser *p) {
+static Node *parser_parse(Parser *p) {
     Node *doc = node_create(p->arena, NODE_DOC);
     if (!doc) return NULL;
     DocSrc *ds = arena_alloc(p->arena, sizeof(DocSrc));
@@ -2097,3 +2103,187 @@ void md_render_html(Node *doc, char *output, int output_len, MdHtmlMode mode) {
         output[hb.len] = '\0';
     }
 }
+
+// =============================================================================
+// Telegram Markdown Output Mode — re-emit the AST as Telegram rich-message
+// Markdown (the string passed verbatim in sendRichMessage's
+// rich_message.markdown). Normalizes mixed source syntax to one canonical
+// Telegram-accepted form: _em_/*em* -> *em*, __b__/**b** -> **b**, setext
+// headers -> atx '#', indented code -> fenced ```. Minimal POC: covers the
+// common block/inline nodes mausmark parses. Telegram extensions mausmark can't
+// parse yet (==mark==, ||spoiler||, tables, task lists) are simply not produced.
+// =============================================================================
+
+// Escape characters that would otherwise start Telegram markdown syntax. Code
+// spans / URLs are emitted raw (the caller skips this for those contexts).
+static void tgmd_escape(Buf *b, String s) {
+    isize run = 0, i = 0;
+    while (i < s.len) {
+        u8 c = s.data[i];
+        if (c != '\\' && c != '*' && c != '_' && c != '`' &&
+            c != '[' && c != ']' && c != '~' && c != '|') { i++; continue; }
+        if (i > run) buf_write(b, (String){s.data + run, i - run});
+        buf_byte(b, '\\');
+        buf_byte(b, c);
+        i++;
+        run = i;
+    }
+    if (i > run) buf_write(b, (String){s.data + run, i - run});
+}
+
+static void tgmd_uint(Buf *b, int v) {
+    u8 tmp[12];
+    int n = 0;
+    if (v == 0) tmp[n++] = '0';
+    while (v > 0) { tmp[n++] = (u8)('0' + v % 10); v /= 10; }
+    while (n > 0) buf_byte(b, tmp[--n]);
+}
+
+static void tgmd_inline(Node *node, Buf *b);
+static void tgmd_block(Node *node, Buf *b);
+
+static void tgmd_inline_children(Node *node, Buf *b) {
+    for (Node *c = node->first_child; c; c = c->next_sibling) tgmd_inline(c, b);
+}
+
+static void tgmd_inline(Node *node, Buf *b) {
+    switch (node->type) {
+        case NODE_TEXT:
+            tgmd_escape(b, node->raw_text);
+            break;
+        case NODE_STRONG:
+            buf_write(b, S("**"));
+            tgmd_inline_children(node, b);
+            buf_write(b, S("**"));
+            break;
+        case NODE_EMPH:
+            buf_byte(b, '*');
+            tgmd_inline_children(node, b);
+            buf_byte(b, '*');
+            break;
+        case NODE_CODE_SPAN:
+            buf_byte(b, '`');
+            buf_write(b, node->raw_text);
+            buf_byte(b, '`');
+            break;
+        case NODE_LINK: {
+            LinkData ld = node->link ? *node->link : (LinkData){0};
+            buf_byte(b, '[');
+            tgmd_inline_children(node, b);
+            buf_write(b, S("]("));
+            buf_write(b, ld.url);
+            buf_byte(b, ')');
+            break;
+        }
+        case NODE_IMAGE: {
+            LinkData ld = node->link ? *node->link : (LinkData){0};
+            buf_write(b, S("!["));
+            buf_write(b, node->raw_text); // alt
+            buf_write(b, S("]("));
+            buf_write(b, ld.url);
+            buf_byte(b, ')');
+            break;
+        }
+        case NODE_LINE_BREAK:
+            buf_byte(b, '\n');
+            break;
+        case NODE_HTML:
+            buf_write(b, node->raw_text); // inline raw HTML passthrough
+            break;
+        case NODE_SPAN:
+        default:
+            tgmd_inline_children(node, b);
+            break;
+    }
+}
+
+static void tgmd_block(Node *node, Buf *b) {
+    switch (node->type) {
+        case NODE_PARAGRAPH:
+            tgmd_inline_children(node, b);
+            break;
+        case NODE_HEADER:
+            for (int i = 0; i < node->level; i++) buf_byte(b, '#');
+            buf_byte(b, ' ');
+            tgmd_inline_children(node, b);
+            break;
+        case NODE_HR:
+            buf_write(b, S("---"));
+            break;
+        case NODE_BLOCKQUOTE: {
+            int first = 1;
+            for (Node *c = node->first_child; c; c = c->next_sibling) {
+                if (!first) buf_write(b, S("\n>\n"));
+                first = 0;
+                buf_write(b, S("> "));
+                if (c->type == NODE_PARAGRAPH) tgmd_inline_children(c, b);
+                else tgmd_inline(c, b);
+            }
+            break;
+        }
+        case NODE_LIST: {
+            int num = 1, first = 1;
+            for (Node *it = node->first_child; it; it = it->next_sibling) {
+                if (!first) buf_byte(b, '\n');
+                first = 0;
+                if (node->list_meta.ordered) {
+                    tgmd_uint(b, num++);
+                    buf_write(b, S(". "));
+                } else {
+                    buf_write(b, S("- "));
+                }
+                int firstc = 1;
+                for (Node *c = it->first_child; c; c = c->next_sibling) {
+                    if (!firstc) buf_byte(b, ' ');
+                    firstc = 0;
+                    if (c->type == NODE_PARAGRAPH) tgmd_inline_children(c, b);
+                    else tgmd_block(c, b);
+                }
+            }
+            break;
+        }
+        case NODE_CODE_BLOCK:
+            buf_write(b, S("```\n"));
+            if (node->first_child) {
+                for (Node *c = node->first_child; c; c = c->next_sibling)
+                    buf_write(b, c->raw_text); // line slices keep their trailing \n
+            } else {
+                buf_write(b, node->raw_text);
+            }
+            if (b->len > 0 && b->data[b->len - 1] != '\n') buf_byte(b, '\n');
+            buf_write(b, S("```"));
+            break;
+        case NODE_HTML:
+            if (node->first_child) {
+                for (Node *c = node->first_child; c; c = c->next_sibling)
+                    buf_write(b, c->raw_text);
+            } else {
+                buf_write(b, node->raw_text);
+            }
+            break;
+        default:
+            tgmd_inline(node, b);
+            break;
+    }
+}
+
+void md_render_tgmd(Node *doc, char *output, int output_len) {
+    Buf b = buf_make(output, output_len);
+    if (doc) {
+        Node *prev = 0;
+        for (Node *c = doc->first_child; c; c = c->next_sibling) {
+            if (prev) buf_write(&b, S("\n\n"));
+            // Telegram collapses a bare blank line, so force a visible gap before
+            // a paragraph that follows a heading or another paragraph with <br>.
+            if (prev && c->type == NODE_PARAGRAPH &&
+                (prev->type == NODE_HEADER || prev->type == NODE_PARAGRAPH)) {
+                buf_write(&b, S("<br>\n"));
+            }
+            tgmd_block(c, &b);
+            prev = c;
+        }
+    }
+    if (b.len < b.cap) output[b.len] = '\0';
+}
+
+#endif // MARKDOWN_C

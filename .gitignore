@@ -5,3 +5,11 @@ markdown_test
 markdown_bench
 mausmark
 web/*.wasm
+
+# IDE/config
+.vibe/
+.claude/
+.idea/
+.vscode/
+*.swp
+*.swo

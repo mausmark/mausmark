@@ -3,7 +3,10 @@
 // stdout. Rudimentary by design — no options beyond input source and mode.
 //
 //   mausmark [--full] [file]   # default: fragment; no file: read stdin
-#include "markdown.h"
+//
+// Unity build: include the platform root (os.c -> markdown.c), so the whole
+// program is one translation unit and the core inlines into this consumer.
+#include "os.c"
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -31,11 +34,13 @@ static long read_all(FILE *f, char **out) {
 
 int main(int argc, char **argv) {
     MdHtmlMode mode = MD_HTML_FRAGMENT;
+    int tgmd = 0;
     const char *path = NULL;
     for (int i = 1; i < argc; i++) {
         if (argv[i][0] == '-' && argv[i][1]) {
             if (argv[i][1] == '-' && argv[i][2] == 'f' /* --full */) mode = MD_HTML_FULL;
-            else { fprintf(stderr, "usage: %s [--full] [file]\n", argv[0]); return 2; }
+            else if (argv[i][1] == '-' && argv[i][2] == 't' /* --tgmd */) tgmd = 1;
+            else { fprintf(stderr, "usage: %s [--full|--tgmd] [file]\n", argv[0]); return 2; }
         } else {
             path = argv[i];
         }
@@ -55,8 +60,22 @@ int main(int argc, char **argv) {
     if (!out) { fprintf(stderr, "%s: out of memory\n", argv[0]); return 1; }
 
     String input = {(u8 *)src, (isize)n};
-    int wrote = md_to_html(input, out, out_cap, mode);
-    if (wrote < 0) { fprintf(stderr, "%s: conversion failed\n", argv[0]); return 1; }
+    int wrote;
+    if (tgmd) {
+        isize arena_size = n * 128 + (1 << 16);
+        if (arena_size < (isize)64 * 1024 * 1024) arena_size = (isize)64 * 1024 * 1024;
+        void *arena = malloc((size_t)arena_size);
+        if (!arena) { fprintf(stderr, "%s: out of memory\n", argv[0]); return 1; }
+        Node *doc = md_parse(input, arena, arena_size);
+        if (!doc) { fprintf(stderr, "%s: conversion failed\n", argv[0]); return 1; }
+        md_render_tgmd(doc, out, out_cap);
+        wrote = 0;
+        while (wrote < out_cap && out[wrote] != '\0') wrote++;
+        free(arena);
+    } else {
+        wrote = md_to_html(input, out, out_cap, mode);
+        if (wrote < 0) { fprintf(stderr, "%s: conversion failed\n", argv[0]); return 1; }
+    }
 
     fwrite(out, 1, (size_t)wrote, stdout);
     free(out);

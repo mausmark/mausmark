@@ -41,6 +41,10 @@ Node *md_parse(String input, void *arena_buf, isize arena_size);
 // Render AST to HTML.
 void md_render_html(Node *doc, char *output, int output_len, MdHtmlMode mode);
 
+// Render AST to Telegram rich-message Markdown (the string sent verbatim in
+// sendRichMessage's rich_message.markdown). Canonicalizes the source syntax.
+void md_render_tgmd(Node *doc, char *output, int output_len);
+
 // Free AST (no-op for arena allocation; kept for API stability).
 void md_free(Node *doc);
 

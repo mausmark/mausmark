@@ -31,3 +31,18 @@ int mm_convert(char *in, int in_len, char *out, int out_cap,
     while (len < out_cap && out[len] != '\0') len++;
     return len;
 }
+
+// Parse markdown and re-emit it as Telegram rich-message Markdown into out.
+// Same buffer-placement contract as mm_convert. Returns bytes written, or -1.
+__attribute__((export_name("mm_to_tgmd")))
+int mm_to_tgmd(char *in, int in_len, char *out, int out_cap,
+               void *arena, int arena_size) {
+    String input = {(u8 *)in, (isize)in_len};
+    Node *doc = md_parse(input, arena, (isize)arena_size);
+    if (!doc) return -1;
+    md_render_tgmd(doc, out, out_cap);
+
+    int len = 0;
+    while (len < out_cap && out[len] != '\0') len++;
+    return len;
+}

@@ -10,33 +10,27 @@ CFLAGS="-O2 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -I."
 # Optional: Treat warnings as errors
 [ "${WERROR:-0}" = "1" ] && CFLAGS="$CFLAGS -Werror"
 
-# Core: single unity translation unit (os.c includes markdown.c includes base.h),
-# compiled freestanding — no hosted libc assumptions in the core.
-build_core() {
-    $CC $CFLAGS -ffreestanding -c os.c -o core.o
-}
+# Unity build: each binary is a single translation unit. The consumer source
+# (#includes os.c -> markdown.c -> base.h) is compiled and linked in one step,
+# so the core inlines into the consumer instead of crossing an object boundary.
+# -ffreestanding keeps the core's codegen identical to the wasm build (no hosted
+# libc assumptions in the core); libc is still linked for the consumer's IO.
 
 cmd=${1:-test}
 case "$cmd" in
     test)
-        build_core
-        # Test harness: a hosted consumer (uses libc behind the test boundary).
-        $CC $CFLAGS -c test/test.c -o test/test.o
-        $CC $CFLAGS core.o test/test.o -o markdown_test
+        # Test harness: hosted consumer; test.c includes os.c (the core).
+        $CC $CFLAGS -ffreestanding test/test.c -o markdown_test
         ./markdown_test
         ;;
     bench)
-        build_core
         # Benchmark harness: hosted consumer; reads a workload file and times it.
-        $CC $CFLAGS -c test/bench.c -o test/bench.o
-        $CC $CFLAGS core.o test/bench.o -o markdown_bench
+        $CC $CFLAGS -ffreestanding test/bench.c -o markdown_bench
         ./markdown_bench ${2:+"$2"}
         ;;
     cli)
-        build_core
         # CLI: hosted consumer; markdown (file arg or stdin) -> HTML on stdout.
-        $CC $CFLAGS -c cli.c -o cli.o
-        $CC $CFLAGS core.o cli.o -o mausmark
+        $CC $CFLAGS -ffreestanding cli.c -o mausmark
         ;;
     wasm)
         # Browser build: wasm.c is a sibling os-layer (unity TU, no mmap).

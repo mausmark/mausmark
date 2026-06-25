@@ -788,6 +788,7 @@ static void run_conformance(const char *name, const char *text_path, const char 
 
 static void conformance_check(void) {
     run_conformance("syntax", "test/cases/syntax.text", "test/cases/syntax.expected.html");
+    run_conformance("basics", "test/cases/basics.text", "test/cases/basics.expected.html");
     run_conformance("tahoe",  "test/cases/tahoe.text",  "test/cases/tahoe.expected.html");
 }
 

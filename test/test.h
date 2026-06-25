@@ -1,7 +1,7 @@
 #ifndef TEST_H
 #define TEST_H
 
-#include "../markdown.h"
+#include "../os.c"
 #include <stdio.h>
 #include <string.h>
 
