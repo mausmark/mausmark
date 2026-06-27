@@ -16,7 +16,7 @@
 </style>
 <header>
   <b>mausmark</b>
-  <label><input type="checkbox" id="full"> full document</label>
+  <span>parse → tree → DOM</span>
   <span id="stat"></span>
 </header>
 <main>
@@ -28,7 +28,7 @@ A freestanding C markdown parser, compiled to **WebAssembly**.
 - bring-your-own arena
 - *fast*
 
-> Type on the left; HTML renders on the right.
+> Type on the left; the DOM is built on the right.
 
 [Open project page](https://myshkin.eu/mausmark).
 </textarea>
@@ -36,11 +36,13 @@ A freestanding C markdown parser, compiled to **WebAssembly**.
 </main>
 
 <script type="module">
-// Minimal glue: the wasm module owns no allocator — JS lays out input, output
-// and arena buffers in linear memory above __heap_base (end of static data),
-// mirroring the project's "caller provides the buffer" design.
-// instantiateStreaming needs an application/wasm MIME; fall back to a buffer
-// instantiate so this works under any static file server (e.g. python -m http.server).
+// The wasm module parses to an AST and flattens it to struct-of-arrays columns
+// in linear memory (mm_parse_dom). JS reads those columns as typed-array views
+// and builds the DOM with createElement/appendChild — no HTML string crosses the
+// boundary. The module owns no allocator: JS lays out the input and two arenas
+// (parse / flatten) above __heap_base, mirroring the "caller provides the buffer"
+// design. instantiateStreaming needs an application/wasm MIME; fall back to a
+// buffer instantiate so this works under any static file server.
 async function load() {
   try { return (await WebAssembly.instantiateStreaming(fetch('mausmark.wasm'), {})).instance; }
   catch {
@@ -54,43 +56,164 @@ const enc = new TextEncoder();
 const dec = new TextDecoder();
 const align = n => (n + 15) & ~15;
 
-function convert(md, full) {
+// NodeType (order mirrors the enum in markdown.c).
+const T = {
+  DOC: 0, PARAGRAPH: 1, HEADER: 2, BLOCKQUOTE: 3, LIST: 4, LIST_ITEM: 5,
+  CODE_BLOCK: 6, HR: 7, TEXT: 8, EMPH: 9, STRONG: 10, CODE_SPAN: 11,
+  LINK: 12, IMAGE: 13, HTML: 14, LINE_BREAK: 15, SPAN: 16, CUSTOM: 17,
+};
+
+// Parse `md` and return SoA column views over linear memory, or null on failure.
+function parse(md) {
   const bytes = enc.encode(md);
   const inLen = bytes.length;
   const inPtr = align(heapBase);
-  const outCap = inLen * 8 + 65536;
-  const outPtr = align(inPtr + inLen);
-  const arenaSize = Math.max(inLen * 128 + 65536, 64 * 1024 * 1024);
-  const arenaPtr = align(outPtr + outCap);
+  const pSize = Math.max(inLen * 128 + 65536, 64 * 1024 * 1024); // parse arena
+  const pPtr = align(inPtr + inLen);
+  const fSize = inLen * 64 + 65536;                              // flatten arena
+  const fPtr = align(pPtr + pSize);
 
-  const needed = arenaPtr + arenaSize;
+  const needed = fPtr + fSize;
   const have = ex.memory.buffer.byteLength;
   if (needed > have) ex.memory.grow(Math.ceil((needed - have) / 65536));
 
   new Uint8Array(ex.memory.buffer, inPtr, inLen).set(bytes);
-  const n = ex.mm_convert(inPtr, inLen, outPtr, outCap, arenaPtr, arenaSize, full ? 0 : 1);
-  if (n < 0) return null;
-  return dec.decode(new Uint8Array(ex.memory.buffer, outPtr, n));
+  const h = ex.mm_parse_dom(inPtr, inLen, pPtr, pSize, fPtr, fSize);
+  if (h < 0) return null;
+
+  // MdDom header: 10 consecutive i32 (n + 9 column base pointers).
+  const buf = ex.memory.buffer;
+  const hdr = new Int32Array(buf, h, 10);
+  const n = hdr[0];
+  const i32 = p => new Int32Array(buf, p, n);
+  return {
+    n,
+    type:      new Uint8Array(buf, hdr[1], n),
+    skip:      i32(hdr[2]),
+    aux:       i32(hdr[3]),
+    text:      i32(hdr[4]), textLen:  i32(hdr[5]),
+    url:       i32(hdr[6]), urlLen:   i32(hdr[7]),
+    title:     i32(hdr[8]), titleLen: i32(hdr[9]),
+  };
+}
+
+// Decode a slice column entry (ptr/len) to a string. Re-fetch the buffer view
+// each call: a prior memory.grow() would have detached an older view.
+function slice(ptr, len) {
+  return len > 0 ? dec.decode(new Uint8Array(ex.memory.buffer, ptr, len)) : '';
+}
+
+// Append the children of node i (preorder span (i, skip[i])) into `parent`.
+function children(d, i, parent) {
+  for (let j = i + 1; j < d.skip[i]; j = d.skip[j]) build(d, j, parent);
+}
+
+// Build node i and append it to `parent`. Mirrors render_node's element mapping.
+function build(d, i, parent) {
+  const t = d.type[i];
+  switch (t) {
+    case T.DOC:
+    case T.SPAN: // inline container: no wrapper element
+      children(d, i, parent);
+      return;
+    case T.TEXT:
+      parent.appendChild(document.createTextNode(slice(d.text[i], d.textLen[i])));
+      return;
+    case T.CODE_SPAN: {
+      const code = document.createElement('code');
+      code.appendChild(document.createTextNode(slice(d.text[i], d.textLen[i])));
+      parent.appendChild(code);
+      return;
+    }
+    case T.HR:         parent.appendChild(document.createElement('hr')); return;
+    case T.LINE_BREAK: parent.appendChild(document.createElement('br')); return;
+    case T.LINK: {
+      const a = document.createElement('a');
+      a.setAttribute('href', slice(d.url[i], d.urlLen[i]));
+      if (d.titleLen[i] > 0) a.setAttribute('title', slice(d.title[i], d.titleLen[i]));
+      children(d, i, a);
+      parent.appendChild(a);
+      return;
+    }
+    case T.IMAGE: {
+      const img = document.createElement('img');
+      img.setAttribute('src', slice(d.url[i], d.urlLen[i]));
+      img.setAttribute('alt', slice(d.text[i], d.textLen[i]));
+      if (d.titleLen[i] > 0) img.setAttribute('title', slice(d.title[i], d.titleLen[i]));
+      parent.appendChild(img);
+      return;
+    }
+    case T.CODE_BLOCK: {
+      const pre = document.createElement('pre');
+      const code = document.createElement('code');
+      let text = '';
+      if (d.skip[i] > i + 1) for (let j = i + 1; j < d.skip[i]; j = d.skip[j]) text += slice(d.text[j], d.textLen[j]);
+      else text = slice(d.text[i], d.textLen[i]);
+      code.appendChild(document.createTextNode(text));
+      pre.appendChild(code);
+      parent.appendChild(pre);
+      return;
+    }
+    case T.HTML: {
+      // Raw passthrough: the one case that can't use createElement. Parse the
+      // raw markup into nodes via a <template>. SECURITY: no sanitization in the
+      // parser (javascript:, inline event handlers and <script> pass through) —
+      // for untrusted markdown, sanitize before inserting.
+      let html = '';
+      if (d.skip[i] > i + 1) for (let j = i + 1; j < d.skip[i]; j = d.skip[j]) html += slice(d.text[j], d.textLen[j]);
+      else html = slice(d.text[i], d.textLen[i]);
+      const tpl = document.createElement('template');
+      tpl.innerHTML = html;
+      parent.appendChild(tpl.content);
+      return;
+    }
+    case T.CUSTOM:
+      if (d.textLen[i] > 0) parent.appendChild(document.createTextNode(slice(d.text[i], d.textLen[i])));
+      return;
+  }
+  // Container elements with a wrapping tag.
+  let el;
+  if (t === T.PARAGRAPH)       el = document.createElement('p');
+  else if (t === T.HEADER)     el = document.createElement('h' + d.aux[i]);
+  else if (t === T.BLOCKQUOTE) el = document.createElement('blockquote');
+  else if (t === T.LIST)       el = document.createElement((d.aux[i] & 2) ? 'ol' : 'ul');
+  else if (t === T.EMPH)       el = document.createElement('em');
+  else if (t === T.STRONG)     el = document.createElement('strong');
+  else if (t === T.LIST_ITEM) {
+    el = document.createElement('li');
+    if (d.aux[i] & 1) {
+      children(d, i, el); // loose: render item content as-is (paragraphs kept)
+    } else {
+      // Tight item: a child paragraph's content renders without a <p> wrapper.
+      for (let j = i + 1; j < d.skip[i]; j = d.skip[j]) {
+        if (d.type[j] === T.PARAGRAPH) children(d, j, el);
+        else build(d, j, el);
+      }
+    }
+    parent.appendChild(el);
+    return;
+  } else {
+    return; // unknown type: skip
+  }
+  children(d, i, el);
+  parent.appendChild(el);
 }
 
 const inEl = document.getElementById('in');
 const outEl = document.getElementById('out');
-const fullEl = document.getElementById('full');
 const statEl = document.getElementById('stat');
 
 function render() {
   const t = performance.now();
-  // NOTE: no URL sanitization in the parser — fine for this local demo's own
-  // input. For untrusted markdown, run the output through a sanitizer first.
-  const html = convert(inEl.value, fullEl.checked);
+  const d = parse(inEl.value);
+  if (!d) { outEl.textContent = '(parse failed)'; statEl.textContent = ''; return; }
+  const frag = document.createDocumentFragment();
+  build(d, 0, frag); // node 0 is the DOC root
   const ms = (performance.now() - t).toFixed(2);
-  if (html === null) { outEl.textContent = '(parse failed)'; return; }
-  if (fullEl.checked) { outEl.textContent = html; }   // show raw <html> markup
-  else { outEl.innerHTML = html; }
-  statEl.textContent = `${inEl.value.length} B → ${html.length} B · ${ms} ms`;
+  outEl.replaceChildren(frag);
+  statEl.textContent = `${inEl.value.length} B · ${d.n} nodes · ${ms} ms`;
 }
 
 inEl.addEventListener('input', render);
-fullEl.addEventListener('change', render);
 render();
 </script>

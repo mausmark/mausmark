@@ -117,20 +117,6 @@ int main(int argc, char **argv) {
     isize nodes = md_node_count(doc);
     isize node_sz = md_node_size();
 
-#ifdef MD_FLAT_PROTO
-    // Flat-render correctness gate: must equal the pointer renderer byte-for-byte.
-    char *out2 = malloc((size_t)out_cap);
-    isize flat_size = nodes * 64 + (1 << 16);
-    void *flat_scratch = malloc((size_t)flat_size);
-    if (!out2 || !flat_scratch) { fprintf(stderr, "bench: out of memory (flat)\n"); return 1; }
-    MdFlat *f = md_flatten(doc, flat_scratch, flat_size);
-    if (!f) { fprintf(stderr, "bench: flatten failed\n"); return 1; }
-    md_render_flat(f, out2, out_cap, MD_HTML_FRAGMENT);
-    int flat_ok = (strlen(out) == strlen(out2)) && memcmp(out, out2, strlen(out)) == 0;
-    double rflat_med, rflat_lo, rflat_hi;
-    double flat_med, flat_lo, flat_hi;
-#endif
-
     double mb = (double)n / (1024.0 * 1024.0);
     double parse_med, parse_lo, parse_hi;
     double rptr_med, rptr_lo, rptr_hi;
@@ -151,16 +137,6 @@ int main(int argc, char **argv) {
     TIME_PHASE(rptr_med, rptr_lo, rptr_hi,
                { md_render_html(doc, out, out_cap, MD_HTML_FRAGMENT); g_sink += (u32)(u8)out[0]; });
 
-#ifdef MD_FLAT_PROTO
-    // Render only, flat SoA. Flatten once, then time the linear walk.
-    f = md_flatten(doc, flat_scratch, flat_size);
-    TIME_PHASE(rflat_med, rflat_lo, rflat_hi,
-               { md_render_flat(f, out2, out_cap, MD_HTML_FRAGMENT); g_sink += (u32)(u8)out2[0]; });
-
-    // Flatten only (the prototype's extra pass).
-    TIME_PHASE(flat_med, flat_lo, flat_hi,
-               { MdFlat *g = md_flatten(doc, flat_scratch, flat_size); g_sink += g ? 1u : 0u; });
-#endif
 
     // Combined parse+render (reparses the arena; doc/f are stale after this).
     TIME_PHASE(comb_med, comb_lo, comb_hi,
@@ -188,31 +164,18 @@ int main(int argc, char **argv) {
            parse_med, parse_lo, parse_hi, mb / parse_med * 1e6);
     printf("render ptr:   %9.2f MB/s median (%.2f..%.2f), %.3f us/doc\n",
            rptr_med, rptr_lo, rptr_hi, mb / rptr_med * 1e6);
-#ifdef MD_FLAT_PROTO
-    printf("render flat:  %9.2f MB/s median (%.2f..%.2f), %.3f us/doc  [%s]\n",
-           rflat_med, rflat_lo, rflat_hi, mb / rflat_med * 1e6,
-           flat_ok ? "byte-identical" : "MISMATCH");
-    printf("flatten:      %9.2f MB/s median (%.2f..%.2f), %.3f us/doc\n",
-           flat_med, flat_lo, flat_hi, mb / flat_med * 1e6);
-#endif
     printf("parse+render: %9.2f MB/s median (%.2f..%.2f), %.3f us/doc\n",
            comb_med, comb_lo, comb_hi, mb / comb_med * 1e6);
     printf("memcpy:       %9.2f MB/s median (%.2f..%.2f)\n",
            base_med, base_lo, base_hi);
     printf("\n");
     printf("render share R:        %.1f%% of parse+render time\n", render_share * 100.0);
-#ifdef MD_FLAT_PROTO
-    printf("flat render speedup:   %.2fx vs pointer render\n", rflat_med / rptr_med);
-#endif
     printf("node memory (AoS):     %.0f KB  (%lld nodes x %lld B)\n",
            (double)(nodes * node_sz) / 1024.0, (long long)nodes, (long long)node_sz);
     printf("ratio:        %.2fx of median memcpy (target <10x) %s\n",
            base_med / comb_med, base_med / comb_med < 10.0 ? "OK" : "OVER TARGET");
 
     (void)g_sink;
-#ifdef MD_FLAT_PROTO
-    free(flat_scratch); free(out2);
-#endif
     free(cp); free(out); free(arena); free(src);
     return 0; // informational, like the conformance check
 }

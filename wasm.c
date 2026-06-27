@@ -46,3 +46,20 @@ int mm_to_tgmd(char *in, int in_len, char *out, int out_cap,
     while (len < out_cap && out[len] != '\0') len++;
     return len;
 }
+
+// Parse markdown and flatten it to SoA columns for the JS DOM builder. Parse
+// and flatten each re-init their arena, so they take separate regions: the tree
+// lives in p_arena, the columns (and the MdDom header) in f_arena. The columns
+// hold slice pointers into in / p_arena, both of which stay live. Returns the
+// MdDom header's offset in linear memory (JS reads n + column base offsets from
+// it), or -1 on parse / flatten failure.
+__attribute__((export_name("mm_parse_dom")))
+int mm_parse_dom(char *in, int in_len, void *p_arena, int p_size,
+                 void *f_arena, int f_size) {
+    String input = {(u8 *)in, (isize)in_len};
+    Node *doc = md_parse(input, p_arena, (isize)p_size);
+    if (!doc) return -1;
+    MdDom *d = md_flatten_dom(doc, f_arena, (isize)f_size);
+    if (!d) return -1;
+    return (int)(isize)d; // wasm32: pointer == offset into linear memory
+}

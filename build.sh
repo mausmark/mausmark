@@ -32,6 +32,11 @@ case "$cmd" in
         # CLI: hosted consumer; markdown (file arg or stdin) -> HTML on stdout.
         $CC $CFLAGS -ffreestanding cli.c -o mausmark
         ;;
+    debug)
+        # Debug build: no optimization, debug symbols for cli.
+        CFLAGS="-O0 -g -Wall -Wextra -Wpedantic -Wshadow -Wconversion -I."
+        $CC $CFLAGS -ffreestanding cli.c -o mausmark_debug
+        ;;
     wasm)
         # Browser build: wasm.c is a sibling os-layer (unity TU, no mmap).
         # Apple clang ships no wasm backend; use Homebrew llvm + lld.
@@ -49,7 +54,7 @@ case "$cmd" in
         ls -l web/mausmark.wasm
         ;;
     *)
-        echo "usage: $0 [test|bench [input-file]|cli]" >&2
+        echo "usage: $0 [test|bench [input-file]|cli|debug]" >&2
         exit 2
         ;;
 esac

@@ -48,30 +48,33 @@ void md_render_tgmd(Node *doc, char *output, int output_len);
 // Free AST (no-op for arena allocation; kept for API stability).
 void md_free(Node *doc);
 
-// =============================================================================
-// Stage-1 SoA prototype (measurement scaffolding; removed when Stage 2 lands).
-// Flattens the pointer tree into preorder arrays so the render-side win of a
-// struct-of-arrays layout can be measured in isolation before the direct-build
-// conversion is committed.
-// =============================================================================
-// Node count (DFS) and sizeof(Node), for the AoS-vs-SoA memory model.
+// Node count (DFS) and sizeof(Node).
 isize md_node_count(Node *doc);
 isize md_node_size(void);
 
 // Bench helper: run only the classify pre-pass (cost isolation).
 int md_classify_only(String input, void *arena_buf, isize arena_size);
 
-// Flat SoA render path: measurement scaffolding, gated out of normal builds.
-// The layout did not speed up render (Stage-1 ceiling result); kept behind the
-// flag for reproducibility. Enable with -DMD_FLAT_PROTO.
-#ifdef MD_FLAT_PROTO
-typedef struct MdFlat MdFlat;
+// =============================================================================
+// SoA flatten for the JS-DOM boundary (WASM mm_parse_dom export).
+// Preorder columns; skip[i] is one past node i's subtree end, so the tree is
+// walkable without sibling pointers: first_child = i+1 iff skip[i] > i+1, and
+// the sibling step is j = skip[j]. text/url/title hold slice-start pointers into
+// linear memory (NULL when absent); on wasm32 each is a 4-byte offset JS reads
+// directly as an Int32 index into memory.buffer. JS walks these typed-array
+// columns to build the DOM — no per-node struct layout crosses the boundary.
+// =============================================================================
+typedef struct MdDom {
+    isize n;                     // node count
+    u8 *type;                    // u8[n]   NodeType
+    i32 *skip;                   // i32[n]  one past subtree end
+    i32 *aux;                    // i32[n]  header level, or (ordered<<1)|loose
+    const u8 **text;  i32 *text_len;   // raw_text slice (TEXT/CODE/HTML/img alt)
+    const u8 **url;   i32 *url_len;     // LINK/IMAGE url
+    const u8 **title; i32 *title_len;   // LINK/IMAGE title
+} MdDom;
 
-// Flatten doc into SoA arrays carved from scratch. NULL if scratch too small.
-MdFlat *md_flatten(Node *doc, void *scratch, isize scratch_size);
-
-// Render from the flat arrays. Output must match md_render_html byte-for-byte.
-void md_render_flat(MdFlat *f, char *output, int output_len, MdHtmlMode mode);
-#endif
+// Flatten doc into SoA columns carved from scratch. NULL if scratch too small.
+MdDom *md_flatten_dom(Node *doc, void *scratch, isize scratch_size);
 
 #endif // MARKDOWN_H
