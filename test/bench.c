@@ -15,7 +15,17 @@
 // repetitions with median/best/worst reported and ratios taken from medians.
 // Core migration and frequency noise on heterogeneous CPUs only average out
 // over long runs — single short samples are not comparable run to run.
-#include "../os.c"  // unity build: pull in the core so md_parse/etc inline here
+#include "base.h"
+
+#include "parser.h"
+#include "parser.c"
+
+#include "render.c"
+
+#include "test.h"
+
+#include "os.h"
+#include "os.c"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

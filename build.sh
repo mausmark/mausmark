@@ -30,12 +30,12 @@ case "$cmd" in
         ;;
     cli)
         # CLI: hosted consumer; markdown (file arg or stdin) -> HTML on stdout.
-        $CC $CFLAGS -ffreestanding cli.c -o mausmark
+        $CC $CFLAGS -ffreestanding mausmark.c -o mausmark
         ;;
     debug)
         # Debug build: no optimization, debug symbols for cli.
         CFLAGS="-O0 -g -Wall -Wextra -Wpedantic -Wshadow -Wconversion -I."
-        $CC $CFLAGS -ffreestanding cli.c -o mausmark_debug
+        $CC $CFLAGS -ffreestanding mausmark.c -o mausmark_debug
         ;;
     wasm)
         # Browser build: wasm.c is a sibling os-layer (unity TU, no mmap).

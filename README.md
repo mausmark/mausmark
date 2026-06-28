@@ -1,9 +1,7 @@
 # Mausmark
 
-A fast, dependency-free Markdown parser in C. Doesn’t use standard
-library, allocates from a single caller-provided arena, and compiles to native
-or WebAssembly from the same source. One header and one `.c` file drop into any
-project.
+A fast, dependency-free Markdown parser.
+Produces a tree of the document, leaving most of peculiarities to renderer.
 
 -   The core is freestanding C (`-ffreestanding`): no `malloc`, `printf`,
     `memcpy`, or `string.h`. Memory comes from a single caller-provided arena,
@@ -19,9 +17,43 @@ project.
     ./build.sh cli                 # builds ./mausmark
     ./mausmark README.md           # markdown file -> HTML on stdout
     cat README.md | ./mausmark     # or read stdin
-    ./mausmark --full file.md      # wrap output in <html><body>...</body></html>
+    ./mausmark format file.md      # reformat markdown ->  markdown
 
 Default output is an HTML fragment; `--full` emits a complete document.
+
+## Decisions & divergences
+
+The project has started as a simple Markdown tool. It became clear that
+there’s no use of the parser that doesn’t recognise some features that are
+commonly associated with Markdown.
+Currently the project targets some complience with CommonMark spec.
+Current intentional choicesand gaps:
+
+-   **Backslash escapes** use original Markdown’s set (``\ ` * _ { } [ ] ( ) # + - . !``),
+    not CommonMark’s full ASCII-punctuation set. A backslash before any other byte
+    is a literal backslash.
+-   **Fenced code** uses backtick fences only (` ``` `, ≥3) starting at column 0 —
+    no `~~~` fences and no leading-space indentation. The info string (language)
+    after an opening fence is recognized but discarded.
+-   **Reference links are resolved by the renderer, not the parser.** The parser
+    emits a link/image node carrying only the reference label and style; the HTML
+    renderer looks the label up against the document's definitions and, when there
+    is no match, emits the literal source text (`[text]`, `[text][id]`, `[text][]`).
+-   **Blockquote marker** consumes `>` plus up to 3 following spaces (so the 4-column
+    `>   ` marker round-trips); indented code inside a quote therefore needs
+    `>` + 3 + 4 spaces of indent rather than CommonMark's `>` + 1 + 4.
+-   **Paragraph continuation lines** are left-trimmed (CommonMark behavior) — leading
+    whitespace on wrapped lines is not content.
+-   **Whitespace after a block marker** (1–3 spaces) is normalized away in the AST.
+
+## TODO:
+
+-   make `md_render_html` CommonMark-exact and wire the spec suite as a test gate;
+-   resolve reference-link labels in the Telegram (`md_render_tgmd`) and WASM DOM
+    (`md_flatten_dom`) renderers — only `md_render_html` resolves today, so those
+    paths emit an empty url for reference links;
+-   support leading whitespace before ordered-list numbers so items align by the
+    dot (` 9.` / `10.`).
 
 ## Embedding
 
@@ -35,7 +67,7 @@ Include `os.c` — it pulls in `markdown.c` and provides `md_to_html`, which mma
 a worst-case arena, parses, renders, and frees it.
 
     #include "os.c"
-
+    
     String input = { (u8 *)src, src_len };       // not null-terminated
     int n = md_to_html(input, out, out_cap, MD_HTML_FRAGMENT);
     // n = bytes written to out, or -1 on error
@@ -46,7 +78,7 @@ The core takes an arena and returns the AST. `md_parse` bump-allocates from the
 arena; `md_render_html` writes to the output buffer.
 
     #include "markdown.h"
-
+    
     Node *doc = md_parse(input, arena_buf, arena_size);  // NULL on error
     md_render_html(doc, out, out_cap, MD_HTML_FRAGMENT);
     md_free(doc);                                        // no-op; kept for stability
@@ -91,24 +123,16 @@ are informational (single machine, M3 Pro, sanitizer-free builds).
 
 | Input                               | parse+render | vs memcpy |
 |-------------------------------------|-------------:|----------:|
-| `syntax.text` (27 KB, syntax-dense) |   ~1.06 GB/s |      ~73× |
-| `mobydick.md` (1.2 MB, prose)       |   ~3.26 GB/s |      ~25× |
+| `syntax.text` (27 KB, syntax-dense) |   ~1.06 GB/s |      ~75× |
+| `mobydick.md` (1.2 MB, prose)       |   ~3.67 GB/s |      ~22× |
 
 For context, a one-off run against cmark 0.31.2 on the same harness measured
 ~8–18× faster across fixtures — though cmark allocates and frees its AST per
 call while this bench reuses one arena, so part of that gap is allocation, not
 parsing.
 
-The project's target is <10× memcpy; the syntax-dense fixture is ~73×
-currently. Render is ~31% of parse+render time; the AST node is 56 bytes.
-
-## Scope
-
-Targets the original **Markdown.pl 1.0.1** rules. Against the CommonMark 0.31.2 spec
-it passes ~45% (conformance not a target).
-
-Not implemented (some by design, some for now): fenced code blocks, SmartyPants (curly
-quotes, em/en-dashes, ellipses), footnotes, and shortcut reference links.
+The project's target is <10× memcpy; the syntax-dense fixture is ~75×
+currently. Render is ~33% of parse+render time; the AST node is 56 bytes.
 
 ## Status
 
@@ -117,3 +141,4 @@ Pre-alpha. Actively developed. Project page with demo: https://myshkin.eu/mausma
 ## License
 
 MIT. See [LICENSE](LICENSE).
+

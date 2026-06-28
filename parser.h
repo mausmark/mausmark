@@ -45,6 +45,14 @@ void md_render_html(Node *doc, char *output, int output_len, MdHtmlMode mode);
 // sendRichMessage's rich_message.markdown). Canonicalizes the source syntax.
 void md_render_tgmd(Node *doc, char *output, int output_len);
 
+// Render AST to canonical Markdown (the `format` command): blocks separated by
+// a blank line, marker blocks padded so content starts at column 4, continuation
+// lines indented 4 spaces. Re-parsing the output yields an identical AST.
+void md_render_fmt(Node *doc, char *output, int output_len);
+
+// Strict structural+content equality of two ASTs (round-trip verification).
+int md_ast_equal(Node *a, Node *b);
+
 // Free AST (no-op for arena allocation; kept for API stability).
 void md_free(Node *doc);
 

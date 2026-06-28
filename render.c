@@ -25,6 +25,7 @@ typedef struct {
     const u8 *base;
     isize len;
     const u64 *esc; // NULL disables the bitmap path
+    LinkRef *refs;  // link reference definitions, for resolving reference links
 } RenderSrc;
 
 // Length of a complete HTML entity starting at s.data[i] == '&', else 0.
@@ -112,6 +113,28 @@ static void render_children(Node *node, Buf *hb, MdHtmlMode mode, const RenderSr
     }
 }
 
+// A reference link/image whose label has no matching definition is rendered as
+// the literal source text: the bracketed text plus the style-specific tail
+// ("[id]" for full, "[]" for collapsed, nothing for shortcut).
+static void render_ref_literal(Node *node, Buf *hb, MdHtmlMode mode, const RenderSrc *src) {
+    LinkData ld = node->link ? *node->link : (LinkData){0};
+    if (node->type == NODE_IMAGE) {
+        buf_write(hb, S("!["));
+        html_escape(hb, node->raw_text, src, 0, 1); // alt text
+    } else {
+        buf_byte(hb, '[');
+        render_children(node, hb, mode, src);
+    }
+    buf_byte(hb, ']');
+    if (node->level == REF_FULL) {
+        buf_byte(hb, '[');
+        html_escape(hb, ld.label, src, 0, 1);
+        buf_byte(hb, ']');
+    } else if (node->level == REF_COLLAPSED) {
+        buf_write(hb, S("[]"));
+    }
+}
+
 static void render_node(Node *node, Buf *hb, MdHtmlMode mode, const RenderSrc *src) {
     if (!node) return;
 
@@ -121,8 +144,11 @@ static void render_node(Node *node, Buf *hb, MdHtmlMode mode, const RenderSrc *s
                 buf_write(hb, S("<html><body>"));
             }
             // Top-level blocks are separated by a blank line (Markdown.pl style).
+            // Reference-definition blocks are invisible: skip them entirely so no
+            // separator is emitted around them (HTML stays as if they weren't there).
             int first = 1;
             for (Node *child = node->first_child; child; child = child->next_sibling) {
+                if (child->type == NODE_REF_DEFS) continue;
                 if (!first) buf_write(hb, S("\n\n"));
                 first = 0;
                 render_node(child, hb, mode, src);
@@ -176,6 +202,13 @@ static void render_node(Node *node, Buf *hb, MdHtmlMode mode, const RenderSrc *s
 
         case NODE_LINK: {
             LinkData ld = node->link ? *node->link : (LinkData){0};
+            if (node->level != REF_INLINE) {
+                // Reference link: resolve the label now. No definition => literal.
+                LinkRef *r = src ? lookup_ref(src->refs, ld.label) : NULL;
+                if (!r) { render_ref_literal(node, hb, mode, src); break; }
+                ld.url = r->url;
+                ld.title = r->title;
+            }
             buf_write(hb, S("<a href=\""));
             html_escape(hb, ld.url, src, 1, 1);
             buf_byte(hb, '"');
@@ -192,6 +225,12 @@ static void render_node(Node *node, Buf *hb, MdHtmlMode mode, const RenderSrc *s
 
         case NODE_IMAGE: {
             LinkData ld = node->link ? *node->link : (LinkData){0};
+            if (node->level != REF_INLINE) {
+                LinkRef *r = src ? lookup_ref(src->refs, ld.label) : NULL;
+                if (!r) { render_ref_literal(node, hb, mode, src); break; }
+                ld.url = r->url;
+                ld.title = r->title;
+            }
             buf_write(hb, S("<img src=\""));
             html_escape(hb, ld.url, src, 1, 1);
             buf_write(hb, S("\" alt=\""));
@@ -273,6 +312,10 @@ static void render_node(Node *node, Buf *hb, MdHtmlMode mode, const RenderSrc *s
                 buf_write(hb, node->raw_text);
             }
             break;
+
+        case NODE_REF_DEFS:
+        case NODE_REF_DEF:
+            break; // link reference definitions produce no HTML
     }
 }
 
@@ -283,6 +326,7 @@ void md_render_html(Node *doc, char *output, int output_len, MdHtmlMode mode) {
         src.base = doc->src->base;
         src.len = doc->src->len;
         src.esc = doc->src->esc_bits;
+        src.refs = doc->src->refs;
     }
     render_node(doc, &hb, mode, &src);
     if (hb.len < hb.cap) {
@@ -313,6 +357,10 @@ static void dom_emit(MdDom *d, isize *cur, Node *node) {
         aux = (node->list_meta.ordered ? 2 : 0) | (node->list_meta.loose ? 1 : 0);
     }
     d->aux[idx] = aux;
+    // TODO: reference links (level != REF_INLINE) carry an empty url here — the
+    // label is in node->link->label and is not yet resolved against the doc's
+    // ref defs on this DOM path (only md_render_html resolves). Wire a resolver
+    // through md_flatten_dom (doc->src->refs) to fill url/title for references.
     if ((node->type == NODE_LINK || node->type == NODE_IMAGE) && node->link) {
         d->url[idx]       = node->link->url.data;
         d->url_len[idx]   = (i32)node->link->url.len;
@@ -322,7 +370,10 @@ static void dom_emit(MdDom *d, isize *cur, Node *node) {
         d->url[idx] = 0;   d->url_len[idx] = 0;
         d->title[idx] = 0; d->title_len[idx] = 0;
     }
-    for (Node *c = node->first_child; c; c = c->next_sibling) dom_emit(d, cur, c);
+    for (Node *c = node->first_child; c; c = c->next_sibling) {
+        if (c->type == NODE_REF_DEFS) continue; // non-visual; excluded from the DOM
+        dom_emit(d, cur, c);
+    }
     d->skip[idx] = (i32)*cur;
 }
 
@@ -345,6 +396,7 @@ MdDom *md_flatten_dom(Node *doc, void *scratch, isize scratch_size) {
     if (a->oom) return NULL;
     isize cur = 0;
     dom_emit(d, &cur, doc);
+    d->n = cur; // ref-def subtrees are skipped, so the emitted count may be < n
     return d;
 }
 
@@ -358,14 +410,19 @@ MdDom *md_flatten_dom(Node *doc, void *scratch, isize scratch_size) {
 // parse yet (==mark==, ||spoiler||, tables, task lists) are simply not produced.
 // =============================================================================
 
-// Escape characters that would otherwise start Telegram markdown syntax. Code
-// spans / URLs are emitted raw (the caller skips this for those contexts).
-static void tgmd_escape(Buf *b, String s) {
+// Escape characters that would otherwise start inline markdown syntax. The
+// format mode (full=0) escapes the inline-construct starters so a literal that
+// was escaped in the source ("\*") does not re-form a construct; the parser's
+// escape unsplits to the same literal, and md_ast_equal coalesces adjacent TEXT
+// so the extra node boundary the escape introduces does not matter. full=1
+// (Telegram) additionally escapes '~' and '|' (Telegram-only syntax).
+static void md_escape(Buf *b, String s, int full) {
     isize run = 0, i = 0;
     while (i < s.len) {
         u8 c = s.data[i];
-        if (c != '\\' && c != '*' && c != '_' && c != '`' &&
-            c != '[' && c != ']' && c != '~' && c != '|') { i++; continue; }
+        int esc = c == '\\' || c == '*' || c == '_' || c == '`' || c == '[' ||
+                  (full && (c == ']' || c == '~' || c == '|'));
+        if (!esc) { i++; continue; }
         if (i > run) buf_write(b, (String){s.data + run, i - run});
         buf_byte(b, '\\');
         buf_byte(b, c);
@@ -393,7 +450,7 @@ static void tgmd_inline_children(Node *node, Buf *b) {
 static void tgmd_inline(Node *node, Buf *b) {
     switch (node->type) {
         case NODE_TEXT:
-            tgmd_escape(b, node->raw_text);
+            md_escape(b, node->raw_text, 1);
             break;
         case NODE_STRONG:
             buf_write(b, S("**"));
@@ -411,6 +468,9 @@ static void tgmd_inline(Node *node, Buf *b) {
             buf_byte(b, '`');
             break;
         case NODE_LINK: {
+            // TODO: reference links carry an empty url (only the label is set);
+            // resolve node->link->label against the doc's ref defs here as
+            // md_render_html does. Inline links ([text](url)) are unaffected.
             LinkData ld = node->link ? *node->link : (LinkData){0};
             buf_byte(b, '[');
             tgmd_inline_children(node, b);
@@ -526,6 +586,343 @@ void md_render_tgmd(Node *doc, char *output, int output_len) {
             tgmd_block(c, &b);
             prev = c;
         }
+    }
+    if (b.len < b.cap) output[b.len] = '\0';
+}
+
+// =============================================================================
+// Format Output Mode — re-emit the AST as canonical Markdown.
+//
+// Layout rules:
+//   - blocks separated by one blank line;
+//   - a marker block's marker ('>', '-'/'*'/'+', 'N.') is padded so content
+//     starts at column 4, and appears only on the block's first line;
+//   - continuation (wrapped) lines and later blocks of the same item are
+//     indented 4 spaces per nesting level;
+//   - a blockquote's blank separator line carries a bare '>' (keeps a
+//     multi-paragraph quote one block); a list item's is a plain blank line;
+//   - code blocks render 4-space indented (fenced info strings were discarded).
+//
+// Re-parsing the output yields an identical AST (verified by md_ast_equal).
+// =============================================================================
+
+enum { FMT_PFX_MAX = 512 };
+
+// Concatenate two prefix slices into buf (clamped). Returns the joined slice.
+static String fmt_pfx(u8 *buf, String a, String b) {
+    isize n = 0;
+    for (isize i = 0; i < a.len && n < FMT_PFX_MAX; i++) buf[n++] = a.data[i];
+    for (isize i = 0; i < b.len && n < FMT_PFX_MAX; i++) buf[n++] = b.data[i];
+    return (String){buf, n};
+}
+
+// Emit a code span, choosing a backtick fence longer than any internal run and
+// padding with a space when the content abuts a backtick (CommonMark).
+static void fmt_code_span(Buf *b, String s) {
+    int maxrun = 0, cur = 0;
+    for (isize i = 0; i < s.len; i++) {
+        if (s.data[i] == '`') { cur++; if (cur > maxrun) maxrun = cur; }
+        else cur = 0;
+    }
+    int fence = maxrun + 1;
+    int pad = s.len > 0 && (s.data[0] == '`' || s.data[s.len - 1] == '`');
+    for (int i = 0; i < fence; i++) buf_byte(b, '`');
+    if (pad) buf_byte(b, ' ');
+    buf_write(b, s);
+    if (pad) buf_byte(b, ' ');
+    for (int i = 0; i < fence; i++) buf_byte(b, '`');
+}
+
+// Escaped inline text, translating soft-break '\n' into newline + continuation.
+static void fmt_text(Buf *b, String s, String cont) {
+    isize start = 0;
+    for (isize i = 0; i < s.len; i++) {
+        if (s.data[i] == '\n') {
+            md_escape(b, (String){s.data + start, i - start}, 0);
+            buf_byte(b, '\n');
+            buf_write(b, cont);
+            start = i + 1;
+        }
+    }
+    md_escape(b, (String){s.data + start, s.len - start}, 0);
+}
+
+// Raw (unescaped) multi-line content, translating '\n' into newline + cont.
+static void fmt_raw_wrapped(Buf *b, String s, String cont) {
+    isize start = 0;
+    for (isize i = 0; i < s.len; i++) {
+        if (s.data[i] == '\n') {
+            buf_write(b, (String){s.data + start, i - start});
+            buf_byte(b, '\n');
+            buf_write(b, cont);
+            start = i + 1;
+        }
+    }
+    buf_write(b, (String){s.data + start, s.len - start});
+}
+
+static void fmt_inline(Node *n, Buf *b, String cont);
+
+static void fmt_inline_children(Node *n, Buf *b, String cont) {
+    for (Node *c = n->first_child; c; c = c->next_sibling) fmt_inline(c, b, cont);
+}
+
+// Emit the part of a link/image after the closing ']' for its reference style:
+// inline (url + optional title), full ([id]), collapsed ([]), shortcut (nothing).
+static void fmt_link_tail(Buf *b, int style, LinkData ld) {
+    switch (style) {
+        case REF_FULL:
+            buf_byte(b, '['); buf_write(b, ld.label); buf_byte(b, ']');
+            break;
+        case REF_COLLAPSED:
+            buf_write(b, S("[]"));
+            break;
+        case REF_SHORTCUT:
+            break;
+        default: // REF_INLINE
+            buf_byte(b, '(');
+            buf_write(b, ld.url);
+            if (ld.title.len > 0) { buf_write(b, S(" \"")); buf_write(b, ld.title); buf_byte(b, '"'); }
+            buf_byte(b, ')');
+            break;
+    }
+}
+
+static void fmt_inline(Node *n, Buf *b, String cont) {
+    switch (n->type) {
+        case NODE_TEXT:
+            fmt_text(b, n->raw_text, cont);
+            break;
+        case NODE_STRONG: {
+            u8 d = n->level ? (u8)n->level : '*';
+            buf_byte(b, d); buf_byte(b, d);
+            fmt_inline_children(n, b, cont);
+            buf_byte(b, d); buf_byte(b, d);
+            break;
+        }
+        case NODE_EMPH: {
+            u8 d = n->level ? (u8)n->level : '*';
+            buf_byte(b, d);
+            fmt_inline_children(n, b, cont);
+            buf_byte(b, d);
+            break;
+        }
+        case NODE_CODE_SPAN:
+            fmt_code_span(b, n->raw_text);
+            break;
+        case NODE_LINK: {
+            LinkData ld = n->link ? *n->link : (LinkData){0};
+            buf_byte(b, '[');
+            fmt_inline_children(n, b, cont);
+            buf_byte(b, ']');
+            fmt_link_tail(b, n->level, ld);
+            break;
+        }
+        case NODE_IMAGE: {
+            LinkData ld = n->link ? *n->link : (LinkData){0};
+            buf_write(b, S("!["));
+            buf_write(b, n->raw_text); // alt
+            buf_byte(b, ']');
+            fmt_link_tail(b, n->level, ld);
+            break;
+        }
+        case NODE_LINE_BREAK:
+            // Hard break: two trailing spaces. The following text node begins
+            // with the '\n' that fmt_text turns into newline + continuation.
+            buf_write(b, S("  "));
+            break;
+        case NODE_HTML:
+            fmt_raw_wrapped(b, n->raw_text, cont);
+            break;
+        case NODE_SPAN:
+        default:
+            fmt_inline_children(n, b, cont);
+            break;
+    }
+}
+
+// Width of the padded marker for an ordered item N (digits of N, '.', then
+// spaces to reach column 4 with at least one trailing space).
+static void fmt_uint(Buf *b, int v) {
+    u8 tmp[12]; int n = 0;
+    if (v == 0) tmp[n++] = '0';
+    while (v > 0) { tmp[n++] = (u8)('0' + v % 10); v /= 10; }
+    while (n > 0) buf_byte(b, tmp[--n]);
+}
+
+// Stream a run of literal code bytes, prefixing each new line with cont+indent.
+// Newlines are buffered in `pending` (returned) so the block-terminating newline
+// — the final pending one with no content after it — is naturally dropped, and
+// blank lines (consecutive newlines) are preserved as indented blank lines.
+static int fmt_code_run(Buf *b, String s, String cont, String indent, int pending) {
+    for (isize i = 0; i < s.len; i++) {
+        u8 ch = s.data[i];
+        if (ch == '\n') { pending++; continue; }
+        while (pending > 0) {
+            buf_byte(b, '\n'); buf_write(b, cont); buf_write(b, indent);
+            pending--;
+        }
+        buf_byte(b, ch);
+    }
+    return pending;
+}
+
+static void fmt_block(Node *n, Buf *b, String first, String cont);
+
+// Render the block children of a list item. `mark` prefixes the item's first
+// block only (later blocks indent to `cont`). `blank_sep` inserts a blank line
+// between blocks (loose item) versus a single newline (tight item — e.g. a
+// paragraph immediately followed by a nested sublist). `outer_first` is the
+// item's first-line prefix (marker included); `cont` the continuation prefix.
+static void fmt_children(Node *parent, Buf *b, String outer_first, String outer_cont,
+                         String cont, String mark, int blank_sep) {
+    u8 fb[FMT_PFX_MAX];
+    int i = 0;
+    for (Node *c = parent->first_child; c; c = c->next_sibling, i++) {
+        String base = i == 0 ? outer_first : outer_cont;
+        String cfirst = fmt_pfx(fb, base, i == 0 ? mark : S(""));
+        if (i > 0) {
+            buf_byte(b, '\n');                 // close previous block's last line
+            if (blank_sep) buf_byte(b, '\n');  // blank line between loose-item blocks
+        }
+        fmt_block(c, b, cfirst, cont);
+    }
+}
+
+static void fmt_block(Node *n, Buf *b, String first, String cont) {
+    switch (n->type) {
+        case NODE_PARAGRAPH:
+            buf_write(b, first);
+            fmt_inline_children(n, b, cont);
+            break;
+        case NODE_REF_DEFS: {
+            // Each definition on its own line: [id]: url "title". Tight group.
+            int i = 0;
+            for (Node *c = n->first_child; c; c = c->next_sibling, i++) {
+                if (i > 0) buf_byte(b, '\n');
+                buf_write(b, i == 0 ? first : cont);
+                LinkData ld = c->link ? *c->link : (LinkData){0};
+                buf_byte(b, '[');
+                buf_write(b, c->raw_text); // id
+                buf_write(b, S("]: "));
+                buf_write(b, ld.url);
+                if (ld.title.len > 0) { buf_write(b, S(" \"")); buf_write(b, ld.title); buf_byte(b, '"'); }
+            }
+            break;
+        }
+        case NODE_HEADER:
+            buf_write(b, first);
+            for (int i = 0; i < n->level; i++) buf_byte(b, '#');
+            buf_byte(b, ' ');
+            fmt_inline_children(n, b, cont);
+            break;
+        case NODE_HR:
+            buf_write(b, first);
+            buf_write(b, S("- - -"));
+            break;
+        case NODE_CODE_BLOCK: {
+            // Always 4-space indented. The first line gets `first` + indent;
+            // fmt_code_run prefixes later lines with cont + indent and drops the
+            // block-terminating newline.
+            String indent = S("    ");
+            buf_write(b, first);
+            buf_write(b, indent);
+            int pending = 0;
+            if (n->first_child) {
+                for (Node *c = n->first_child; c; c = c->next_sibling)
+                    pending = fmt_code_run(b, c->raw_text, cont, indent, pending);
+            } else {
+                pending = fmt_code_run(b, n->raw_text, cont, indent, pending);
+            }
+            break;
+        }
+        case NODE_HTML: {
+            buf_write(b, first);
+            if (n->first_child) {
+                for (Node *c = n->first_child; c; c = c->next_sibling) {
+                    String s = c->raw_text;
+                    if (c->next_sibling == NULL && s.len > 0 && s.data[s.len - 1] == '\n') s.len--;
+                    fmt_raw_wrapped(b, s, cont);
+                }
+            } else {
+                String s = n->raw_text;
+                if (s.len > 0 && s.data[s.len - 1] == '\n') s.len--;
+                fmt_raw_wrapped(b, s, cont);
+            }
+            break;
+        }
+        case NODE_BLOCKQUOTE: {
+            u8 fb[FMT_PFX_MAX], cb[FMT_PFX_MAX];
+            int i = 0;
+            for (Node *c = n->first_child; c; c = c->next_sibling, i++) {
+                String base = i == 0 ? first : cont;
+                String cfirst = fmt_pfx(fb, base, S(">   "));
+                // A wrapped paragraph uses bare 4-space lazy continuation; any
+                // other block keeps the quote marker on every line so it stays
+                // inside the quote on re-parse (lazy continuation is paragraph-only).
+                String ccont = c->type == NODE_PARAGRAPH
+                    ? fmt_pfx(cb, cont, S("    "))
+                    : fmt_pfx(cb, cont, S(">   "));
+                if (i > 0) {
+                    buf_byte(b, '\n');
+                    buf_write(b, cont); buf_byte(b, '>'); buf_byte(b, '\n');
+                }
+                fmt_block(c, b, cfirst, ccont);
+            }
+            break;
+        }
+        case NODE_LIST: {
+            u8 cc[FMT_PFX_MAX], mb[16];
+            String ccont = fmt_pfx(cc, cont, S("    "));
+            int loose = n->list_meta.loose;
+            int num = 1, i = 0;
+            for (Node *it = n->first_child; it; it = it->next_sibling, i++) {
+                // Build this item's marker, padded so content starts at column 4
+                // with at least one trailing space.
+                Buf mk = buf_make(mb, sizeof(mb));
+                if (n->list_meta.ordered) {
+                    fmt_uint(&mk, num++);
+                    buf_byte(&mk, '.');
+                } else {
+                    buf_byte(&mk, n->level ? (u8)n->level : '-');
+                }
+                while (mk.len < 4) buf_byte(&mk, ' ');
+                if (mk.len > 0 && mb[mk.len - 1] != ' ') buf_byte(&mk, ' ');
+                String marker = {mb, mk.len};
+                u8 fb[FMT_PFX_MAX];
+                String base = i == 0 ? first : cont;
+                String cfirst = fmt_pfx(fb, base, marker);
+                if (i > 0) {
+                    buf_byte(b, '\n');
+                    if (loose) { buf_write(b, cont); buf_byte(b, '\n'); }
+                }
+                // Render the item's block children: marker on the item's first
+                // line only, later blocks indent to ccont. Tight items keep their
+                // blocks adjacent; loose items separate them with a blank line.
+                fmt_children(it, b, cfirst, ccont, ccont, S(""), loose);
+            }
+            break;
+        }
+        case NODE_LIST_ITEM:
+            // Items are driven by NODE_LIST; if reached directly, treat plainly.
+            fmt_children(n, b, first, cont, cont, S(""), n->list_meta.loose);
+            break;
+        default:
+            buf_write(b, first);
+            fmt_inline(n, b, cont);
+            break;
+    }
+}
+
+void md_render_fmt(Node *doc, char *output, int output_len) {
+    Buf b = buf_make(output, output_len);
+    if (doc) {
+        int i = 0;
+        for (Node *c = doc->first_child; c; c = c->next_sibling, i++) {
+            if (i > 0) buf_write(&b, S("\n\n"));
+            fmt_block(c, &b, S(""), S(""));
+        }
+        buf_byte(&b, '\n'); // final newline
     }
     if (b.len < b.cap) output[b.len] = '\0';
 }

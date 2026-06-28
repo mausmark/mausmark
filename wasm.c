@@ -9,8 +9,10 @@
 // this layer only carves buffers and calls md_parse + md_render_html.
 // =============================================================================
 
-#include "markdown.h"
-#include "markdown.c"
+#include "base.h"
+
+#include "parser.h"
+#include "parser.c"
 
 // Convert markdown (in[0..in_len]) to HTML in out (cap out_cap), using arena as
 // scratch. All three buffers are placed by JS in linear memory. Returns the

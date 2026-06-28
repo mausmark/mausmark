@@ -7,10 +7,8 @@
 // wasm.c) to form one translation unit per binary. The guard makes a double
 // include within a TU a no-op rather than a duplicate-definition error.
 // =============================================================================
-#ifndef MARKDOWN_C
-#define MARKDOWN_C
-
-#include "markdown.h"
+#ifndef PARSER_C
+#define PARSER_C
 
 // NEON 16-byte scanning on arm64 (compiler header, freestanding-safe); other
 // targets use the portable SWAR path (base.h).
@@ -106,6 +104,8 @@ typedef enum {
     NODE_LINE_BREAK,
     NODE_SPAN,   // inline container: renders children with no wrapping tag
     NODE_CUSTOM,
+    NODE_REF_DEFS, // block of one or more link reference definitions (not rendered)
+    NODE_REF_DEF,  // one "[id]: url \"title\"" definition (id in raw_text)
 } NodeType;
 
 // Boxed payloads kept off the Node so the common nodes (TEXT/EMPH/PARAGRAPH/…)
@@ -113,12 +113,17 @@ typedef enum {
 typedef struct {
     String url;
     String title;
-} LinkData;                 // NODE_LINK, NODE_IMAGE
+    String label;           // reference id for a full reference link; else empty
+} LinkData;                 // NODE_LINK, NODE_IMAGE, NODE_REF_DEF
+
+// Reference style of a LINK/IMAGE, stored in the node's `level` field.
+enum { REF_INLINE = 0, REF_FULL = 1, REF_COLLAPSED = 2, REF_SHORTCUT = 3 };
 
 typedef struct {
     const u8 *base;         // input extent the AST slices point into
     isize len;
     const u64 *esc_bits;    // escape-candidate bitmap (see Parser)
+    LinkRef *refs;          // link reference definitions, for render-time lookup
 } DocSrc;                   // NODE_DOC: render fast-path context
 
 struct Node {
@@ -215,26 +220,33 @@ static int scan_indent_unit(String s, int off) {
     return 0;
 }
 
-// Blockquote marker: up to 3 leading spaces, '>', one optional space (only
-// one — '>     code' keeps 4 spaces and stays a code block in the quote).
+// Blockquote marker: up to 3 leading spaces, '>', then up to 3 following spaces.
+// Consuming up to 3 (not 1) lets the formatter's 4-column ">   " marker round-trip
+// for every content kind — a code block inside a quote written ">       code"
+// (">   " + 4-space code indent) parses cleanly. Cost vs CommonMark: indented
+// code inside a quote needs ">" + 3 + 4 spaces of indent rather than ">" + 1 + 4.
 static int scan_quote_marker(String s, int off) {
     int i = off, sp = 0;
     while (sp < 3 && i < s.len && s.data[i] == ' ') { i++; sp++; }
     if (i >= s.len || s.data[i] != '>') return 0;
     i++;
-    if (i < s.len && s.data[i] == ' ') i++;
+    int qsp = 0;
+    while (qsp < 3 && i < s.len && s.data[i] == ' ') { i++; qsp++; }
     return i - off;
 }
 
 // List marker: up to 3 leading spaces, then "* "/"+ "/"- " or "12. ".
 // Returns the content offset (post-marker whitespace swallowed), 0 if none.
-static int scan_list_marker(String s, int off, int *ordered) {
+// *bullet (optional) gets the unordered marker char ('-'/'*'/'+'), 0 if ordered.
+static int scan_list_marker(String s, int off, int *ordered, u8 *bullet) {
     int i = off, sp = 0;
     while (sp < 3 && i < s.len && s.data[i] == ' ') { i++; sp++; }
     if (i >= s.len) return 0;
     u8 c = s.data[i];
     int ord = 0;
+    u8 bul = 0;
     if (c == '*' || c == '+' || c == '-') {
+        bul = c;
         i++;
     } else if (char_is_digit(c)) {
         while (i < s.len && char_is_digit(s.data[i])) i++;
@@ -247,7 +259,32 @@ static int scan_list_marker(String s, int off, int *ordered) {
     if (i >= s.len || (s.data[i] != ' ' && s.data[i] != '\t')) return 0;
     while (i < s.len && (s.data[i] == ' ' || s.data[i] == '\t')) i++;
     if (ordered) *ordered = ord;
+    if (bullet) *bullet = bul;
     return i - off;
+}
+
+// Fenced code opener: a run of >= 3 '`' at the very start of the line — no
+// leading spaces, no '~'. The info string (rest of the line) is ignored but may
+// not contain a '`' (CommonMark). Reports the opening run length so the matching
+// close can be found. 0 if not a fence.
+static int scan_fence_open(String s, int *count) {
+    if (s.len < 3 || s.data[0] != '`') return 0;
+    int i = 0, n = 0;
+    while (i < s.len && s.data[i] == '`') { i++; n++; }
+    if (n < 3) return 0;
+    for (int j = i; j < s.len; j++) if (s.data[j] == '`') return 0;
+    if (count) *count = n;
+    return 1;
+}
+
+// Closing fence: a run of >= open_count '`' at the start of the line, then only
+// trailing whitespace.
+static int is_fence_close(String s, int open_count) {
+    int i = 0, n = 0;
+    while (i < s.len && s.data[i] == '`') { i++; n++; }
+    if (n < open_count) return 0;
+    while (i < s.len && (s.data[i] == ' ' || s.data[i] == '\t')) i++;
+    return i >= s.len;
 }
 
 // Markdown.pl's block-level tag set ($g_block_tags). A line that opens with one
@@ -557,17 +594,12 @@ static int parse_link_def(String line, String next, String *id, String *url,
     return 1;
 }
 
-// Returns 0 for no match, 1 for a one-line definition, 2 if the next line
-// holds the title (caller must consume it too).
-static int parser_is_link_def(String line, String next) {
-    String id, url, title;
-    int used_next;
-    if (!parse_link_def(line, next, &id, &url, &title, &used_next)) return 0;
-    return used_next ? 2 : 1;
-}
-
-static LinkRef *lookup_ref(Parser *p, String id) {
-    for (LinkRef *r = p->refs; r; r = r->next) {
+// Resolve a reference id against a definition list (case-insensitive). The list
+// head lives on the doc (DocSrc.refs) so the renderer — not the parser — does
+// the lookup: parse_inline emits a reference node carrying only the label, and
+// the renderer decides how to output it (resolved link, or literal text).
+static LinkRef *lookup_ref(LinkRef *head, String id) {
+    for (LinkRef *r = head; r; r = r->next) {
         if (str_eq_ci(r->id, id)) return r;
     }
     return NULL;
@@ -694,11 +726,16 @@ typedef struct {
     Node *node;          // the NODE_PARAGRAPH, already in the tree
     ParaSeg *head, *tail;
     int hard_break;      // some line ends with 2+ spaces: run the br pass
+    int needs_norm;      // a continuation line carries leading indent to strip
 } Para;
 
 static void para_append(Parser *p, Para *para, String line) {
     if (line.len >= 2 && line.data[line.len - 1] == ' ' && line.data[line.len - 2] == ' ') {
         para->hard_break = 1;
+    }
+    // A continuation line beginning with whitespace needs graf normalization.
+    if (para->head && line.len > 0 && (line.data[0] == ' ' || line.data[0] == '\t')) {
+        para->needs_norm = 1;
     }
     // The byte between adjacent source lines is exactly the '\n' the graf
     // join would synthesize: extend the previous slice across it.
@@ -746,16 +783,41 @@ static void para_break_pass(Arena *a, Node *node) {
     }
 }
 
+// Strip leading whitespace from each continuation line (CommonMark: a
+// paragraph's interior lines are trimmed, so wrapped/lazy/marker-padded content
+// stores the same AST regardless of indentation). Zero-copy when there is no
+// '\n' followed by space/tab; otherwise rebuilt into the arena. Trailing
+// "  \n" hard breaks are untouched (only leading whitespace is removed).
+static String normalize_graf(Arena *a, String g) {
+    isize i = 0;
+    for (; i + 1 < g.len; i++) {
+        if (g.data[i] == '\n' && (g.data[i + 1] == ' ' || g.data[i + 1] == '\t')) break;
+    }
+    if (i + 1 >= g.len) return g; // nothing to strip
+    u8 *buf = arena_alloc_nozero(a, g.len);
+    if (!buf) return g;
+    isize n = 0;
+    for (i = 0; i < g.len; i++) {
+        buf[n++] = g.data[i];
+        if (g.data[i] == '\n') {
+            while (i + 1 < g.len && (g.data[i + 1] == ' ' || g.data[i + 1] == '\t')) i++;
+        }
+    }
+    return (String){buf, n};
+}
+
 // Close the open paragraph: join segments, inline-parse once, place breaks.
 static void para_flush(Parser *p, Para *para) {
     if (!para->node) return;
     Node *pn = para->node;
     ParaSeg *head = para->head;
     int hard_break = para->hard_break;
+    int needs_norm = para->needs_norm;
     *para = (Para){0};
     if (!head) return;
 
-    // Graf-level trim (Markdown.pl trims the graf, not interior lines).
+    // Graf-level trim of the outer edges; interior continuation lines are
+    // trimmed by normalize_graf below.
     head->s = str_trim_left(head->s);
     ParaSeg *last = head;
     while (last->next) last = last->next;
@@ -778,6 +840,8 @@ static void para_flush(Parser *p, Para *para) {
         graf = (String){buf, total};
     }
 
+    if (needs_norm) graf = normalize_graf(p->arena, graf);
+
     Node *t = parse_inline(p, graf);
     if (t) {
         node_append_child(pn, t);
@@ -798,6 +862,10 @@ static void parse_blocks(Parser *p, Node *parent) {
     Node *code = NULL;     // open indented code block, if any
     int code_blanks = 0;   // blanks held until more code confirms continuation
     Node *htmlb = NULL;    // open per-line HTML block (inside containers)
+    Node *fence = NULL;    // open fenced code block, if any
+    int fence_len = 0;     // opening fence run length (close needs >= this)
+    int fence_depth = 0;   // container depth the fence opened at
+    int fence_blanks = 0;  // blanks held until more content confirms (as indented code)
 
     while (p->pos < p->input.len) {
         // Arena exhausted: sub-parsers may return NULL without consuming input,
@@ -810,6 +878,36 @@ static void parse_blocks(Parser *p, Node *parent) {
         isize off = 0;
         int matched = depth > 0 ? match_prefix(stk, depth, raw, &off) : 0;
         String rest = {raw.data + off, raw.len - off};
+
+        // Open fenced code block: every line is verbatim content until the
+        // matching closing fence. Blank lines stay in the block regardless of
+        // the container prefix (they carry no prefix to match). A non-blank line
+        // whose container prefix broke closes the fence and is reprocessed.
+        if (fence) {
+            // Defer blanks like indented code: interior blanks are kept once more
+            // content follows; trailing blanks before the close are dropped. This
+            // makes a fenced block and the equivalent indented block identical.
+            if (parser_is_blank(raw)) { fence_blanks++; continue; }
+            if (matched >= fence_depth) {
+                if (is_fence_close(rest, fence_len)) {
+                    fence = NULL; fence_blanks = 0; continue;
+                }
+                while (fence_blanks > 0) {
+                    node_append_child(fence, node_create_text(p->arena, S("\n")));
+                    fence_blanks--;
+                }
+                String chunk = {rest.data, rest.len};
+                if (rest.data + rest.len < p->input.data + p->input.len) {
+                    chunk.len++; // adopt the source newline
+                    node_append_child(fence, node_create_text(p->arena, chunk));
+                } else {
+                    node_append_child(fence, node_create_text(p->arena, chunk));
+                    node_append_child(fence, node_create_text(p->arena, S("\n")));
+                }
+                continue;
+            }
+            fence = NULL; fence_blanks = 0; // prefix broke: close and reprocess below
+        }
 
         // Blank line: closes the paragraph and any unmatched quotes; lists
         // survive blanks (the blank only marks them potentially loose).
@@ -840,7 +938,7 @@ static void parse_blocks(Parser *p, Node *parent) {
         if (matched < depth) {
             Container *uc = &stk[matched]; // first unmatched container
             int ord = 0;
-            int mlen = uc->kind == C_ITEM ? scan_list_marker(rest, 0, &ord) : 0;
+            int mlen = uc->kind == C_ITEM ? scan_list_marker(rest, 0, &ord, NULL) : 0;
             if (mlen) {
                 // A marker line at an open list's level: new sibling item.
                 while (depth > matched) cont_pop(stk, &depth);
@@ -862,7 +960,7 @@ static void parse_blocks(Parser *p, Node *parent) {
             // open paragraph; items only lines that don't start another block.
             if (para.node && (uc->kind == C_QUOTE ||
                          (rest.data[0] != '#' && !parser_is_hr(rest) &&
-                          !scan_quote_marker(rest, 0) && !scan_list_marker(rest, 0, &ord)))) {
+                          !scan_quote_marker(rest, 0) && !scan_list_marker(rest, 0, &ord, NULL)))) {
                 para_append(p, &para, rest);
                 continue;
             }
@@ -937,24 +1035,80 @@ dispatch:;
         code = NULL; // any other content ends an open code block
         code_blanks = 0;
 
+        // Fenced code opener: ``` (>= 3 backticks) at the line start, no leading
+        // spaces, no '~'. The info string is discarded; content begins on the
+        // next line and is gathered by the fence handler above until the matching
+        // close. A fence can interrupt a paragraph.
+        if (rest.data[0] == '`') {
+            int fn = 0;
+            if (scan_fence_open(rest, &fn)) {
+                para_flush(p, &para);
+                fence = node_create(p->arena, NODE_CODE_BLOCK);
+                if (fence) {
+                    node_append_child(cur, fence);
+                    fence_len = fn;
+                    fence_depth = depth;
+                    fence_blanks = 0;
+                }
+                continue;
+            }
+        }
+
         // First-byte gate: only decider bytes can open a link def / hr / HTML
         // block / list (a prose line opening with anything else skips the whole
         // cascade). Setext + ATX stay outside — setext keys on the next line, so
         // it must run for every first byte; ATX self-gates on '#'.
         if (line_dispatch[(u8)rest.data[0]]) {
 
-        // Link reference definitions produce no output (collected in the pre-pass).
-        // '[' pre-filter avoids the next-line peek on ordinary lines.
+        // Link reference definitions. Collected document-wide in the pre-pass for
+        // resolution, but also kept positionally in the tree: consecutive
+        // definition lines group into one NODE_REF_DEFS block (a blank line starts
+        // a new one). '[' pre-filter avoids the next-line peek on ordinary lines.
         {
             int li = 0;
             while (li < rest.len && li < 4 && rest.data[li] == ' ') li++;
-            if (li < rest.len && rest.data[li] == '[') {
-                int ld = parser_is_link_def(rest, parser_peek_line(p));
-                if (ld) {
-                    if (ld == 2) parser_read_line(p); // next-line title
-                    para_flush(p, &para);
-                    continue;
+            String id, url, title;
+            int used_next;
+            if (li < rest.len && rest.data[li] == '[' &&
+                parse_link_def(rest, parser_peek_line(p), &id, &url, &title, &used_next)) {
+                para_flush(p, &para);
+                Node *refs = node_create(p->arena, NODE_REF_DEFS);
+                if (!refs) continue;
+                node_append_child(cur, refs);
+                for (;;) {
+                    if (used_next) parser_read_line(p); // consume the title's line
+                    Node *def = node_create(p->arena, NODE_REF_DEF);
+                    if (def) {
+                        def->raw_text = id;
+                        LinkData *ld = node_link_data(p->arena, def);
+                        if (ld) { ld->url = url; ld->title = title; }
+                        node_append_child(refs, def);
+                    }
+                    // Continue only if the next line is another consecutive
+                    // definition at this container level.
+                    if (p->pos >= p->input.len) break;
+                    String nraw = parser_peek_line(p);
+                    isize noff = 0;
+                    int nm = depth > 0 ? match_prefix(stk, depth, nraw, &noff) : 0;
+                    if (nm < depth) break;
+                    String nrest = {nraw.data + noff, nraw.len - noff};
+                    if (parser_is_blank(nrest)) break;
+                    int nli = 0;
+                    while (nli < nrest.len && nli < 4 && nrest.data[nli] == ' ') nli++;
+                    if (!(nli < nrest.len && nrest.data[nli] == '[')) break;
+                    // Tentatively consume the line; a two-line title def needs the
+                    // line after it, so parse only after consuming. Un-read if it
+                    // turns out not to be a definition.
+                    int sp = p->pos, sl = p->line, sls = p->line_start;
+                    parser_read_line(p);
+                    if (parse_link_def(nrest, parser_peek_line(p), &id, &url, &title, &used_next)) {
+                        rest = nrest;
+                        continue;
+                    }
+                    p->pos = sp; p->line = sl; p->line_start = sls;
+                    break;
                 }
+                continue;
             }
         }
 
@@ -994,13 +1148,15 @@ dispatch:;
         // content can itself open blocks ("* > q").
         {
             int ord = 0;
-            int mlen = scan_list_marker(rest, 0, &ord);
+            u8 bul = 0;
+            int mlen = scan_list_marker(rest, 0, &ord, &bul);
             if (mlen && depth + 2 <= CONT_MAX) {
                 para_flush(p, &para);
                 Node *list = node_create(p->arena, NODE_LIST);
                 Node *item = list ? node_create(p->arena, NODE_LIST_ITEM) : NULL;
                 if (!item) continue;
                 list->list_meta.ordered = ord;
+                list->level = bul; // bullet char ('-'/'*'/'+'); 0 for ordered
                 node_append_child(cur, list);
                 node_append_child(list, item);
                 stk[depth++] = (Container){C_LIST, 0, list};
@@ -1082,6 +1238,7 @@ dispatch:;
                     isize j = ls;
                     while (j < len && (d[j] == ' ' || d[j] == '\t')) j++;
                     if (j >= len || d[j] == '\n') break;
+                    para.needs_norm = 1; // continuation line with leading indent
                 }
                 while (m == 0 && ++w < wlimit) m = nl[w];
                 if (m == 0) { e_last = len; break; }    // no more newlines: run to EOF
@@ -1113,7 +1270,8 @@ static Node *parser_parse(Parser *p) {
     ds->esc_bits = p->esc_bits;
     doc->src = ds;
 
-    collect_link_defs(p); // populate p->refs before inline parsing
+    collect_link_defs(p); // populate p->refs (document-wide)
+    ds->refs = p->refs;   // hand the definitions to the renderer for lookup
     parse_blocks(p, doc);
 
     if (p->arena->oom) return NULL; // input did not fit the arena
@@ -1128,6 +1286,104 @@ isize md_node_count(Node *doc) {
     isize n = 1;
     for (Node *c = doc->first_child; c; c = c->next_sibling) n += md_node_count(c);
     return n;
+}
+
+static int str_bytes_eq(String a, String b) {
+    if (a.len != b.len) return 0;
+    for (isize i = 0; i < a.len; i++) if (a.data[i] != b.data[i]) return 0;
+    return 1;
+}
+
+// Iterator over a node's effective inline children: NODE_SPAN wrappers are
+// flattened (parse_inline returns a bare leaf when an inline has one TEXT child
+// but keeps the SPAN when it has several, so the wrapper is non-semantic), and
+// the walk descends into them.
+typedef struct { Node *cur; Node *ret[16]; int rsp; } ChildIter;
+
+static void it_init(ChildIter *it, Node *first) { it->cur = first; it->rsp = 0; }
+
+static Node *it_next(ChildIter *it) {
+    for (;;) {
+        if (!it->cur) {
+            if (it->rsp == 0) return NULL;
+            it->cur = it->ret[--it->rsp];
+            continue;
+        }
+        Node *n = it->cur;
+        it->cur = n->next_sibling;
+        if (n->type == NODE_SPAN) {
+            if (n->first_child && it->rsp < 16) { it->ret[it->rsp++] = it->cur; it->cur = n->first_child; }
+            continue;
+        }
+        return n;
+    }
+}
+
+// Compare two runs of consecutive TEXT nodes (pulled from the iterators) as one
+// concatenated byte stream. A '\' escape splits a text node mid-run, so node
+// boundaries are an artifact, not content — coalescing makes "a"+"*b" == "a*b".
+// On return *na/*nb point at the first non-TEXT effective node (or NULL).
+static int text_run_eq(ChildIter *ia_it, Node **na, ChildIter *ib_it, Node **nb) {
+    Node *a = *na, *b = *nb;
+    isize ia = 0, ib = 0;
+    for (;;) {
+        while (a && a->type == NODE_TEXT && ia >= a->raw_text.len) { a = it_next(ia_it); ia = 0; }
+        while (b && b->type == NODE_TEXT && ib >= b->raw_text.len) { b = it_next(ib_it); ib = 0; }
+        int ina = a && a->type == NODE_TEXT && ia < a->raw_text.len;
+        int inb = b && b->type == NODE_TEXT && ib < b->raw_text.len;
+        if (!ina && !inb) break;
+        if (!ina || !inb || a->raw_text.data[ia] != b->raw_text.data[ib]) { *na = a; *nb = b; return 0; }
+        ia++; ib++;
+    }
+    *na = a; *nb = b;
+    return 1;
+}
+
+// Strict structural + content equality. Used to verify a re-render round-trips
+// to the same tree (the `format` command). Compares node type, the shared
+// `level` field (header level / emphasis delimiter / list bullet), raw_text,
+// link url+title, and list ordered/loose flags; recurses over children in order.
+int md_ast_equal(Node *a, Node *b) {
+    if (a == b) return 1;
+    if (!a || !b) return 0;
+    if (a->type != b->type) return 0;
+    if (a->level != b->level) return 0;
+    if (!str_bytes_eq(a->raw_text, b->raw_text)) return 0;
+    switch (a->type) {
+        case NODE_LINK:
+        case NODE_IMAGE:
+        case NODE_REF_DEF: {
+            LinkData *la = a->link, *lb = b->link;
+            String ua = la ? la->url : (String){0}, ub = lb ? lb->url : (String){0};
+            String ta = la ? la->title : (String){0}, tb = lb ? lb->title : (String){0};
+            String na = la ? la->label : (String){0}, nb = lb ? lb->label : (String){0};
+            if (!str_bytes_eq(ua, ub) || !str_bytes_eq(ta, tb) || !str_bytes_eq(na, nb)) return 0;
+            break;
+        }
+        case NODE_LIST:
+            if (a->list_meta.ordered != b->list_meta.ordered) return 0;
+            if (a->list_meta.loose != b->list_meta.loose) return 0;
+            break;
+        case NODE_LIST_ITEM:
+            if (a->list_meta.loose != b->list_meta.loose) return 0;
+            break;
+        default:
+            break;
+    }
+    ChildIter ita, itb;
+    it_init(&ita, a->first_child);
+    it_init(&itb, b->first_child);
+    Node *ca = it_next(&ita), *cb = it_next(&itb);
+    while (ca && cb) {
+        if (ca->type == NODE_TEXT && cb->type == NODE_TEXT) {
+            if (!text_run_eq(&ita, &ca, &itb, &cb)) return 0;
+            continue;
+        }
+        if (!md_ast_equal(ca, cb)) return 0;
+        ca = it_next(&ita);
+        cb = it_next(&itb);
+    }
+    return ca == NULL && cb == NULL;
 }
 
 // =============================================================================
@@ -1219,6 +1475,19 @@ static int classify_input(Parser *p) {
     return 1;
 }
 
+// The backslash-escapable characters (syntax.text "Backslash Escapes"):
+// \ ` * _ { } [ ] ( ) # + - . ! . A backslash before any other byte is literal.
+static int char_is_escapable(u8 c) {
+    switch (c) {
+        case '\\': case '`': case '*': case '_': case '{': case '}':
+        case '[': case ']': case '(': case ')': case '#': case '+':
+        case '-': case '.': case '!':
+            return 1;
+        default:
+            return 0;
+    }
+}
+
 static Node *parse_inline(Parser *p, String text) {
     Node *root = node_create(p->arena, NODE_SPAN);
     if (!root) return NULL;
@@ -1258,10 +1527,12 @@ static Node *parse_inline(Parser *p, String text) {
             continue;
         }
 
-        // Handle escape sequences
+        // Handle escape sequences. Markdown escapes only the documented
+        // punctuation set (syntax.text "Backslash Escapes"); a backslash before
+        // anything else is a literal backslash.
         if (c == '\\') {
-            if (i + 1 < text.len) {
-                // Add text before escape; the escaped char becomes literal text.
+            if (i + 1 < text.len && char_is_escapable(text.data[i + 1])) {
+                // Drop the backslash; the escaped char becomes literal text.
                 if (i > start) {
                     node_append_child(parent, node_create_text(p->arena, str_slice(text, start, i - start)));
                 }
@@ -1269,7 +1540,7 @@ static Node *parse_inline(Parser *p, String text) {
                 start = i;
                 i++;
             } else {
-                i++; // trailing backslash: literal, stays in the pending run
+                i++; // literal backslash: not an escape, stays in the pending run
             }
             continue;
         }
@@ -1448,40 +1719,41 @@ static Node *parse_inline(Parser *p, String text) {
             String link_text = str_slice(text, text_start, i - text_start);
             i++; // consume ]
 
-            // Check for reference link or inline link. A reference allows an
-            // optional space between the bracket sets ("[text] [id]"); an inline
-            // link requires '(' immediately after the closing ']'.
+            // Classify the bracket: a reference allows an optional space between
+            // the bracket sets ("[text] [id]"); an inline link requires '('
+            // immediately after the closing ']'; a bare "[text]" is a shortcut
+            // reference. The parser does not resolve the reference — it records
+            // the style and the lookup key (label) and emits the node; the
+            // renderer resolves the label and decides how to output it.
             int after_bracket = i;
             while (after_bracket < text.len && text.data[after_bracket] == ' ') after_bracket++;
             if (after_bracket < text.len && text.data[after_bracket] == '[') {
-                // Reference link: [text][id] / [text] [id]  (empty id => use the text)
-                i = after_bracket + 1; // consume optional spaces and the second '['
-                int id_start = i;
-                while (i < text.len && text.data[i] != ']') i++;
-                if (i < text.len && text.data[i] == ']') {
-                    String ref_id = str_slice(text, id_start, i - id_start);
-                    if (ref_id.len == 0) ref_id = link_text;
-                    i++; // consume ]
-                    LinkRef *r = lookup_ref(p, ref_id);
-                    if (r) {
-                        if (saved_pos > start) {
-                            node_append_child(parent, node_create_text(p->arena, str_slice(text, start, saved_pos - start)));
+                // Reference link: [text][id] / [text] [id] / [text][] (empty => text)
+                int j = after_bracket + 1; // past optional spaces and the second '['
+                int id_start = j;
+                while (j < text.len && text.data[j] != ']') j++;
+                if (j < text.len && text.data[j] == ']') {
+                    String ref_id = str_slice(text, id_start, j - id_start);
+                    int collapsed = ref_id.len == 0; // "[text][]" reuses the text
+                    if (collapsed) ref_id = link_text;
+                    i = j + 1; // consume ]
+                    if (saved_pos > start) {
+                        node_append_child(parent, node_create_text(p->arena, str_slice(text, start, saved_pos - start)));
+                    }
+                    Node *link = node_create(p->arena, is_image ? NODE_IMAGE : NODE_LINK);
+                    LinkData *ld = link ? node_link_data(p->arena, link) : NULL;
+                    if (link && ld) {
+                        if (is_image) {
+                            link->raw_text = link_text;
+                        } else {
+                            Node *t = node_create_text(p->arena, link_text);
+                            if (t) node_append_child(link, t);
                         }
-                        Node *link = node_create(p->arena, is_image ? NODE_IMAGE : NODE_LINK);
-                        LinkData *ld = link ? node_link_data(p->arena, link) : NULL;
-                        if (link && ld) {
-                            if (is_image) {
-                                link->raw_text = link_text;
-                            } else {
-                                Node *t = node_create_text(p->arena, link_text);
-                                if (t) node_append_child(link, t);
-                            }
-                            ld->url = r->url;
-                            ld->title = r->title;
-                            node_append_child(parent, link);
-                            start = i;
-                            continue;
-                        }
+                        link->level = collapsed ? REF_COLLAPSED : REF_FULL;
+                        ld->label = ref_id; // the renderer resolves this to url/title
+                        node_append_child(parent, link);
+                        start = i;
+                        continue;
                     }
                 }
             } else if (i < text.len && text.data[i] == '(') {
@@ -1529,6 +1801,28 @@ static Node *parse_inline(Parser *p, String text) {
                         continue;
                     }
                 }
+            } else {
+                // Shortcut reference: "[text]". Emitted unconditionally with the
+                // text as its label; the renderer resolves it (or, if there is no
+                // matching definition, renders it back as literal "[text]").
+                if (saved_pos > start) {
+                    node_append_child(parent, node_create_text(p->arena, str_slice(text, start, saved_pos - start)));
+                }
+                Node *link = node_create(p->arena, is_image ? NODE_IMAGE : NODE_LINK);
+                LinkData *ld = link ? node_link_data(p->arena, link) : NULL;
+                if (link && ld) {
+                    if (is_image) {
+                        link->raw_text = link_text;
+                    } else {
+                        Node *t = node_create_text(p->arena, link_text);
+                        if (t) node_append_child(link, t);
+                    }
+                    link->level = REF_SHORTCUT;
+                    ld->label = link_text; // the renderer resolves this to url/title
+                    node_append_child(parent, link);
+                    start = i;
+                    continue;
+                }
             }
 
             // No valid link, treat '[' as literal text and advance past it.
@@ -1575,6 +1869,7 @@ static Node *parse_inline(Parser *p, String text) {
                 if (count >= 2) {
                     Node *strong = node_create(p->arena, NODE_STRONG);
                     if (strong) {
+                        strong->level = c; // delimiter char ('*' or '_')
                         node_append_child(parent, strong);
                         open[depth].node = strong; open[depth].ch = c; open[depth].count = 2;
                         depth++;
@@ -1584,6 +1879,7 @@ static Node *parse_inline(Parser *p, String text) {
                 if (count != 2) {
                     Node *em = node_create(p->arena, NODE_EMPH);
                     if (em) {
+                        em->level = c; // delimiter char ('*' or '_')
                         node_append_child(parent, em);
                         open[depth].node = em; open[depth].ch = c; open[depth].count = 1;
                         depth++;

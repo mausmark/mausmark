@@ -1,4 +1,37 @@
+#include "base.h"
+
+#include "parser.h"
+#include "parser.c"
+
+#include "render.c"
+
 #include "test.h"
+
+#include "os.h"
+#include "os.c"
+
+#include <stdio.h>
+#include <string.h>
+
+int md_to_html(String input, char *output, int output_len, MdHtmlMode mode) {
+    isize floor_size = (isize)64 * 1024 * 1024;
+    isize arena_size = input.len * 128 + (64 * 1024);
+    if (arena_size < floor_size) arena_size = floor_size;
+
+    void *arena_buf = os_alloc(arena_size);
+    if (!arena_buf) return -1;
+
+    Node *doc = md_parse(input, arena_buf, arena_size);
+    if (!doc) { os_free(arena_buf, arena_size); return -1; }
+
+    md_render_html(doc, output, output_len, mode);
+
+    int len = 0;
+    while (len < output_len && output[len] != '\0') len++;
+
+    os_free(arena_buf, arena_size);
+    return len;
+}
 
 // =============================================================================
 // Test: String Utilities
@@ -188,7 +221,9 @@ TEST(blockquote_multiparagraph) {
 
 TEST(blockquote_with_code) {
     char output[1024];
-    String input = S("> text\n>\n>     code");
+    // The quote marker consumes '>' + up to 3 spaces (so the formatter's 4-column
+    // ">   " round-trips), so indented code inside a quote needs '>' + 3 + 4 spaces.
+    String input = S("> text\n>\n>       code");
 
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
@@ -564,8 +599,10 @@ TEST(hr_not_list) {
 }
 
 TEST(indented_para_continuation) { // no blank line => continuation, not code;
-    // interior leading spaces are content (Markdown.pl trims the graf only)
-    return check_html("a\n    b", "<p>a\n    b</p>");
+    // CommonMark: interior continuation lines are left-trimmed, so the leading
+    // whitespace is not content. This also lets marker-padded/lazy continuation
+    // lines round-trip through the formatter to the same AST.
+    return check_html("a\n    b", "<p>a\nb</p>");
 }
 
 // Whole-graf inline semantics (Markdown.pl): the paragraph is inline-parsed
@@ -681,6 +718,166 @@ TEST(inline_html_quoted_attr) { // '>' inside a quoted attribute is tag content
 TEST(inline_html_unclosed_quote) { // unterminated attr quote: not a tag, escape
     return check_html("x <a title=\"oops y",
                       "<p>x &lt;a title=\"oops y</p>");
+}
+
+// =============================================================================
+// Fenced code blocks (parser): the info string is discarded and a fenced block
+// produces the same AST as the equivalent indented block.
+// =============================================================================
+
+TEST(fenced_code_basic) {
+    return check_html("```\ncode\n```", "<pre><code>code\n</code></pre>");
+}
+
+TEST(fenced_code_info_discarded) {
+    return check_html("```python\nx = 1\n```", "<pre><code>x = 1\n</code></pre>");
+}
+
+TEST(fenced_code_tilde_not_a_fence) { // only backticks fence; '~~~' is prose
+    return check_html("~~~\ncode\n~~~", "<p>~~~\ncode\n~~~</p>");
+}
+
+TEST(fenced_code_indented_not_a_fence) { // a fence must start at column 0; the
+    // indented backticks fall through to the inline parser as a code span.
+    return check_html(" ```\ncode\n ```", "<p><code>\ncode\n</code></p>");
+}
+
+TEST(fenced_code_blank_inside_one_block) { // interior blank stays, single block
+    return check_html("```\na\n\nb\n```", "<pre><code>a\n\nb\n</code></pre>");
+}
+
+// =============================================================================
+// Format renderer + strict AST round-trip.
+// =============================================================================
+
+static char g_fmt_out[1 << 16];
+static char g_fmt_arena_a[1 << 19];
+static char g_fmt_arena_b[1 << 19];
+
+static int check_fmt(const char *in, const char *expected) {
+    String input = {(u8 *)in, (isize)strlen(in)};
+    Node *doc = md_parse(input, g_fmt_arena_a, (isize)sizeof g_fmt_arena_a);
+    if (!doc) { fprintf(stderr, "fmt: parse failed for [%s]\n", in); return 1; }
+    md_render_fmt(doc, g_fmt_out, (int)sizeof g_fmt_out);
+    if (strcmp(g_fmt_out, expected) != 0) {
+        fprintf(stderr, "FMT mismatch\n  in : [%s]\n  got: [%s]\n  exp: [%s]\n", in, g_fmt_out, expected);
+        return 1;
+    }
+    return 0;
+}
+
+// Parse, format, re-parse, and require an identical AST (md_ast_equal).
+static int check_roundtrip(const char *in) {
+    String input = {(u8 *)in, (isize)strlen(in)};
+    Node *a = md_parse(input, g_fmt_arena_a, (isize)sizeof g_fmt_arena_a);
+    if (!a) { fprintf(stderr, "rt: parse A failed for [%s]\n", in); return 1; }
+    md_render_fmt(a, g_fmt_out, (int)sizeof g_fmt_out);
+    String f = {(u8 *)g_fmt_out, (isize)strlen(g_fmt_out)};
+    Node *b = md_parse(f, g_fmt_arena_b, (isize)sizeof g_fmt_arena_b);
+    if (!b || !md_ast_equal(a, b)) {
+        fprintf(stderr, "ROUNDTRIP mismatch\n  in : [%s]\n  fmt: [%s]\n", in, g_fmt_out);
+        return 1;
+    }
+    return 0;
+}
+
+TEST(fmt_bullet_padded)   { return check_fmt("- a", "-   a\n"); }
+TEST(fmt_bullet_star_kept){ return check_fmt("* a", "*   a\n"); }       // bullet char preserved
+TEST(fmt_ordered_padded)  { return check_fmt("1. a\n2. b", "1.  a\n2.  b\n"); }
+TEST(fmt_quote_padded)    { return check_fmt("> a", ">   a\n"); }
+TEST(fmt_emph_underscore) { return check_fmt("a _b_ c", "a _b_ c\n"); } // delimiter preserved
+TEST(fmt_emph_star)       { return check_fmt("a *b* c", "a *b* c\n"); }
+TEST(fmt_blocks_blank_separated) { return check_fmt("# H\n\np", "# H\n\np\n"); }
+
+TEST(fmt_list_continuation_indent) { // wrapped item line indents 4 spaces
+    return check_fmt("- a\nb", "-   a\n    b\n");
+}
+TEST(fmt_quote_multi_para) { // bare '>' separates the two paragraphs
+    return check_fmt("> a\n>\n> b", ">   a\n>\n>   b\n");
+}
+
+TEST(rt_tight_list)        { return check_roundtrip("- a\n- b\n- c"); }
+TEST(rt_loose_list)        { return check_roundtrip("1. a\n\n2. b"); }
+TEST(rt_tight_list_sublist){ return check_roundtrip("- a\n    - x\n    - y\n- b"); }
+TEST(rt_multi_para_item)   { return check_roundtrip("- a\n\n    b"); }
+TEST(rt_quote_multi_para)  { return check_roundtrip("> a\n>\n> b"); }
+TEST(rt_code_in_quote)     { return check_roundtrip("> a\n>\n>       code"); }
+TEST(rt_quote_in_list)     { return check_roundtrip("- a\n    > q"); }
+TEST(rt_list_in_quote)     { return check_roundtrip("> - a\n> - b"); }
+TEST(rt_fenced_code)       { return check_roundtrip("```python\nx=1\n\ny=2\n```"); }
+TEST(rt_escaped_emphasis)  { return check_roundtrip("a \\*not emph\\* b"); }
+TEST(rt_hard_break)        { return check_roundtrip("a  \nb"); }
+TEST(rt_wrapped_paragraph) { return check_roundtrip("one two three\nfour five six"); }
+
+// Backslash escapes: only the documented set is escapable; a backslash before
+// anything else is a literal backslash.
+TEST(backslash_escapable) { return check_html("a\\*b", "<p>a*b</p>"); }
+TEST(backslash_literal)   { return check_html("a\\b c", "<p>a\\b c</p>"); }
+TEST(backslash_before_digit_literal) { return check_html("x\\1y", "<p>x\\1y</p>"); }
+TEST(rt_literal_backslash) { return check_roundtrip("a\\b and x\\1y"); }
+
+// Reference links: definitions are kept positionally and the reference style is
+// preserved (not flattened to inline), so format round-trips.
+TEST(rt_reference_link)       { return check_roundtrip("see [a][1] now\n\n[1]: /u"); }
+TEST(rt_reference_link_title) { return check_roundtrip("[a][1]\n\n[1]: /u \"t\""); }
+TEST(rt_reference_image)      { return check_roundtrip("![alt][img]\n\n[img]: /pic.png"); }
+TEST(fmt_reference_link)      { return check_fmt("[a][1]\n\n[1]: /u", "[a][1]\n\n[1]: /u\n"); }
+TEST(rt_refdefs_grouped)      { return check_roundtrip("[a]: 1\n[b]: 2\n\n[c]: 3"); }
+TEST(rt_refdef_positional)    { return check_roundtrip("p\n\n[x]: /u\n\nq uses [a][x]"); }
+
+TEST(ast_equal_ref_vs_inline) { // a reference link must not equal an inline link
+    String ia = S("[a][1]\n\n[1]: /u");
+    String ib = S("[a](/u)");
+    Node *a = md_parse(ia, g_fmt_arena_a, (isize)sizeof g_fmt_arena_a);
+    Node *b = md_parse(ib, g_fmt_arena_b, (isize)sizeof g_fmt_arena_b);
+    ASSERT(a && b);
+    ASSERT(!md_ast_equal(a, b));
+    return 0;
+}
+
+TEST(reference_link_html_unchanged) { // HTML of a reference link is unaffected
+    return check_html("see [a][1] now\n\n[1]: /u",
+                      "<p>see <a href=\"/u\">a</a> now</p>");
+}
+
+// Shortcut ("[1]") and collapsed ("[a][]") reference styles round-trip and keep
+// their form; a shortcut reference resolves to a link (here, inside a <sup>).
+TEST(rt_shortcut_ref)   { return check_roundtrip("see [1] here\n\n[1]: #fn1"); }
+TEST(rt_collapsed_ref)  { return check_roundtrip("[a][]\n\n[a]: /u"); }
+TEST(rt_shortcut_in_sup){ return check_roundtrip("x<sup id=\"a\">[1]</sup>\n\n[1]: #fn1"); }
+TEST(fmt_shortcut_ref)  { return check_fmt("[1]\n\n[1]: /u", "[1]\n\n[1]: /u\n"); }
+TEST(fmt_collapsed_ref) { return check_fmt("[a][]\n\n[a]: /u", "[a][]\n\n[a]: /u\n"); }
+TEST(shortcut_ref_html) {
+    return check_html("see [1]\n\n[1]: #f", "<p>see <a href=\"#f\">1</a></p>");
+}
+
+// Undefined references: the renderer resolves the label and, finding no
+// definition, emits the literal source text per style.
+TEST(undef_shortcut_ref_html) { return check_html("see [x] now", "<p>see [x] now</p>"); }
+TEST(undef_full_ref_html)     { return check_html("see [a][b] now", "<p>see [a][b] now</p>"); }
+TEST(undef_collapsed_ref_html){ return check_html("see [a][] now", "<p>see [a][] now</p>"); }
+
+TEST(ast_equal_shortcut_vs_full) { // shortcut [1] != full [1][1] (different style)
+    String ia = S("[1]\n\n[1]: /u");
+    String ib = S("[1][1]\n\n[1]: /u");
+    Node *a = md_parse(ia, g_fmt_arena_a, (isize)sizeof g_fmt_arena_a);
+    Node *b = md_parse(ib, g_fmt_arena_b, (isize)sizeof g_fmt_arena_b);
+    ASSERT(a && b);
+    ASSERT(!md_ast_equal(a, b));
+    return 0;
+}
+
+TEST(fmt_hr_spaced) { return check_fmt("a\n\n---\n\nb", "a\n\n- - -\n\nb\n"); }
+
+TEST(ast_equal_detects_change) { // a corrupted re-parse must be caught
+    String ia = S("hello *world*");
+    String ib = S("hello world"); // emphasis dropped
+    Node *a = md_parse(ia, g_fmt_arena_a, (isize)sizeof g_fmt_arena_a);
+    Node *b = md_parse(ib, g_fmt_arena_b, (isize)sizeof g_fmt_arena_b);
+    ASSERT(a && b);
+    ASSERT(md_ast_equal(a, a));
+    ASSERT(!md_ast_equal(a, b));
+    return 0;
 }
 
 // =============================================================================
@@ -872,6 +1069,60 @@ int run_all_tests(void) {
     failed += test_indented_para_continuation();
     failed += test_emphasis_across_lines();
     failed += test_emphasis_across_hard_break();
+
+    // Fenced code blocks
+    failed += test_fenced_code_basic();
+    failed += test_fenced_code_info_discarded();
+    failed += test_fenced_code_tilde_not_a_fence();
+    failed += test_fenced_code_indented_not_a_fence();
+    failed += test_fenced_code_blank_inside_one_block();
+
+    // Format renderer + round-trip
+    failed += test_fmt_bullet_padded();
+    failed += test_fmt_bullet_star_kept();
+    failed += test_fmt_ordered_padded();
+    failed += test_fmt_quote_padded();
+    failed += test_fmt_emph_underscore();
+    failed += test_fmt_emph_star();
+    failed += test_fmt_blocks_blank_separated();
+    failed += test_fmt_list_continuation_indent();
+    failed += test_fmt_quote_multi_para();
+    failed += test_rt_tight_list();
+    failed += test_rt_loose_list();
+    failed += test_rt_tight_list_sublist();
+    failed += test_rt_multi_para_item();
+    failed += test_rt_quote_multi_para();
+    failed += test_rt_code_in_quote();
+    failed += test_rt_quote_in_list();
+    failed += test_rt_list_in_quote();
+    failed += test_rt_fenced_code();
+    failed += test_rt_escaped_emphasis();
+    failed += test_rt_hard_break();
+    failed += test_rt_wrapped_paragraph();
+    failed += test_backslash_escapable();
+    failed += test_backslash_literal();
+    failed += test_backslash_before_digit_literal();
+    failed += test_rt_literal_backslash();
+    failed += test_rt_reference_link();
+    failed += test_rt_reference_link_title();
+    failed += test_rt_reference_image();
+    failed += test_fmt_reference_link();
+    failed += test_rt_refdefs_grouped();
+    failed += test_rt_refdef_positional();
+    failed += test_ast_equal_ref_vs_inline();
+    failed += test_reference_link_html_unchanged();
+    failed += test_rt_shortcut_ref();
+    failed += test_rt_collapsed_ref();
+    failed += test_rt_shortcut_in_sup();
+    failed += test_fmt_shortcut_ref();
+    failed += test_fmt_collapsed_ref();
+    failed += test_shortcut_ref_html();
+    failed += test_undef_shortcut_ref_html();
+    failed += test_undef_full_ref_html();
+    failed += test_undef_collapsed_ref_html();
+    failed += test_ast_equal_shortcut_vs_full();
+    failed += test_fmt_hr_spaced();
+    failed += test_ast_equal_detects_change();
 
     return failed;
 }
