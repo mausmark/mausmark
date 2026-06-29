@@ -478,9 +478,10 @@ static Node *parse_atx_header(Parser *p, String line) {
     text = str_trim_right(text);
 
     if (text.len > 0) {
+        // Splice the inline children directly in (drop the SPAN wrapper); the
+        // header is empty here so its first_child is the SPAN's child chain.
         Node *content = parse_inline(p, text);
-        Node *htail = NULL;
-        if (content) node_link_child(header, &htail, content);
+        if (content) header->first_child = content->first_child;
     }
 
     return header;
@@ -495,8 +496,7 @@ static Node *parse_setext_header(Parser *p, String line, int level) {
     String text = str_trim(line);
     if (text.len > 0) {
         Node *content = parse_inline(p, text);
-        Node *htail = NULL;
-        if (content) node_link_child(header, &htail, content);
+        if (content) header->first_child = content->first_child;
     }
 
     // Consume the underline line
@@ -847,9 +847,10 @@ static void para_flush(Parser *p, Para *para) {
 
     Node *t = parse_inline(p, graf);
     if (t) {
-        Node *ptail = NULL;
-        node_link_child(pn, &ptail, t);
-        // Walk from the paragraph: parse_inline may return a bare text node.
+        // Splice the inline children straight into the (empty) paragraph,
+        // dropping the SPAN wrapper.
+        pn->first_child = t->first_child;
+        // para_break_pass walks pn's children (now the inline nodes directly).
         if (hard_break) para_break_pass(p->arena, pn);
     }
 }
@@ -1926,14 +1927,9 @@ static Node *parse_inline(Parser *p, String text) {
         node_link_child(parent, tailp, node_create_text(p->arena, str_slice(text, start, text.len - start)));
     }
 
-    // If root has only one child which is TEXT, return that child
-    if (root->first_child && !root->first_child->next_sibling && root->first_child->type == NODE_TEXT) {
-        Node *child = root->first_child;
-        root->first_child = NULL;
-        // Can't free root here, just return child
-        return child;
-    }
-
+    // Always return the SPAN root; callers splice its children into the block
+    // (the SPAN itself is non-semantic — every renderer emits it as just its
+    // children — so keeping it would only cost one node per block).
     return root;
 }
 
