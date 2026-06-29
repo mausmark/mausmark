@@ -123,16 +123,16 @@ are informational (single machine, M3 Pro, sanitizer-free builds).
 
 | Input                               | parse+render | vs memcpy |
 |-------------------------------------|-------------:|----------:|
-| `syntax.text` (27 KB, syntax-dense) |   ~1.06 GB/s |      ~75× |
-| `mobydick.md` (1.2 MB, prose)       |   ~3.67 GB/s |      ~22× |
+| `syntax.text` (27 KB, syntax-dense) |   ~1.18 GB/s |      ~66× |
+| `mobydick.md` (1.2 MB, prose)       |   ~3.88 GB/s |      ~21× |
 
 For context, a one-off run against cmark 0.31.2 on the same harness measured
 ~8–18× faster across fixtures — though cmark allocates and frees its AST per
 call while this bench reuses one arena, so part of that gap is allocation, not
 parsing.
 
-The project's target is <10× memcpy; the syntax-dense fixture is ~75×
-currently. Render is ~33% of parse+render time; the AST node is 56 bytes.
+The project's target is <10× memcpy; the syntax-dense fixture is ~66×
+currently. Render is ~22–32% of parse+render time; the AST node is 48 bytes.
 
 ## Status
 
