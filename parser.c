@@ -127,13 +127,15 @@ typedef struct {
 } DocSrc;                   // NODE_DOC: render fast-path context
 
 struct Node {
-    NodeType type;
-    int level;              // header level (NODE_HEADER)
+    u8 type;                // NodeType
+    u8 level;               // header 1-6 | emph/strong delim char | REF_* | list bullet
+    // 6 bytes pad (String is 8-aligned). Reserved for a future u32 (Stage 3 skip
+    // index); leave empty for now.
     String raw_text;        // TEXT, CODE_SPAN, IMAGE alt, NODE_HTML slice, CUSTOM
 
-    // Children
+    // Children. `last_child` is gone: append O(1) via build-side tail threading
+    // (node_link_child); after parse only first_child/next_sibling are read.
     struct Node *first_child;
-    struct Node *last_child;
     struct Node *next_sibling;
 
     // Type-specific data (8 bytes: boxed pointers or the inline list flags)
@@ -148,7 +150,10 @@ struct Node {
 };
 
 static Node *node_create(Arena *a, NodeType type);
-static void node_append_child(Node *parent, Node *child);
+// Append `child` to `parent`, threading through a caller-held tail pointer
+// (*tailp = parent's current last child, or NULL when empty). O(1), no
+// last_child field. Returns the new tail.
+static Node *node_link_child(Node *parent, Node **tailp, Node *child);
 static Node *node_create_text(Arena *a, String text);
 
 static String parser_peek_line(Parser *p);
@@ -406,19 +411,15 @@ static Node *parse_html_block(Parser *p) {
 static Node *node_create(Arena *a, NodeType type) {
     Node *n = arena_alloc(a, sizeof(Node));
     if (!n) return NULL;
-    n->type = type;
+    n->type = (u8)type;
     return n;
 }
 
-static void node_append_child(Node *parent, Node *child) {
-    if (!parent || !child) return;
-    if (!parent->first_child) {
-        parent->first_child = child;
-        parent->last_child = child;
-    } else {
-        parent->last_child->next_sibling = child;
-        parent->last_child = child;
-    }
+static Node *node_link_child(Node *parent, Node **tailp, Node *child) {
+    if (!parent || !child) return *tailp;
+    if (*tailp) (*tailp)->next_sibling = child;
+    else        parent->first_child = child;
+    return *tailp = child;
 }
 
 static Node *node_create_text(Arena *a, String text) {
@@ -469,7 +470,7 @@ static Node *parse_atx_header(Parser *p, String line) {
 
     Node *header = node_create(p->arena, NODE_HEADER);
     if (!header) return NULL;
-    header->level = level;
+    header->level = (u8)level;
 
     // Drop the optional closing hash run: "## T ##" -> "T".
     String text = str_trim_right(str_slice(line, i, line.len - i));
@@ -478,7 +479,8 @@ static Node *parse_atx_header(Parser *p, String line) {
 
     if (text.len > 0) {
         Node *content = parse_inline(p, text);
-        if (content) node_append_child(header, content);
+        Node *htail = NULL;
+        if (content) node_link_child(header, &htail, content);
     }
 
     return header;
@@ -488,12 +490,13 @@ static Node *parse_setext_header(Parser *p, String line, int level) {
     // line is the text line, level is 1 (===) or 2 (---)
     Node *header = node_create(p->arena, NODE_HEADER);
     if (!header) return NULL;
-    header->level = level;
+    header->level = (u8)level;
 
     String text = str_trim(line);
     if (text.len > 0) {
         Node *content = parse_inline(p, text);
-        if (content) node_append_child(header, content);
+        Node *htail = NULL;
+        if (content) node_link_child(header, &htail, content);
     }
 
     // Consume the underline line
@@ -681,6 +684,7 @@ typedef struct {
     u8 kind;
     u8 blank_pending; // C_LIST: blank seen since the last content (loose?)
     Node *node;
+    Node *tail;       // last child appended to `node` (build-side append cursor)
 } Container;
 
 // Match a raw line's prefix against the open containers. Returns how many
@@ -776,7 +780,6 @@ static void para_break_pass(Arena *a, Node *node) {
             tail->next_sibling = child->next_sibling;
             br->next_sibling = tail;
             child->next_sibling = br;
-            if (node->last_child == child) node->last_child = tail;
             child = br; // the for-loop step lands on `tail`
             break;
         }
@@ -844,7 +847,8 @@ static void para_flush(Parser *p, Para *para) {
 
     Node *t = parse_inline(p, graf);
     if (t) {
-        node_append_child(pn, t);
+        Node *ptail = NULL;
+        node_link_child(pn, &ptail, t);
         // Walk from the paragraph: parse_inline may return a bare text node.
         if (hard_break) para_break_pass(p->arena, pn);
     }
@@ -858,11 +862,15 @@ static void para_flush(Parser *p, Para *para) {
 static void parse_blocks(Parser *p, Node *parent) {
     Container stk[CONT_MAX];
     int depth = 0;
+    Node *root_tail = NULL; // append cursor for top-level (depth==0) children
     Para para = {0};       // open paragraph accumulator, if any
     Node *code = NULL;     // open indented code block, if any
+    Node *code_tail = NULL;
     int code_blanks = 0;   // blanks held until more code confirms continuation
     Node *htmlb = NULL;    // open per-line HTML block (inside containers)
+    Node *htmlb_tail = NULL;
     Node *fence = NULL;    // open fenced code block, if any
+    Node *fence_tail = NULL;
     int fence_len = 0;     // opening fence run length (close needs >= this)
     int fence_depth = 0;   // container depth the fence opened at
     int fence_blanks = 0;  // blanks held until more content confirms (as indented code)
@@ -893,16 +901,16 @@ static void parse_blocks(Parser *p, Node *parent) {
                     fence = NULL; fence_blanks = 0; continue;
                 }
                 while (fence_blanks > 0) {
-                    node_append_child(fence, node_create_text(p->arena, S("\n")));
+                    node_link_child(fence, &fence_tail, node_create_text(p->arena, S("\n")));
                     fence_blanks--;
                 }
                 String chunk = {rest.data, rest.len};
                 if (rest.data + rest.len < p->input.data + p->input.len) {
                     chunk.len++; // adopt the source newline
-                    node_append_child(fence, node_create_text(p->arena, chunk));
+                    node_link_child(fence, &fence_tail, node_create_text(p->arena, chunk));
                 } else {
-                    node_append_child(fence, node_create_text(p->arena, chunk));
-                    node_append_child(fence, node_create_text(p->arena, S("\n")));
+                    node_link_child(fence, &fence_tail, node_create_text(p->arena, chunk));
+                    node_link_child(fence, &fence_tail, node_create_text(p->arena, S("\n")));
                 }
                 continue;
             }
@@ -951,8 +959,8 @@ static void parse_blocks(Parser *p, Node *parent) {
                 }
                 Node *item = node_create(p->arena, NODE_LIST_ITEM);
                 if (!item) continue;
-                node_append_child(lc->node, item);
-                stk[depth++] = (Container){C_ITEM, 0, item};
+                node_link_child(lc->node, &lc->tail, item);
+                stk[depth++] = (Container){C_ITEM, 0, item, NULL};
                 rest = (String){rest.data + mlen, rest.len - mlen};
                 goto dispatch;
             }
@@ -989,18 +997,20 @@ dispatch:;
                 code = NULL; code_blanks = 0; htmlb = NULL;
                 Node *b = node_create(p->arena, NODE_BLOCKQUOTE);
                 if (!b) break;
-                node_append_child(depth > 0 ? stk[depth - 1].node : parent, b);
-                stk[depth++] = (Container){C_QUOTE, 0, b};
+                Node **btp = depth > 0 ? &stk[depth - 1].tail : &root_tail;
+                node_link_child(depth > 0 ? stk[depth - 1].node : parent, btp, b);
+                stk[depth++] = (Container){C_QUOTE, 0, b, NULL};
                 rest = (String){rest.data + n, rest.len - n};
             }
         }
         Node *cur = depth > 0 ? stk[depth - 1].node : parent;
+        Node **cur_tailp = depth > 0 ? &stk[depth - 1].tail : &root_tail;
 
         // HTML block continuation (containers only; top level slices raw input).
         if (htmlb) {
             String chunk = rest;
             if (rest.data + rest.len < p->input.data + p->input.len) chunk.len++;
-            node_append_child(htmlb, node_create_text(p->arena, chunk));
+            node_link_child(htmlb, &htmlb_tail, node_create_text(p->arena, chunk));
             continue;
         }
 
@@ -1012,12 +1022,13 @@ dispatch:;
             if (!code) {
                 code = node_create(p->arena, NODE_CODE_BLOCK);
                 if (!code) continue;
-                node_append_child(cur, code);
+                code_tail = NULL;
+                node_link_child(cur, cur_tailp, code);
                 code_blanks = 0;
             }
             // Interior blanks are part of the block: flush as empty lines.
             while (code_blanks > 0) {
-                node_append_child(code, node_create_text(p->arena, S("\n")));
+                node_link_child(code, &code_tail, node_create_text(p->arena, S("\n")));
                 code_blanks--;
             }
             // The trailing newline can come straight from the source bytes
@@ -1025,10 +1036,10 @@ dispatch:;
             String chunk = {rest.data + u, rest.len - u};
             if (rest.data + rest.len < p->input.data + p->input.len) {
                 chunk.len++;
-                node_append_child(code, node_create_text(p->arena, chunk));
+                node_link_child(code, &code_tail, node_create_text(p->arena, chunk));
             } else {
-                node_append_child(code, node_create_text(p->arena, chunk));
-                node_append_child(code, node_create_text(p->arena, S("\n")));
+                node_link_child(code, &code_tail, node_create_text(p->arena, chunk));
+                node_link_child(code, &code_tail, node_create_text(p->arena, S("\n")));
             }
             continue;
         }
@@ -1045,7 +1056,8 @@ dispatch:;
                 para_flush(p, &para);
                 fence = node_create(p->arena, NODE_CODE_BLOCK);
                 if (fence) {
-                    node_append_child(cur, fence);
+                    fence_tail = NULL;
+                    node_link_child(cur, cur_tailp, fence);
                     fence_len = fn;
                     fence_depth = depth;
                     fence_blanks = 0;
@@ -1074,7 +1086,8 @@ dispatch:;
                 para_flush(p, &para);
                 Node *refs = node_create(p->arena, NODE_REF_DEFS);
                 if (!refs) continue;
-                node_append_child(cur, refs);
+                node_link_child(cur, cur_tailp, refs);
+                Node *refs_tail = NULL;
                 for (;;) {
                     if (used_next) parser_read_line(p); // consume the title's line
                     Node *def = node_create(p->arena, NODE_REF_DEF);
@@ -1082,7 +1095,7 @@ dispatch:;
                         def->raw_text = id;
                         LinkData *ld = node_link_data(p->arena, def);
                         if (ld) { ld->url = url; ld->title = title; }
-                        node_append_child(refs, def);
+                        node_link_child(refs, &refs_tail, def);
                     }
                     // Continue only if the next line is another consecutive
                     // definition at this container level.
@@ -1116,7 +1129,7 @@ dispatch:;
             Node *hr = node_create(p->arena, NODE_HR);
             if (hr) {
                 para_flush(p, &para);
-                node_append_child(cur, hr);
+                node_link_child(cur, cur_tailp, hr);
             }
             continue;
         }
@@ -1128,16 +1141,17 @@ dispatch:;
                 // Top level: one zero-copy slice of the raw input.
                 p->pos = line_start;
                 Node *html = parse_html_block(p);
-                if (html) node_append_child(cur, html);
+                if (html) node_link_child(cur, cur_tailp, html);
             } else {
                 // Inside containers the prefix differs per line: accumulate
                 // the stripped lines as child slices.
                 htmlb = node_create(p->arena, NODE_HTML);
                 if (htmlb) {
-                    node_append_child(cur, htmlb);
+                    htmlb_tail = NULL;
+                    node_link_child(cur, cur_tailp, htmlb);
                     String chunk = rest;
                     if (rest.data + rest.len < p->input.data + p->input.len) chunk.len++;
-                    node_append_child(htmlb, node_create_text(p->arena, chunk));
+                    node_link_child(htmlb, &htmlb_tail, node_create_text(p->arena, chunk));
                 }
             }
             continue;
@@ -1156,11 +1170,12 @@ dispatch:;
                 Node *item = list ? node_create(p->arena, NODE_LIST_ITEM) : NULL;
                 if (!item) continue;
                 list->list_meta.ordered = ord;
-                list->level = bul; // bullet char ('-'/'*'/'+'); 0 for ordered
-                node_append_child(cur, list);
-                node_append_child(list, item);
-                stk[depth++] = (Container){C_LIST, 0, list};
-                stk[depth++] = (Container){C_ITEM, 0, item};
+                list->level = (u8)bul; // bullet char ('-'/'*'/'+'); 0 for ordered
+                node_link_child(cur, cur_tailp, list);
+                stk[depth] = (Container){C_LIST, 0, list, NULL};
+                node_link_child(list, &stk[depth].tail, item);
+                depth++;
+                stk[depth++] = (Container){C_ITEM, 0, item, NULL};
                 rest = (String){rest.data + mlen, rest.len - mlen};
                 goto dispatch;
             }
@@ -1187,7 +1202,7 @@ dispatch:;
                     Node *header = parse_setext_header(p, rest, setext_level);
                     if (header) {
                         para_flush(p, &para);
-                        node_append_child(cur, header);
+                        node_link_child(cur, cur_tailp, header);
                     }
                     continue;
                 }
@@ -1199,7 +1214,7 @@ dispatch:;
             Node *header = parse_atx_header(p, rest);
             if (header) {
                 para_flush(p, &para);
-                node_append_child(cur, header);
+                node_link_child(cur, cur_tailp, header);
             }
             continue;
         }
@@ -1209,7 +1224,7 @@ dispatch:;
         if (!para.node) {
             para.node = node_create(p->arena, NODE_PARAGRAPH);
             if (!para.node) continue;
-            node_append_child(cur, para.node);
+            node_link_child(cur, cur_tailp, para.node);
         }
         para_append(p, &para, rest);
 
@@ -1497,9 +1512,11 @@ static Node *parse_inline(Parser *p, String text) {
     // at the end of the block close implicitly (AGENTS.md inline rule). A run of
     // 3 pushes <strong><em>; deeper runs stay literal.
     enum { EMPH_MAX = 32 };
-    struct { Node *node; u8 ch; int count; } open[EMPH_MAX];
+    struct { Node *node; Node *tail; u8 ch; int count; } open[EMPH_MAX];
     int depth = 0;
     Node *parent = root;
+    Node *root_tail = NULL;     // append cursor for `root`
+    Node **tailp = &root_tail;  // append cursor for the current `parent`
 
     // text is normally a slice of the input, so the pre-pass special bitmap
     // applies (jump delimiter-to-delimiter); anything else falls back to the
@@ -1534,7 +1551,7 @@ static Node *parse_inline(Parser *p, String text) {
             if (i + 1 < text.len && char_is_escapable(text.data[i + 1])) {
                 // Drop the backslash; the escaped char becomes literal text.
                 if (i > start) {
-                    node_append_child(parent, node_create_text(p->arena, str_slice(text, start, i - start)));
+                    node_link_child(parent, tailp, node_create_text(p->arena, str_slice(text, start, i - start)));
                 }
                 i++;
                 start = i;
@@ -1549,7 +1566,7 @@ static Node *parse_inline(Parser *p, String text) {
         if (c == '`') {
             // Add text before code span
             if (i > start) {
-                node_append_child(parent, node_create_text(p->arena, str_slice(text, start, i - start)));
+                node_link_child(parent, tailp, node_create_text(p->arena, str_slice(text, start, i - start)));
             }
 
             // Parse code span
@@ -1587,7 +1604,7 @@ static Node *parse_inline(Parser *p, String text) {
                         span = str_slice(span, 1, span.len - 2);
                     }
                     code_span->raw_text = span;
-                    node_append_child(parent, code_span);
+                    node_link_child(parent, tailp, code_span);
                 }
                 i = close_pos + backtick_count;
                 start = i;
@@ -1621,7 +1638,7 @@ static Node *parse_inline(Parser *p, String text) {
                 int is_email = !is_url && has_at && !has_colon;
                 if (is_url || is_email) {
                     if (i > start) {
-                        node_append_child(parent, node_create_text(p->arena, str_slice(text, start, i - start)));
+                        node_link_child(parent, tailp, node_create_text(p->arena, str_slice(text, start, i - start)));
                     }
                     Node *link = node_create(p->arena, NODE_LINK);
                     LinkData *ld = link ? node_link_data(p->arena, link) : NULL;
@@ -1638,8 +1655,9 @@ static Node *parse_inline(Parser *p, String text) {
                             ld->url = inside;
                         }
                         Node *t = node_create_text(p->arena, inside);
-                        if (t) node_append_child(link, t);
-                        node_append_child(parent, link);
+                        Node *lt = NULL;
+                        if (t) node_link_child(link, &lt, t);
+                        node_link_child(parent, tailp, link);
                         i = j + 1;
                         start = i;
                         continue;
@@ -1677,12 +1695,12 @@ static Node *parse_inline(Parser *p, String text) {
             }
             if (k > 0) {
                 if (i > start) {
-                    node_append_child(parent, node_create_text(p->arena, str_slice(text, start, i - start)));
+                    node_link_child(parent, tailp, node_create_text(p->arena, str_slice(text, start, i - start)));
                 }
                 Node *raw = node_create(p->arena, NODE_HTML);
                 if (raw) {
                     raw->raw_text = str_slice(text, i, k - i);
-                    node_append_child(parent, raw);
+                    node_link_child(parent, tailp, raw);
                     i = k;
                     start = i;
                     continue;
@@ -1738,7 +1756,7 @@ static Node *parse_inline(Parser *p, String text) {
                     if (collapsed) ref_id = link_text;
                     i = j + 1; // consume ]
                     if (saved_pos > start) {
-                        node_append_child(parent, node_create_text(p->arena, str_slice(text, start, saved_pos - start)));
+                        node_link_child(parent, tailp, node_create_text(p->arena, str_slice(text, start, saved_pos - start)));
                     }
                     Node *link = node_create(p->arena, is_image ? NODE_IMAGE : NODE_LINK);
                     LinkData *ld = link ? node_link_data(p->arena, link) : NULL;
@@ -1747,11 +1765,12 @@ static Node *parse_inline(Parser *p, String text) {
                             link->raw_text = link_text;
                         } else {
                             Node *t = node_create_text(p->arena, link_text);
-                            if (t) node_append_child(link, t);
+                            Node *lt = NULL;
+                            if (t) node_link_child(link, &lt, t);
                         }
                         link->level = collapsed ? REF_COLLAPSED : REF_FULL;
                         ld->label = ref_id; // the renderer resolves this to url/title
-                        node_append_child(parent, link);
+                        node_link_child(parent, tailp, link);
                         start = i;
                         continue;
                     }
@@ -1782,7 +1801,7 @@ static Node *parse_inline(Parser *p, String text) {
                     }
 
                     if (saved_pos > start) {
-                        node_append_child(parent, node_create_text(p->arena, str_slice(text, start, saved_pos - start)));
+                        node_link_child(parent, tailp, node_create_text(p->arena, str_slice(text, start, saved_pos - start)));
                     }
                     Node *link = node_create(p->arena, is_image ? NODE_IMAGE : NODE_LINK);
                     LinkData *ld = link ? node_link_data(p->arena, link) : NULL;
@@ -1792,11 +1811,12 @@ static Node *parse_inline(Parser *p, String text) {
                         } else {
                             // Add link text as child
                             Node *text_node = node_create_text(p->arena, link_text);
-                            if (text_node) node_append_child(link, text_node);
+                            Node *lt = NULL;
+                            if (text_node) node_link_child(link, &lt, text_node);
                         }
                         ld->url = url;
                         ld->title = title;
-                        node_append_child(parent, link);
+                        node_link_child(parent, tailp, link);
                         start = i;
                         continue;
                     }
@@ -1806,7 +1826,7 @@ static Node *parse_inline(Parser *p, String text) {
                 // text as its label; the renderer resolves it (or, if there is no
                 // matching definition, renders it back as literal "[text]").
                 if (saved_pos > start) {
-                    node_append_child(parent, node_create_text(p->arena, str_slice(text, start, saved_pos - start)));
+                    node_link_child(parent, tailp, node_create_text(p->arena, str_slice(text, start, saved_pos - start)));
                 }
                 Node *link = node_create(p->arena, is_image ? NODE_IMAGE : NODE_LINK);
                 LinkData *ld = link ? node_link_data(p->arena, link) : NULL;
@@ -1815,11 +1835,12 @@ static Node *parse_inline(Parser *p, String text) {
                         link->raw_text = link_text;
                     } else {
                         Node *t = node_create_text(p->arena, link_text);
-                        if (t) node_append_child(link, t);
+                        Node *lt = NULL;
+                        if (t) node_link_child(link, &lt, t);
                     }
                     link->level = REF_SHORTCUT;
                     ld->label = link_text; // the renderer resolves this to url/title
-                    node_append_child(parent, link);
+                    node_link_child(parent, tailp, link);
                     start = i;
                     continue;
                 }
@@ -1852,7 +1873,7 @@ static Node *parse_inline(Parser *p, String text) {
 
             if (can_close) {
                 if (run_start > start) {
-                    node_append_child(parent, node_create_text(p->arena, str_slice(text, start, run_start - start)));
+                    node_link_child(parent, tailp, node_create_text(p->arena, str_slice(text, start, run_start - start)));
                 }
                 int remaining = count;
                 while (remaining > 0 && depth > 0 && open[depth - 1].ch == c &&
@@ -1861,17 +1882,20 @@ static Node *parse_inline(Parser *p, String text) {
                     depth--;
                 }
                 parent = depth > 0 ? open[depth - 1].node : root;
+                tailp = depth > 0 ? &open[depth - 1].tail : &root_tail;
                 start = i - remaining; // unmatched leftover delimiters stay literal
             } else if (can_open && count <= 3 && depth + 2 <= EMPH_MAX) {
                 if (run_start > start) {
-                    node_append_child(parent, node_create_text(p->arena, str_slice(text, start, run_start - start)));
+                    node_link_child(parent, tailp, node_create_text(p->arena, str_slice(text, start, run_start - start)));
                 }
                 if (count >= 2) {
                     Node *strong = node_create(p->arena, NODE_STRONG);
                     if (strong) {
-                        strong->level = c; // delimiter char ('*' or '_')
-                        node_append_child(parent, strong);
-                        open[depth].node = strong; open[depth].ch = c; open[depth].count = 2;
+                        strong->level = (u8)c; // delimiter char ('*' or '_')
+                        node_link_child(parent, tailp, strong);
+                        open[depth].node = strong; open[depth].tail = NULL;
+                        open[depth].ch = c; open[depth].count = 2;
+                        tailp = &open[depth].tail;
                         depth++;
                         parent = strong;
                     }
@@ -1879,9 +1903,11 @@ static Node *parse_inline(Parser *p, String text) {
                 if (count != 2) {
                     Node *em = node_create(p->arena, NODE_EMPH);
                     if (em) {
-                        em->level = c; // delimiter char ('*' or '_')
-                        node_append_child(parent, em);
-                        open[depth].node = em; open[depth].ch = c; open[depth].count = 1;
+                        em->level = (u8)c; // delimiter char ('*' or '_')
+                        node_link_child(parent, tailp, em);
+                        open[depth].node = em; open[depth].tail = NULL;
+                        open[depth].ch = c; open[depth].count = 1;
+                        tailp = &open[depth].tail;
                         depth++;
                         parent = em;
                     }
@@ -1897,7 +1923,7 @@ static Node *parse_inline(Parser *p, String text) {
 
     // Add remaining text; containers still open close implicitly here.
     if (start < text.len) {
-        node_append_child(parent, node_create_text(p->arena, str_slice(text, start, text.len - start)));
+        node_link_child(parent, tailp, node_create_text(p->arena, str_slice(text, start, text.len - start)));
     }
 
     // If root has only one child which is TEXT, return that child
