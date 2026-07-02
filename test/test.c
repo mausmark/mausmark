@@ -1,8 +1,8 @@
 #include "base.h"
 
+#include "lexer.c"
 #include "parser.h"
 #include "parser.c"
-
 #include "render.c"
 
 #include "test.h"
@@ -283,6 +283,31 @@ TEST(code_span) {
     return 0;
 }
 
+// An opening backtick with no matching run before the block ends is a literal
+// tick; the content after it resolves normally (decision 2026-07-02).
+TEST(code_span_unmatched_tick) {
+    char output[1024];
+    String input = S("a `b then\nmore");
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(strcmp(output, "<p>a `b then\nmore</p>") == 0);
+    return 0;
+}
+
+// DECISION (2026-07-02): a hard wrap inside a code span is presentation, not
+// content — the line ending becomes a single space (CommonMark), never a raw
+// '\n' and never the container prefix bytes. Demonstrating actual multi-line
+// code is the code block's job. Matching is a token scan within the block:
+// delimiter tokens in between revert to their raw text.
+TEST(code_span_wrap_is_space) {
+    char output[1024];
+    String input = S("wrap `a\nb` end");
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(strcmp(output, "<p>wrap <code>a b</code> end</p>") == 0);
+    return 0;
+}
+
 TEST(strong_emphasis) {
     char output[1024];
     String input = S("**bold** text");
@@ -473,6 +498,56 @@ TEST(inline_link_title) { // B9: title must not leak into href
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
     ASSERT(strcmp(output, "<p>see <a href=\"/u\" title=\"t\">a</a></p>") == 0);
+    return 0;
+}
+
+// Token-parser regression: an inline construct mid-paragraph must not swallow
+// the text that follows it. The "(url) trailing" bytes are one TEXT token; the
+// resolver consumes only the link span and keeps the straddling token's tail.
+TEST(link_trailing_text) {
+    char output[1024];
+    String input = S("[a](u) trailing text here");
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(strcmp(output, "<p><a href=\"u\">a</a> trailing text here</p>") == 0);
+    return 0;
+}
+
+TEST(link_surrounded_text) {
+    char output[1024];
+    String input = S("before [a](u) after");
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(strcmp(output, "<p>before <a href=\"u\">a</a> after</p>") == 0);
+    return 0;
+}
+
+TEST(image_trailing_text) {
+    char output[1024];
+    String input = S("![a](u) tail");
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(strcmp(output, "<p><img src=\"u\" alt=\"a\" /> tail</p>") == 0);
+    return 0;
+}
+
+TEST(link_title_trailing_text) {
+    char output[1024];
+    String input = S("[a](/u \"t\"), then more");
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(strcmp(output, "<p><a href=\"/u\" title=\"t\">a</a>, then more</p>") == 0);
+    return 0;
+}
+
+// A blockquote closes on a blank line; the following paragraph is its own block.
+// (Regressed when the blank-line token guard was wrong.)
+TEST(blockquote_closed_by_blank) {
+    char output[1024];
+    String input = S("> q\n\nafter");
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(strcmp(output, "<blockquote><p>q</p></blockquote>\n\n<p>after</p>") == 0);
     return 0;
 }
 
@@ -738,8 +813,9 @@ TEST(fenced_code_tilde_not_a_fence) { // only backticks fence; '~~~' is prose
 }
 
 TEST(fenced_code_indented_not_a_fence) { // a fence must start at column 0; the
-    // indented backticks fall through to the inline parser as a code span.
-    return check_html(" ```\ncode\n ```", "<p><code>\ncode\n</code></p>");
+    // indented backticks fall through to the inline parser as a code span:
+    // wraps in a code span are spaces, then the one-space strip applies.
+    return check_html(" ```\ncode\n ```", "<p><code>code</code></p>");
 }
 
 TEST(fenced_code_blank_inside_one_block) { // interior blank stays, single block
@@ -1017,6 +1093,8 @@ int run_all_tests(void) {
     failed += test_code_block();
     failed += test_emphasis();
     failed += test_code_span();
+    failed += test_code_span_unmatched_tick();
+    failed += test_code_span_wrap_is_space();
     failed += test_strong_emphasis();
     failed += test_html_block();
     failed += test_html_block_interior_blank();
@@ -1036,6 +1114,11 @@ int run_all_tests(void) {
     failed += test_setext_only_after_paragraph();
     failed += test_link_def_false_positive();
     failed += test_inline_link_title();
+    failed += test_link_trailing_text();
+    failed += test_link_surrounded_text();
+    failed += test_image_trailing_text();
+    failed += test_link_title_trailing_text();
+    failed += test_blockquote_closed_by_blank();
     failed += test_header_inline_content();
     failed += test_header_closing_hashes();
     failed += test_node_dense_input();

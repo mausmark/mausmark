@@ -1,9 +1,10 @@
 // =============================================================================
 // Renderers — output layer over the parser AST.
 //
-// Amalgamation unit: #included at the end of markdown.c (one TU per binary), so
-// it sees the parser's internal types (Node, NodeType, LinkData, DocSrc) and the
-// base-layer helpers (Buf, String, arena_*, bits_next, the SWAR/NEON scanners).
+// Amalgamation unit: #included into the platform root after parser.c (one TU
+// per binary), so it sees the parser's internal types (Node, NodeType, LinkData,
+// DocSrc) and the base-layer helpers (Buf, String, arena_*, bits_next, the
+// SWAR/NEON scanners).
 // Pure: every entry point takes a parsed AST and writes to a caller buffer; no
 // parsing, no platform decisions.
 //
@@ -28,9 +29,50 @@ typedef struct {
     LinkRef *refs;  // link reference definitions, for resolving reference links
 } RenderSrc;
 
+// & < > " candidate bitmap over the input, one sweep per document. Escaping is
+// the HTML renderer's own peculiarity (a DOM renderer escapes nothing), so the
+// build lives here rather than in the lexer; the parse arena (DocSrc.arena)
+// provides the scratch, and the result is cached on the doc for repeat renders.
+static const u64 *esc_bitmap_build(const u8 *d, isize n, Arena *a) {
+    isize words = (n + 63) >> 6;
+    if (words == 0) words = 1;
+    u64 *esc = arena_alloc_nozero(a, words * (isize)sizeof(u64));
+    if (!esc) return NULL;
+    isize i = 0;
+#if defined(__aarch64__)
+    static const u8 bitsel[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    uint8x16_t bm = vld1q_u8(bitsel);
+    uint8x16_t ca = vdupq_n_u8('&'), cl = vdupq_n_u8('<');
+    uint8x16_t cg = vdupq_n_u8('>'), cq = vdupq_n_u8('"');
+    for (; i + 64 <= n; i += 64) {
+        uint8x16_t t[4];
+        for (int k = 0; k < 4; k++) {
+            uint8x16_t x = vld1q_u8(d + i + (k << 4));
+            t[k] = vorrq_u8(vorrq_u8(vceqq_u8(x, ca), vceqq_u8(x, cl)),
+                            vorrq_u8(vceqq_u8(x, cg), vceqq_u8(x, cq)));
+        }
+        // pack 1 bit per byte across the four lanes (bits_next's layout)
+        uint8x16_t s0 = vpaddq_u8(vandq_u8(t[0], bm), vandq_u8(t[1], bm));
+        uint8x16_t s1 = vpaddq_u8(vandq_u8(t[2], bm), vandq_u8(t[3], bm));
+        s0 = vpaddq_u8(s0, s1);
+        s0 = vpaddq_u8(s0, s0);
+        esc[i >> 6] = vgetq_lane_u64(vreinterpretq_u64_u8(s0), 0);
+    }
+    for (isize w = i >> 6; w < words; w++) esc[w] = 0;
+#else
+    mem_zero(esc, words * (isize)sizeof(u64));
+#endif
+    for (; i < n; i++) {
+        u8 c = d[i];
+        if (c == '&' || c == '<' || c == '>' || c == '"') esc[i >> 6] |= 1ULL << (i & 63);
+    }
+    return esc;
+}
+
 // Length of a complete HTML entity starting at s.data[i] == '&', else 0.
 // Forms: &name; (1-32 alnum, alpha first), &#1234567; , &#xABCDEF; .
 static isize entity_len(String s, isize i) {
+    BSTAT(entity_checks, 1);
     isize j = i + 1;
     if (j < s.len && s.data[j] == '#') {
         j++;
@@ -61,6 +103,8 @@ static isize entity_len(String s, isize i) {
 // contexts pass 0.
 static void html_escape(Buf *hb, String s, const RenderSrc *src, int quote, int keep_entities) {
     int use_bits = src->esc && s.data >= src->base && s.data + s.len <= src->base + src->len;
+    BSTAT(esc_calls, 1); BSTAT(esc_bytes, s.len);
+    BSTAT(esc_bitmap, use_bits); BSTAT(esc_short, s.len < 16);
     isize base = use_bits ? s.data - src->base : 0;
     isize run = 0, i = 0;
     while (i < s.len) {
@@ -78,7 +122,9 @@ static void html_escape(Buf *hb, String s, const RenderSrc *src, int quote, int 
                 if (m) { i += __builtin_ctzll(m) >> 2; break; }
                 i += 16;
             }
-#else
+#endif
+            // SWAR step covers the sub-16-byte tail (and everything on
+            // non-NEON); landing on a candidate found above costs one load.
             while (i + 8 <= s.len) {
                 u64 x = load8(s.data + i);
                 u64 m = HASZERO(x ^ BCAST('&')) | HASZERO(x ^ BCAST('<'))
@@ -86,7 +132,6 @@ static void html_escape(Buf *hb, String s, const RenderSrc *src, int quote, int 
                 if (m) { i += __builtin_ctzll(m) >> 3; break; }
                 i += 8;
             }
-#endif
         }
         if (i >= s.len) break;
         u8 c = s.data[i];
@@ -323,10 +368,13 @@ void md_render_html(Node *doc, char *output, int output_len, MdHtmlMode mode) {
     Buf hb = buf_make(output, output_len);
     RenderSrc src = {0};
     if (doc && doc->type == NODE_DOC && doc->src) {
-        src.base = doc->src->base;
-        src.len = doc->src->len;
-        src.esc = doc->src->esc_bits;
-        src.refs = doc->src->refs;
+        DocSrc *ds = doc->src;
+        if (!ds->esc_bits && ds->arena && ds->len)
+            ds->esc_bits = esc_bitmap_build(ds->base, ds->len, ds->arena);
+        src.base = ds->base;
+        src.len = ds->len;
+        src.esc = ds->esc_bits;
+        src.refs = ds->refs;
     }
     render_node(doc, &hb, mode, &src);
     if (hb.len < hb.cap) {

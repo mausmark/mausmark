@@ -10,6 +10,14 @@ CFLAGS="-O2 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -I."
 # Optional: Treat warnings as errors
 [ "${WERROR:-0}" = "1" ] && CFLAGS="$CFLAGS -Werror"
 
+# Optional: profiling build — symbols + frame pointers for sample/xctrace,
+# still -O2 so attribution matches the shipped code.
+[ "${PROF:-0}" = "1" ] && CFLAGS="$CFLAGS -g -fno-omit-frame-pointer"
+
+# Optional: bench-only event counters (see base.h BSTAT). Distorts timings a
+# little; use for counting, not for recording throughput numbers.
+[ "${STATS:-0}" = "1" ] && CFLAGS="$CFLAGS -DBENCH_STATS"
+
 # Unity build: each binary is a single translation unit. The consumer source
 # (#includes os.c -> markdown.c -> base.h) is compiled and linked in one step,
 # so the core inlines into the consumer instead of crossing an object boundary.
@@ -31,6 +39,16 @@ case "$cmd" in
     cli)
         # CLI: hosted consumer; markdown (file arg or stdin) -> HTML on stdout.
         $CC $CFLAGS -ffreestanding mausmark.c -o mausmark
+        ;;
+    lextest)
+        # Experimental single-pass lexer: token-level tests.
+        $CC $CFLAGS -ffreestanding test/lexer_test.c -o lexer_test
+        ./lexer_test
+        ;;
+    lexbench)
+        # Experimental single-pass lexer: throughput vs memcpy.
+        $CC $CFLAGS -ffreestanding test/lexer_bench.c -o lexer_bench
+        ./lexer_bench ${2:+"$2"}
         ;;
     debug)
         # Debug build: no optimization, debug symbols for cli.
@@ -54,7 +72,7 @@ case "$cmd" in
         ls -l web/mausmark.wasm
         ;;
     *)
-        echo "usage: $0 [test|bench [input-file]|cli|debug]" >&2
+        echo "usage: $0 [test|bench [input-file]|cli|lextest|lexbench [input-file]|debug|wasm]" >&2
         exit 2
         ;;
 esac

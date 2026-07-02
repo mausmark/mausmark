@@ -60,9 +60,6 @@ void md_free(Node *doc);
 isize md_node_count(Node *doc);
 isize md_node_size(void);
 
-// Bench helper: run only the classify pre-pass (cost isolation).
-int md_classify_only(String input, void *arena_buf, isize arena_size);
-
 // =============================================================================
 // SoA flatten for the JS-DOM boundary (WASM mm_parse_dom export).
 // Preorder columns; skip[i] is one past node i's subtree end, so the tree is

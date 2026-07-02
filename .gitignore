@@ -4,6 +4,10 @@
 markdown_test
 markdown_bench
 mausmark
+mausmark_debug
+mausmark_debug.dSYM/
+lexer_test
+lexer_bench
 web/*.wasm
 
 # IDE/config

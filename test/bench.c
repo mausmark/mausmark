@@ -17,9 +17,9 @@
 // over long runs — single short samples are not comparable run to run.
 #include "base.h"
 
+#include "lexer.c"
 #include "parser.h"
 #include "parser.c"
-
 #include "render.c"
 
 #include "test.h"
@@ -30,6 +30,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <signal.h>
+#include <sys/time.h>
+#include <dlfcn.h>
 
 #define REPS       5
 #define TARGET_SEC 0.25
@@ -63,6 +66,87 @@ static long read_file(const char *path, char **out) {
 }
 
 static volatile u32 g_sink = 0;
+
+// Event-count tables for the stats report (order matches the enums).
+static const char *tok_names[TOK__COUNT] = {
+    "TEXT", "CODE", "EMPH", "STRONG", "LINK_OPEN", "LINK_CLOSE", "PAREN_OPEN",
+    "PAREN_CLOSE", "BANG", "AUTOLINK", "HTML_INLINE", "ANGLE_OPEN",
+    "CURLY_OPEN", "CURLY_CLOSE", "ATX", "QUOTE", "BULLET", "ORDERED",
+    "ITEM_CONT", "FENCE", "HR", "BLANK", "CODE_BLOCK_LINE", "HTML_LINE",
+};
+static const char *node_names[] = {
+    "DOC", "PARAGRAPH", "HEADER", "BLOCKQUOTE", "LIST", "LIST_ITEM",
+    "CODE_BLOCK", "HR", "TEXT", "EMPH", "STRONG", "CODE_SPAN", "LINK",
+    "IMAGE", "HTML", "LINE_BREAK", "SPAN", "CUSTOM", "REF_DEFS", "REF_DEF",
+};
+
+static void count_nodes(Node *nd, isize *by_type) {
+    for (; nd; nd = nd->next_sibling) {
+        if (nd->type < countof(node_names)) by_type[nd->type]++;
+        if (nd->first_child) count_nodes(nd->first_child, by_type);
+    }
+}
+
+// In-process PC sampler (MAUSMARK_PCSAMP=1 with a finite MAUSMARK_PROF count):
+// SIGPROF at ~1 ms CPU intervals records the interrupted PC; at exit the
+// histogram prints symbol+offset per unique PC. `sample` collapses everything
+// inlined into one frame — this keeps the address, so line-level attribution
+// is one `atos -o markdown_bench -l <load addr>` away.
+#define PCSAMP_MAX (1 << 20)
+static uintptr_t g_pc[PCSAMP_MAX];
+static volatile long g_pc_n = 0;
+
+static void pcsamp_handler(int sig, siginfo_t *si, void *uap) {
+    (void)sig; (void)si;
+    ucontext_t *uc = (ucontext_t *)uap;
+#if defined(__aarch64__) && defined(__APPLE__)
+    uintptr_t pc = (uintptr_t)uc->uc_mcontext->__ss.__pc;
+#else
+    uintptr_t pc = 0; (void)uc;
+#endif
+    long i = g_pc_n;
+    if (i < PCSAMP_MAX) { g_pc[i] = pc; g_pc_n = i + 1; }
+}
+
+static int cmp_uptr(const void *a, const void *b) {
+    uintptr_t x = *(const uintptr_t *)a, y = *(const uintptr_t *)b;
+    return (x > y) - (x < y);
+}
+
+static void pcsamp_start(void) {
+    struct sigaction sa = {0};
+    sa.sa_sigaction = pcsamp_handler;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigaction(SIGPROF, &sa, NULL);
+    struct itimerval it = {{0, 1000}, {0, 1000}}; // 1 ms CPU-time intervals
+    setitimer(ITIMER_PROF, &it, NULL);
+}
+
+static void pcsamp_report(void) {
+    struct itimerval off = {{0, 0}, {0, 0}};
+    setitimer(ITIMER_PROF, &off, NULL);
+    long n = g_pc_n;
+    if (!n) { fprintf(stderr, "pcsamp: no samples\n"); return; }
+    qsort(g_pc, (size_t)n, sizeof(uintptr_t), cmp_uptr);
+    Dl_info di;
+    void *load = dladdr((void *)pcsamp_report, &di) ? di.dli_fbase : NULL;
+    fprintf(stderr, "pcsamp: %ld samples, load addr %p (atos -o <bin> -l %p <addr>...)\n",
+            n, load, load);
+    // Aggregate identical PCs; print every unique PC with its count, sorted by
+    // address (post-sort by count is the reader's job — keep the dump simple).
+    for (long i = 0; i < n;) {
+        long j = i;
+        while (j < n && g_pc[j] == g_pc[i]) j++;
+        const char *sym = "?";
+        uintptr_t off2 = 0;
+        if (dladdr((void *)g_pc[i], &di) && di.dli_sname) {
+            sym = di.dli_sname;
+            off2 = g_pc[i] - (uintptr_t)di.dli_saddr;
+        }
+        fprintf(stderr, "%6ld  %p  %s+%lu\n", j - i, (void *)g_pc[i], sym, (unsigned long)off2);
+        i = j;
+    }
+}
 
 // Calibrate iterations to ~TARGET_SEC (also warmup), then time REPS reps of
 // STMT and store the median/best/worst MB/s. mb is bytes/MiB of the workload.
@@ -110,15 +194,36 @@ int main(int argc, char **argv) {
     if (!doc) { fprintf(stderr, "bench: parse failed (arena too small for %ld bytes)\n", n); return 1; }
     md_render_html(doc, out, out_cap, MD_HTML_FRAGMENT);
 
-    // Profiling mode: tight parse loop for an external sampler (samply/sample/
-    // xctrace). MAUSMARK_PROF is an iteration count (0 or non-numeric => run
-    // forever); a finite count lets the process exit so the sampler saves.
+    // Profiling mode: a tight per-phase loop for an external sampler (samply/
+    // sample/xctrace). MAUSMARK_PROF=[phase][:count] with phase one of
+    // lex|parse|render|combined (bare count or empty phase = parse, the old
+    // form). count absent or <= 0 => run forever; a finite count lets the
+    // process exit so the sampler saves.
     {
         const char *prof = getenv("MAUSMARK_PROF");
         if (prof) {
-            long reps = atol(prof);
-            if (reps <= 0) for (;;) { Node *d = md_parse(input, arena, arena_size); g_sink += d ? 1u : 0u; }
-            for (long i = 0; i < reps; i++) { Node *d = md_parse(input, arena, arena_size); g_sink += d ? 1u : 0u; }
+            const char *colon = strchr(prof, ':');
+            long reps = atol(colon ? colon + 1 : prof);
+            const char *pcs = getenv("MAUSMARK_PCSAMP");
+            int pcsamp = pcs && *pcs == '1' && reps > 0;
+            if (pcsamp) pcsamp_start();
+#define PROF_LOOP(STMT) do { \
+        if (reps <= 0) for (;;) { STMT; } \
+        else for (long i = 0; i < reps; i++) { STMT; } } while (0)
+            switch (prof[0]) {
+            case 'l': PROF_LOOP({ Arena *la = arena_init(arena, arena_size);
+                                  TokenStream ts = lex(input, la);
+                                  g_sink += (u32)ts.count; }); break;
+            case 'r': PROF_LOOP({ md_render_html(doc, out, out_cap, MD_HTML_FRAGMENT);
+                                  g_sink += (u32)(u8)out[0]; }); break;
+            case 'c': PROF_LOOP({ Node *d = md_parse(input, arena, arena_size);
+                                  md_render_html(d, out, out_cap, MD_HTML_FRAGMENT);
+                                  g_sink += (u32)(u8)out[0]; }); break;
+            default:  PROF_LOOP({ Node *d = md_parse(input, arena, arena_size);
+                                  g_sink += d ? 1u : 0u; }); break;
+            }
+#undef PROF_LOOP
+            if (pcsamp) pcsamp_report();
             return 0;
         }
     }
@@ -133,10 +238,14 @@ int main(int argc, char **argv) {
     double comb_med, comb_lo, comb_hi;
     double base_med, base_lo, base_hi;
 
-    // Classify pre-pass only (cost isolation within parse).
-    double cls_med, cls_lo, cls_hi;
-    TIME_PHASE(cls_med, cls_lo, cls_hi,
-               { g_sink += (u32)md_classify_only(input, arena, arena_size); });
+    // Lex only: input -> Token[] (the front half of the parse, in isolation).
+    // The goal is content-independent throughput; compare this line across the
+    // syntax-dense and prose fixtures.
+    double lex_med, lex_lo, lex_hi;
+    TIME_PHASE(lex_med, lex_lo, lex_hi,
+               { Arena *la = arena_init(arena, arena_size);
+                 TokenStream lts = lex(input, la);
+                 g_sink += (u32)lts.count; });
 
     // Parse only (re-inits the arena each call).
     TIME_PHASE(parse_med, parse_lo, parse_hi,
@@ -168,8 +277,8 @@ int main(int argc, char **argv) {
     printf("nodes:        %lld (sizeof Node = %lld B)\n", (long long)nodes, (long long)node_sz);
     printf("reps:         %d, ~%.0f ms each\n", REPS, TARGET_SEC * 1e3);
     printf("\n");
-    printf("classify:     %9.2f MB/s median (%.2f..%.2f), %.3f us/doc  (%.0f%% of parse)\n",
-           cls_med, cls_lo, cls_hi, mb / cls_med * 1e6, (1.0 / cls_med) / (1.0 / parse_med) * 100.0);
+    printf("lex only:     %9.2f MB/s median (%.2f..%.2f), %.3f us/doc  (%.0f%% of parse)\n",
+           lex_med, lex_lo, lex_hi, mb / lex_med * 1e6, (1.0 / lex_med) / (1.0 / parse_med) * 100.0);
     printf("parse only:   %9.2f MB/s median (%.2f..%.2f), %.3f us/doc\n",
            parse_med, parse_lo, parse_hi, mb / parse_med * 1e6);
     printf("render ptr:   %9.2f MB/s median (%.2f..%.2f), %.3f us/doc\n",
@@ -184,6 +293,54 @@ int main(int argc, char **argv) {
            (double)(nodes * node_sz) / 1024.0, (long long)nodes, (long long)node_sz);
     printf("ratio:        %.2fx of median memcpy (target <10x) %s\n",
            base_med / comb_med, base_med / comb_med < 10.0 ? "OK" : "OVER TARGET");
+
+    // Event report: one fresh lex + parse + render, counted. Histograms are
+    // free (post-hoc walks); the BSTAT counters need a STATS=1 build.
+    {
+        Arena *la = arena_init(arena, arena_size);
+        TokenStream ts = lex(input, la);
+        isize by_kind[TOK__COUNT] = {0};
+        for (isize i = 0; i < ts.count; i++)
+            if (ts.tokens[i].kind < TOK__COUNT) by_kind[ts.tokens[i].kind]++;
+        printf("\ntokens:       %lld (%.2f per input byte)\n",
+               (long long)ts.count, (double)ts.count / (double)n);
+        for (int k = 0; k < TOK__COUNT; k++)
+            if (by_kind[k]) printf("  %-16s %8lld\n", tok_names[k], (long long)by_kind[k]);
+
+#ifdef BENCH_STATS
+        mem_zero(&g_bstat, sizeof g_bstat);
+#endif
+        Node *d1 = md_parse(input, arena, arena_size);
+        md_render_html(d1, out, out_cap, MD_HTML_FRAGMENT);
+
+        isize by_type[countof(node_names)] = {0};
+        count_nodes(d1, by_type);
+        printf("nodes:        %lld (%.1f B input per node)\n",
+               (long long)nodes, (double)n / (double)nodes);
+        for (isize k = 0; k < countof(node_names); k++)
+            if (by_type[k]) printf("  %-16s %8lld\n", node_names[k], (long long)by_type[k]);
+
+        // Arena header sits at the aligned start of the malloc'd buffer.
+        Arena *ar = (Arena *)(((uintptr_t)arena + 15) & ~(uintptr_t)15);
+        printf("arena used:   %lld KB after parse+render (%.1fx input)\n",
+               (long long)((ar->ptr - ar->base) / 1024),
+               (double)(ar->ptr - ar->base) / (double)n);
+
+#ifdef BENCH_STATS
+        printf("\nevent counters (parse+render of one doc):\n");
+        printf("  graf builds        %8llu single, %llu multi zero-copy, %llu copied (%llu B copied, %llu toks rebased)\n",
+               (unsigned long long)g_bstat.graf_single, (unsigned long long)g_bstat.graf_zc,
+               (unsigned long long)g_bstat.graf_multi,
+               (unsigned long long)g_bstat.graf_copy_bytes, (unsigned long long)g_bstat.graf_toks_out);
+        printf("  html_escape        %8llu calls (%llu bitmap-path, %llu len<16), %llu bytes in\n",
+               (unsigned long long)g_bstat.esc_calls, (unsigned long long)g_bstat.esc_bitmap,
+               (unsigned long long)g_bstat.esc_short, (unsigned long long)g_bstat.esc_bytes);
+        printf("  buf_write          %8llu calls, %llu bytes (%.1f B/call)\n",
+               (unsigned long long)g_bstat.buf_writes, (unsigned long long)g_bstat.buf_bytes,
+               g_bstat.buf_writes ? (double)g_bstat.buf_bytes / (double)g_bstat.buf_writes : 0.0);
+        printf("  entity_len         %8llu calls\n", (unsigned long long)g_bstat.entity_checks);
+#endif
+    }
 
     (void)g_sink;
     free(cp); free(out); free(arena); free(src);

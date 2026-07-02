@@ -10,6 +10,9 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 // -----------------------------------------------------------------------------
 // Types
@@ -46,16 +49,46 @@ static inline u64 load8(const u8 *p) { return *(const u64u *)p; }
 #define BCAST(c)   (0x0101010101010101ULL * (u64)(c))
 #define HASZERO(v) (((v) - 0x0101010101010101ULL) & ~(v) & 0x8080808080808080ULL)
 
+// Copy/zero via the compiler builtins: one definition, three lowerings —
+// inlined stores where the size is provably small, libc's tuned memcpy/memset
+// on hosted native builds, and the wasm memory.copy/memory.fill instructions
+// under -mbulk-memory (no libc symbol needed there). Callers never overlap
+// (arena/input/output are disjoint). memcpy is UB on a NULL source even with
+// n == 0 (an empty String carries data == NULL), so guard the zero case.
+// (Measured 2026-07-02 vs hand-rolled word loops and inline-short hybrids:
+// the plain builtin is flat on dense end-to-end and best on prose.)
 static inline void *mem_copy(void *dest, const void *src, isize n) {
-    u8 *d = (u8 *)dest;
-    const u8 *s = (const u8 *)src;
-    while (n-- > 0) *d++ = *s++;
+    if (n > 0) __builtin_memcpy(dest, src, (usize)n);
     return dest;
 }
 
 static inline void mem_zero(void *dest, isize n) {
-    u8 *d = (u8 *)dest;
-    while (n-- > 0) *d++ = 0;
+    if (n > 0) __builtin_memset(dest, 0, (usize)n);
+}
+
+// First '\n' at or after pos, or limit if none. SWAR over 8-byte words, byte
+// tail to land exactly. Used by the rare raw-bridge line lookups (HTML blocks,
+// link-def runs); the lexer's main loop uses the newline bitmap below.
+static inline isize scan_newline(const u8 *d, isize pos, isize limit) {
+    isize i = pos;
+    while (i + 8 <= limit && !HASZERO(load8(d + i) ^ BCAST('\n'))) i += 8;
+    while (i < limit && d[i] != '\n') i++;
+    return i;
+}
+
+// First position >= pos whose bit is set in the 1-bit-per-byte bitmap, or limit
+// if none. One ctz per set bit; the lexer's classify scan fills the maps.
+static inline isize bits_next(const u64 *bm, isize pos, isize limit) {
+    if (pos >= limit) return limit;
+    isize w = pos >> 6;
+    u64 m = bm[w] & (~0ULL << (pos & 63));
+    isize wlimit = (limit + 63) >> 6;
+    while (!m) {
+        if (++w >= wlimit) return limit;
+        m = bm[w];
+    }
+    isize r = (w << 6) + __builtin_ctzll(m);
+    return r < limit ? r : limit;
 }
 
 // -----------------------------------------------------------------------------
@@ -184,6 +217,23 @@ static inline void *arena_alloc(Arena *a, isize n) {
 }
 
 // -----------------------------------------------------------------------------
+// Bench-only event counters (-DBENCH_STATS, set by STATS=1 in build.sh): plain
+// u64 adds at a few hot sites, compiled out otherwise. Read/reset by bench.c.
+// -----------------------------------------------------------------------------
+#ifdef BENCH_STATS
+static struct {
+    u64 graf_single, graf_zc, graf_multi; // graf builds: single-line / multi-line zero-copy / arena copy
+    u64 graf_copy_bytes, graf_toks_out;   // bytes copied / tokens after rebase
+    u64 esc_calls, esc_bitmap, esc_short, esc_bytes; // html_escape: total / bitmap path / len<16 / bytes in
+    u64 buf_writes, buf_bytes;          // buf_write calls / bytes appended
+    u64 entity_checks;                  // entity_len calls
+} g_bstat;
+#define BSTAT(f, v) ((void)(g_bstat.f += (u64)(v)))
+#else
+#define BSTAT(f, v) ((void)0)
+#endif
+
+// -----------------------------------------------------------------------------
 // Output sink: append-only byte buffer over caller-provided storage.
 // Writes past capacity are dropped and reported (b32 return).
 // -----------------------------------------------------------------------------
@@ -198,6 +248,7 @@ static inline Buf buf_make(void *storage, isize cap) {
 }
 
 static inline b32 buf_write(Buf *b, String s) {
+    BSTAT(buf_writes, 1); BSTAT(buf_bytes, s.len);
     if (b->len + s.len > b->cap) return 0;
     mem_copy(b->data + b->len, s.data, s.len);
     b->len += s.len;

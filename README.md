@@ -63,9 +63,15 @@ inlines into it.
 
 ### Convenience API (hosted)
 
-Include `os.c` — it pulls in `markdown.c` and provides `md_to_html`, which mmaps
-a worst-case arena, parses, renders, and frees it.
+Include the core chain plus `os.c` (see `mausmark.c` for the canonical layout);
+`md_to_html` mmaps a worst-case arena, parses, renders, and frees it.
 
+    #include "base.h"
+    #include "lexer.c"
+    #include "parser.h"
+    #include "parser.c"
+    #include "render.c"
+    #include "os.h"
     #include "os.c"
     
     String input = { (u8 *)src, src_len };       // not null-terminated
@@ -77,13 +83,13 @@ a worst-case arena, parses, renders, and frees it.
 The core takes an arena and returns the AST. `md_parse` bump-allocates from the
 arena; `md_render_html` writes to the output buffer.
 
-    #include "markdown.h"
+    #include "parser.h"
     
     Node *doc = md_parse(input, arena_buf, arena_size);  // NULL on error
     md_render_html(doc, out, out_cap, MD_HTML_FRAGMENT);
     md_free(doc);                                        // no-op; kept for stability
 
-The `Node` type is exposed in `markdown.h` and the tree is mutable between parse
+The `Node` type is exposed in `parser.h` and the tree is mutable between parse
 and render. Curly braces `{}` in the input are reserved for `NODE_CUSTOM`
 extension nodes.
 
@@ -121,18 +127,50 @@ The benchmark times parse+render over a cache-resident input and reports
 throughput plus the ratio against a libc `memcpy` of the same bytes. Numbers
 are informational (single machine, M3 Pro, sanitizer-free builds).
 
-| Input                               | parse+render | vs memcpy |
-|-------------------------------------|-------------:|----------:|
-| `syntax.text` (27 KB, syntax-dense) |   ~1.18 GB/s |      ~66× |
-| `mobydick.md` (1.2 MB, prose)       |   ~3.88 GB/s |      ~21× |
+| Input                               | lex | parse | render | parse+render | vs memcpy |
+|-------------------------------------|----:|------:|-------:|-------------:|----------:|
+| `syntax.text` (27 KB, syntax-dense) | 2.7 GB/s | 1.2 GB/s | 3.2 GB/s | 0.81 GB/s | ~100× |
+| `mobydick.md` (1.2 MB, prose)       | 8.4 GB/s | 4.9 GB/s | 18.1 GB/s | 3.4 GB/s | ~24× |
 
 For context, a one-off run against cmark 0.31.2 on the same harness measured
 ~8–18× faster across fixtures — though cmark allocates and frees its AST per
 call while this bench reuses one arena, so part of that gap is allocation, not
 parsing.
 
-The project's target is <10× memcpy; the syntax-dense fixture is ~66×
-currently. Render is ~22–32% of parse+render time; the AST node is 48 bytes.
+The project's target is <10× memcpy. Render is ~22–31% of parse+render time;
+the AST node is 48 bytes.
+
+## Benchmarking & profiling
+
+`./build.sh bench [input-file]` (default: the syntax fixture) times five
+phases — lex only, parse only, render only, parse+render, memcpy baseline —
+with calibrated ~250 ms reps and median-of-5 reporting, then prints a token
+histogram (by kind), a node histogram (by type), and arena use. The two
+fixtures play different roles: `test/cases/syntax.text` (27 KB, ~31 B/line)
+amplifies per-line and per-token overheads; `test/cases/mobydick.md` (1.2 MB,
+~183 B/line) amortizes them and stresses raw scanning. Absolute MB/s is the
+primary metric — the memcpy denominator jitters run to run on L1-resident
+inputs.
+
+Build knobs (env vars, composable):
+
+    PROF=1   ./build.sh bench   # -g -fno-omit-frame-pointer, still -O2
+    STATS=1  ./build.sh bench   # -DBENCH_STATS event counters (graf copies,
+                                # html_escape paths, buf_write calls); counting
+                                # build — do not record throughput from it
+
+Profiling hooks in the bench binary (external sampler drives the loop):
+
+    MAUSMARK_PROF=<phase>[:count] ./markdown_bench <fixture>
+    # phase: lex | parse | render | combined; count absent/<=0 = run forever
+
+`sample <pid>` attributes at function level but collapses everything inlined
+into the phase entry. For line-level attribution set `MAUSMARK_PCSAMP=1` with
+a finite count: a SIGPROF handler records the interrupted PC every ~1 ms of
+CPU and dumps a per-PC histogram (with the image load address) to stderr on
+exit. Symbolize with `llvm-symbolizer --obj=<bin>.dSYM/...` (inline-aware;
+build the dSYM via compile-then-link + `dsymutil`, since a one-step
+compile+link discards the DWARF-bearing object).
 
 ## Status
 
