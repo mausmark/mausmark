@@ -100,7 +100,9 @@ typedef enum {
 // first token of each source line (incl. prefix markers): the parser walks
 // lines by it — there is no newline token (mirrors lexer.h TOKF_AT_LINE_START).
 enum { TOKF_CAN_OPEN = 1, TOKF_CAN_CLOSE = 2, TOKF_AT_LINE_START = 4,
-       TOKF_SEAM = 8 }; // parser-synthesized: a zero-copy graf's line seam
+       TOKF_SEAM = 8,          // parser-synthesized: a zero-copy graf's line seam
+       TOKF_WORD_OPEN = 16,    // opener preceded by a word char (intraword start)
+       TOKF_WORD_CLOSE = 32 }; // closer followed by a word char (intraword end)
 
 // Token: 16 bytes, power-of-two stride.
 typedef struct {
@@ -891,17 +893,37 @@ static TokenStream lex_n(String input, Arena *a, isize chunk) {
                 case '*': case '_': {
                     isize j = p + 1;
                     while (j < n && d[j] == ch) j++;
-                    // CommonMark flanking from the run's neighbours (mirrors
-                    // lexer.c lex_inline): a run with neither side is inert.
+                    // Flanking, relaxed from CommonMark to allow intraword
+                    // emphasis for every delimiter char: a run opens if a
+                    // non-space follows, closes if a non-space precedes. The
+                    // whitespace guards stay (space after => can't open, space
+                    // before => can't close); dropped is CommonMark's word-
+                    // boundary/punctuation test, which kept foo*bar*baz and
+                    // foo_bar_baz literal. A run with neither side is inert.
+                    // TOKF_WORD_OPEN / TOKF_WORD_CLOSE mark a run whose left /
+                    // right neighbour is a word char (not space/punct/start):
+                    // emphasis that would begin / end mid-word. The resolver
+                    // only lets such a run pair within the same word, so
+                    // emphasis can neither start nor end mid-word across a space
+                    // (foo*bar baz* and *blah bl*ah both stay literal); a
+                    // punctuation-flanked run like (*foo bar*) is not
+                    // word-internal on either side and spans freely.
+                    // TODO: consider CommonMark's asymmetric rule that blocks
+                    // intraword '_' (so snake_case identifiers written in prose
+                    // stay literal) while keeping '*' intraword. Deferred
+                    // 2026-07-03 pending real-world false positives.
                     u8 prev = p > 0 ? d[p - 1] : 0;
                     u8 next = j < n ? d[j] : 0;
-                    b32 can_open = (prev == 0 || char_is_space(prev) || lex_punct(prev)) &&
-                                   next != 0 && !char_is_space(next);
-                    b32 can_close = prev != 0 && !char_is_space(prev) &&
-                                    (next == 0 || char_is_space(next) || lex_punct(next));
+                    b32 can_open = next != 0 && !char_is_space(next);
+                    b32 can_close = prev != 0 && !char_is_space(prev);
+                    b32 word_open = can_open && prev != 0 &&
+                                    !char_is_space(prev) && !lex_punct(prev);
+                    b32 word_close = can_close && next != 0 &&
+                                     !char_is_space(next) && !lex_punct(next);
                     if (can_open || can_close) {
                         LEX_FLUSH();
-                        u8 fl = (u8)((can_open ? TOKF_CAN_OPEN : 0) | (can_close ? TOKF_CAN_CLOSE : 0));
+                        u8 fl = (u8)((can_open ? TOKF_CAN_OPEN : 0) | (can_close ? TOKF_CAN_CLOSE : 0) |
+                                     (word_open ? TOKF_WORD_OPEN : 0) | (word_close ? TOKF_WORD_CLOSE : 0));
                         u8 kind = ((j - p) % 2 == 0) ? (u8)TOK_STRONG : (u8)TOK_EMPH;
                         tokens[count++] = (Token){(u32)p, (u32)(j - p), kind, fl, {0}};
                         text_start = j;

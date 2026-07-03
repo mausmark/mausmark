@@ -494,6 +494,119 @@ TEST(mixed_delimiters_nest) { // B5: '*' and '_' are distinct runs
     return 0;
 }
 
+// --- Intraword emphasis (house rule, diverges from CommonMark) ----------
+// Relaxed flanking lets '*' and '_' open/close mid-word, but an opener that
+// begins inside a word (TOKF_WORD_OPEN) may only close within that same word.
+// A leftover opener with no in-word closer stays literal (resolver backstop).
+
+TEST(intraword_asterisk) { // foo*bar*baz emphasises within the word
+    char output[1024];
+    String input = S("foo*bar*baz");
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(strcmp(output, "<p>foo<em>bar</em>baz</p>") == 0);
+    return 0;
+}
+
+TEST(intraword_underscore) { // '_' behaves the same (no snake_case protection)
+    char output[1024];
+    String input = S("foo_bar_baz");
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(strcmp(output, "<p>foo<em>bar</em>baz</p>") == 0);
+    return 0;
+}
+
+TEST(intraword_no_cross_word) { // mid-word opener can't reach a closer past a space
+    char output[1024];
+    String input = S("foo*bar baz*qux");
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(strcmp(output, "<p>foo*bar baz*qux</p>") == 0);
+    return 0;
+}
+
+TEST(intraword_two_delim_cross_word) { // stray mid-word '_' + boundary closer: both literal
+    char output[1024];
+    String input = S("bl_ah blah_ blah");
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(strcmp(output, "<p>bl_ah blah_ blah</p>") == 0);
+    return 0;
+}
+
+TEST(intraword_stray_before_pair) { // stray mid-word '_' stays literal; the real pair wins
+    char output[1024];
+    String input = S("bl_ah _blah_ blah");
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(strcmp(output, "<p>bl_ah <em>blah</em> blah</p>") == 0);
+    return 0;
+}
+
+TEST(intraword_no_cross_word_close) { // boundary opener, mid-word closer across a space: literal
+    char output[1024];
+    String input = S("*blah bl*ah");
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(strcmp(output, "<p>*blah bl*ah</p>") == 0);
+    return 0;
+}
+
+TEST(mid_word_close_across_space_literal) { // symmetric to intraword_no_cross_word
+    char output[1024];
+    String input = S("*a b*c");
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(strcmp(output, "<p>*a b*c</p>") == 0);
+    return 0;
+}
+
+TEST(punct_flanked_spans_space) { // '(' before '*' is a boundary, not a word char: spans freely
+    char output[1024];
+    String input = S("(*foo bar*)");
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(strcmp(output, "<p>(<em>foo bar</em>)</p>") == 0);
+    return 0;
+}
+
+TEST(boundary_open_spans_space) { // a word-boundary opener still emphasises across spaces
+    char output[1024];
+    String input = S("*foo bar*");
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(strcmp(output, "<p><em>foo bar</em></p>") == 0);
+    return 0;
+}
+
+TEST(dangling_opener_literal) { // leftover opener (closer consumed by inner pair) -> literal
+    char output[1024];
+    String input = S("_a _b_");
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(strcmp(output, "<p>_a <em>b</em></p>") == 0);
+    return 0;
+}
+
+TEST(dangling_two_openers_literal) { // two leftover openers both go literal
+    char output[1024];
+    String input = S("_a _b _c_");
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(strcmp(output, "<p>_a _b <em>c</em></p>") == 0);
+    return 0;
+}
+
+TEST(space_after_opener_literal) { // space after the run blocks opening
+    char output[1024];
+    String input = S("foo* bar");
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(strcmp(output, "<p>foo* bar</p>") == 0);
+    return 0;
+}
+
 TEST(indented_list_marker_is_code) { // B6: 4-space indent wins over list marker
     char output[1024];
     String input = S("    * item");
@@ -1140,6 +1253,18 @@ int run_all_tests(void) {
     failed += test_unclosed_emphasis_literal();
     failed += test_triple_emphasis();
     failed += test_mixed_delimiters_nest();
+    failed += test_intraword_asterisk();
+    failed += test_intraword_underscore();
+    failed += test_intraword_no_cross_word();
+    failed += test_intraword_two_delim_cross_word();
+    failed += test_intraword_stray_before_pair();
+    failed += test_intraword_no_cross_word_close();
+    failed += test_mid_word_close_across_space_literal();
+    failed += test_punct_flanked_spans_space();
+    failed += test_boundary_open_spans_space();
+    failed += test_dangling_opener_literal();
+    failed += test_dangling_two_openers_literal();
+    failed += test_space_after_opener_literal();
     failed += test_indented_list_marker_is_code();
     failed += test_setext_only_after_paragraph();
     failed += test_link_def_false_positive();

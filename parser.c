@@ -746,7 +746,12 @@ static Node *resolve_tokens(Parser *p, Graf g) {
     isize n = g.n;
 
     enum { EMPH_MAX = 32 };
-    struct { Node *node; Node *tail; u8 ch; int count; } open[EMPH_MAX];
+    // `slot` is the pointer that links `node` into the tree (a sibling's
+    // next_sibling or a parent's first_child); `off` is the opener's delimiter
+    // bytes. An opener still on this stack at graf end never found its closer
+    // (a later closer was consumed by a nested pair): unwrap it via `slot` into
+    // literal delimiter text + promoted children, matching CommonMark.
+    struct { Node *node; Node *tail; u8 ch; int count; Node **slot; u32 off; } open[EMPH_MAX];
     int depth = 0;
     int no_close[2] = {0, 0}; // '*' / '_': a scan proved no closer to graf end
     Node *parent = root, *root_tail = NULL, **tailp = &root_tail;
@@ -857,6 +862,15 @@ static Node *resolve_tokens(Parser *p, Graf g) {
             int count = (int)t.len;
             int cclose = (t.flags & TOKF_CAN_CLOSE) && depth > 0 &&
                          open[depth - 1].ch == c && open[depth - 1].count <= count;
+            // A word-internal closer (followed by a word char) may only close an
+            // opener within the same word: whitespace between the opener and
+            // this run means they're in different words, so it isn't a valid
+            // close (symmetric to the WORD_OPEN bound). It falls through to the
+            // opener path, where its own WORD_OPEN bound applies.
+            if (cclose && (t.flags & TOKF_WORD_CLOSE)) {
+                for (isize k = (isize)open[depth - 1].off; k < (isize)t.off; k++)
+                    if (char_is_space(D[k])) { cclose = 0; break; }
+            }
             int copen = (t.flags & TOKF_CAN_OPEN) != 0;
             if (copen && !cclose) {
                 // Lookahead before opening (mirrors TOK_CODE): a same-char
@@ -868,10 +882,26 @@ static Node *resolve_tokens(Parser *p, Graf g) {
                 int wm = c == '_';
                 if (no_close[wm]) copen = 0;
                 else {
-                    isize j = i + 1;
-                    while (j < n && !((tk[j].kind == (u8)TOK_EMPH || tk[j].kind == (u8)TOK_STRONG) &&
-                                      (tk[j].flags & TOKF_CAN_CLOSE) && D[tk[j].off] == c)) j++;
-                    if (j >= n) { no_close[wm] = 1; copen = 0; }
+                    // A word-internal opener (TOKF_WORD_OPEN: emphasis begun
+                    // mid-word) may only close within that same word: bound the
+                    // search at the next whitespace byte. A boundary opener
+                    // scans to graf end and latches no_close on failure (no
+                    // later opener of this char can find a closer either); the
+                    // word-internal bound is per-word, so its failure must not
+                    // latch.
+                    int internal = (t.flags & TOKF_WORD_OPEN) != 0;
+                    isize wend = g.end;
+                    if (internal) {
+                        isize k = (isize)(t.off + t.len);
+                        while (k < g.end && !char_is_space(D[k])) k++;
+                        wend = k;
+                    }
+                    int found = 0;
+                    for (isize j = i + 1; j < n && tk[j].off < (u32)wend; j++) {
+                        if ((tk[j].kind == (u8)TOK_EMPH || tk[j].kind == (u8)TOK_STRONG) &&
+                            (tk[j].flags & TOKF_CAN_CLOSE) && D[tk[j].off] == c) { found = 1; break; }
+                    }
+                    if (!found) { copen = 0; if (!internal) no_close[wm] = 1; }
                 }
             }
             if (cclose) {
@@ -888,14 +918,20 @@ static Node *resolve_tokens(Parser *p, Graf g) {
                 FLUSH();
                 if (count >= 2) {
                     Node *st = node_create(p->arena, NODE_STRONG);
-                    if (st) { st->level = c; node_link_child(parent, tailp, st);
+                    if (st) { st->level = c;
+                        Node **slot = *tailp ? &(*tailp)->next_sibling : &parent->first_child;
+                        node_link_child(parent, tailp, st);
                         open[depth].node = st; open[depth].tail = NULL; open[depth].ch = c; open[depth].count = 2;
+                        open[depth].slot = slot; open[depth].off = t.off;
                         tailp = &open[depth].tail; depth++; parent = st; }
                 }
                 if (count != 2) {
                     Node *em = node_create(p->arena, NODE_EMPH);
-                    if (em) { em->level = c; node_link_child(parent, tailp, em);
+                    if (em) { em->level = c;
+                        Node **slot = *tailp ? &(*tailp)->next_sibling : &parent->first_child;
+                        node_link_child(parent, tailp, em);
                         open[depth].node = em; open[depth].tail = NULL; open[depth].ch = c; open[depth].count = 1;
+                        open[depth].slot = slot; open[depth].off = t.off;
                         tailp = &open[depth].tail; depth++; parent = em; }
                 }
                 i++;
@@ -906,6 +942,20 @@ static Node *resolve_tokens(Parser *p, Graf g) {
         }
     }
     FLUSH();
+    // Unwrap openers that never closed (innermost first, so each slot still
+    // points into an intact parent). An open node is the last child of its
+    // parent (nothing followed it while it stayed open), so its children's
+    // chain already ends at NULL: replacing the node with its delimiter text
+    // followed by that chain is the whole splice.
+    while (depth > 0) {
+        depth--;
+        Node *em = open[depth].node;
+        if (!em) continue;
+        Node *delim = node_create_text(p->arena, (String){(u8 *)D + open[depth].off, open[depth].count});
+        if (!delim) continue;
+        delim->next_sibling = em->first_child;
+        *open[depth].slot = delim;
+    }
 #undef FLUSH
 #undef ADD
     return root;

@@ -443,10 +443,12 @@ int main(void) {
     }
     {
         // a\\*b: '\\' escapes the backslash; the '*' after it is a LIVE
-        // delimiter (left-flanking: punct before, letter after -> CAN_OPEN).
+        // delimiter with non-space on both sides -> CAN_OPEN|CAN_CLOSE, plus
+        // WORD_CLOSE (letter 'b' to the right). Not WORD_OPEN: the left
+        // neighbour '\' is punctuation, not a word char.
         TokExp e[] = {
             {0, 1, (u8)TOK_TEXT, 0}, {2, 1, (u8)TOK_TEXT, 0},
-            {3, 1, (u8)TOK_EMPH, TOKF_CAN_OPEN}, {4, 1, (u8)TOK_TEXT, 0}
+            {3, 1, (u8)TOK_EMPH, TOKF_CAN_OPEN | TOKF_CAN_CLOSE | TOKF_WORD_CLOSE}, {4, 1, (u8)TOK_TEXT, 0}
         };
         check_tokens("escaped backslash then live emph", "a\\\\*b", 5, e, countof(e));
     }
@@ -611,10 +613,18 @@ int main(void) {
         check_tokens("image bang", "![x]", 4, e, countof(e));
     }
     {
-        // Intraword and space-surrounded '*' runs are inert (neither
-        // left- nor right-flanking): no token, text stays whole.
-        TokExp e[] = {{0, 5, (u8)TOK_TEXT, 0}};
-        check_tokens("intraword emph is inert", "a*b*c", 5, e, countof(e));
+        // Intraword '*' runs are LIVE under the relaxed flanking: word chars on
+        // both sides -> CAN_OPEN|CAN_CLOSE|WORD_OPEN|WORD_CLOSE. The resolver's
+        // within-word rule constrains their pairing.
+        u8 iw = (u8)(TOKF_CAN_OPEN | TOKF_CAN_CLOSE | TOKF_WORD_OPEN | TOKF_WORD_CLOSE);
+        TokExp e[] = {
+            {0, 1, (u8)TOK_TEXT, 0},
+            {1, 1, (u8)TOK_EMPH, iw},
+            {2, 1, (u8)TOK_TEXT, 0},
+            {3, 1, (u8)TOK_EMPH, iw},
+            {4, 1, (u8)TOK_TEXT, 0}
+        };
+        check_tokens("intraword emph is live", "a*b*c", 5, e, countof(e));
     }
     {
         TokExp e[] = {{0, 5, (u8)TOK_TEXT, 0}};
