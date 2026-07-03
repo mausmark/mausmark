@@ -748,6 +748,7 @@ static Node *resolve_tokens(Parser *p, Graf g) {
     enum { EMPH_MAX = 32 };
     struct { Node *node; Node *tail; u8 ch; int count; } open[EMPH_MAX];
     int depth = 0;
+    int no_close[2] = {0, 0}; // '*' / '_': a scan proved no closer to graf end
     Node *parent = root, *root_tail = NULL, **tailp = &root_tail;
 
     // Pending text run [ro, re). lex tokens do NOT tile the graf: a gap is
@@ -857,6 +858,22 @@ static Node *resolve_tokens(Parser *p, Graf g) {
             int cclose = (t.flags & TOKF_CAN_CLOSE) && depth > 0 &&
                          open[depth - 1].ch == c && open[depth - 1].count <= count;
             int copen = (t.flags & TOKF_CAN_OPEN) != 0;
+            if (copen && !cclose) {
+                // Lookahead before opening (mirrors TOK_CODE): a same-char
+                // CAN_CLOSE token must exist ahead, else the run is literal.
+                // A failed scan reached the graf end, so no later opener of
+                // this char can find one either: latch no_close. A found
+                // closer may still be consumed by a code span / link, leaving
+                // the node open to graf end (accepted residue).
+                int wm = c == '_';
+                if (no_close[wm]) copen = 0;
+                else {
+                    isize j = i + 1;
+                    while (j < n && !((tk[j].kind == (u8)TOK_EMPH || tk[j].kind == (u8)TOK_STRONG) &&
+                                      (tk[j].flags & TOKF_CAN_CLOSE) && D[tk[j].off] == c)) j++;
+                    if (j >= n) { no_close[wm] = 1; copen = 0; }
+                }
+            }
             if (cclose) {
                 FLUSH();
                 int remaining = count;
