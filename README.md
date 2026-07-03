@@ -1,14 +1,16 @@
 # Mausmark
 
 A fast, dependency-free Markdown parser.
-Produces a tree of the document, leaving most of peculiarities to renderer.
+Produces a document tree; output-format decisions (escaping, reference-link
+resolution) belong to the renderer.
 
--   The core is freestanding C (`-ffreestanding`): no `malloc`, `printf`,
-    `memcpy`, or `string.h`. Memory comes from a single caller-provided arena,
-    bump-allocated.
--   One pass: parses to an AST and renders to the output buffer, no per-node
-    allocation. ~1 GB/s on a syntax-dense fixture (M3 Pro); see
-    [Performance](#performance).
+-   The core has no dependency on the C standard library or the OS: no hidden
+    allocations, no I/O. All memory comes from a single caller-provided arena,
+    so the caller controls where memory lives and how much is used, and the
+    parser runs in any environment that can call a C function.
+-   Fast: parses and renders a typical article (12 KB) in ~8 µs and a book
+    (Moby-Dick, 1.2 MB) in ~0.35 ms on an M3 Pro — 0.8–3.4 GB/s depending on
+    syntax density; see [Performance](#performance).
 -   Single translation unit, no build system or link step. The same source
     compiles to native or `wasm32`.
 
@@ -17,7 +19,7 @@ Produces a tree of the document, leaving most of peculiarities to renderer.
     ./build.sh cli                 # builds ./mausmark
     ./mausmark README.md           # markdown file -> HTML on stdout
     cat README.md | ./mausmark     # or read stdin
-    ./mausmark format file.md      # reformat markdown ->  markdown
+    ./mausmark format file.md      # reformat markdown -> markdown
 
 Default output is an HTML fragment; `--full` emits a complete document.
 
@@ -26,8 +28,8 @@ Default output is an HTML fragment; `--full` emits a complete document.
 The project has started as a simple Markdown tool. It became clear that
 there’s no use of the parser that doesn’t recognise some features that are
 commonly associated with Markdown.
-Currently the project targets some complience with CommonMark spec.
-Current intentional choicesand gaps:
+Currently the project targets some compliance with the CommonMark spec.
+Current intentional choices and gaps:
 
 -   **Backslash escapes** use original Markdown’s set (``\ ` * _ { } [ ] ( ) # + - . !``),
     not CommonMark’s full ASCII-punctuation set. A backslash before any other byte
@@ -57,55 +59,9 @@ Current intentional choicesand gaps:
 
 ## Embedding
 
-The parser is a freestanding core plus an OS layer that provisions memory. One
-consumer source compiles as a single translation unit (unity build); the core
-inlines into it.
-
-### Convenience API (hosted)
-
-Include the core chain plus `os.c` (see `mausmark.c` for the canonical layout);
-`md_to_html` mmaps a worst-case arena, parses, renders, and frees it.
-
-    #include "base.h"
-    #include "lexer.c"
-    #include "parser.h"
-    #include "parser.c"
-    #include "render.c"
-    #include "os.h"
-    #include "os.c"
-    
-    String input = { (u8 *)src, src_len };       // not null-terminated
-    int n = md_to_html(input, out, out_cap, MD_HTML_FRAGMENT);
-    // n = bytes written to out, or -1 on error
-
-### Core API (caller-provided arena)
-
-The core takes an arena and returns the AST. `md_parse` bump-allocates from the
-arena; `md_render_html` writes to the output buffer.
-
-    #include "parser.h"
-    
-    Node *doc = md_parse(input, arena_buf, arena_size);  // NULL on error
-    md_render_html(doc, out, out_cap, MD_HTML_FRAGMENT);
-    md_free(doc);                                        // no-op; kept for stability
-
-The `Node` type is exposed in `parser.h` and the tree is mutable between parse
-and render. Curly braces `{}` in the input are reserved for `NODE_CUSTOM`
-extension nodes.
-
-`String` is a length-delimited slice, not a C string:
-
-    typedef struct { u8 *data; isize len; } String;
-
-### WebAssembly
-
-`wasm.c` is a sibling OS layer (no mmap) that builds to a freestanding
-`wasm32` module — see `web/` for a browser demo.
-
-    ./build.sh wasm                # -> web/mausmark.wasm
-
-The build uses Homebrew `llvm` + `lld` (Apple clang ships no wasm backend);
-override with `WASM_CC` / `WASM_LD_DIR`.
+The API is not settled yet; embedding docs will come once it is. For now the
+public surface is `parser.h`, and the consumer roots (`mausmark.c`, `wasm.c`,
+`test/test.c`) show the include layout.
 
 ## Building
 
@@ -115,7 +71,10 @@ invocation; there is no library to install.
     ./build.sh test                # build + run the test harness
     ./build.sh bench [input-file]  # build + run the benchmark (default: syntax fixture)
     ./build.sh cli                 # build ./mausmark
-    ./build.sh wasm                # build web/mausmark.wasm
+    ./build.sh wasm                # build web/mausmark.wasm (browser demo in web/)
+
+The wasm target uses Homebrew `llvm` + `lld` (Apple clang ships no wasm
+backend); override with `WASM_CC` / `WASM_LD_DIR`.
 
 Strict mode (lint + Address/UB sanitizers, warnings as errors):
 
@@ -132,13 +91,8 @@ are informational (single machine, M3 Pro, sanitizer-free builds).
 | `syntax.text` (27 KB, syntax-dense) | 2.7 GB/s | 1.2 GB/s | 3.2 GB/s | 0.81 GB/s | ~100× |
 | `mobydick.md` (1.2 MB, prose)       | 8.4 GB/s | 4.9 GB/s | 18.1 GB/s | 3.4 GB/s | ~24× |
 
-For context, a one-off run against cmark 0.31.2 on the same harness measured
-~8–18× faster across fixtures — though cmark allocates and frees its AST per
-call while this bench reuses one arena, so part of that gap is allocation, not
-parsing.
-
-The project's target is <10× memcpy. Render is ~22–31% of parse+render time;
-the AST node is 48 bytes.
+The aspirational target is parse+render within 10× of memcpy; both fixtures
+are currently over it (see the last column).
 
 ## Benchmarking & profiling
 

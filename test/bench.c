@@ -1,14 +1,11 @@
-// Benchmark harness — a hosted consumer (libc) that links the core (core.o),
-// mirroring the test runner. Measures parse/render throughput against a
-// memory-copy baseline. Target: parser within 10x of memcpy speed (AGENTS.md).
+// Benchmark harness — a hosted consumer (libc, unity build) mirroring the
+// test runner. Measures lex / parse / render / parse+render throughput against
+// a memory-copy baseline. Target: parse+render within 10x of memcpy speed
+// (README, Performance).
 //
 // It calls md_parse / md_render_html directly (not md_to_html) so the timed
 // loop reuses one allocation instead of paying md_to_html's per-call
 // mmap/munmap of a fresh arena.
-//
-// Stage-1 SoA evaluation: the phases below split parse from render and add a
-// flat (struct-of-arrays) render path, so the render-side ceiling of an AST
-// layout change can be measured before committing to a direct-build rewrite.
 //
 // Methodology: monotonic wall clock; per-rep iteration counts calibrated so
 // each rep runs ~TARGET_SEC (the calibration loop doubles as warmup); REPS

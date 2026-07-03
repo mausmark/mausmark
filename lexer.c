@@ -11,7 +11,7 @@
 // and each special byte becomes its inline-delimiter token. Lines that cross a
 // chunk boundary carry their start across. Lines terminate on '\n' only ('\r'
 // stays in the body — no CRLF handling). Chunk size is a parameter, tunable by
-// measurement (see test/lex_bench.c).
+// measurement (see test/lexer_bench.c).
 //
 // Output is a flat Token array that references the input by {off, len}: the
 // parser recovers any span's bytes as input[off .. off+len].
@@ -33,7 +33,7 @@ static inline u64 neon_nonzero_mask(uint8x16_t v) {
     return vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(t), 4)), 0);
 }
 // 1 bit per byte over a 64-byte block (four lanes); bit j set iff lane byte j is
-// nonzero. Same packing as bits_next consumes (ported from lexer.c lx_movemask64).
+// nonzero. Same packing as bits_next consumes.
 static inline u64 lex_bits64(uint8x16_t v0, uint8x16_t v1, uint8x16_t v2, uint8x16_t v3) {
     static const u8 bitsel[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
     uint8x16_t bm = vld1q_u8(bitsel);
@@ -252,7 +252,7 @@ static inline isize lex_indent_unit(const u8 *d, isize pos, isize e) {
 //
 // NEON-accelerated via nibble-pair classification (the simdjson/simdutf
 // "structural character" trick), not 17 sequential vceqq_u8/vorrq_u8 pairs:
-// profiling (see LEXER_EXPERIMENT.md) found the 17-compare version at 24% of
+// profiling found the 17-compare version at 24% of
 // lex_n's time on the dense fixture and 60% on prose -- the single largest
 // cost in the pass, since it's the only part of the scan that's O(bytes) with
 // a large per-byte constant rather than O(lines) or O(specials-found).
@@ -261,7 +261,7 @@ static inline isize lex_indent_unit(const u8 *d, isize pos, isize e) {
 // {{,}}, {<,>} -- such that within each group, every (hi-nibble-of-one,
 // lo-nibble-of-another) combination is itself one of the 17 chars (verified
 // exhaustively against is_special() over all 256 byte values offline before
-// landing this; see lex_bench.c history / git log for the derivation). That
+// landing this; see git log for the derivation). That
 // makes a single 5-bit-per-lane assignment collision-free: bit i set in
 // lo_lut[lo(c)] and hi_lut[hi(c)] for every c in group i. Per 16-byte lane:
 // split nibbles, two table lookups (vqtbl1q_u8), one vtstq_u8 -- replacing

@@ -19,7 +19,8 @@ CFLAGS="-O2 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -I."
 [ "${STATS:-0}" = "1" ] && CFLAGS="$CFLAGS -DBENCH_STATS"
 
 # Unity build: each binary is a single translation unit. The consumer source
-# (#includes os.c -> markdown.c -> base.h) is compiled and linked in one step,
+# (#includes base.h, lexer.c, parser.c, render.c, os.c) is compiled and linked
+# in one step,
 # so the core inlines into the consumer instead of crossing an object boundary.
 # -ffreestanding keeps the core's codegen identical to the wasm build (no hosted
 # libc assumptions in the core); libc is still linked for the consumer's IO.
@@ -27,7 +28,7 @@ CFLAGS="-O2 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -I."
 cmd=${1:-test}
 case "$cmd" in
     test)
-        # Test harness: hosted consumer; test.c includes os.c (the core).
+        # Test harness: hosted consumer; test.c includes the core + os.c.
         $CC $CFLAGS -ffreestanding test/test.c -o markdown_test
         ./markdown_test
         ;;
@@ -41,12 +42,12 @@ case "$cmd" in
         $CC $CFLAGS -ffreestanding mausmark.c -o mausmark
         ;;
     lextest)
-        # Experimental single-pass lexer: token-level tests.
+        # Lexer only: token-level tests against the flat token stream.
         $CC $CFLAGS -ffreestanding test/lexer_test.c -o lexer_test
         ./lexer_test
         ;;
     lexbench)
-        # Experimental single-pass lexer: throughput vs memcpy.
+        # Lexer only: throughput vs memcpy, swept across chunk sizes.
         $CC $CFLAGS -ffreestanding test/lexer_bench.c -o lexer_bench
         ./lexer_bench ${2:+"$2"}
         ;;
@@ -62,8 +63,9 @@ case "$cmd" in
         WASM_LD_DIR=${WASM_LD_DIR:-$(brew --prefix lld)/bin}
         # -mbulk-memory: lower struct/loop mem ops to wasm memory.copy/fill
         # instructions instead of libc memcpy/memset calls (we have no libc).
-        # Exports: mm_convert (the entry) + __heap_base (end of static data, so
-        # JS knows where free linear memory starts).
+        # Exports: mm_convert / mm_to_tgmd / mm_parse_dom (via export_name) +
+        # __heap_base (end of static data, so JS knows where free linear
+        # memory starts).
         PATH="$WASM_LD_DIR:$PATH" "$WASM_CC" \
             -O2 -Wall -Wextra -I. \
             --target=wasm32 -nostdlib -ffreestanding -mbulk-memory \

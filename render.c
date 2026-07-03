@@ -180,13 +180,33 @@ static void render_ref_literal(Node *node, Buf *hb, MdHtmlMode mode, const Rende
     }
 }
 
+// Plain text of a subtree, escaped, for <title> (tags are not allowed there).
+static void title_text(Node *node, Buf *hb, const RenderSrc *src, int *wrote) {
+    for (; node; node = node->next_sibling) {
+        if (node->raw_text.len &&
+            (node->type == NODE_TEXT || node->type == NODE_CODE_SPAN)) {
+            html_escape(hb, node->raw_text, src, 0, 1);
+            *wrote = 1;
+        }
+        title_text(node->first_child, hb, src, wrote);
+    }
+}
+
 static void render_node(Node *node, Buf *hb, MdHtmlMode mode, const RenderSrc *src) {
     if (!node) return;
 
     switch (node->type) {
         case NODE_DOC: {
             if (mode == MD_HTML_FULL) {
-                buf_write(hb, S("<html><body>"));
+                // Minimal valid HTML5 document; a non-empty <title> is
+                // required, taken from the first top-level header.
+                buf_write(hb, S("<!doctype html>\n<html>\n<head><meta charset=\"utf-8\"><title>"));
+                Node *h = node->first_child;
+                while (h && h->type != NODE_HEADER) h = h->next_sibling;
+                int wrote = 0;
+                if (h) title_text(h->first_child, hb, src, &wrote);
+                if (!wrote) buf_write(hb, S("Document"));
+                buf_write(hb, S("</title></head>\n<body>\n"));
             }
             // Top-level blocks are separated by a blank line (Markdown.pl style).
             // Reference-definition blocks are invisible: skip them entirely so no
@@ -199,7 +219,7 @@ static void render_node(Node *node, Buf *hb, MdHtmlMode mode, const RenderSrc *s
                 render_node(child, hb, mode, src);
             }
             if (mode == MD_HTML_FULL) {
-                buf_write(hb, S("</body></html>"));
+                buf_write(hb, S("\n</body>\n</html>"));
             }
             break;
         }

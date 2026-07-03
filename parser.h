@@ -9,7 +9,8 @@
 // =============================================================================
 
 typedef enum {
-    MD_HTML_FULL = 0,     // <html><body>...</body></html>
+    MD_HTML_FULL = 0,     // minimal valid HTML5 document (doctype, charset,
+                          // <title> from the first header)
     MD_HTML_FRAGMENT = 1  // Just the parsed content
 } MdHtmlMode;
 

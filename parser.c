@@ -1,13 +1,12 @@
 // =============================================================================
 // Markdown Parser (single-pass) — builds the AST from lex's token stream.
 //
-// Consumes lex.c's flat {off,len,kind} token stream directly and emits the
-// Node AST that render.c and the test suite expect. Replaced the two-phase
-// lexer.c + parser.c pipeline at cutover (2026-07-02; history and design notes
-// in LEXER_EXPERIMENT.md).
+// Consumes lexer.c's flat {off,len,kind} token stream directly and emits the
+// Node AST that render.c and the test suite expect. Replaced the previous
+// two-phase lexer/parser pipeline at the 2026-07-02 cutover.
 //
 // Amalgamation unit: #included into a platform root (mausmark.c / test.c /
-// bench.c) after base.h + lex.c + parser.h, forming one TU per binary.
+// bench.c) after base.h + lexer.c + parser.h, forming one TU per binary.
 // =============================================================================
 #ifndef PARSER_C
 #define PARSER_C

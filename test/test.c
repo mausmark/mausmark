@@ -153,6 +153,35 @@ TEST(html_rendering) {
     return 0;
 }
 
+TEST(html_full_document) {
+    char output[1024];
+    String input = S("# Hello");
+
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FULL);
+    ASSERT(len > 0);
+
+    String out = {(u8 *)output, len};
+    ASSERT(str_starts_with(out, S("<!doctype html>\n<html>\n"
+                                  "<head><meta charset=\"utf-8\"><title>Hello</title></head>\n"
+                                  "<body>\n")));
+    ASSERT(str_ends_with(out, S("\n</body>\n</html>")));
+
+    // No header: title falls back to "Document".
+    len = md_to_html(S("just text"), output, sizeof(output), MD_HTML_FULL);
+    ASSERT(len > 0);
+    out = (String){(u8 *)output, len};
+    ASSERT(str_starts_with(out, S("<!doctype html>\n<html>\n"
+                                  "<head><meta charset=\"utf-8\"><title>Document</title>")));
+
+    // Same input as a fragment carries no wrapper.
+    len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    out = (String){(u8 *)output, len};
+    ASSERT(str_starts_with(out, S("<h1>")));
+
+    return 0;
+}
+
 TEST(multiline_paragraph) {
     char output[1024];
     String input = S("Hello\nWorld");
@@ -1083,6 +1112,7 @@ int run_all_tests(void) {
     // Parser tests
     failed += test_parser_basic();
     failed += test_html_rendering();
+    failed += test_html_full_document();
     failed += test_multiline_paragraph();
     failed += test_setext_header();
     failed += test_horizontal_rule();
