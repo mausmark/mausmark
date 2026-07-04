@@ -8,11 +8,14 @@
            gap: 12px; align-items: center; }
   header b { font-weight: 600; }
   main { display: grid; grid-template-columns: 1fr 1fr; min-height: 0; }
-  textarea { border: 0; border-right: 1px solid #ccc; padding: 12px; resize: none;
-             font: 13px/1.5 ui-monospace, monospace; outline: none; }
+  #in { border: 0; border-right: 1px solid #ccc; padding: 12px; outline: none;
+        font: 13px/1.5 ui-monospace, monospace;
+        white-space: pre-wrap; word-break: break-word; overflow: auto; min-height: 0; }
   #out { padding: 12px; overflow: auto; }
   #out :first-child { margin-top: 0; }
   #stat { margin-left: auto; color: #666; font-variant-numeric: tabular-nums; }
+  .src-hl { background: rgba(255,213,0,.35); border-radius: 2px;
+            outline: .5px solid rgba(200,40,20,.6); }
 </style>
 <header>
   <b>mausmark</b>
@@ -20,18 +23,7 @@
   <span id="stat"></span>
 </header>
 <main>
-  <textarea id="in" spellcheck="false"># mausmark
-
-A freestanding C markdown parser, compiled to **WebAssembly**.
-
-- no stdlib
-- bring-your-own arena
-- *fast*
-
-> Type on the left; the DOM is built on the right.
-
-[Open project page](https://myshkin.eu/mausmark).
-</textarea>
+  <div id="in" contenteditable="true" spellcheck="false"></div>
   <div id="out"></div>
 </main>
 
@@ -94,6 +86,8 @@ function parse(md) {
     text:      i32(hdr[4]), textLen:  i32(hdr[5]),
     url:       i32(hdr[6]), urlLen:   i32(hdr[7]),
     title:     i32(hdr[8]), titleLen: i32(hdr[9]),
+    inPtr, inLen, // input base/length: source byte offset = text[i] - inPtr
+    src: bytes,   // UTF-8 source bytes (JS-side copy), for line-start scans
   };
 }
 
@@ -121,14 +115,16 @@ function build(d, i, parent) {
       return;
     case T.CODE_SPAN: {
       const code = document.createElement('code');
+      code.dataset.nodeIndex = i;
       code.appendChild(document.createTextNode(slice(d.text[i], d.textLen[i])));
       parent.appendChild(code);
       return;
     }
-    case T.HR:         parent.appendChild(document.createElement('hr')); return;
-    case T.LINE_BREAK: parent.appendChild(document.createElement('br')); return;
+    case T.HR:         { const el = document.createElement('hr'); el.dataset.nodeIndex = i; parent.appendChild(el); return; }
+    case T.LINE_BREAK: { const el = document.createElement('br'); el.dataset.nodeIndex = i; parent.appendChild(el); return; }
     case T.LINK: {
       const a = document.createElement('a');
+      a.dataset.nodeIndex = i;
       a.setAttribute('href', slice(d.url[i], d.urlLen[i]));
       if (d.titleLen[i] > 0) a.setAttribute('title', slice(d.title[i], d.titleLen[i]));
       children(d, i, a);
@@ -137,6 +133,7 @@ function build(d, i, parent) {
     }
     case T.IMAGE: {
       const img = document.createElement('img');
+      img.dataset.nodeIndex = i;
       img.setAttribute('src', slice(d.url[i], d.urlLen[i]));
       img.setAttribute('alt', slice(d.text[i], d.textLen[i]));
       if (d.titleLen[i] > 0) img.setAttribute('title', slice(d.title[i], d.titleLen[i]));
@@ -145,6 +142,7 @@ function build(d, i, parent) {
     }
     case T.CODE_BLOCK: {
       const pre = document.createElement('pre');
+      pre.dataset.nodeIndex = i;
       const code = document.createElement('code');
       let text = '';
       if (d.skip[i] > i + 1) for (let j = i + 1; j < d.skip[i]; j = d.skip[j]) text += slice(d.text[j], d.textLen[j]);
@@ -164,6 +162,9 @@ function build(d, i, parent) {
       else html = slice(d.text[i], d.textLen[i]);
       const tpl = document.createElement('template');
       tpl.innerHTML = html;
+      // Tag each top-level injected element so hovering resolves to this node
+      // (deeper injected nodes fall back to the nearest tagged ancestor).
+      for (const el of tpl.content.children) el.dataset.nodeIndex = i;
       parent.appendChild(tpl.content);
       return;
     }
@@ -181,6 +182,7 @@ function build(d, i, parent) {
   else if (t === T.STRONG)     el = document.createElement('strong');
   else if (t === T.LIST_ITEM) {
     el = document.createElement('li');
+    el.dataset.nodeIndex = i;
     if (d.aux[i] & 1) {
       children(d, i, el); // loose: render item content as-is (paragraphs kept)
     } else {
@@ -195,25 +197,174 @@ function build(d, i, parent) {
   } else {
     return; // unknown type: skip
   }
+  el.dataset.nodeIndex = i;
   children(d, i, el);
   parent.appendChild(el);
 }
+
+const SEED = `# mausmark
+
+A freestanding C markdown parser, compiled to **WebAssembly**.
+
+- no stdlib
+- bring-your-own arena
+- *fast*
+
+> Type on the left; the DOM is built on the right.
+
+[Open project page](https://myshkin.eu/mausmark).
+`;
 
 const inEl = document.getElementById('in');
 const outEl = document.getElementById('out');
 const statEl = document.getElementById('stat');
 
-function render() {
-  const t = performance.now();
-  const d = parse(inEl.value);
-  if (!d) { outEl.textContent = '(parse failed)'; statEl.textContent = ''; return; }
-  const frag = document.createDocumentFragment();
-  build(d, 0, frag); // node 0 is the DOC root
-  const ms = (performance.now() - t).toFixed(2);
-  outEl.replaceChildren(frag);
-  statEl.textContent = `${inEl.value.length} B · ${d.n} nodes · ${ms} ms`;
+// Block-level nodes whose range is extended left to the start of their first
+// line, so the line-leading marker/indent is highlighted too (header '# ',
+// blockquote '> ', list bullet/number, code-block indentation) — and, for a
+// paragraph, any inline delimiter that opens it (a leading '[', '*' or '`',
+// which would otherwise sit before the first content byte). A mid-line delimiter
+// is already covered as interior bare text inside the block's span. Inline nodes
+// (emph/strong/code/link) stay content-only.
+const BLOCK_PREFIX = new Set([T.PARAGRAPH, T.HEADER, T.BLOCKQUOTE, T.LIST_ITEM, T.CODE_BLOCK]);
+
+// Per-node source byte ranges [off, off+len) into the input, plus each node's
+// parent index. A node's range is its own text slice (leaf) unioned with its
+// children's ranges; block nodes are then extended to their first line's start.
+// Content-only otherwise, so ranges still nest. Copy-path leaves (raw_text points
+// into the parse arena, not the input: multi-line code spans / links) fall outside
+// [0,inLen) and get no range (-1) — they can't be highlighted. TODO: to cover
+// them, track explicit source offsets in the C flatten step.
+function buildRanges(d) {
+  const rangeOff = new Int32Array(d.n).fill(-1);
+  const rangeLen = new Int32Array(d.n).fill(-1);
+  const parent   = new Int32Array(d.n).fill(-1);
+  function walk(i) {
+    let lo = Infinity, hi = -Infinity;
+    if (d.textLen[i] > 0) {
+      const off = d.text[i] - d.inPtr;
+      if (off >= 0 && off + d.textLen[i] <= d.inLen) { lo = off; hi = off + d.textLen[i]; }
+    }
+    for (let j = i + 1; j < d.skip[i]; j = d.skip[j]) {
+      parent[j] = i;
+      const r = walk(j);
+      if (r) { if (r[0] < lo) lo = r[0]; if (r[1] > hi) hi = r[1]; }
+    }
+    if (lo === Infinity) return null;
+    if (BLOCK_PREFIX.has(d.type[i])) {          // extend to start of the first line
+      while (lo > 0 && d.src[lo - 1] !== 10) lo--;
+    }
+    rangeOff[i] = lo; rangeLen[i] = hi - lo;
+    return [lo, hi];
+  }
+  walk(0);
+  return { rangeOff, rangeLen, parent };
 }
 
+// Text node for source bytes [off, off+len) (UTF-8 decoded via slice()).
+function srcText(d, off, len) {
+  return document.createTextNode(slice(d.inPtr + off, len));
+}
+
+// Input span for each node, indexed by node index (dense 0..n-1) for O(1) lookup
+// on hover. Rebuilt per parse; stale elements are dropped with the old DOM.
+let inputSpans = [];
+
+// Emit source bytes [from,to) into `parent`, wrapping each ranged child of node i
+// in a <span> (recorded in inputSpans[j]) and recursing. Nesting is well-defined
+// because content-only ranges nest; bytes between/around children stay bare.
+function emitChildren(d, r, i, from, to, parent) {
+  let cur = from;
+  for (let j = i + 1; j < d.skip[i]; j = d.skip[j]) {
+    const off = r.rangeOff[j];
+    if (off < 0 || off < cur) continue;
+    const len = r.rangeLen[j];
+    if (off > cur) parent.appendChild(srcText(d, cur, off - cur));
+    const span = document.createElement('span');
+    inputSpans[j] = span;
+    emitChildren(d, r, j, off, off + len, span);
+    parent.appendChild(span);
+    cur = off + len;
+  }
+  if (to > cur) parent.appendChild(srcText(d, cur, to - cur));
+}
+
+function buildInput(d, r) {
+  inputSpans = new Array(d.n);
+  const frag = document.createDocumentFragment();
+  emitChildren(d, r, 0, 0, d.inLen, frag); // DOC (0): no wrapper, spans [0,inLen)
+  inEl.replaceChildren(frag);
+}
+
+let hlSpans = [];
+function clearHighlight() {
+  for (const s of hlSpans) s.classList.remove('src-hl');
+  hlSpans = [];
+}
+// Highlight node i's source span and all its ancestors' (stop before DOC = 0).
+function highlight(i, r) {
+  clearHighlight();
+  for (let c = i; c > 0 && c !== -1; c = r.parent[c]) {
+    const s = inputSpans[c];
+    if (s) { s.classList.add('src-hl'); hlSpans.push(s); }
+  }
+}
+
+// Caret as a character offset within #in (UTF-16, textContent units).
+function saveCaret() {
+  const sel = getSelection();
+  if (!sel.rangeCount) return null;
+  const rg = sel.getRangeAt(0);
+  if (!inEl.contains(rg.startContainer)) return null;
+  const pre = rg.cloneRange();
+  pre.selectNodeContents(inEl);
+  pre.setEnd(rg.startContainer, rg.startOffset);
+  return pre.toString().length;
+}
+function restoreCaret(pos) {
+  if (pos == null) return;
+  let off = pos, node = null, t;
+  const w = document.createTreeWalker(inEl, NodeFilter.SHOW_TEXT);
+  while ((t = w.nextNode())) {
+    if (off <= t.length) { node = t; break; }
+    off -= t.length;
+  }
+  const rg = document.createRange();
+  if (node) rg.setStart(node, off);
+  else { rg.selectNodeContents(inEl); rg.collapse(false); }
+  rg.collapse(true);
+  const sel = getSelection();
+  sel.removeAllRanges();
+  sel.addRange(rg);
+}
+
+let ranges = null;
+
+function render() {
+  const src = inEl.innerText; // block-safe read: Enter/paste land as real newlines
+  const t = performance.now();
+  const d = parse(src);
+  if (!d) { outEl.textContent = '(parse failed)'; statEl.textContent = ''; ranges = null; return; }
+  ranges = buildRanges(d);
+  const frag = document.createDocumentFragment();
+  build(d, 0, frag); // node 0 is the DOC root
+  outEl.replaceChildren(frag);
+  const caret = saveCaret();
+  buildInput(d, ranges);
+  restoreCaret(caret);
+  const ms = (performance.now() - t).toFixed(2);
+  statEl.textContent = `${src.length} B · ${d.n} nodes · ${ms} ms`;
+}
+
+outEl.addEventListener('mouseover', e => {
+  const el = e.target.closest && e.target.closest('[data-node-index]');
+  if (el && ranges) highlight(+el.dataset.nodeIndex, ranges);
+});
+outEl.addEventListener('mouseout', e => {
+  if (!e.relatedTarget || !outEl.contains(e.relatedTarget)) clearHighlight();
+});
+
 inEl.addEventListener('input', render);
+inEl.textContent = SEED;
 render();
 </script>

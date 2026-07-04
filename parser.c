@@ -59,7 +59,7 @@ typedef struct {
     const u8 *base;         // input extent the AST slices point into
     isize len;
     const u64 *esc_bits;    // escape-candidate bitmap (NULL until a renderer builds it)
-    LinkRef *refs;          // link reference definitions, for render-time lookup
+    int has_refs;           // >=1 link reference definition present; else skip collect_refs
     Arena *arena;           // parse arena; renderer scratch (esc_bits build)
 } DocSrc;                   // NODE_DOC: render fast-path context
 
@@ -118,8 +118,9 @@ static int str_eq_ci(String a, String b) {
     return 1;
 }
 
-// Resolve a reference id against a definition list (case-insensitive). render.c
-// calls this to resolve reference links/images against DocSrc.refs.
+// Resolve a reference id against a definition list (case-insensitive). The list
+// is built render-side from the tree (render.c collect_refs); the parser keeps
+// no table.
 static LinkRef *lookup_ref(LinkRef *head, String id) {
     for (LinkRef *r = head; r; r = r->next) {
         if (str_eq_ci(r->id, id)) return r;
@@ -248,7 +249,7 @@ typedef struct {
     String input;
     int pos;          // raw cursor for the refdef / HTML-block bridges only
     TokenStream ts;   // lex output: flat {off,len,kind,flags}
-    LinkRef *refs;    // link reference definitions (render-time lookup)
+    int has_refs;     // set when a link reference definition is parsed
 } Parser;
 
 // -----------------------------------------------------------------------------
@@ -1323,6 +1324,7 @@ static void parse_blocks(Parser *p, Node *parent) {
                 String id, url, title; int used_next;
                 if (parse_link_def(rest, peek_line(p), &id, &url, &title, &used_next)) {
                     para_flush(p, &para);
+                    p->has_refs = 1;
                     Node *refs = node_create(p->arena, NODE_REF_DEFS);
                     if (refs) {
                         node_link_child(cur, cur_tailp, refs);
@@ -1336,10 +1338,8 @@ static void parse_blocks(Parser *p, Node *parent) {
                                 if (ld) { ld->url = url; ld->title = title; }
                                 node_link_child(refs, &refs_tail, def);
                             }
-                            // Collect for the renderer. LIFO: a later duplicate
-                            // id wins (lookup_ref walks from the head).
-                            LinkRef *r = arena_alloc(p->arena, sizeof(LinkRef));
-                            if (r) { r->id = id; r->url = url; r->title = title; r->next = p->refs; p->refs = r; }
+                            // Definitions live only in the tree; renderers collect
+                            // and resolve them (render.c collect_refs).
                             if (p->pos >= p->input.len) break;
                             String nraw = peek_line(p);
                             isize noff = 0;
@@ -1486,12 +1486,12 @@ Node *md_parse(String input, void *arena_buf, isize arena_size) {
     ds->base = input.data;
     ds->len = input.len;
     ds->esc_bits = NULL;   // escaping is the HTML renderer's concern; it builds this lazily
-    ds->refs = NULL;
+    ds->has_refs = 0;
     ds->arena = arena;
     doc->src = ds;
 
     parse_blocks(&p, doc);
-    ds->refs = p.refs;
+    ds->has_refs = p.has_refs;
 
     if (arena->oom) return NULL;
     return doc;

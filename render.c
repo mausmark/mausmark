@@ -29,6 +29,46 @@ typedef struct {
     LinkRef *refs;  // link reference definitions, for resolving reference links
 } RenderSrc;
 
+// Link reference definitions live only in the tree, grouped in NODE_REF_DEFS
+// blocks (children are NODE_REF_DEF: id in raw_text, url/title in ->link). A
+// NODE_REF_DEFS block only ever attaches to a block container (doc, blockquote,
+// list, list item) — never inside a paragraph/heading or an inline subtree — so
+// the walk descends into block containers only and skips the inline-heavy bulk
+// of the tree. Each renderer calls this once and resolves reference links via
+// lookup_ref; the parser keeps no table. Prepending in document order puts the
+// last definition of a duplicated id at the head, so lookup_ref (first match)
+// yields last-definition-wins.
+static void collect_refs_walk(Node *n, LinkRef **head, Arena *a) {
+    for (Node *c = n->first_child; c; c = c->next_sibling) {
+        switch (c->type) {
+            case NODE_REF_DEFS:
+                for (Node *d = c->first_child; d; d = d->next_sibling) {
+                    if (d->type != NODE_REF_DEF) continue;
+                    LinkData ld = d->link ? *d->link : (LinkData){0};
+                    LinkRef *r = arena_alloc(a, (isize)sizeof(LinkRef));
+                    if (!r) return;
+                    r->id = d->raw_text; r->url = ld.url; r->title = ld.title;
+                    r->next = *head; *head = r;
+                }
+                break;
+            case NODE_BLOCKQUOTE:
+            case NODE_LIST:
+            case NODE_LIST_ITEM:
+                collect_refs_walk(c, head, a); // may hold nested ref-def blocks
+                break;
+            default:
+                break; // paragraphs, headings, code, inlines: no ref defs
+        }
+    }
+}
+
+static LinkRef *collect_refs(Node *doc, Arena *a) {
+    LinkRef *head = NULL;
+    // No ref defs in the document -> nothing to walk (set at parse time).
+    if (doc && a && doc->src && doc->src->has_refs) collect_refs_walk(doc, &head, a);
+    return head;
+}
+
 // & < > " candidate bitmap over the input, one sweep per document. Escaping is
 // the HTML renderer's own peculiarity (a DOM renderer escapes nothing), so the
 // build lives here rather than in the lexer; the parse arena (DocSrc.arena)
@@ -394,7 +434,7 @@ void md_render_html(Node *doc, char *output, int output_len, MdHtmlMode mode) {
         src.base = ds->base;
         src.len = ds->len;
         src.esc = ds->esc_bits;
-        src.refs = ds->refs;
+        src.refs = collect_refs(doc, ds->arena);
     }
     render_node(doc, &hb, mode, &src);
     if (hb.len < hb.cap) {
@@ -413,7 +453,7 @@ void md_render_html(Node *doc, char *output, int output_len, MdHtmlMode mode) {
 // same walk over typed-array views — no per-node struct layout crosses the line.
 // =============================================================================
 
-static void dom_emit(MdDom *d, isize *cur, Node *node) {
+static void dom_emit(MdDom *d, isize *cur, Node *node, LinkRef *refs) {
     isize idx = (*cur)++;
     d->type[idx] = (u8)node->type;
     d->text[idx] = node->raw_text.data;
@@ -425,22 +465,25 @@ static void dom_emit(MdDom *d, isize *cur, Node *node) {
         aux = (node->list_meta.ordered ? 2 : 0) | (node->list_meta.loose ? 1 : 0);
     }
     d->aux[idx] = aux;
-    // TODO: reference links (level != REF_INLINE) carry an empty url here — the
-    // label is in node->link->label and is not yet resolved against the doc's
-    // ref defs on this DOM path (only md_render_html resolves). Wire a resolver
-    // through md_flatten_dom (doc->src->refs) to fill url/title for references.
     if ((node->type == NODE_LINK || node->type == NODE_IMAGE) && node->link) {
-        d->url[idx]       = node->link->url.data;
-        d->url_len[idx]   = (i32)node->link->url.len;
-        d->title[idx]     = node->link->title.data;
-        d->title_len[idx] = (i32)node->link->title.len;
+        LinkData ld = *node->link;
+        // Reference link/image: resolve the label against the collected defs.
+        // Unresolved (no matching def) keeps the empty url from the parser.
+        if (node->level != REF_INLINE) {
+            LinkRef *r = lookup_ref(refs, ld.label);
+            if (r) { ld.url = r->url; ld.title = r->title; }
+        }
+        d->url[idx]       = ld.url.data;
+        d->url_len[idx]   = (i32)ld.url.len;
+        d->title[idx]     = ld.title.data;
+        d->title_len[idx] = (i32)ld.title.len;
     } else {
         d->url[idx] = 0;   d->url_len[idx] = 0;
         d->title[idx] = 0; d->title_len[idx] = 0;
     }
     for (Node *c = node->first_child; c; c = c->next_sibling) {
         if (c->type == NODE_REF_DEFS) continue; // non-visual; excluded from the DOM
-        dom_emit(d, cur, c);
+        dom_emit(d, cur, c, refs);
     }
     d->skip[idx] = (i32)*cur;
 }
@@ -462,8 +505,9 @@ MdDom *md_flatten_dom(Node *doc, void *scratch, isize scratch_size) {
     d->title     = arena_alloc(a, n * (isize)sizeof(const u8 *));
     d->title_len = arena_alloc(a, n * (isize)sizeof(i32));
     if (a->oom) return NULL;
+    LinkRef *refs = collect_refs(doc, a); // resolve reference links from the tree
     isize cur = 0;
-    dom_emit(d, &cur, doc);
+    dom_emit(d, &cur, doc, refs);
     d->n = cur; // ref-def subtrees are skipped, so the emitted count may be < n
     return d;
 }
@@ -508,26 +552,26 @@ static void tgmd_uint(Buf *b, int v) {
     while (n > 0) buf_byte(b, tmp[--n]);
 }
 
-static void tgmd_inline(Node *node, Buf *b);
-static void tgmd_block(Node *node, Buf *b);
+static void tgmd_inline(Node *node, Buf *b, LinkRef *refs);
+static void tgmd_block(Node *node, Buf *b, LinkRef *refs);
 
-static void tgmd_inline_children(Node *node, Buf *b) {
-    for (Node *c = node->first_child; c; c = c->next_sibling) tgmd_inline(c, b);
+static void tgmd_inline_children(Node *node, Buf *b, LinkRef *refs) {
+    for (Node *c = node->first_child; c; c = c->next_sibling) tgmd_inline(c, b, refs);
 }
 
-static void tgmd_inline(Node *node, Buf *b) {
+static void tgmd_inline(Node *node, Buf *b, LinkRef *refs) {
     switch (node->type) {
         case NODE_TEXT:
             md_escape(b, node->raw_text, 1);
             break;
         case NODE_STRONG:
             buf_write(b, S("**"));
-            tgmd_inline_children(node, b);
+            tgmd_inline_children(node, b, refs);
             buf_write(b, S("**"));
             break;
         case NODE_EMPH:
             buf_byte(b, '*');
-            tgmd_inline_children(node, b);
+            tgmd_inline_children(node, b, refs);
             buf_byte(b, '*');
             break;
         case NODE_CODE_SPAN:
@@ -536,12 +580,13 @@ static void tgmd_inline(Node *node, Buf *b) {
             buf_byte(b, '`');
             break;
         case NODE_LINK: {
-            // TODO: reference links carry an empty url (only the label is set);
-            // resolve node->link->label against the doc's ref defs here as
-            // md_render_html does. Inline links ([text](url)) are unaffected.
             LinkData ld = node->link ? *node->link : (LinkData){0};
+            if (node->level != REF_INLINE) {
+                LinkRef *r = lookup_ref(refs, ld.label);
+                if (r) { ld.url = r->url; ld.title = r->title; }
+            }
             buf_byte(b, '[');
-            tgmd_inline_children(node, b);
+            tgmd_inline_children(node, b, refs);
             buf_write(b, S("]("));
             buf_write(b, ld.url);
             buf_byte(b, ')');
@@ -549,6 +594,10 @@ static void tgmd_inline(Node *node, Buf *b) {
         }
         case NODE_IMAGE: {
             LinkData ld = node->link ? *node->link : (LinkData){0};
+            if (node->level != REF_INLINE) {
+                LinkRef *r = lookup_ref(refs, ld.label);
+                if (r) { ld.url = r->url; ld.title = r->title; }
+            }
             buf_write(b, S("!["));
             buf_write(b, node->raw_text); // alt
             buf_write(b, S("]("));
@@ -564,20 +613,20 @@ static void tgmd_inline(Node *node, Buf *b) {
             break;
         case NODE_SPAN:
         default:
-            tgmd_inline_children(node, b);
+            tgmd_inline_children(node, b, refs);
             break;
     }
 }
 
-static void tgmd_block(Node *node, Buf *b) {
+static void tgmd_block(Node *node, Buf *b, LinkRef *refs) {
     switch (node->type) {
         case NODE_PARAGRAPH:
-            tgmd_inline_children(node, b);
+            tgmd_inline_children(node, b, refs);
             break;
         case NODE_HEADER:
             for (int i = 0; i < node->level; i++) buf_byte(b, '#');
             buf_byte(b, ' ');
-            tgmd_inline_children(node, b);
+            tgmd_inline_children(node, b, refs);
             break;
         case NODE_HR:
             buf_write(b, S("---"));
@@ -588,8 +637,8 @@ static void tgmd_block(Node *node, Buf *b) {
                 if (!first) buf_write(b, S("\n>\n"));
                 first = 0;
                 buf_write(b, S("> "));
-                if (c->type == NODE_PARAGRAPH) tgmd_inline_children(c, b);
-                else tgmd_inline(c, b);
+                if (c->type == NODE_PARAGRAPH) tgmd_inline_children(c, b, refs);
+                else tgmd_inline(c, b, refs);
             }
             break;
         }
@@ -608,8 +657,8 @@ static void tgmd_block(Node *node, Buf *b) {
                 for (Node *c = it->first_child; c; c = c->next_sibling) {
                     if (!firstc) buf_byte(b, ' ');
                     firstc = 0;
-                    if (c->type == NODE_PARAGRAPH) tgmd_inline_children(c, b);
-                    else tgmd_block(c, b);
+                    if (c->type == NODE_PARAGRAPH) tgmd_inline_children(c, b, refs);
+                    else tgmd_block(c, b, refs);
                 }
             }
             break;
@@ -634,7 +683,7 @@ static void tgmd_block(Node *node, Buf *b) {
             }
             break;
         default:
-            tgmd_inline(node, b);
+            tgmd_inline(node, b, refs);
             break;
     }
 }
@@ -642,6 +691,7 @@ static void tgmd_block(Node *node, Buf *b) {
 void md_render_tgmd(Node *doc, char *output, int output_len) {
     Buf b = buf_make(output, output_len);
     if (doc) {
+        LinkRef *refs = doc->src ? collect_refs(doc, doc->src->arena) : NULL;
         Node *prev = 0;
         for (Node *c = doc->first_child; c; c = c->next_sibling) {
             if (prev) buf_write(&b, S("\n\n"));
@@ -651,7 +701,7 @@ void md_render_tgmd(Node *doc, char *output, int output_len) {
                 (prev->type == NODE_HEADER || prev->type == NODE_PARAGRAPH)) {
                 buf_write(&b, S("<br>\n"));
             }
-            tgmd_block(c, &b);
+            tgmd_block(c, &b, refs);
             prev = c;
         }
     }
