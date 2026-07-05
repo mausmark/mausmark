@@ -22,15 +22,20 @@
 int md_to_html(String input, char *output, int output_len, MdHtmlMode mode) {
     // Worst case is node-dense input (one ~3-node line per few bytes), well
     // above the ~5.4x blowup of prose; 128x covers it. Address space is cheap.
-    isize floor_size = (isize)64 * 1024 * 1024;
+    isize floor_size = 64 * 1024 * 1024;
     isize arena_size = input.len * 128 + (64 * 1024);
-    if (arena_size < floor_size) arena_size = floor_size;
+    if (arena_size < floor_size) {
+        arena_size = floor_size;
+    }
 
     void *arena_buf = os_alloc(arena_size);
     if (!arena_buf) return -1;
 
     Node *doc = md_parse(input, arena_buf, arena_size);
-    if (!doc) { os_free(arena_buf, arena_size); return -1; }
+    if (!doc) {
+        os_free(arena_buf, arena_size);
+        return -1;
+    }
 
     md_render_html(doc, output, output_len, mode);
 
@@ -69,19 +74,27 @@ static long read_all(FILE *f, char **out) {
 // is written and the process exits non-zero.
 static int run_format(const char *prog, const char *path) {
     FILE *f = path ? fopen(path, "rb") : stdin;
-    if (!f) { fprintf(stderr, "%s: cannot open %s\n", prog, path); return 1; }
+    if (!f) {
+        fprintf(stderr, "%s: cannot open %s\n", prog, path);
+        return 1;
+    }
     char *src = NULL;
     long n = read_all(f, &src);
     if (path) fclose(f);
-    if (n < 0) { fprintf(stderr, "%s: read failed\n", prog); return 1; }
+    if (n < 0) {
+        fprintf(stderr, "%s: read failed\n", prog);
+        return 1;
+    }
 
     int out_cap = (int)(n * 8 + (1 << 16));
     isize arena_size = n * 128 + (1 << 16);
-    if (arena_size < (isize)64 * 1024 * 1024) arena_size = (isize)64 * 1024 * 1024;
+    if (arena_size < 64 * 1024 * 1024) arena_size = 64 * 1024 * 1024;
     char *out = malloc((size_t)out_cap);
     void *arena_a = malloc((size_t)arena_size);
     void *arena_b = malloc((size_t)arena_size);
-    if (!out || !arena_a || !arena_b) { fprintf(stderr, "%s: out of memory\n", prog); return 1; }
+    if (!out || !arena_a || !arena_b) {
+        fprintf(stderr, "%s: out of memory\n", prog); return 1;
+    }
 
     String input = {(u8 *)src, (isize)n};
     Node *doc_a = md_parse(input, arena_a, arena_size);
@@ -110,7 +123,7 @@ int main(int argc, char **argv) {
     MdHtmlMode mode = MD_HTML_FRAGMENT;
     int tgmd = 0;
     const char *path = NULL;
-    for (int i = 1; i < argc; i++) {
+    for (int i = 1; i < argc; i += 1) {
         if (argv[i][0] == '-' && argv[i][1]) {
             if (argv[i][1] == '-' && argv[i][2] == 'f' /* --full */) mode = MD_HTML_FULL;
             else if (argv[i][1] == '-' && argv[i][2] == 't' /* --tgmd */) tgmd = 1;

@@ -1,7 +1,5 @@
 // =============================================================================
-// lex — single-pass Markdown lexer. Standalone; depends only on base.h.
-// Produces NO output-format data (escaping etc. is the renderer's job, not the
-// lexer's).
+// Markdown lexer.
 //
 // One forward pass, processed in CHUNKS. Per chunk we build two bitmaps with
 // uniform NEON sweeps — newlines, and the special bytes — then walk the set bits
@@ -10,11 +8,11 @@
 // or HTML-block mode); between markers, a run of plain bytes becomes one TOK_TEXT
 // and each special byte becomes its inline-delimiter token. Lines that cross a
 // chunk boundary carry their start across. Lines terminate on '\n' only ('\r'
-// stays in the body — no CRLF handling). Chunk size is a parameter, tunable by
+// stays in the body — no CRLF handling TODO). Chunk size is a parameter, tunable by
 // measurement (see test/lexer_bench.c).
 //
 // Output is a flat Token array that references the input by {off, len}: the
-// parser recovers any span's bytes as input[off .. off+len].
+// parser recovers any span’s bytes as input[off .. off+len].
 // =============================================================================
 #ifndef LEX_C
 #define LEX_C
@@ -48,17 +46,17 @@ static inline u64 lex_bits64(uint8x16_t v0, uint8x16_t v1, uint8x16_t v2, uint8x
 
 
 // =============================================================================
-// Inline tokenization: the forward pass that produces the flat token stream,
-// referencing the input via {off, len}. Combines:
-//   - newline bitmap (line boundaries)
-//   - special-character bitmap (17 chars: \, `, *, _, {, }, [, ], (, ), #, +, -, ., !, <, >)
-//   - stateful modes (code block, HTML block)
-//   - inline-delimiter classification and emission
+// Inline tokenization. Combines:
+//
+// -   newline bitmap (line boundaries)
+// -   special-character bitmap (17 chars: \, `, *, _, {, }, [, ], (, ), #, +, -, ., !, <, >)
+// -   stateful modes (code block, HTML block)
+// -   inline-delimiter classification and emission
 // =============================================================================
 
 // Token kinds for the flat stream.
 typedef enum {
-    // Text
+    // The actual content
     TOK_TEXT = 0,
 
     // Inline delimiters
@@ -74,8 +72,8 @@ typedef enum {
     TOK_HTML_INLINE,// `<tag ...>` / `</tag>` / `<!-- -->` inline span
     TOK_ANGLE_OPEN,// tag-shaped `<` not self-delimited within its line: the
                    // span may close on a later line — parser retries graf-wide
-    TOK_CURLY_OPEN, // `{` — CommonMark leaves braces unused; we lex them as
-    TOK_CURLY_CLOSE,// `}`   delimiters for planned brace extensions (IBM-style)
+    TOK_CURLY_OPEN, // `{` braces unused for now; we lex them as
+    TOK_CURLY_CLOSE,// `}` delimiters for planned brace extensions
 
     // Block tokens
     TOK_ATX,       // ATX header marker
@@ -89,20 +87,25 @@ typedef enum {
 
     // Mode-specific tokens
     TOK_CODE_BLOCK_LINE, // line content in code block mode (indentation trimmed)
-    TOK_HTML_LINE,       // line content in HTML block mode
+    TOK_HTML_LINE,       // line content in HTML block mode (indentation trimmed)
 
     TOK__COUNT
 } TokenKind;
 
-// Emphasis flanking eligibility (CommonMark), computed at emit time from the
-// bytes adjacent to the run — the parser's delimiter-stack algorithm consumes
+// Emphasis flanking eligibility, computed at emit time from the
+// bytes adjacent to the run — the parser’s delimiter-stack algorithm consumes
 // these directly instead of re-reading the input. AT_LINE_START marks the
 // first token of each source line (incl. prefix markers): the parser walks
 // lines by it — there is no newline token (mirrors lexer.h TOKF_AT_LINE_START).
-enum { TOKF_CAN_OPEN = 1, TOKF_CAN_CLOSE = 2, TOKF_AT_LINE_START = 4,
-       TOKF_SEAM = 8,          // parser-synthesized: a zero-copy graf's line seam
-       TOKF_WORD_OPEN = 16,    // opener preceded by a word char (intraword start)
-       TOKF_WORD_CLOSE = 32 }; // closer followed by a word char (intraword end)
+enum {
+    TOKF_CAN_OPEN = 1,
+    TOKF_CAN_CLOSE = 2,
+    TOKF_AT_LINE_START = 4,
+
+    TOKF_SEAM = 8,          // parser-synthesized: a zero-copy graf’s line seam
+    TOKF_WORD_OPEN = 16,    // opener preceded by a word char (intraword start)
+    TOKF_WORD_CLOSE = 32
+}; // closer followed by a word char (intraword end)
 
 // Token: 16 bytes, power-of-two stride.
 typedef struct {
@@ -169,53 +172,64 @@ static inline b32 is_special(u8 c) {
 // an autolink (<scheme:...> / <addr@domain>) or inline HTML (<tag ...>, </tag>,
 // <tag/>, <!-- ... -->). Returns the byte length of the span (covering '<'..'>'),
 // 0 if none. *kind = TOK_AUTOLINK or TOK_HTML_INLINE on success.
-// Ported from lexer.c lx_angle for output parity.
 static isize lex_angle(const u8 *d, isize i, isize le, u8 *kind) {
     // Autolink first: no whitespace or '<' inside, ends at '>'.
     {
         isize j = i + 1;
-        b32 has_at = 0, has_colon = 0;
+        b32 has_at = 0;
+        b32 has_colon = 0;
         while (j < le) {
             u8 b = d[j];
             if (b == '>' || b == '<' || b == ' ' || b == '\t') break;
             if (b == '@') has_at = 1;
             if (b == ':') has_colon = 1;
-            j++;
+            j += 1;
         }
         if (j < le && d[j] == '>' && j > i + 1) {
             isize len = j - (i + 1);
             const u8 *s = d + i + 1;
-            b32 is_url = has_colon &&
-                ((len >= 5 && s[0]=='h'&&s[1]=='t'&&s[2]=='t'&&s[3]=='p'&&s[4]==':') ||
-                 (len >= 6 && s[0]=='h'&&s[1]=='t'&&s[2]=='t'&&s[3]=='p'&&s[4]=='s'&&s[5]==':') ||
-                 (len >= 4 && s[0]=='f'&&s[1]=='t'&&s[2]=='p'&&s[3]==':'));
+            b32 is_url = has_colon && (
+                (len >= 5 && s[0]=='h' && s[1]=='t' && s[2]=='t' && s[3]=='p' && s[4]==':') ||
+                (len >= 6 && s[0]=='h' && s[1]=='t' && s[2]=='t' && s[3]=='p' && s[4]=='s' && s[5]==':') ||
+                (len >= 4 && s[0]=='f' && s[1]=='t' && s[2]=='p' && s[3]==':')
+            );
             b32 is_email = !is_url && has_at && !has_colon;
-            if (is_url || is_email) { *kind = (u8)TOK_AUTOLINK; return j + 1 - i; }
+            if (is_url || is_email) {
+                *kind = (u8)TOK_AUTOLINK;
+                return j + 1 - i;
+            }
         }
     }
+
     // Inline HTML: comment, or a tag whose name begins with a letter.
     if (i + 3 < le && d[i + 1] == '!' && d[i + 2] == '-' && d[i + 3] == '-') {
         isize e = i + 4;
-        while (e + 2 < le && !(d[e] == '-' && d[e + 1] == '-' && d[e + 2] == '>')) e++;
-        if (e + 2 < le) { *kind = (u8)TOK_HTML_INLINE; return e + 3 - i; }
+        while (e + 2 < le && !(d[e] == '-' && d[e + 1] == '-' && d[e + 2] == '>')) e += 1;
+        if (e + 2 < le) {
+            *kind = (u8)TOK_HTML_INLINE;
+            return e + 3 - i;
+        }
         return 0;
     }
     isize t = i + 1;
-    if (t < le && d[t] == '/') t++;
+    if (t < le && d[t] == '/') t += 1;
     if (t < le && char_is_alpha(d[t])) {
-        t++;
-        while (t < le && char_is_alnum(d[t])) t++;
+        t += 1;
+        while (t < le && char_is_alnum(d[t])) t += 1;
         isize e = t;
         while (e < le && d[e] != '>' && d[e] != '<') {
             u8 q = d[e];
             if (q == '"' || q == '\'') { // quoted attribute value may hold '>'
-                e++;
-                while (e < le && d[e] != q) e++;
+                e += 1;
+                while (e < le && d[e] != q) e += 1;
                 if (e >= le) return 0;
             }
-            e++;
+            e += 1;
         }
-        if (e < le && d[e] == '>') { *kind = (u8)TOK_HTML_INLINE; return e + 1 - i; }
+        if (e < le && d[e] == '>') {
+            *kind = (u8)TOK_HTML_INLINE;
+            return e + 1 - i;
+        }
     }
     return 0;
 }
@@ -227,12 +241,12 @@ static isize lex_angle(const u8 *d, isize i, isize le, u8 *kind) {
 // stays the plain byte scan it was before tabs were handled.
 static inline isize lex_ws_scan(const u8 *d, isize n, isize s, isize *colp) {
     isize k = s;
-    while (k < n && d[k] == ' ') k++;
+    while (k < n && d[k] == ' ') k += 1;
     isize col = k - s;
     if (k < n && d[k] == '\t') {
         while (k < n && (d[k] == ' ' || d[k] == '\t')) {
             col += d[k] == '\t' ? 4 - (col & 3) : 1;
-            k++;
+            k += 1;
         }
     }
     *colp = col;
@@ -243,8 +257,12 @@ static inline isize lex_ws_scan(const u8 *d, isize n, isize s, isize *colp) {
 // (input is not detabbed; mirrors parser.c's scan_indent_unit). Returns bytes
 // consumed, 0 if no full unit is present.
 static inline isize lex_indent_unit(const u8 *d, isize pos, isize e) {
-    isize i = pos, sp = 0;
-    while (sp < 4 && i < e && d[i] == ' ') { i++; sp++; }
+    isize i = pos;
+    isize sp = 0;
+    while (sp < 4 && i < e && d[i] == ' ') {
+        i += 1;
+        sp += 1;
+    }
     if (sp == 4) return i - pos;
     if (i < e && d[i] == '\t') return i + 1 - pos;
     return 0;
@@ -282,7 +300,10 @@ static const u8 g_special_hi_lut[16] = {
 // were separately 25% + 4% of lex self-time on prose (2026-07-02 profile).
 static void lex_chunk_bitmaps(const u8 *d, isize len, u64 *nl_map, u64 *sp_map) {
     isize words = (len + 63) >> 6;
-    for (isize w = 0; w < words; w++) { nl_map[w] = 0; sp_map[w] = 0; }
+    for (isize w = 0; w < words; w += 1) {
+        nl_map[w] = 0;
+        sp_map[w] = 0;
+    }
     isize j = 0;
 #if defined(__aarch64__)
     uint8x16_t lo_lut = vld1q_u8(g_special_lo_lut);
@@ -296,8 +317,10 @@ static void lex_chunk_bitmaps(const u8 *d, isize len, u64 *nl_map, u64 *sp_map) 
         uint8x16_t a2 = vld1q_u8(d + j + 32);
         uint8x16_t a3 = vld1q_u8(d + j + 48);
 
-        nl_map[j >> 6] = lex_bits64(vceqq_u8(a0, nl), vceqq_u8(a1, nl),
-                                    vceqq_u8(a2, nl), vceqq_u8(a3, nl));
+        nl_map[j >> 6] = lex_bits64(
+            vceqq_u8(a0, nl), vceqq_u8(a1, nl),
+            vceqq_u8(a2, nl), vceqq_u8(a3, nl)
+        );
 
         uint8x16_t lo0 = vqtbl1q_u8(lo_lut, vandq_u8(a0, nib_mask));
         uint8x16_t lo1 = vqtbl1q_u8(lo_lut, vandq_u8(a1, nib_mask));
@@ -318,7 +341,7 @@ static void lex_chunk_bitmaps(const u8 *d, isize len, u64 *nl_map, u64 *sp_map) 
     }
 #endif
     // Scalar fallback for remaining bytes and non-NEON platforms
-    for (; j < len; j++) {
+    for (; j < len; j += 1) {
         if (d[j] == '\n') nl_map[j >> 6] |= 1ULL << (j & 63);
         if (is_special(d[j])) sp_map[j >> 6] |= 1ULL << (j & 63);
     }
@@ -367,16 +390,16 @@ static b32 is_html_block_start(const u8 *d, isize s, isize e) {
     if (s + 1 >= e || d[s] != '<') return 0;
     isize i = s + 1;
     if (d[i] == '!') return 1; // comment / declaration
-    if (d[i] == '/') i++;      // closing tag
+    if (d[i] == '/') i += 1;      // closing tag
     isize ts = i;
-    while (i < e && char_is_alnum(d[i])) i++;
+    while (i < e && char_is_alnum(d[i])) i += 1;
     isize len = i - ts;
     if (len == 0 || len > 10) return 0; // longest block tag: "blockquote"
-    for (isize t = 0; t < (isize)(sizeof g_lex_block_tags / sizeof *g_lex_block_tags); t++) {
+    for (isize t = 0; t < (isize)(sizeof g_lex_block_tags / sizeof *g_lex_block_tags); t += 1) {
         if ((isize)g_lex_block_tags[t].len != len) continue;
         const char *tag = g_lex_block_tags[t].name;
         isize j = 0;
-        while (j < len && lex_lower(d[ts + j]) == (u8)tag[j]) j++;
+        while (j < len && lex_lower(d[ts + j]) == (u8)tag[j]) j += 1;
         if (j == len) return 1;
     }
     return 0;
@@ -386,9 +409,9 @@ static b32 is_html_block_start(const u8 *d, isize s, isize e) {
 static inline b32 is_closing_fence(const u8 *d, isize s, isize e, LexState *st) {
     if (st->fence_char != '`') return 0; // only backtick fences for now
     isize k = s;
-    while (k < e && d[k] == ' ') k++;
+    while (k < e && d[k] == ' ') k += 1;
     isize i = k;
-    while (i < e && d[i] == '`') i++;
+    while (i < e && d[i] == '`') i += 1;
     isize run = i - k;
     if (run < st->fence_count) return 0;
     // Closing fence must have at least as many backticks as opening
@@ -398,7 +421,7 @@ static inline b32 is_closing_fence(const u8 *d, isize s, isize e, LexState *st) 
         if (c != ' ' && c != '\t' && c != '\n') return 0;
     }
     // Check that the rest of the line is whitespace only
-    while (i < e && (d[i] == ' ' || d[i] == '\t')) i++;
+    while (i < e && (d[i] == ' ' || d[i] == '\t')) i += 1;
     return i == e; // closing fence line has only fence + optional trailing whitespace
 }
 
@@ -421,12 +444,12 @@ static inline __attribute__((always_inline)) isize lex_find_nl(
         isize words = (clen + 63) >> 6;
         u64 m = nl_map[w] & ~((1ULL << (j & 63)) - 1);
         if (m) return c + (w << 6) + __builtin_ctzll(m);
-        for (isize w2 = w + 1; w2 < words; w2++) {
+        for (isize w2 = w + 1; w2 < words; w2 += 1) {
             if (nl_map[w2]) return c + (w2 << 6) + __builtin_ctzll(nl_map[w2]);
         }
         from = c + clen; // not found within the bitmap-covered range; scan onward
     }
-    while (from < n && d[from] != '\n') from++;
+    while (from < n && d[from] != '\n') from += 1;
     return from;
 }
 
@@ -457,23 +480,35 @@ static const u8 g_block_starter[256] = {
 // not continue. Returns how many matched; *pp = content start past the matched
 // prefix. Used by both the stateful code/HTML modes and the NORMAL dispatch so
 // container-nested code/HTML strip their prefix like everything else.
-static inline isize lex_match_prefix(Token *tokens, isize *countp, const u8 *d,
-                                      isize n, isize s, LexState *st, isize *pp) {
+static inline isize lex_match_prefix(
+    Token *tokens, isize *countp, const u8 *d, isize n, isize s, LexState *st, isize *pp
+) {
     isize count = *countp, pos = s, matched = 0;
-    for (; matched < st->cdepth; matched++) {
+    for (; matched < st->cdepth; matched += 1) {
         if (st->cont[matched] == (u8)LEX_CQUOTE) {
-            isize q = pos, sp = 0;
-            while (sp < 3 && q < n && d[q] == ' ') { q++; sp++; }
+            isize q = pos;
+            isize sp = 0;
+            while (sp < 3 && q < n && d[q] == ' ') {
+                q += 1;
+                sp += 1;
+            }
             if (q < n && d[q] == '>') {
                 tokens[count++] = (Token){(u32)q, 1, (u8)TOK_QUOTE, 0, {0}};
-                q++;
+                q += 1;
                 sp = 0; // '>' plus up to 3 following spaces (production lx_quote)
-                while (sp < 3 && q < n && d[q] == ' ') { q++; sp++; }
+                while (sp < 3 && q < n && d[q] == ' ') {
+                    q += 1;
+                    sp += 1;
+                }
                 pos = q;
             } else break;
         } else { // LEX_CITEM: one indent unit (4 spaces or a tab)
-            isize u = pos, sp = 0;
-            while (sp < 4 && u < n && d[u] == ' ') { u++; sp++; }
+            isize u = pos;
+            isize sp = 0;
+            while (sp < 4 && u < n && d[u] == ' ') {
+                u += 1;
+                sp += 1;
+            }
             isize adv = (sp == 4) ? (u - pos) : ((u < n && d[u] == '\t') ? (u + 1 - pos) : -1);
             if (adv < 0) break;
             tokens[count++] = (Token){(u32)pos, (u32)adv, (u8)TOK_ITEM_CONT, 0, {0}};
@@ -519,8 +554,8 @@ static inline __attribute__((always_inline)) isize lex_classify_line(
                     // Emit the closer as a TOK_FENCE: without it the parser
                     // cannot tell "fence closed" from "fence continues" when
                     // the next line is (indented) code again.
-                    isize fk = pos; while (fk < le && d[fk] == ' ') fk++;
-                    isize fr = fk; while (fr < le && d[fr] == '`') fr++;
+                    isize fk = pos; while (fk < le && d[fk] == ' ') fk += 1;
+                    isize fr = fk; while (fr < le && d[fr] == '`') fr += 1;
                     tokens[count++] = (Token){(u32)fk, (u32)(fr - fk), (u8)TOK_FENCE, 0, {0}};
                     *countp = count;
                     return le;
@@ -552,7 +587,7 @@ static inline __attribute__((always_inline)) isize lex_classify_line(
             // a zero-length code line). A non-blank under-match ends the block.
             isize le = lex_find_nl(d, n, pos, c, clen, nl_map);
             isize bk = pos;
-            while (bk < le && (d[bk] == ' ' || d[bk] == '\t')) bk++;
+            while (bk < le && (d[bk] == ' ' || d[bk] == '\t')) bk += 1;
             if (bk == le) {
                 if (st->fence_count > 0) {
                     tokens[count++] = (Token){(u32)pos, 0, (u8)TOK_CODE_BLOCK_LINE, 0, {0}};
@@ -568,7 +603,7 @@ static inline __attribute__((always_inline)) isize lex_classify_line(
     } else if (st->mode == MODE_HTML_BLOCK) {
         if (matched == st->cdepth) {
             isize le = lex_find_nl(d, n, pos, c, clen, nl_map);
-            isize ck = pos; while (ck < n && (d[ck] == ' ' || d[ck] == '\t')) ck++;
+            isize ck = pos; while (ck < n && (d[ck] == ' ' || d[ck] == '\t')) ck += 1;
             if (ck == le) { // blank line ends the HTML block
                 st->mode = MODE_NORMAL;
                 tokens[count++] = (Token){(u32)pos, 0, (u8)TOK_BLANK, 0, {0}};
@@ -583,7 +618,7 @@ static inline __attribute__((always_inline)) isize lex_classify_line(
         {
             isize le = lex_find_nl(d, n, pos, c, clen, nl_map);
             isize bk = pos;
-            while (bk < le && (d[bk] == ' ' || d[bk] == '\t')) bk++;
+            while (bk < le && (d[bk] == ' ' || d[bk] == '\t')) bk += 1;
             if (bk < le) st->cdepth = (int)matched; // ...but a BLANK closes no containers
         }
     }
@@ -619,7 +654,11 @@ static inline __attribute__((always_inline)) isize lex_classify_line(
     // Non-blank line: close any open containers it stopped matching. Guarded so the
     // common no-container line (matched == cdepth == 0) pays no store.
     if (matched != st->cdepth) st->cdepth = (int)matched;
-    if (ind2 < 4 && !g_block_starter[f]) { st->para_open = 1; *countp = count; return pos; } // paragraph
+    if (ind2 < 4 && !g_block_starter[f]) {
+        st->para_open = 1;
+        *countp = count;
+        return pos;
+    } // paragraph
 
     // Peel any NEW leading container-prefix markers ('>' quote, bullet/ordered
     // list item), pushing each onto st->cont, until the remainder is a leaf block.
@@ -635,7 +674,11 @@ static inline __attribute__((always_inline)) isize lex_classify_line(
             return kk;
         }
         f = d[kk];
-        if (ind2 < 4 && !g_block_starter[f]) { st->para_open = 1; *countp = count; return pos; } // paragraph
+        if (ind2 < 4 && !g_block_starter[f]) {
+            st->para_open = 1;
+            *countp = count;
+            return pos;
+        } // paragraph
     sp_classify:
         // Four columns of indentation win over any marker (production order):
         // indented code — or, with an open paragraph, a lazy continuation
@@ -656,7 +699,7 @@ static inline __attribute__((always_inline)) isize lex_classify_line(
         }
         switch (f) {
         case '#': {
-            isize i = kk; while (i < n && d[i] == '#') i++;
+            isize i = kk; while (i < n && d[i] == '#') i += 1;
             isize run = i - kk;
             if (run >= 1 && run <= 6 && (i == n || d[i] == '\n' || d[i] == ' ' || d[i] == '\t')) {
                 tokens[count++] = (Token){(u32)kk, (u32)run, (u8)TOK_ATX, 0, {0}};
@@ -672,7 +715,7 @@ static inline __attribute__((always_inline)) isize lex_classify_line(
             { // '>' plus up to 3 following spaces (production lx_quote); more
               // indentation stays with the content (indented code in a quote)
                 isize sp = 0;
-                while (sp < 3 && pos < n && d[pos] == ' ') { pos++; sp++; }
+                while (sp < 3 && pos < n && d[pos] == ' ') { pos += 1; sp += 1; }
             }
             continue; // peel the next prefix marker
         }
@@ -680,9 +723,13 @@ static inline __attribute__((always_inline)) isize lex_classify_line(
             if (f != '+') { // HR wins over bullet (production order): "* * *" is a break
                 isize i = kk, cnt = 0;
                 while (i < n && d[i] != '\n') {
-                    if (d[i] == f) cnt++;
-                    else if (d[i] != ' ' && d[i] != '\t') { cnt = -1; break; }
-                    i++;
+                    if (d[i] == f) {
+                        cnt += 1;
+                    } else if (d[i] != ' ' && d[i] != '\t') {
+                        cnt = -1;
+                        break;
+                    }
+                    i += 1;
                 }
                 if (cnt >= 3) {
                     tokens[count++] = (Token){(u32)kk, (u32)(i - kk), (u8)TOK_HR, 0, {0}};
@@ -699,11 +746,12 @@ static inline __attribute__((always_inline)) isize lex_classify_line(
             break;
         }
         case '_': {
-            isize i = kk, cnt = 0;
+            isize i = kk;
+            isize cnt = 0;
             while (i < n && d[i] != '\n') {
                 if (d[i] == '_') cnt++;
                 else if (d[i] != ' ' && d[i] != '\t') { cnt = -1; break; }
-                i++;
+                i += 1;
             }
             if (cnt >= 3) {
                 tokens[count++] = (Token){(u32)kk, (u32)(i - kk), (u8)TOK_HR, 0, {0}};
@@ -716,11 +764,13 @@ static inline __attribute__((always_inline)) isize lex_classify_line(
             // A fence opens only at indent 0 relative to the container content
             // (production lx_fence_open runs post-prefix with no space skip);
             // an indented backtick run is inline content of a paragraph.
-            isize i = kk; while (i < n && d[i] == '`') i++;
+            isize i = kk;
+            while (i < n && d[i] == '`') i += 1;
             isize run = i - kk;
             if (run >= 3 && ind2 == 0) {
-                isize le = i; b32 valid = 1;
-                while (le < n && d[le] != '\n') { if (d[le] == '`') valid = 0; le++; }
+                isize le = i;
+                b32 valid = 1;
+                while (le < n && d[le] != '\n') { if (d[le] == '`') valid = 0; le += 1; }
                 if (valid) {
                     st->mode = MODE_CODE_BLOCK;
                     st->fence_char = '`';
@@ -735,7 +785,7 @@ static inline __attribute__((always_inline)) isize lex_classify_line(
         }
         default:
             if (char_is_digit(f)) {
-                isize i = kk; while (i < n && char_is_digit(d[i])) i++;
+                isize i = kk; while (i < n && char_is_digit(d[i])) i += 1;
                 if (i < n && d[i] == '.' && i + 1 < n && (d[i + 1] == ' ' || d[i + 1] == '\t')) {
                     tokens[count++] = (Token){(u32)kk, (u32)(i - kk + 1), (u8)TOK_ORDERED, 0, {0}};
                     if (st->cdepth < LEX_CONT_MAX) st->cont[st->cdepth++] = (u8)LEX_CITEM;
@@ -789,7 +839,10 @@ static TokenStream lex_n(String input, Arena *a, isize chunk) {
     // exceed that by one. Small slack on top.
     isize cap = n + 16;
     Token *tokens = arena_alloc_nozero(a, cap * (isize)sizeof(Token));
-    if (!tokens) { ts.oom = 1; return ts; }
+    if (!tokens) {
+        ts.oom = 1;
+        return ts;
+    }
 
     const u8 *d = input.data;
     u64 nl_map[LEX_MAX_CHUNK / 64];
@@ -823,7 +876,7 @@ static TokenStream lex_n(String input, Arena *a, isize chunk) {
             line0_done = 1;
         }
 
-        for (isize w = 0; w < words; w++) {
+        for (isize w = 0; w < words; w += 1) {
             u64 nlw = nl_map[w];
             isize base = c + (w << 6);
             u64 m = nlw | sp_map[w];
@@ -858,8 +911,11 @@ static TokenStream lex_n(String input, Arena *a, isize chunk) {
                         // to the line just classified within the current word.
                         if (text_start > base) {
                             isize off = text_start - base;
-                            if (off >= 64) m = 0; // rest of the word is consumed
-                            else m &= ~((1ULL << off) - 1);
+                            if (off >= 64) {
+                                m = 0; // rest of the word is consumed
+                            } else {
+                                m &= ~((1ULL << off) - 1);
+                            }
                         }
                     } else {
                         text_start = line_start; // trailing newline: nothing after it
@@ -884,7 +940,7 @@ static TokenStream lex_n(String input, Arena *a, isize chunk) {
                     break;
                 case '`': {
                     isize j = p + 1;
-                    while (j < n && d[j] == '`') j++;
+                    while (j < n && d[j] == '`') j += 1;
                     LEX_FLUSH();
                     tokens[count++] = (Token){(u32)p, (u32)(j - p), (u8)TOK_CODE, 0, {0}};
                     text_start = j;
@@ -892,7 +948,7 @@ static TokenStream lex_n(String input, Arena *a, isize chunk) {
                 }
                 case '*': case '_': {
                     isize j = p + 1;
-                    while (j < n && d[j] == ch) j++;
+                    while (j < n && d[j] == ch) j += 1;
                     // Flanking, relaxed from CommonMark to allow intraword
                     // emphasis for every delimiter char: a run opens if a
                     // non-space follows, closes if a non-space precedes. The
@@ -916,14 +972,18 @@ static TokenStream lex_n(String input, Arena *a, isize chunk) {
                     u8 next = j < n ? d[j] : 0;
                     b32 can_open = next != 0 && !char_is_space(next);
                     b32 can_close = prev != 0 && !char_is_space(prev);
-                    b32 word_open = can_open && prev != 0 &&
-                                    !char_is_space(prev) && !lex_punct(prev);
-                    b32 word_close = can_close && next != 0 &&
-                                     !char_is_space(next) && !lex_punct(next);
+                    b32 word_open = (
+                        can_open && prev != 0 && !char_is_space(prev) && !lex_punct(prev)
+                    );
+                    b32 word_close = (
+                        can_close && next != 0 && !char_is_space(next) && !lex_punct(next)
+                    );
                     if (can_open || can_close) {
                         LEX_FLUSH();
-                        u8 fl = (u8)((can_open ? TOKF_CAN_OPEN : 0) | (can_close ? TOKF_CAN_CLOSE : 0) |
-                                     (word_open ? TOKF_WORD_OPEN : 0) | (word_close ? TOKF_WORD_CLOSE : 0));
+                        u8 fl = (u8)(
+                            (can_open ? TOKF_CAN_OPEN : 0) | (can_close ? TOKF_CAN_CLOSE : 0) |
+                            (word_open ? TOKF_WORD_OPEN : 0) | (word_close ? TOKF_WORD_CLOSE : 0)
+                        );
                         u8 kind = ((j - p) % 2 == 0) ? (u8)TOK_STRONG : (u8)TOK_EMPH;
                         tokens[count++] = (Token){(u32)p, (u32)(j - p), kind, fl, {0}};
                         text_start = j;

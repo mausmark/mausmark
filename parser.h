@@ -1,9 +1,6 @@
 #ifndef MARKDOWN_H
 #define MARKDOWN_H
 
-// Base layer owns types, String, Arena, and the output sink.
-#include "base.h"
-
 // =============================================================================
 // HTML Output Mode
 // =============================================================================

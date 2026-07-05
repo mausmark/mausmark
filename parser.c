@@ -91,8 +91,11 @@ static Node *node_create(Arena *a, NodeType type) {
 
 static Node *node_link_child(Node *parent, Node **tailp, Node *child) {
     if (!parent || !child) return *tailp;
-    if (*tailp) (*tailp)->next_sibling = child;
-    else        parent->first_child = child;
+    if (*tailp) {
+        (*tailp)->next_sibling = child;
+    } else {
+        parent->first_child = child;
+    }
     return *tailp = child;
 }
 
@@ -108,11 +111,13 @@ static LinkData *node_link_data(Arena *a, Node *n) {
     return ld;
 }
 
-static int ascii_lower(u8 c) { return (c >= 'A' && c <= 'Z') ? c + 32 : c; }
+static int ascii_lower(u8 c) {
+    return (c >= 'A' && c <= 'Z') ? c + 32 : c;
+}
 
 static int str_eq_ci(String a, String b) {
     if (a.len != b.len) return 0;
-    for (isize i = 0; i < a.len; i++) {
+    for (isize i = 0; i < a.len; i += 1) {
         if (ascii_lower(a.data[i]) != ascii_lower(b.data[i])) return 0;
     }
     return 1;
@@ -142,13 +147,16 @@ isize md_node_count(Node *doc) {
 
 static int str_bytes_eq(String a, String b) {
     if (a.len != b.len) return 0;
-    for (isize i = 0; i < a.len; i++) if (a.data[i] != b.data[i]) return 0;
+    for (isize i = 0; i < a.len; i += 1) if (a.data[i] != b.data[i]) return 0;
     return 1;
 }
 
 typedef struct { Node *cur; Node *ret[16]; int rsp; } ChildIter;
 
-static void it_init(ChildIter *it, Node *first) { it->cur = first; it->rsp = 0; }
+static void it_init(ChildIter *it, Node *first) {
+    it->cur = first;
+    it->rsp = 0;
+}
 
 static Node *it_next(ChildIter *it) {
     for (;;) {
@@ -160,7 +168,10 @@ static Node *it_next(ChildIter *it) {
         Node *n = it->cur;
         it->cur = n->next_sibling;
         if (n->type == NODE_SPAN) {
-            if (n->first_child && it->rsp < 16) { it->ret[it->rsp++] = it->cur; it->cur = n->first_child; }
+            if (n->first_child && it->rsp < 16) {
+                it->ret[it->rsp++] = it->cur;
+                it->cur = n->first_child;
+            }
             continue;
         }
         return n;
@@ -168,18 +179,32 @@ static Node *it_next(ChildIter *it) {
 }
 
 static int text_run_eq(ChildIter *ia_it, Node **na, ChildIter *ib_it, Node **nb) {
-    Node *a = *na, *b = *nb;
-    isize ia = 0, ib = 0;
+    Node *a = *na;
+    Node *b = *nb;
+    isize ia = 0;
+    isize ib = 0;
     for (;;) {
-        while (a && a->type == NODE_TEXT && ia >= a->raw_text.len) { a = it_next(ia_it); ia = 0; }
-        while (b && b->type == NODE_TEXT && ib >= b->raw_text.len) { b = it_next(ib_it); ib = 0; }
+        while (a && a->type == NODE_TEXT && ia >= a->raw_text.len) {
+            a = it_next(ia_it);
+            ia = 0;
+        }
+        while (b && b->type == NODE_TEXT && ib >= b->raw_text.len) {
+            b = it_next(ib_it);
+            ib = 0;
+        }
         int ina = a && a->type == NODE_TEXT && ia < a->raw_text.len;
         int inb = b && b->type == NODE_TEXT && ib < b->raw_text.len;
         if (!ina && !inb) break;
-        if (!ina || !inb || a->raw_text.data[ia] != b->raw_text.data[ib]) { *na = a; *nb = b; return 0; }
-        ia++; ib++;
+        if (!ina || !inb || a->raw_text.data[ia] != b->raw_text.data[ib]) {
+            *na = a;
+            *nb = b;
+            return 0;
+        }
+        ia += 1;
+        ib += 1;
     }
-    *na = a; *nb = b;
+    *na = a;
+    *nb = b;
     return 1;
 }
 
@@ -210,10 +235,12 @@ int md_ast_equal(Node *a, Node *b) {
         default:
             break;
     }
-    ChildIter ita, itb;
+    ChildIter ita;
+    ChildIter itb;
     it_init(&ita, a->first_child);
     it_init(&itb, b->first_child);
-    Node *ca = it_next(&ita), *cb = it_next(&itb);
+    Node *ca = it_next(&ita);
+    Node *cb = it_next(&itb);
     while (ca && cb) {
         if (ca->type == NODE_TEXT && cb->type == NODE_TEXT) {
             if (!text_run_eq(&ita, &ca, &itb, &cb)) return 0;
@@ -259,7 +286,7 @@ static String read_line(Parser *p) {
     int start = p->pos;
     p->pos = (int)scan_newline(p->input.data, start, p->input.len);
     int len = p->pos - start;
-    if (p->pos < p->input.len) p->pos++; // consume '\n'
+    if (p->pos < p->input.len) p->pos += 1; // consume '\n'
     return (String){p->input.data + start, len};
 }
 
@@ -270,7 +297,7 @@ static String peek_line(Parser *p) {
 }
 
 static int is_blank(String s) {
-    for (isize i = 0; i < s.len; i++) if (!char_is_space(s.data[i])) return 0;
+    for (isize i = 0; i < s.len; i += 1) if (!char_is_space(s.data[i])) return 0;
     return 1;
 }
 
@@ -280,7 +307,7 @@ static int setext_underline(String line) {
     if (line.len < 3) return 0;
     u8 c = line.data[0];
     if (c != '=' && c != '-') return 0;
-    for (int i = 1; i < line.len; i++) {
+    for (int i = 1; i < line.len; i += 1) {
         if (line.data[i] != c) return 0;
     }
     return c == '=' ? 1 : 2;
@@ -290,18 +317,18 @@ static int setext_underline(String line) {
 // the optional continuation line of a link definition. (Ported from parser.c.)
 static int parse_title_line(String line, String *title) {
     int i = 0;
-    while (i < line.len && (line.data[i] == ' ' || line.data[i] == '\t')) i++;
+    while (i < line.len && (line.data[i] == ' ' || line.data[i] == '\t')) i += 1;
     if (i >= line.len) return 0;
     u8 q = line.data[i];
     if (q != '"' && q != '\'' && q != '(') return 0;
     u8 close = q == '(' ? ')' : q;
-    i++;
+    i += 1;
     int ts = i;
-    while (i < line.len && line.data[i] != close) i++;
+    while (i < line.len && line.data[i] != close) i += 1;
     if (i >= line.len) return 0;
     *title = str_slice(line, ts, i - ts);
-    i++;
-    while (i < line.len && (line.data[i] == ' ' || line.data[i] == '\t')) i++;
+    i += 1;
+    while (i < line.len && (line.data[i] == ' ' || line.data[i] == '\t')) i += 1;
     return i >= line.len;
 }
 
@@ -312,35 +339,36 @@ static int parse_link_def(String line, String next, String *id, String *url,
                           String *title, int *used_next) {
     *used_next = 0;
     int i = 0;
-    while (i < line.len && line.data[i] == ' ') i++;
+    while (i < line.len && line.data[i] == ' ') i += 1;
     if (i > 3) return 0; // 4+ spaces is an indented code block, not a definition
     if (i >= line.len || line.data[i] != '[') return 0;
-    i++;
+    i += 1;
     int id_start = i;
-    while (i < line.len && line.data[i] != ']') i++;
+    while (i < line.len && line.data[i] != ']') i += 1;
     if (i >= line.len) return 0;
     *id = str_slice(line, id_start, i - id_start);
-    i++; // ]
+    i += 1; // ]
     if (i >= line.len || line.data[i] != ':') return 0;
-    i++; // :
-    while (i < line.len && (line.data[i] == ' ' || line.data[i] == '\t')) i++;
+    i += 1; // :
+    while (i < line.len && (line.data[i] == ' ' || line.data[i] == '\t')) i += 1;
 
-    int url_start, url_end;
+    int url_start;
+    int url_end;
     if (i < line.len && line.data[i] == '<') {
-        i++;
+        i += 1;
         url_start = i;
-        while (i < line.len && line.data[i] != '>') i++;
+        while (i < line.len && line.data[i] != '>') i += 1;
         url_end = i;
-        if (i < line.len) i++;
+        if (i < line.len) i += 1;
     } else {
         url_start = i;
-        while (i < line.len && line.data[i] != ' ' && line.data[i] != '\t') i++;
+        while (i < line.len && line.data[i] != ' ' && line.data[i] != '\t') i += 1;
         url_end = i;
     }
     if (url_end == url_start) return 0; // empty url => not a definition
     *url = str_slice(line, url_start, url_end - url_start);
 
-    while (i < line.len && (line.data[i] == ' ' || line.data[i] == '\t')) i++;
+    while (i < line.len && (line.data[i] == ' ' || line.data[i] == '\t')) i += 1;
     *title = (String){0};
     if (i >= line.len) {
         // Bare url: the title may follow alone on the next line.
@@ -353,13 +381,13 @@ static int parse_link_def(String line, String next, String *id, String *url,
         u8 q = line.data[i];
         if (q != '"' && q != '\'' && q != '(') return 0;
         u8 close = q == '(' ? ')' : q;
-        i++;
+        i += 1;
         int ts = i;
-        while (i < line.len && line.data[i] != close) i++;
+        while (i < line.len && line.data[i] != close) i += 1;
         if (i >= line.len) return 0; // unterminated title
         *title = str_slice(line, ts, i - ts);
-        i++;
-        while (i < line.len && (line.data[i] == ' ' || line.data[i] == '\t')) i++;
+        i += 1;
+        while (i < line.len && (line.data[i] == ' ' || line.data[i] == '\t')) i += 1;
         if (i < line.len) return 0; // trailing garbage
     }
     return 1;
@@ -373,19 +401,24 @@ static int parse_link_def(String line, String next, String *id, String *url,
 static int close_tag_at(String line, int i, String name) {
     if (i + 2 + (int)name.len >= line.len + 1) return 0;
     if (line.data[i] != '<' || line.data[i + 1] != '/') return 0;
-    int j = i + 2, k = 0;
-    while (j < line.len && k < name.len &&
-           ascii_lower(line.data[j]) == ascii_lower(name.data[k])) { j++; k++; }
+    int j = i + 2;
+    int k = 0;
+    while (
+        j < line.len && k < name.len && ascii_lower(line.data[j]) == ascii_lower(name.data[k])
+    ) {
+        j += 1;
+        k += 1;
+    }
     return k == name.len && j < line.len && line.data[j] == '>';
 }
 
 static int line_has_close_tag(String line, String name, int anywhere) {
     if (!anywhere) {
         int i = 0;
-        while (i < line.len && (line.data[i] == ' ' || line.data[i] == '\t')) i++;
+        while (i < line.len && (line.data[i] == ' ' || line.data[i] == '\t')) i += 1;
         return close_tag_at(line, i, name);
     }
-    for (int i = 0; i + 2 + (int)name.len < line.len + 1; i++) {
+    for (int i = 0; i + 2 + (int)name.len < line.len + 1; i += 1) {
         if (close_tag_at(line, i, name)) return 1;
     }
     return 0;
@@ -400,27 +433,42 @@ static Node *parse_html_block(Parser *p) {
     int has_close = 0;
     if (first.len >= 2 && first.data[1] != '!') {
         int i = 1;
-        if (first.data[i] == '/') i++;
+        if (first.data[i] == '/') i += 1;
         int s = i;
-        while (i < first.len && char_is_alnum(first.data[i])) i++;
+        while (i < first.len && char_is_alnum(first.data[i])) i += 1;
         name = str_slice(first, s, i - s);
         has_close = !str_eq_ci(name, S("hr"));
     }
-    int end = start, found = 0, opening = 1;
-    int blank_end = -1, blank_pos = -1;
+    int end = start;
+    int found = 0;
+    int opening = 1;
+    int blank_end = -1;
+    int blank_pos = -1;
     while (p->pos < p->input.len) {
         int line_start = p->pos;
         String line = read_line(p);
         if (is_blank(line)) {
-            if (!has_close) { p->pos = line_start; break; }
-            if (blank_end < 0) { blank_end = end; blank_pos = line_start; }
+            if (!has_close) {
+                p->pos = line_start;
+                break;
+            }
+            if (blank_end < 0) {
+                blank_end = end;
+                blank_pos = line_start;
+            }
             continue;
         }
         end = line_start + (int)line.len;
-        if (has_close && line_has_close_tag(line, name, opening)) { found = 1; break; }
+        if (has_close && line_has_close_tag(line, name, opening)) {
+            found = 1;
+            break;
+        }
         opening = 0;
     }
-    if (has_close && !found && blank_end >= 0) { end = blank_end; p->pos = blank_pos; }
+    if (has_close && !found && blank_end >= 0) {
+        end = blank_end;
+        p->pos = blank_pos;
+    }
     html->raw_text = str_slice(p->input, start, end - start);
     return html;
 }
@@ -451,7 +499,10 @@ static void para_append(Parser *p, Para *para, isize ts, isize te, u32 boff, u32
     if (bend >= boff + 2 && d[bend - 1] == ' ' && d[bend - 2] == ' ') para->hard_break = 1;
     GrafLine *gl = arena_alloc(p->arena, sizeof(GrafLine));
     if (!gl) return;
-    gl->ts = ts; gl->te = te; gl->boff = boff; gl->bend = bend;
+    gl->ts = ts;
+    gl->te = te;
+    gl->boff = boff;
+    gl->bend = bend;
     if (para->tail) para->tail->next = gl;
     else para->head = gl;
     para->tail = gl;
@@ -468,19 +519,23 @@ typedef struct { const u8 *D; isize end; Token *t; isize n; } Graf;
 static void graf_trim(Graf *g) {
     while (g->n > 0 && g->t[0].kind == (u8)TOK_TEXT) {
         Token *t0 = &g->t[0];
-        u32 o = t0->off, e = t0->off + t0->len;
-        while (o < e && (g->D[o] == ' ' || g->D[o] == '\t')) o++;
-        t0->off = o; t0->len = e - o;
+        u32 o = t0->off;
+        u32 e = t0->off + t0->len;
+        while (o < e && (g->D[o] == ' ' || g->D[o] == '\t')) o += 1;
+        t0->off = o;
+        t0->len = e - o;
         if (t0->len) break;
-        g->t++; g->n--;
+        g->t += 1;
+        g->n -= 1;
     }
     while (g->n > 0 && g->t[g->n - 1].kind == (u8)TOK_TEXT) {
         Token *tl = &g->t[g->n - 1];
-        u32 o = tl->off, e = tl->off + tl->len;
-        while (e > o && (g->D[e - 1] == ' ' || g->D[e - 1] == '\t')) e--;
+        u32 o = tl->off;
+        u32 e = tl->off + tl->len;
+        while (e > o && (g->D[e - 1] == ' ' || g->D[e - 1] == '\t')) e -= 1;
         tl->len = e - o;
         if (tl->len) break;
-        g->n--;
+        g->n -= 1;
     }
     g->end = g->n ? (isize)(g->t[g->n - 1].off + g->t[g->n - 1].len) : 0;
 }
@@ -499,37 +554,45 @@ static int graf_zero_copy_ok(const u8 *d, isize dlen, const Token *tk, isize n) 
         if (t.kind == (u8)TOK_CODE) {
             // Mirror the resolver's matching: next TOK_CODE of equal length.
             isize j = i + 1;
-            while (j < n && !(tk[j].kind == (u8)TOK_CODE && tk[j].len == t.len)) j++;
+            while (j < n && !(tk[j].kind == (u8)TOK_CODE && tk[j].len == t.len)) j += 1;
             if (j < n) {
-                for (isize s = i + 1; s < j; s++)
-                    if (tk[s].flags & TOKF_SEAM) return 0;
+                for (isize s = i + 1; s < j; s += 1) if (tk[s].flags & TOKF_SEAM) return 0;
                 i = j + 1;
-            } else i++;
+            } else {
+                i += 1;
+            }
             continue;
         }
         if (t.kind == (u8)TOK_LINK_OPEN || t.kind == (u8)TOK_BANG) {
             isize lend = n;
-            for (isize s = i + 1; s < n; s++)
-                if (tk[s].flags & TOKF_SEAM) { lend = s; break; }
+            for (isize s = i + 1; s < n; s += 1) {
+                if (tk[s].flags & TOKF_SEAM) {
+                    lend = s;
+                    break;
+                }
+            }
             isize j = i + 1;
             int depth = 0;
             isize close = -1;
-            for (; j < lend; j++) {
-                if (tk[j].kind == (u8)TOK_LINK_OPEN) depth++;
+            for (; j < lend; j += 1) {
+                if (tk[j].kind == (u8)TOK_LINK_OPEN) depth += 1;
                 else if (tk[j].kind == (u8)TOK_LINK_CLOSE) {
-                    if (depth == 0) { close = j; break; }
-                    depth--;
+                    if (depth == 0) {
+                        close = j;
+                        break;
+                    }
+                    depth -= 1;
                 }
             }
             if (close < 0) return 0;
             isize after = (isize)(tk[close].off + tk[close].len);
             if (after < dlen && d[after] == '(') {
                 isize q = close + 1;
-                while (q < lend && tk[q].kind != (u8)TOK_PAREN_CLOSE) q++;
+                while (q < lend && tk[q].kind != (u8)TOK_PAREN_CLOSE) q += 1;
                 if (q >= lend) return 0;
             }
         }
-        i++;
+        i += 1;
     }
     return 1;
 }
@@ -545,15 +608,21 @@ static Graf graf_build(Parser *p, GrafLine *head, isize ntoks) {
     if (!head->next) { // single line: zero-copy, offsets stay input-absolute
         gt = arena_alloc_nozero(p->arena, ntoks * (isize)sizeof(Token));
         if (!gt) return g;
-        for (isize i = head->ts; i < head->te; i++) gt[gn++] = T[i];
-        g.D = d; g.t = gt; g.n = gn;
+        for (isize i = head->ts; i < head->te; i += 1) gt[gn++] = T[i];
+        g.D = d;
+        g.t = gt;
+        g.n = gn;
         graf_trim(&g);
         BSTAT(graf_single, 1);
         return g;
     }
 
-    isize total = 0, nlines = 0;
-    for (GrafLine *l = head; l; l = l->next) { total += (isize)(l->bend - l->boff) + 1; nlines++; }
+    isize total = 0;
+    isize nlines = 0;
+    for (GrafLine *l = head; l; l = l->next) {
+        total += (isize)(l->bend - l->boff) + 1;
+        nlines += 1;
+    }
 
     // Multi-line, zero-copy first: tokens stay input-absolute; each seam is
     // the input's own '\n' byte emitted as a TOKF_SEAM text token, and the
@@ -565,24 +634,33 @@ static Graf graf_build(Parser *p, GrafLine *head, isize ntoks) {
     u32 prev_bend = 0;
     for (GrafLine *l = head; l; l = l->next) {
         u32 cs = l->boff, ce = l->bend;
-        while (cs < ce && (d[cs] == ' ' || d[cs] == '\t')) cs++; // leading strip
+        while (cs < ce && (d[cs] == ' ' || d[cs] == '\t')) cs += 1; // leading strip
         if (l != head)
             gt[gn++] = (Token){prev_bend, 1, (u8)TOK_TEXT, (u8)TOKF_SEAM, {0}};
         int first = (l != head);
-        for (isize i = l->ts; i < l->te; i++) {
+        for (isize i = l->ts; i < l->te; i += 1) {
             Token t = T[i];
-            u32 to = t.off, te2 = t.off + t.len;
+            u32 to = t.off;
+            u32 te2 = t.off + t.len;
             if (te2 <= cs || to >= ce) continue; // fully inside a stripped edge
-            if (to < cs) { t.len -= cs - to; t.off = cs; }
+            if (to < cs) {
+                t.len -= cs - to;
+                t.off = cs;
+            }
             if (te2 > ce) t.len -= te2 - ce;
             if (t.len == 0) continue;
-            if (first) { t.flags |= (u8)TOKF_AT_LINE_START; first = 0; }
+            if (first) {
+                t.flags |= (u8)TOKF_AT_LINE_START;
+                first = 0;
+            }
             gt[gn++] = t;
         }
         prev_bend = l->bend;
     }
     if (graf_zero_copy_ok(d, p->input.len, gt, gn)) {
-        g.D = d; g.t = gt; g.n = gn;
+        g.D = d;
+        g.t = gt;
+        g.n = gn;
         graf_trim(&g);
         BSTAT(graf_zc, 1);
         return g;
@@ -597,20 +675,25 @@ static Graf graf_build(Parser *p, GrafLine *head, isize ntoks) {
     if (!buf || !gt) return g;
     isize bn = 0;
     for (GrafLine *l = head; l; l = l->next) {
-        u32 cs = l->boff, ce = l->bend;
-        while (cs < ce && (d[cs] == ' ' || d[cs] == '\t')) cs++; // leading strip
+        u32 cs = l->boff;
+        u32 ce = l->bend;
+        while (cs < ce && (d[cs] == ' ' || d[cs] == '\t')) cs += 1; // leading strip
         if (l != head) {
             gt[gn++] = (Token){(u32)bn, 1, (u8)TOK_TEXT, 0, {0}}; // the seam '\n'
             buf[bn++] = '\n';
         }
         isize base = bn;
-        for (u32 b = cs; b < ce; b++) buf[bn++] = d[b];
+        for (u32 b = cs; b < ce; b += 1) buf[bn++] = d[b];
         isize prev = base; // graf-coord end of the previous token on this line
-        for (isize i = l->ts; i < l->te; i++) {
+        for (isize i = l->ts; i < l->te; i += 1) {
             Token t = T[i];
-            u32 to = t.off, te2 = t.off + t.len;
+            u32 to = t.off;
+            u32 te2 = t.off + t.len;
             if (te2 <= cs || to >= ce) continue; // fully inside a stripped edge
-            if (to < cs) { t.len -= cs - to; to = cs; }
+            if (to < cs) {
+                t.len -= cs - to;
+                to = cs;
+            }
             if (te2 > ce) t.len -= te2 - ce;
             if (t.len == 0) continue;
             t.off = (u32)((isize)to - (isize)cs + base);
@@ -624,9 +707,13 @@ static Graf graf_build(Parser *p, GrafLine *head, isize ntoks) {
             gt[gn++] = t;
         }
     }
-    g.D = buf; g.t = gt; g.n = gn;
+    g.D = buf;
+    g.t = gt;
+    g.n = gn;
     graf_trim(&g);
-    BSTAT(graf_multi, 1); BSTAT(graf_copy_bytes, bn); BSTAT(graf_toks_out, gn);
+    BSTAT(graf_multi, 1);
+    BSTAT(graf_copy_bytes, bn);
+    BSTAT(graf_toks_out, gn);
     return g;
 }
 
@@ -639,21 +726,25 @@ static Graf graf_build(Parser *p, GrafLine *head, isize ntoks) {
 // bytes used and returns the node, or NULL when there is no closing ']'.
 // (Ported verbatim from parser.c parse_link_slice.)
 static Node *parse_link_slice(Parser *p, String text, int *consumed) {
-    int i = 0, is_image = 0;
-    if (text.len > 0 && text.data[0] == '!') { is_image = 1; i++; }
-    i++; // consume '['
+    int i = 0;
+    int is_image = 0;
+    if (text.len > 0 && text.data[0] == '!') {
+        is_image = 1; i += 1;
+    }
+    i += 1; // consume '['
     int text_start = i;
-    while (i < text.len && text.data[i] != ']') i++;
+    while (i < text.len && text.data[i] != ']') i += 1;
     if (i >= text.len || text.data[i] != ']') return NULL;
     String link_text = str_slice(text, text_start, i - text_start);
-    i++; // consume ']'
+    i += 1; // consume ']'
 
     int after = i;
-    while (after < text.len && text.data[after] == ' ') after++;
+    while (after < text.len && text.data[after] == ' ') after += 1;
 
     if (after < text.len && text.data[after] == '[') {
-        int j = after + 1, id_start = j;
-        while (j < text.len && text.data[j] != ']') j++;
+        int j = after + 1;
+        int id_start = j;
+        while (j < text.len && text.data[j] != ']') j += 1;
         if (j < text.len && text.data[j] == ']') {
             String ref_id = str_slice(text, id_start, j - id_start);
             int collapsed = ref_id.len == 0;
@@ -661,8 +752,13 @@ static Node *parse_link_slice(Parser *p, String text, int *consumed) {
             Node *link = node_create(p->arena, is_image ? NODE_IMAGE : NODE_LINK);
             LinkData *ld = link ? node_link_data(p->arena, link) : NULL;
             if (link && ld) {
-                if (is_image) link->raw_text = link_text;
-                else { Node *t = node_create_text(p->arena, link_text); Node *lt = NULL; if (t) node_link_child(link, &lt, t); }
+                if (is_image) {
+                    link->raw_text = link_text;
+                } else {
+                    Node *t = node_create_text(p->arena, link_text);
+                    Node *lt = NULL;
+                    if (t) node_link_child(link, &lt, t);
+                }
                 link->level = collapsed ? REF_COLLAPSED : REF_FULL;
                 ld->label = ref_id;
                 *consumed = j + 1;
@@ -673,13 +769,15 @@ static Node *parse_link_slice(Parser *p, String text, int *consumed) {
     }
 
     if (i < text.len && text.data[i] == '(') {
-        int k = i + 1, url_start = k;
-        while (k < text.len && text.data[k] != ')') k++;
+        int k = i + 1;
+        int url_start = k;
+        while (k < text.len && text.data[k] != ')') k += 1;
         if (k < text.len && text.data[k] == ')') {
             String inside = str_slice(text, url_start, k - url_start);
-            String url = inside, title = {0};
+            String url = inside;
+            String title = {0};
             isize sp = 0;
-            while (sp < inside.len && inside.data[sp] != ' ' && inside.data[sp] != '\t') sp++;
+            while (sp < inside.len && inside.data[sp] != ' ' && inside.data[sp] != '\t') sp += 1;
             if (sp < inside.len) {
                 String r = str_trim((String){inside.data + sp, inside.len - sp});
                 u8 q = r.len >= 2 ? r.data[0] : 0;
@@ -691,8 +789,13 @@ static Node *parse_link_slice(Parser *p, String text, int *consumed) {
             Node *link = node_create(p->arena, is_image ? NODE_IMAGE : NODE_LINK);
             LinkData *ld = link ? node_link_data(p->arena, link) : NULL;
             if (link && ld) {
-                if (is_image) link->raw_text = link_text;
-                else { Node *t = node_create_text(p->arena, link_text); Node *lt = NULL; if (t) node_link_child(link, &lt, t); }
+                if (is_image) {
+                    link->raw_text = link_text;
+                } else {
+                    Node *t = node_create_text(p->arena, link_text);
+                    Node *lt = NULL;
+                    if (t) node_link_child(link, &lt, t);
+                }
                 ld->url = url; ld->title = title;
                 *consumed = k + 1;
                 return link;
@@ -705,8 +808,13 @@ static Node *parse_link_slice(Parser *p, String text, int *consumed) {
     Node *link = node_create(p->arena, is_image ? NODE_IMAGE : NODE_LINK);
     LinkData *ld = link ? node_link_data(p->arena, link) : NULL;
     if (link && ld) {
-        if (is_image) link->raw_text = link_text;
-        else { Node *t = node_create_text(p->arena, link_text); Node *lt = NULL; if (t) node_link_child(link, &lt, t); }
+        if (is_image) {
+            link->raw_text = link_text;
+        } else {
+            Node *t = node_create_text(p->arena, link_text);
+            Node *lt = NULL;
+            if (t) node_link_child(link, &lt, t);
+        }
         link->level = REF_SHORTCUT;
         ld->label = link_text;
         *consumed = i;
@@ -732,9 +840,16 @@ static Node *angle_node(Parser *p, const u8 *D, u32 off, u32 len, u8 kind) {
     if (is_email) {
         isize m = 7 + inside.len;
         u8 *url = arena_alloc(p->arena, m);
-        if (url) { mem_copy(url, "mailto:", 7); mem_copy(url + 7, inside.data, inside.len); ld->url = (String){url, m}; }
-    } else ld->url = inside;
-    Node *tn = node_create_text(p->arena, inside); Node *lt = NULL;
+        if (url) {
+            mem_copy(url, "mailto:", 7);
+            mem_copy(url + 7, inside.data, inside.len);
+            ld->url = (String){url, m};
+        }
+    } else {
+        ld->url = inside;
+    }
+    Node *tn = node_create_text(p->arena, inside);
+    Node *lt = NULL;
     if (tn) node_link_child(link, &lt, tn);
     return link;
 }
@@ -755,14 +870,17 @@ static Node *resolve_tokens(Parser *p, Graf g) {
     struct { Node *node; Node *tail; u8 ch; int count; Node **slot; u32 off; } open[EMPH_MAX];
     int depth = 0;
     int no_close[2] = {0, 0}; // '*' / '_': a scan proved no closer to graf end
-    Node *parent = root, *root_tail = NULL, **tailp = &root_tail;
+    Node *parent = root;
+    Node *root_tail = NULL;
+    Node **tailp = &root_tail;
 
     // Pending text run [ro, re). lex tokens do NOT tile the graf: a gap is
     // either an escape's dropped backslash (the byte is omitted: flush) or
     // whitespace a marker token consumed / a line seam '\n' (the bytes are
     // literal content of a graf that swallowed a marker-looking line: extend
     // the run across them).
-    isize ro = -1, re = 0;
+    isize ro = -1;
+    isize re = 0;
 #define FLUSH() do { if (ro >= 0 && re > ro) node_link_child(parent, tailp, node_create_text(p->arena, (String){(u8 *)D + ro, re - ro})); ro = -1; } while (0)
 #define ADD(O, L) do { isize _o = (O); \
     if (ro >= 0 && _o > re && D[re] == '\\') FLUSH(); \
@@ -777,10 +895,11 @@ static Node *resolve_tokens(Parser *p, Graf g) {
         switch (t.kind) {
         case TOK_CODE: {
             isize j = i + 1;
-            while (j < n && !(tk[j].kind == (u8)TOK_CODE && tk[j].len == t.len)) j++;
+            while (j < n && !(tk[j].kind == (u8)TOK_CODE && tk[j].len == t.len)) j += 1;
             if (j < n) {
                 FLUSH();
-                isize cs = (isize)(t.off + t.len), ce = (isize)tk[j].off;
+                isize cs = (isize)(t.off + t.len);
+                isize ce = (isize)tk[j].off;
                 String span = {(u8 *)D + cs, ce - cs};
                 // A hard wrap inside a code span is presentation, not content:
                 // the graf seam '\n' becomes a single space (CommonMark).
@@ -788,28 +907,38 @@ static Node *resolve_tokens(Parser *p, Graf g) {
                 if (str_find_char(span, '\n') >= 0) {
                     u8 *cp = arena_alloc_nozero(p->arena, span.len);
                     if (cp) {
-                        for (isize b = 0; b < span.len; b++)
+                        for (isize b = 0; b < span.len; b += 1) {
                             cp[b] = span.data[b] == '\n' ? ' ' : span.data[b];
+                        }
                         span.data = cp;
                     }
                 }
-                if (span.len >= 2 && span.data[0] == ' ' && span.data[span.len - 1] == ' ')
+                if (span.len >= 2 && span.data[0] == ' ' && span.data[span.len - 1] == ' ') {
                     span = str_slice(span, 1, span.len - 2);
+                }
                 Node *cspan = node_create(p->arena, NODE_CODE_SPAN);
-                if (cspan) { cspan->raw_text = span; node_link_child(parent, tailp, cspan); }
+                if (cspan) {
+                    cspan->raw_text = span;
+                    node_link_child(parent, tailp, cspan);
+                }
                 i = j + 1;
-            } else { ADD(t.off, t.len); i++; }
+            } else {
+                ADD(t.off, t.len);
+                i += 1;
+            }
             break;
         }
         case TOK_AUTOLINK: {
             FLUSH();
             node_link_child(parent, tailp, angle_node(p, D, t.off, t.len, (u8)TOK_AUTOLINK));
-            i++; break;
+            i += 1;
+            break;
         }
         case TOK_HTML_INLINE: {
             FLUSH();
             node_link_child(parent, tailp, angle_node(p, D, t.off, t.len, (u8)TOK_HTML_INLINE));
-            i++; break;
+            i += 1;
+            break;
         }
         case TOK_ANGLE_OPEN: {
             // A '<' lex could not close within its line: retry the scan over
@@ -821,13 +950,16 @@ static Node *resolve_tokens(Parser *p, Graf g) {
                 FLUSH();
                 node_link_child(parent, tailp, angle_node(p, D, t.off, (u32)alen, akind));
                 u32 endoff = t.off + (u32)alen;
-                i++;
-                while (i < n && tk[i].off + tk[i].len <= endoff) i++;
+                i += 1;
+                while (i < n && tk[i].off + tk[i].len <= endoff) i += 1;
                 if (i < n && tk[i].off < endoff) {
                     ADD(endoff, tk[i].off + tk[i].len - endoff);
-                    i++;
+                    i += 1;
                 }
-            } else { ADD(t.off, t.len); i++; }
+            } else {
+                ADD(t.off, t.len);
+                i += 1;
+            }
             break;
         }
         case TOK_BANG:
@@ -837,8 +969,12 @@ static Node *resolve_tokens(Parser *p, Graf g) {
             // so the byte scan cannot walk into the next line's prefix.
             // Copied grafs carry no seam tokens: the cap stays g.end.
             isize lend = g.end;
-            for (isize s = i + 1; s < n; s++)
-                if (tk[s].flags & TOKF_SEAM) { lend = (isize)tk[s].off; break; }
+            for (isize s = i + 1; s < n; s += 1) {
+                if (tk[s].flags & TOKF_SEAM) {
+                    lend = (isize)tk[s].off;
+                    break;
+                }
+            }
             String sub = {(u8 *)D + t.off, lend - t.off};
             int consumed = 0;
             Node *link = parse_link_slice(p, sub, &consumed);
@@ -846,31 +982,40 @@ static Node *resolve_tokens(Parser *p, Graf g) {
                 FLUSH();
                 node_link_child(parent, tailp, link);
                 u32 endoff = t.off + (u32)consumed;
-                i++;
+                i += 1;
                 // Skip tokens fully inside the link span; a token straddling the
                 // end (the TEXT run holding "(url) tail") keeps its tail as text.
-                while (i < n && tk[i].off + tk[i].len <= endoff) i++;
+                while (i < n && tk[i].off + tk[i].len <= endoff) i += 1;
                 if (i < n && tk[i].off < endoff) {
                     ADD(endoff, tk[i].off + tk[i].len - endoff);
-                    i++;
+                    i += 1;
                 }
-            } else { ADD(t.off, 1); i++; }
+            } else {
+                ADD(t.off, 1);
+                i += 1;
+            }
             break;
         }
         case TOK_EMPH:
         case TOK_STRONG: {
             u8 c = D[t.off];
             int count = (int)t.len;
-            int cclose = (t.flags & TOKF_CAN_CLOSE) && depth > 0 &&
-                         open[depth - 1].ch == c && open[depth - 1].count <= count;
+            int cclose = (
+                (t.flags & TOKF_CAN_CLOSE) && depth > 0 &&
+                 open[depth - 1].ch == c && open[depth - 1].count <= count
+             );
             // A word-internal closer (followed by a word char) may only close an
             // opener within the same word: whitespace between the opener and
             // this run means they're in different words, so it isn't a valid
             // close (symmetric to the WORD_OPEN bound). It falls through to the
             // opener path, where its own WORD_OPEN bound applies.
             if (cclose && (t.flags & TOKF_WORD_CLOSE)) {
-                for (isize k = (isize)open[depth - 1].off; k < (isize)t.off; k++)
-                    if (char_is_space(D[k])) { cclose = 0; break; }
+                for (isize k = (isize)open[depth - 1].off; k < (isize)t.off; k += 1) {
+                    if (char_is_space(D[k])) {
+                        cclose = 0;
+                        break;
+                    }
+                }
             }
             int copen = (t.flags & TOKF_CAN_OPEN) != 0;
             if (copen && !cclose) {
@@ -881,8 +1026,9 @@ static Node *resolve_tokens(Parser *p, Graf g) {
                 // closer may still be consumed by a code span / link, leaving
                 // the node open to graf end (accepted residue).
                 int wm = c == '_';
-                if (no_close[wm]) copen = 0;
-                else {
+                if (no_close[wm]) {
+                    copen = 0;
+                } else {
                     // A word-internal opener (TOKF_WORD_OPEN: emphasis begun
                     // mid-word) may only close within that same word: bound the
                     // search at the next whitespace byte. A boundary opener
@@ -894,52 +1040,80 @@ static Node *resolve_tokens(Parser *p, Graf g) {
                     isize wend = g.end;
                     if (internal) {
                         isize k = (isize)(t.off + t.len);
-                        while (k < g.end && !char_is_space(D[k])) k++;
+                        while (k < g.end && !char_is_space(D[k])) k += 1;
                         wend = k;
                     }
                     int found = 0;
-                    for (isize j = i + 1; j < n && tk[j].off < (u32)wend; j++) {
-                        if ((tk[j].kind == (u8)TOK_EMPH || tk[j].kind == (u8)TOK_STRONG) &&
-                            (tk[j].flags & TOKF_CAN_CLOSE) && D[tk[j].off] == c) { found = 1; break; }
+                    for (isize j = i + 1; j < n && tk[j].off < (u32)wend; j += 1) {
+                        if (
+                            (tk[j].kind == (u8)TOK_EMPH || tk[j].kind == (u8)TOK_STRONG) &&
+                            (tk[j].flags & TOKF_CAN_CLOSE) && D[tk[j].off] == c
+                        ) {
+                            found = 1;
+                            break;
+                        }
                     }
-                    if (!found) { copen = 0; if (!internal) no_close[wm] = 1; }
+                    if (!found) {
+                        copen = 0;
+                        if (!internal) no_close[wm] = 1;
+                    }
                 }
             }
             if (cclose) {
                 FLUSH();
                 int remaining = count;
                 while (remaining > 0 && depth > 0 && open[depth - 1].ch == c && open[depth - 1].count <= remaining) {
-                    remaining -= open[depth - 1].count; depth--;
+                    remaining -= open[depth - 1].count;
+                    depth -= 1;
                 }
                 parent = depth > 0 ? open[depth - 1].node : root;
                 tailp = depth > 0 ? &open[depth - 1].tail : &root_tail;
                 if (remaining > 0) ADD(t.off + (u32)(count - remaining), remaining);
-                i++;
+                i += 1;
             } else if (copen && count <= 3 && depth + 2 <= EMPH_MAX) {
                 FLUSH();
                 if (count >= 2) {
                     Node *st = node_create(p->arena, NODE_STRONG);
-                    if (st) { st->level = c;
+                    if (st) {
+                        st->level = c;
                         Node **slot = *tailp ? &(*tailp)->next_sibling : &parent->first_child;
                         node_link_child(parent, tailp, st);
-                        open[depth].node = st; open[depth].tail = NULL; open[depth].ch = c; open[depth].count = 2;
-                        open[depth].slot = slot; open[depth].off = t.off;
-                        tailp = &open[depth].tail; depth++; parent = st; }
+                        open[depth].node = st;
+                        open[depth].tail = NULL;
+                        open[depth].ch = c;
+                        open[depth].count = 2;
+                        open[depth].slot = slot;
+                        open[depth].off = t.off;
+                        tailp = &open[depth].tail;
+                        depth += 1;
+                        parent = st;
+                    }
                 }
                 if (count != 2) {
                     Node *em = node_create(p->arena, NODE_EMPH);
-                    if (em) { em->level = c;
+                    if (em) {
+                        em->level = c;
                         Node **slot = *tailp ? &(*tailp)->next_sibling : &parent->first_child;
                         node_link_child(parent, tailp, em);
-                        open[depth].node = em; open[depth].tail = NULL; open[depth].ch = c; open[depth].count = 1;
-                        open[depth].slot = slot; open[depth].off = t.off;
-                        tailp = &open[depth].tail; depth++; parent = em; }
+                        open[depth].node = em;
+                        open[depth].tail = NULL;
+                        open[depth].ch = c;
+                        open[depth].count = 1;
+                        open[depth].slot = slot;
+                        open[depth].off = t.off;
+                        tailp = &open[depth].tail;
+                        depth += 1;
+                        parent = em;
+                    }
                 }
-                i++;
-            } else { ADD(t.off, t.len); i++; }
+                i += 1;
+            } else {
+                ADD(t.off, t.len);
+                i += 1;
+            }
             break;
         }
-        default: ADD(t.off, t.len); i++; break; // text, ')('}{', ']', swallowed markers
+        default: ADD(t.off, t.len); i += 1; break; // text, ')('}{', ']', swallowed markers
         }
     }
     FLUSH();
@@ -949,7 +1123,7 @@ static Node *resolve_tokens(Parser *p, Graf g) {
     // chain already ends at NULL: replacing the node with its delimiter text
     // followed by that chain is the whole splice.
     while (depth > 0) {
-        depth--;
+        depth -= 1;
         Node *em = open[depth].node;
         if (!em) continue;
         Node *delim = node_create_text(p->arena, (String){(u8 *)D + open[depth].off, open[depth].count});
@@ -973,10 +1147,10 @@ static void para_break_pass(Arena *a, Node *node) {
             continue;
         }
         String t = child->raw_text;
-        for (isize i = 1; i < t.len; i++) {
+        for (isize i = 1; i < t.len; i += 1) {
             if (t.data[i] != '\n') continue;
             isize sp = 0;
-            while (sp < i && t.data[i - 1 - sp] == ' ') sp++;
+            while (sp < i && t.data[i - 1 - sp] == ' ') sp += 1;
             if (sp < 2) continue;
             // Keep one space, insert <br />, resume from the '\n'.
             Node *br = node_create(a, NODE_LINE_BREAK);
@@ -1020,13 +1194,14 @@ static void emit_line_inline(Parser *p, Node *parent, isize ts, isize te, int at
         // Trim the closing '#' run (plus surrounding ws) off the last TEXT.
         while (g.n > 0 && g.t[g.n - 1].kind == (u8)TOK_TEXT) {
             Token *tl = &g.t[g.n - 1];
-            isize o = (isize)tl->off, e = o + (isize)tl->len;
-            while (e > o && (g.D[e - 1] == ' ' || g.D[e - 1] == '\t')) e--;
-            while (e > o && g.D[e - 1] == '#') e--;
-            while (e > o && (g.D[e - 1] == ' ' || g.D[e - 1] == '\t')) e--;
+            isize o = (isize)tl->off;
+            isize e = o + (isize)tl->len;
+            while (e > o && (g.D[e - 1] == ' ' || g.D[e - 1] == '\t')) e -= 1;
+            while (e > o && g.D[e - 1] == '#') e -= 1;
+            while (e > o && (g.D[e - 1] == ' ' || g.D[e - 1] == '\t')) e -= 1;
             tl->len = (u32)(e - o);
             if (tl->len) break;
-            g.n--;
+            g.n -= 1;
         }
         g.end = g.n ? (isize)(g.t[g.n - 1].off + g.t[g.n - 1].len) : 0;
     }
@@ -1048,20 +1223,31 @@ typedef struct {
 } Container;
 
 static int scan_indent_unit(String s, int off) {
-    int i = off, sp = 0;
-    while (sp < 4 && i < s.len && s.data[i] == ' ') { i++; sp++; }
+    int i = off;
+    int sp = 0;
+    while (sp < 4 && i < s.len && s.data[i] == ' ') {
+        i += 1;
+        sp += 1;
+    }
     if (sp == 4) return i - off;
     if (i < s.len && s.data[i] == '\t') return i + 1 - off;
     return 0;
 }
 
 static int scan_quote(String s, int off) {
-    int i = off, sp = 0;
-    while (sp < 3 && i < s.len && s.data[i] == ' ') { i++; sp++; }
+    int i = off;
+    int sp = 0;
+    while (sp < 3 && i < s.len && s.data[i] == ' ') {
+        i += 1;
+        sp += 1;
+    }
     if (i >= s.len || s.data[i] != '>') return 0;
-    i++;
+    i += 1;
     int qsp = 0;
-    while (qsp < 3 && i < s.len && s.data[i] == ' ') { i++; qsp++; }
+    while (qsp < 3 && i < s.len && s.data[i] == ' ') {
+        i += 1;
+        qsp += 1;
+    }
     return i - off;
 }
 
@@ -1070,10 +1256,13 @@ static int scan_quote(String s, int off) {
 static int match_prefix(const Container *stk, int depth, String raw, isize *off) {
     isize o = 0;
     int m = 0;
-    for (; m < depth; m++) {
+    for (; m < depth; m += 1) {
         if (stk[m].kind == C_LIST) continue;
-        int n = stk[m].kind == C_QUOTE ? scan_quote(raw, (int)o)
-                                       : scan_indent_unit(raw, (int)o);
+        int n = (
+            stk[m].kind == C_QUOTE
+            ? scan_quote(raw, (int)o)
+            : scan_indent_unit(raw, (int)o)
+        );
         if (n == 0) break;
         o += n;
     }
@@ -1085,8 +1274,9 @@ static void cont_pop(Container *stk, int *depth) {
     Container *c = &stk[--*depth];
     if (c->kind == C_LIST) {
         int loose = c->node->list_meta.loose;
-        for (Node *it = c->node->first_child; it; it = it->next_sibling)
+        for (Node *it = c->node->first_child; it; it = it->next_sibling) {
             it->list_meta.loose = loose;
+        }
     }
 }
 
@@ -1098,10 +1288,13 @@ static int match_prefix_tok(const Token *T, isize ls, isize be, const Container 
                                int depth, isize *pbi) {
     isize i = ls;
     int m = 0;
-    for (; m < depth; m++) {
+    for (; m < depth; m += 1) {
         if (stk[m].kind == C_LIST) continue;
         u8 want = stk[m].kind == C_QUOTE ? (u8)TOK_QUOTE : (u8)TOK_ITEM_CONT;
-        if (i < be && T[i].kind == want) { i++; continue; }
+        if (i < be && T[i].kind == want) {
+            i += 1;
+            continue;
+        }
         break;
     }
     *pbi = i;
@@ -1110,8 +1303,10 @@ static int match_prefix_tok(const Token *T, isize ls, isize be, const Container 
 
 // Can this body token interrupt a lazy paragraph continuation?
 static int tok_is_block_starter(u8 k) {
-    return k == (u8)TOK_ATX || k == (u8)TOK_HR || k == (u8)TOK_QUOTE ||
-           k == (u8)TOK_BULLET || k == (u8)TOK_ORDERED || k == (u8)TOK_FENCE;
+    return (
+        k == (u8)TOK_ATX || k == (u8)TOK_HR || k == (u8)TOK_QUOTE ||
+        k == (u8)TOK_BULLET || k == (u8)TOK_ORDERED || k == (u8)TOK_FENCE
+   );
 }
 
 // -----------------------------------------------------------------------------
@@ -1133,10 +1328,13 @@ static void parse_blocks(Parser *p, Node *parent) {
     int depth = 0;
     Node *root_tail = NULL;
     Para para = {0};
-    Node *code = NULL, *code_tail = NULL;
+    Node *code = NULL;
+    Node *code_tail = NULL;
     int code_blanks = 0;
-    Node *fence = NULL, *fence_tail = NULL;
-    int fence_depth = 0, fence_blanks = 0;
+    Node *fence = NULL;
+    Node *fence_tail = NULL;
+    int fence_depth = 0;
+    int fence_blanks = 0;
 
     isize ti = 0;
     while (ti < NT) {
@@ -1148,7 +1346,7 @@ static void parse_blocks(Parser *p, Node *parent) {
         // end falls before the input end.
         isize ls = ti;
         isize nl = ls + 1;
-        while (nl < NT && !(T[nl].flags & TOKF_AT_LINE_START)) nl++;
+        while (nl < NT && !(T[nl].flags & TOKF_AT_LINE_START)) nl += 1;
         isize next = nl;
         u32 line_off = T[ls].off;
         u32 line_end = T[nl - 1].off + T[nl - 1].len;
@@ -1163,49 +1361,62 @@ static void parse_blocks(Parser *p, Node *parent) {
             // A zero-length code line is an interior blank (lex emits it even
             // when the container prefix is absent on the blank line).
             if (bk == (u8)TOK_CODE_BLOCK_LINE && T[bi].len == 0) {
-                fence_blanks++;
-                ti = next; continue;
+                fence_blanks += 1;
+                ti = next;
+                continue;
             }
             if (matched >= fence_depth) {
                 if (bk == (u8)TOK_FENCE) { // the closing fence line
-                    fence = NULL; fence_blanks = 0;
-                    ti = next; continue;
+                    fence = NULL;
+                    fence_blanks = 0;
+                    ti = next;
+                    continue;
                 }
                 if (bk == (u8)TOK_CODE_BLOCK_LINE) {
                     while (fence_blanks > 0) {
                         node_link_child(fence, &fence_tail, node_create_text(p->arena, S("\n")));
-                        fence_blanks--;
+                        fence_blanks -= 1;
                     }
                     String chunk = {(u8 *)D + T[bi].off, (isize)T[bi].len};
                     if (has_nl) chunk.len += 1; // adopt the source newline
                     node_link_child(fence, &fence_tail, node_create_text(p->arena, chunk));
                     if (!has_nl) node_link_child(fence, &fence_tail, node_create_text(p->arena, S("\n")));
-                    ti = next; continue;
+                    ti = next;
+                    continue;
                 }
             }
-            fence = NULL; fence_blanks = 0; // prefix broke: close and reprocess
+            fence = NULL;
+            fence_blanks = 0; // prefix broke: close and reprocess
         }
 
         // ---- blank line -----------------------------------------------------
         if (bk == (u8)TOK_BLANK) {
             para_flush(p, &para);
             int mq = 0, oq = 0;
-            for (int k = 0; k < matched; k++) mq += stk[k].kind == C_QUOTE;
-            for (int k = 0; k < depth; k++) oq += stk[k].kind == C_QUOTE;
+            for (int k = 0; k < matched; k += 1) mq += stk[k].kind == C_QUOTE;
+            for (int k = 0; k < depth; k += 1) oq += stk[k].kind == C_QUOTE;
             if (mq < oq) {
-                int seen = 0, target = 0;
-                for (int k = 0; k < depth; k++) {
-                    if (stk[k].kind == C_QUOTE && ++seen == mq + 1) { target = k; break; }
+                int seen = 0;
+                int target = 0;
+                for (int k = 0; k < depth; k += 1) {
+                    if (stk[k].kind == C_QUOTE && ++seen == mq + 1) {
+                        target = k;
+                        break;
+                    }
                 }
                 while (depth > target) cont_pop(stk, &depth);
                 code = NULL; code_blanks = 0;
             } else if (code) {
-                code_blanks++;
+                code_blanks += 1;
             }
-            for (int k = depth - 1; k >= 0; k--) {
-                if (stk[k].kind == C_LIST) { stk[k].blank_pending = 1; break; }
+            for (int k = depth - 1; k >= 0; k -= 1) {
+                if (stk[k].kind == C_LIST) {
+                    stk[k].blank_pending = 1;
+                    break;
+                }
             }
-            ti = next; continue;
+            ti = next;
+            continue;
         }
 
         // ---- unmatched containers: sibling item / lazy / close --------------
@@ -1214,28 +1425,37 @@ static void parse_blocks(Parser *p, Node *parent) {
             if (uc->kind == C_ITEM && (bk == (u8)TOK_BULLET || bk == (u8)TOK_ORDERED)) {
                 while (depth > matched) cont_pop(stk, &depth);
                 para_flush(p, &para);
-                code = NULL; code_blanks = 0;
+                code = NULL;
+                code_blanks = 0;
                 Container *lc = &stk[depth - 1];
-                if (lc->blank_pending) { lc->node->list_meta.loose = 1; lc->blank_pending = 0; }
+                if (lc->blank_pending) {
+                    lc->node->list_meta.loose = 1;
+                    lc->blank_pending = 0;
+                }
                 Node *item = node_create(p->arena, NODE_LIST_ITEM);
-                if (!item) { ti = next; continue; }
+                if (!item) {
+                    ti = next;
+                    continue;
+                }
                 node_link_child(lc->node, &lc->tail, item);
                 stk[depth++] = (Container){C_ITEM, 0, item, NULL};
-                bi++; // consume the marker token; remainder re-dispatches
+                bi += 1; // consume the marker token; remainder re-dispatches
                 goto dispatch;
             }
             if (para.node && (uc->kind == C_QUOTE || !tok_is_block_starter(bk))) {
                 para_append(p, &para, bi, nl, T[bi].off, line_end);
-                ti = next; continue;
+                ti = next;
+                continue;
             }
             while (depth > matched) cont_pop(stk, &depth);
             while (depth > 0 && stk[depth - 1].kind == C_LIST) cont_pop(stk, &depth);
             para_flush(p, &para);
-            code = NULL; code_blanks = 0;
+            code = NULL;
+            code_blanks = 0;
         }
 
         // Non-blank content ratifies pending blanks as interior => loose list.
-        for (int k = 0; k < depth; k++) {
+        for (int k = 0; k < depth; k += 1) {
             if (stk[k].kind == C_LIST && stk[k].blank_pending) {
                 stk[k].node->list_meta.loose = 1;
                 stk[k].blank_pending = 0;
@@ -1247,19 +1467,20 @@ static void parse_blocks(Parser *p, Node *parent) {
         // Open new quote levels.
         while (depth < CONT_MAX && bk == (u8)TOK_QUOTE) {
             para_flush(p, &para);
-            code = NULL; code_blanks = 0;
+            code = NULL;
+            code_blanks = 0;
             Node *b = node_create(p->arena, NODE_BLOCKQUOTE);
             if (!b) break;
             Node **btp = depth > 0 ? &stk[depth - 1].tail : &root_tail;
             node_link_child(depth > 0 ? stk[depth - 1].node : parent, btp, b);
             stk[depth++] = (Container){C_QUOTE, 0, b, NULL};
-            bi++;
+            bi += 1;
             bk = bi < nl ? T[bi].kind : (u8)TOK_BLANK;
         }
         // Leftover item-continuation prefix beyond the parser's stack (lexer/
         // parser container-view mismatch): consume silently.
         while (bi < nl && T[bi].kind == (u8)TOK_ITEM_CONT) {
-            bi++;
+            bi += 1;
             bk = bi < nl ? T[bi].kind : (u8)TOK_BLANK;
         }
         Node *cur = depth > 0 ? stk[depth - 1].node : parent;
@@ -1268,7 +1489,8 @@ static void parse_blocks(Parser *p, Node *parent) {
         // A prefix-only quoted line ("> ") with nothing after: blank in quote.
         if (bi >= nl || bk == (u8)TOK_BLANK) {
             para_flush(p, &para);
-            ti = next; continue;
+            ti = next;
+            continue;
         }
 
         // Indented code: a code-mode line with no open paragraph (lex already
@@ -1276,22 +1498,27 @@ static void parse_blocks(Parser *p, Node *parent) {
         if (bk == (u8)TOK_CODE_BLOCK_LINE && !para.node) {
             if (!code) {
                 code = node_create(p->arena, NODE_CODE_BLOCK);
-                if (!code) { ti = next; continue; }
+                if (!code) {
+                    ti = next;
+                    continue;
+                }
                 code_tail = NULL;
                 node_link_child(cur, cur_tailp, code);
                 code_blanks = 0;
             }
             while (code_blanks > 0) {
                 node_link_child(code, &code_tail, node_create_text(p->arena, S("\n")));
-                code_blanks--;
+                code_blanks -= 1;
             }
             String chunk = {(u8 *)D + T[bi].off, (isize)T[bi].len};
             if (has_nl) chunk.len += 1;
             node_link_child(code, &code_tail, node_create_text(p->arena, chunk));
             if (!has_nl) node_link_child(code, &code_tail, node_create_text(p->arena, S("\n")));
-            ti = next; continue;
+            ti = next;
+            continue;
         }
-        code = NULL; code_blanks = 0;
+        code = NULL;
+        code_blanks = 0;
 
         // Fenced code opener. A same-line TOK_CODE_BLOCK_LINE is the info
         // string — discarded (current behavior), skipped with the line.
@@ -1304,7 +1531,8 @@ static void parse_blocks(Parser *p, Node *parent) {
                 fence_depth = depth;
                 fence_blanks = 0;
             }
-            ti = next; continue;
+            ti = next;
+            continue;
         }
 
         // Content slice of the remainder (after any consumed markers/prefix).
@@ -1317,11 +1545,14 @@ static void parse_blocks(Parser *p, Node *parent) {
         // code block would false-match).
         if (bk != (u8)TOK_CODE_BLOCK_LINE) {
             int sp = 0;
-            while (sp < rest.len && sp < 4 && rest.data[sp] == ' ') sp++;
+            while (sp < rest.len && sp < 4 && rest.data[sp] == ' ') sp += 1;
             if (sp < rest.len && rest.data[sp] == '[') {
                 p->pos = (int)line_off;
                 read_line(p); // consume the current line; p->pos -> next line
-                String id, url, title; int used_next;
+                String id;
+                String url;
+                String title;
+                int used_next;
                 if (parse_link_def(rest, peek_line(p), &id, &url, &title, &used_next)) {
                     para_flush(p, &para);
                     p->has_refs = 1;
@@ -1335,7 +1566,10 @@ static void parse_blocks(Parser *p, Node *parent) {
                             if (def) {
                                 def->raw_text = id;
                                 LinkData *ld = node_link_data(p->arena, def);
-                                if (ld) { ld->url = url; ld->title = title; }
+                                if (ld) {
+                                    ld->url = url;
+                                    ld->title = title;
+                                }
                                 node_link_child(refs, &refs_tail, def);
                             }
                             // Definitions live only in the tree; renderers collect
@@ -1348,7 +1582,7 @@ static void parse_blocks(Parser *p, Node *parent) {
                             String nrest = {nraw.data + noff, nraw.len - noff};
                             if (is_blank(nrest)) break;
                             int nli = 0;
-                            while (nli < nrest.len && nli < 4 && nrest.data[nli] == ' ') nli++;
+                            while (nli < nrest.len && nli < 4 && nrest.data[nli] == ' ') nli += 1;
                             if (!(nli < nrest.len && nrest.data[nli] == '[')) break;
                             int sv = p->pos;
                             read_line(p);
@@ -1357,7 +1591,7 @@ static void parse_blocks(Parser *p, Node *parent) {
                             break;
                         }
                     }
-                    while (ti < NT && T[ti].off < (u32)p->pos) ti++;
+                    while (ti < NT && T[ti].off < (u32)p->pos) ti += 1;
                     continue;
                 }
                 // Not a definition: fall through with the token cursor unchanged.
@@ -1372,15 +1606,19 @@ static void parse_blocks(Parser *p, Node *parent) {
             p->pos = (int)line_off;
             Node *html = parse_html_block(p);
             if (html) node_link_child(cur, cur_tailp, html);
-            while (ti < NT && T[ti].off < (u32)p->pos) ti++;
+            while (ti < NT && T[ti].off < (u32)p->pos) ti += 1;
             continue;
         }
 
         // Thematic break.
         if (bk == (u8)TOK_HR) {
             Node *hr = node_create(p->arena, NODE_HR);
-            if (hr) { para_flush(p, &para); node_link_child(cur, cur_tailp, hr); }
-            ti = next; continue;
+            if (hr) {
+                para_flush(p, &para);
+                node_link_child(cur, cur_tailp, hr);
+            }
+            ti = next;
+            continue;
         }
 
         // List opener.
@@ -1388,15 +1626,18 @@ static void parse_blocks(Parser *p, Node *parent) {
             para_flush(p, &para);
             Node *list = node_create(p->arena, NODE_LIST);
             Node *item = list ? node_create(p->arena, NODE_LIST_ITEM) : NULL;
-            if (!item) { ti = next; continue; }
+            if (!item) {
+                ti = next;
+                continue;
+            }
             list->list_meta.ordered = (bk == (u8)TOK_ORDERED);
             list->level = bk == (u8)TOK_ORDERED ? 0 : D[T[bi].off]; // bullet char
             node_link_child(cur, cur_tailp, list);
             stk[depth] = (Container){C_LIST, 0, list, NULL};
             node_link_child(list, &stk[depth].tail, item);
-            depth++;
+            depth += 1;
             stk[depth++] = (Container){C_ITEM, 0, item, NULL};
-            bi++;
+            bi += 1;
             goto dispatch;
         }
 
@@ -1407,11 +1648,12 @@ static void parse_blocks(Parser *p, Node *parent) {
         // the prior graf).
         if (next < NT) {
             isize nnl = next + 1;
-            while (nnl < NT && !(T[nnl].flags & TOKF_AT_LINE_START)) nnl++;
+            while (nnl < NT && !(T[nnl].flags & TOKF_AT_LINE_START)) nnl += 1;
             isize nbi;
             int nm = depth > 0 ? match_prefix_tok(T, next, nnl, stk, depth, &nbi) : (nbi = next, 0);
             if (nm == depth && nbi < nnl) {
-                u32 ns = T[nbi].off, ne = T[nnl - 1].off + T[nnl - 1].len;
+                u32 ns = T[nbi].off;
+                u32 ne = T[nnl - 1].off + T[nnl - 1].len;
                 String nrest = {(u8 *)D + ns, (isize)(ne - ns)};
                 int lvl = setext_underline(nrest);
                 if (lvl > 0) {
@@ -1447,15 +1689,19 @@ static void parse_blocks(Parser *p, Node *parent) {
         // line-by-line and block starters interrupt (via the main loop).
         if (!para.node) {
             para.node = node_create(p->arena, NODE_PARAGRAPH);
-            if (!para.node) { ti = next; continue; }
+            if (!para.node) {
+                ti = next;
+                continue;
+            }
             node_link_child(cur, cur_tailp, para.node);
         }
         para_append(p, &para, bi, nl, T[bi].off, line_end);
         ti = next;
         if (depth == 0) {
             while (ti < NT) {
-                isize ls2 = ti, nl2 = ti + 1;
-                while (nl2 < NT && !(T[nl2].flags & TOKF_AT_LINE_START)) nl2++;
+                isize ls2 = ti;
+                isize nl2 = ti + 1;
+                while (nl2 < NT && !(T[nl2].flags & TOKF_AT_LINE_START)) nl2 += 1;
                 if (T[ls2].kind == (u8)TOK_BLANK) break;
                 u32 e2 = T[nl2 - 1].off + T[nl2 - 1].len;
                 para_append(p, &para, ls2, nl2, T[ls2].off, e2);
