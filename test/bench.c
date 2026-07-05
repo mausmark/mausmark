@@ -170,7 +170,7 @@ static void pcsamp_report(void) {
     } while (0)
 
 int main(int argc, char **argv) {
-    const char *path = argc > 1 ? argv[1] : "test/cases/syntax.text";
+    const char *path = argc > 1 ? argv[1] : "test/cases/mobydick.md";
 
     char *src = NULL;
     long n = read_file(path, &src);

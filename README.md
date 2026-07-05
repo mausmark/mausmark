@@ -88,21 +88,21 @@ are informational (single machine, M3 Pro, sanitizer-free builds).
 
 | Input                               | lex | parse | render | parse+render | vs memcpy |
 |-------------------------------------|----:|------:|-------:|-------------:|----------:|
-| `syntax.text` (27 KB, syntax-dense) | 2.7 GB/s | 1.2 GB/s | 3.2 GB/s | 0.81 GB/s | ~100× |
 | `mobydick.md` (1.2 MB, prose)       | 8.4 GB/s | 4.9 GB/s | 18.1 GB/s | 3.4 GB/s | ~24× |
 
-The aspirational target is parse+render within 10× of memcpy; both fixtures
-are currently over it (see the last column).
+The aspirational target is parse+render within 10× of memcpy; the fixture is
+currently over it (see the last column).
 
 ## Benchmarking & profiling
 
-`./build.sh bench [input-file]` (default: the syntax fixture) times five
+`./build.sh bench [input-file]` (default: `mobydick.md`) times five
 phases — lex only, parse only, render only, parse+render, memcpy baseline —
 with calibrated ~250 ms reps and median-of-5 reporting, then prints a token
 histogram (by kind), a node histogram (by type), and arena use. The two
-fixtures play different roles: `test/cases/syntax.text` (27 KB, ~31 B/line)
-amplifies per-line and per-token overheads; `test/cases/mobydick.md` (1.2 MB,
-~183 B/line) amortizes them and stresses raw scanning. Absolute MB/s is the
+fixtures play different roles: `test/cases/mobydick-hard.md` (same text
+hard-wrapped to ~80 B/line) amplifies per-line and per-token overheads;
+`test/cases/mobydick.md` (1.2 MB, ~183 B/line) amortizes them and stresses
+raw scanning. Absolute MB/s is the
 primary metric — the memcpy denominator jitters run to run on L1-resident
 inputs.
 

@@ -89,8 +89,8 @@ function mmConvert(md) {
 }
 
 let fail = 0;
-for (const name of ['basics', 'syntax', 'tahoe']) {
-  const md = readFileSync(new URL(`../test/cases/${name}.text`, import.meta.url), 'utf8');
+for (const name of ['mobydick', 'mobydick-hard']) {
+  const md = readFileSync(new URL(`../test/cases/${name}.md`, import.meta.url), 'utf8');
   const want = mmConvert(md);          // reference HTML string
   const d = dom(md);                   // SoA columns (separate call, fresh layout)
   const out = []; emit(d, 0, out);

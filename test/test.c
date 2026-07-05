@@ -752,7 +752,7 @@ TEST(deep_emphasis_nesting) { // "*a"*10k + "*": no per-level recursion
 }
 
 // =============================================================================
-// Spec gap fixes (added red-first; syntax.text features)
+// Spec gap fixes (added red-first; documented syntax features)
 // =============================================================================
 
 static int check_html(const char *in, const char *expected) {
@@ -1099,6 +1099,83 @@ TEST(ast_equal_detects_change) { // a corrupted re-parse must be caught
 }
 
 // =============================================================================
+// Documented-rule gap tests (Gruber Markdown docs)
+//
+// One test per documented Markdown rule/peculiarity not already covered above.
+// Expected output encodes the DESIRED (spec) behavior, so a failure flags a real
+// divergence to triage (fix the parser, or accept and adjust/delete the test).
+// =============================================================================
+
+// Headers: atx supports levels 1-6; closing hashes are cosmetic and need not
+// match the opening count (only the opening run sets the level).
+TEST(atx_h6)               { return check_html("###### h", "<h6>h</h6>"); }
+TEST(atx_close_mismatch)   { return check_html("### T #", "<h3>T</h3>"); }
+
+// Blockquotes: lazy continuation (only the first line needs '>'); nesting via
+// additional '>' levels.
+TEST(bq_lazy_continuation) {
+    return check_html("> a\nb", "<blockquote><p>a\nb</p></blockquote>");
+}
+// CommonMark laziness diverges from Gruber's "Back to the first level" prose:
+// the lone '>' on line 3 is consumed by the outer quote and 'c' lazily continues
+// the still-open inner paragraph 'b'. A blank '>' line would be needed to return
+// to level 1. (Decision 2026-07-05: CommonMark behavior is intended.)
+TEST(bq_nested) {
+    return check_html("> a\n> > b\n> c",
+        "<blockquote><p>a</p><blockquote><p>b\nc</p></blockquote></blockquote>");
+}
+
+// Lists: '*', '+', '-' are interchangeable bullet markers; a marker may be
+// indented up to three spaces (four is a code block, see indented_list_marker_is_code).
+TEST(bullet_plus)          { return check_html("+ a\n+ b", "<ul><li>a</li><li>b</li></ul>"); }
+TEST(bullet_dash)          { return check_html("- a\n- b", "<ul><li>a</li><li>b</li></ul>"); }
+TEST(list_marker_indent_3) { return check_html("   * a", "<ul><li>a</li></ul>"); }
+
+// Lists: a number-period-space at line start triggers an ordered list by
+// accident; backslash-escaping the period avoids it.
+TEST(accidental_ol)        { return check_html("1986. text", "<ol><li>text</li></ol>"); }
+TEST(escaped_ol_period)    { return check_html("1986\\. text", "<p>1986. text</p>"); }
+
+// Horizontal rules: three or more '-', '*', or '_' on a line by themselves.
+TEST(hr_underscores)       { return check_html("___", "<hr />"); }
+TEST(hr_asterisks)         { return check_html("***", "<hr />"); }
+
+// Reference links: optional space between the bracket sets; titles may be in
+// single quotes or parentheses; the URL may be wrapped in angle brackets;
+// reference names are not case sensitive.
+TEST(ref_space_brackets)   { return check_html("see [a] [1] now\n\n[1]: /u",
+                                 "<p>see <a href=\"/u\">a</a> now</p>"); }
+TEST(ref_title_parens)     { return check_html("[a][1]\n\n[1]: /u (t)",
+                                 "<p><a href=\"/u\" title=\"t\">a</a></p>"); }
+TEST(ref_title_single_q)   { return check_html("[a][1]\n\n[1]: /u 't'",
+                                 "<p><a href=\"/u\" title=\"t\">a</a></p>"); }
+TEST(ref_url_angle)        { return check_html("[a][1]\n\n[1]: <http://x/>",
+                                 "<p><a href=\"http://x/\">a</a></p>"); }
+TEST(ref_case_insensitive) { return check_html("[a][FOO]\n\n[foo]: /u",
+                                 "<p><a href=\"/u\">a</a></p>"); }
+
+// Images: inline title attribute.
+TEST(image_inline_title)   { return check_html("![a](/u \"t\")",
+                                 "<p><img src=\"/u\" alt=\"a\" title=\"t\" /></p>"); }
+
+// Inline HTML: Markdown syntax is not processed within a block-level HTML tag.
+TEST(block_html_no_md)     { return check_html("<div>\n*x*\n</div>", "<div>\n*x*\n</div>"); }
+
+// Code blocks: '&', '<', '>' are converted to entities inside an indented block.
+TEST(code_block_escapes)   { return check_html("    <div>&",
+                                 "<pre><code>&lt;div&gt;&amp;\n</code></pre>"); }
+
+// Backslash escapes: the documented set beyond '*' (already covered) produces
+// the literal character.
+TEST(escape_hash)          { return check_html("\\#h", "<p>#h</p>"); }
+TEST(escape_bang)          { return check_html("\\!x", "<p>!x</p>"); }
+TEST(escape_brackets)      { return check_html("\\[x\\]", "<p>[x]</p>"); }
+TEST(escape_parens)        { return check_html("\\(x\\)", "<p>(x)</p>"); }
+TEST(escape_braces)        { return check_html("\\{x\\}", "<p>{x}</p>"); }
+TEST(escape_underscore)    { return check_html("a\\_b", "<p>a_b</p>"); }
+TEST(escape_backtick)      { return check_html("\\`x", "<p>`x</p>"); }
+
+// =============================================================================
 // Conformance check (informational, north-star)
 //
 // Feeds the official Markdown source through the engine and compares against a
@@ -1202,9 +1279,9 @@ static void run_conformance(const char *name, const char *text_path, const char 
 }
 
 static void conformance_check(void) {
-    run_conformance("syntax", "test/cases/syntax.text", "test/cases/syntax.expected.html");
-    run_conformance("basics", "test/cases/basics.text", "test/cases/basics.expected.html");
-    run_conformance("tahoe",  "test/cases/tahoe.text",  "test/cases/tahoe.expected.html");
+    // Copyrighted golden fixtures removed; add non-copyrighted fixtures here.
+    // Harness retained: run_conformance(name, text_path, expected_path).
+    (void)run_conformance;
 }
 
 // =============================================================================
@@ -1361,6 +1438,34 @@ int run_all_tests(void) {
     failed += test_ast_equal_shortcut_vs_full();
     failed += test_fmt_hr_spaced();
     failed += test_ast_equal_detects_change();
+
+    // Documented-rule gap tests (Gruber Markdown docs)
+    failed += test_atx_h6();
+    failed += test_atx_close_mismatch();
+    failed += test_bq_lazy_continuation();
+    failed += test_bq_nested();
+    failed += test_bullet_plus();
+    failed += test_bullet_dash();
+    failed += test_list_marker_indent_3();
+    failed += test_accidental_ol();
+    failed += test_escaped_ol_period();
+    failed += test_hr_underscores();
+    failed += test_hr_asterisks();
+    failed += test_ref_space_brackets();
+    failed += test_ref_title_parens();
+    failed += test_ref_title_single_q();
+    failed += test_ref_url_angle();
+    failed += test_ref_case_insensitive();
+    failed += test_image_inline_title();
+    failed += test_block_html_no_md();
+    failed += test_code_block_escapes();
+    failed += test_escape_hash();
+    failed += test_escape_bang();
+    failed += test_escape_brackets();
+    failed += test_escape_parens();
+    failed += test_escape_braces();
+    failed += test_escape_underscore();
+    failed += test_escape_backtick();
 
     return failed;
 }
