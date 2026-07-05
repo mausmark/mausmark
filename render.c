@@ -47,8 +47,11 @@ static void collect_refs_walk(Node *n, LinkRef **head, Arena *a) {
                     LinkData ld = d->link ? *d->link : (LinkData){0};
                     LinkRef *r = arena_alloc(a, (isize)sizeof(LinkRef));
                     if (!r) return;
-                    r->id = d->raw_text; r->url = ld.url; r->title = ld.title;
-                    r->next = *head; *head = r;
+                    r->id = d->raw_text;
+                    r->url = ld.url;
+                    r->title = ld.title;
+                    r->next = *head;
+                    *head = r;
                 }
                 break;
             case NODE_BLOCKQUOTE:
@@ -86,7 +89,7 @@ static const u64 *esc_bitmap_build(const u8 *d, isize n, Arena *a) {
     uint8x16_t cg = vdupq_n_u8('>'), cq = vdupq_n_u8('"');
     for (; i + 64 <= n; i += 64) {
         uint8x16_t t[4];
-        for (int k = 0; k < 4; k++) {
+        for (int k = 0; k < 4; k += 1) {
             uint8x16_t x = vld1q_u8(d + i + (k << 4));
             t[k] = vorrq_u8(vorrq_u8(vceqq_u8(x, ca), vceqq_u8(x, cl)),
                             vorrq_u8(vceqq_u8(x, cg), vceqq_u8(x, cq)));
@@ -98,11 +101,11 @@ static const u64 *esc_bitmap_build(const u8 *d, isize n, Arena *a) {
         s0 = vpaddq_u8(s0, s0);
         esc[i >> 6] = vgetq_lane_u64(vreinterpretq_u64_u8(s0), 0);
     }
-    for (isize w = i >> 6; w < words; w++) esc[w] = 0;
+    for (isize w = i >> 6; w < words; w += 1) esc[w] = 0;
 #else
     mem_zero(esc, words * (isize)sizeof(u64));
 #endif
-    for (; i < n; i++) {
+    for (; i < n; i += 1) {
         u8 c = d[i];
         if (c == '&' || c == '<' || c == '>' || c == '"') esc[i >> 6] |= 1ULL << (i & 63);
     }
@@ -115,21 +118,31 @@ static isize entity_len(String s, isize i) {
     BSTAT(entity_checks, 1);
     isize j = i + 1;
     if (j < s.len && s.data[j] == '#') {
-        j++;
+        j += 1;
         isize d = 0;
         if (j < s.len && (s.data[j] == 'x' || s.data[j] == 'X')) {
-            j++;
-            while (j < s.len && d < 6 &&
-                   (char_is_digit(s.data[j]) || ((s.data[j] | 0x20) >= 'a' && (s.data[j] | 0x20) <= 'f'))) { j++; d++; }
+            j += 1;
+            while (
+                j < s.len && d < 6 && (char_is_digit(s.data[j]) || ((s.data[j] | 0x20) >= 'a' && (s.data[j] | 0x20) <= 'f'))
+            ) {
+                j += 1;
+                d += 1;
+            }
         } else {
-            while (j < s.len && d < 7 && char_is_digit(s.data[j])) { j++; d++; }
+            while (j < s.len && d < 7 && char_is_digit(s.data[j])) {
+                j += 1;
+                d += 1;
+            }
         }
         if (d == 0 || j >= s.len || s.data[j] != ';') return 0;
         return j + 1 - i;
     }
     if (j >= s.len || !char_is_alpha(s.data[j])) return 0;
     isize n = 0;
-    while (j < s.len && n < 32 && char_is_alnum(s.data[j])) { j++; n++; }
+    while (j < s.len && n < 32 && char_is_alnum(s.data[j])) {
+        j += 1;
+        n += 1;
+    }
     if (j >= s.len || s.data[j] != ';') return 0;
     return j + 1 - i;
 }
@@ -154,12 +167,15 @@ static void html_escape(Buf *hb, String s, const RenderSrc *src, int quote, int 
 #if defined(__aarch64__)
             while (i + 16 <= s.len) {
                 uint8x16_t x = vld1q_u8(s.data + i);
-                uint8x16_t sp = vorrq_u8(vorrq_u8(vceqq_u8(x, vdupq_n_u8('&')),
-                                                  vceqq_u8(x, vdupq_n_u8('<'))),
-                                         vorrq_u8(vceqq_u8(x, vdupq_n_u8('>')),
-                                                  vceqq_u8(x, vdupq_n_u8('"'))));
+                uint8x16_t sp = vorrq_u8(
+                    vorrq_u8(vceqq_u8(x, vdupq_n_u8('&')), vceqq_u8(x, vdupq_n_u8('<'))),
+                    vorrq_u8(vceqq_u8(x, vdupq_n_u8('>')), vceqq_u8(x, vdupq_n_u8('"')))
+                );
                 u64 m = neon_nonzero_mask(sp);
-                if (m) { i += __builtin_ctzll(m) >> 2; break; }
+                if (m) {
+                    i += __builtin_ctzll(m) >> 2;
+                    break;
+                }
                 i += 16;
             }
 #endif
@@ -169,14 +185,23 @@ static void html_escape(Buf *hb, String s, const RenderSrc *src, int quote, int 
                 u64 x = load8(s.data + i);
                 u64 m = HASZERO(x ^ BCAST('&')) | HASZERO(x ^ BCAST('<'))
                       | HASZERO(x ^ BCAST('>')) | HASZERO(x ^ BCAST('"'));
-                if (m) { i += __builtin_ctzll(m) >> 3; break; }
+                if (m) {
+                    i += __builtin_ctzll(m) >> 3;
+                    break;
+                }
                 i += 8;
             }
         }
         if (i >= s.len) break;
         u8 c = s.data[i];
-        if (c != '&' && c != '<' && c != '>' && !(quote && c == '"')) { i++; continue; }
-        if (c == '&' && keep_entities && entity_len(s, i)) { i++; continue; } // stays in the run
+        if (c != '&' && c != '<' && c != '>' && !(quote && c == '"')) {
+            i += 1;
+            continue;
+        }
+        if (c == '&' && keep_entities && entity_len(s, i)) {
+            i++;
+            continue;
+        } // stays in the run
         if (i > run) buf_write(hb, (String){s.data + run, i - run});
         switch (c) {
             case '&': buf_write(hb, S("&amp;"));  break;
@@ -184,7 +209,7 @@ static void html_escape(Buf *hb, String s, const RenderSrc *src, int quote, int 
             case '>': buf_write(hb, S("&gt;"));   break;
             case '"': buf_write(hb, S("&quot;")); break;
         }
-        i++;
+        i += 1;
         run = i;
     }
     if (i > run) buf_write(hb, (String){s.data + run, i - run});
@@ -223,8 +248,10 @@ static void render_ref_literal(Node *node, Buf *hb, MdHtmlMode mode, const Rende
 // Plain text of a subtree, escaped, for <title> (tags are not allowed there).
 static void title_text(Node *node, Buf *hb, const RenderSrc *src, int *wrote) {
     for (; node; node = node->next_sibling) {
-        if (node->raw_text.len &&
-            (node->type == NODE_TEXT || node->type == NODE_CODE_SPAN)) {
+        if (
+            node->raw_text.len &&
+            (node->type == NODE_TEXT || node->type == NODE_CODE_SPAN)
+        ) {
             html_escape(hb, node->raw_text, src, 0, 1);
             *wrote = 1;
         }
@@ -310,7 +337,10 @@ static void render_node(Node *node, Buf *hb, MdHtmlMode mode, const RenderSrc *s
             if (node->level != REF_INLINE) {
                 // Reference link: resolve the label now. No definition => literal.
                 LinkRef *r = src ? lookup_ref(src->refs, ld.label) : NULL;
-                if (!r) { render_ref_literal(node, hb, mode, src); break; }
+                if (!r) {
+                    render_ref_literal(node, hb, mode, src);
+                    break;
+                }
                 ld.url = r->url;
                 ld.title = r->title;
             }
@@ -384,8 +414,11 @@ static void render_node(Node *node, Buf *hb, MdHtmlMode mode, const RenderSrc *s
             } else {
                 // Tight item: paragraph content renders without <p> tags.
                 for (Node *child = node->first_child; child; child = child->next_sibling) {
-                    if (child->type == NODE_PARAGRAPH) render_children(child, hb, mode, src);
-                    else render_node(child, hb, mode, src);
+                    if (child->type == NODE_PARAGRAPH) {
+                        render_children(child, hb, mode, src);
+                    } else {
+                        render_node(child, hb, mode, src);
+                    }
                 }
             }
             buf_write(hb, S("</li>"));
@@ -429,8 +462,9 @@ void md_render_html(Node *doc, char *output, int output_len, MdHtmlMode mode) {
     RenderSrc src = {0};
     if (doc && doc->type == NODE_DOC && doc->src) {
         DocSrc *ds = doc->src;
-        if (!ds->esc_bits && ds->arena && ds->len)
+        if (!ds->esc_bits && ds->arena && ds->len) {
             ds->esc_bits = esc_bitmap_build(ds->base, ds->len, ds->arena);
+        }
         src.base = ds->base;
         src.len = ds->len;
         src.esc = ds->esc_bits;
@@ -454,7 +488,7 @@ void md_render_html(Node *doc, char *output, int output_len, MdHtmlMode mode) {
 // =============================================================================
 
 static void dom_emit(MdDom *d, isize *cur, Node *node, LinkRef *refs) {
-    isize idx = (*cur)++;
+    isize idx = (*cur) += 1;
     d->type[idx] = (u8)node->type;
     d->text[idx] = node->raw_text.data;
     d->text_len[idx] = (i32)node->raw_text.len;
@@ -471,15 +505,20 @@ static void dom_emit(MdDom *d, isize *cur, Node *node, LinkRef *refs) {
         // Unresolved (no matching def) keeps the empty url from the parser.
         if (node->level != REF_INLINE) {
             LinkRef *r = lookup_ref(refs, ld.label);
-            if (r) { ld.url = r->url; ld.title = r->title; }
+            if (r) {
+                ld.url = r->url;
+                ld.title = r->title;
+            }
         }
-        d->url[idx]       = ld.url.data;
-        d->url_len[idx]   = (i32)ld.url.len;
-        d->title[idx]     = ld.title.data;
+        d->url[idx] = ld.url.data;
+        d->url_len[idx] = (i32)ld.url.len;
+        d->title[idx] = ld.title.data;
         d->title_len[idx] = (i32)ld.title.len;
     } else {
-        d->url[idx] = 0;   d->url_len[idx] = 0;
-        d->title[idx] = 0; d->title_len[idx] = 0;
+        d->url[idx] = 0;
+        d->url_len[idx] = 0;
+        d->title[idx] = 0;
+        d->title_len[idx] = 0;
     }
     for (Node *c = node->first_child; c; c = c->next_sibling) {
         if (c->type == NODE_REF_DEFS) continue; // non-visual; excluded from the DOM
@@ -729,8 +768,8 @@ enum { FMT_PFX_MAX = 512 };
 // Concatenate two prefix slices into buf (clamped). Returns the joined slice.
 static String fmt_pfx(u8 *buf, String a, String b) {
     isize n = 0;
-    for (isize i = 0; i < a.len && n < FMT_PFX_MAX; i++) buf[n++] = a.data[i];
-    for (isize i = 0; i < b.len && n < FMT_PFX_MAX; i++) buf[n++] = b.data[i];
+    for (isize i = 0; i < a.len && n < FMT_PFX_MAX; i+= 1) buf[n++] = a.data[i];
+    for (isize i = 0; i < b.len && n < FMT_PFX_MAX; i+= 1) buf[n++] = b.data[i];
     return (String){buf, n};
 }
 
@@ -738,23 +777,26 @@ static String fmt_pfx(u8 *buf, String a, String b) {
 // padding with a space when the content abuts a backtick (CommonMark).
 static void fmt_code_span(Buf *b, String s) {
     int maxrun = 0, cur = 0;
-    for (isize i = 0; i < s.len; i++) {
-        if (s.data[i] == '`') { cur++; if (cur > maxrun) maxrun = cur; }
+    for (isize i = 0; i < s.len; i+= 1) {
+        if (s.data[i] == '`') {
+            cur+= 1;
+            if (cur > maxrun) maxrun = cur;
+        }
         else cur = 0;
     }
     int fence = maxrun + 1;
     int pad = s.len > 0 && (s.data[0] == '`' || s.data[s.len - 1] == '`');
-    for (int i = 0; i < fence; i++) buf_byte(b, '`');
+    for (int i = 0; i < fence; i += 1) buf_byte(b, '`');
     if (pad) buf_byte(b, ' ');
     buf_write(b, s);
     if (pad) buf_byte(b, ' ');
-    for (int i = 0; i < fence; i++) buf_byte(b, '`');
+    for (int i = 0; i < fence; i += 1) buf_byte(b, '`');
 }
 
 // Escaped inline text, translating soft-break '\n' into newline + continuation.
 static void fmt_text(Buf *b, String s, String cont) {
     isize start = 0;
-    for (isize i = 0; i < s.len; i++) {
+    for (isize i = 0; i < s.len; i += 1) {
         if (s.data[i] == '\n') {
             md_escape(b, (String){s.data + start, i - start}, 0);
             buf_byte(b, '\n');
@@ -768,7 +810,7 @@ static void fmt_text(Buf *b, String s, String cont) {
 // Raw (unescaped) multi-line content, translating '\n' into newline + cont.
 static void fmt_raw_wrapped(Buf *b, String s, String cont) {
     isize start = 0;
-    for (isize i = 0; i < s.len; i++) {
+    for (isize i = 0; i < s.len; i += 1) {
         if (s.data[i] == '\n') {
             buf_write(b, (String){s.data + start, i - start});
             buf_byte(b, '\n');
@@ -790,7 +832,9 @@ static void fmt_inline_children(Node *n, Buf *b, String cont) {
 static void fmt_link_tail(Buf *b, int style, LinkData ld) {
     switch (style) {
         case REF_FULL:
-            buf_byte(b, '['); buf_write(b, ld.label); buf_byte(b, ']');
+            buf_byte(b, '[');
+            buf_write(b, ld.label);
+            buf_byte(b, ']');
             break;
         case REF_COLLAPSED:
             buf_write(b, S("[]"));
@@ -800,7 +844,11 @@ static void fmt_link_tail(Buf *b, int style, LinkData ld) {
         default: // REF_INLINE
             buf_byte(b, '(');
             buf_write(b, ld.url);
-            if (ld.title.len > 0) { buf_write(b, S(" \"")); buf_write(b, ld.title); buf_byte(b, '"'); }
+            if (ld.title.len > 0) {
+                buf_write(b, S(" \""));
+                buf_write(b, ld.title);
+                buf_byte(b, '"');
+            }
             buf_byte(b, ')');
             break;
     }
@@ -813,9 +861,11 @@ static void fmt_inline(Node *n, Buf *b, String cont) {
             break;
         case NODE_STRONG: {
             u8 d = n->level ? (u8)n->level : '*';
-            buf_byte(b, d); buf_byte(b, d);
+            buf_byte(b, d);
+            buf_byte(b, d);
             fmt_inline_children(n, b, cont);
-            buf_byte(b, d); buf_byte(b, d);
+            buf_byte(b, d);
+            buf_byte(b, d);
             break;
         }
         case NODE_EMPH: {
@@ -862,9 +912,13 @@ static void fmt_inline(Node *n, Buf *b, String cont) {
 // Width of the padded marker for an ordered item N (digits of N, '.', then
 // spaces to reach column 4 with at least one trailing space).
 static void fmt_uint(Buf *b, int v) {
-    u8 tmp[12]; int n = 0;
+    u8 tmp[12];
+    int n = 0;
     if (v == 0) tmp[n++] = '0';
-    while (v > 0) { tmp[n++] = (u8)('0' + v % 10); v /= 10; }
+    while (v > 0) {
+        tmp[n++] = (u8)('0' + v % 10);
+        v /= 10;
+    }
     while (n > 0) buf_byte(b, tmp[--n]);
 }
 
@@ -873,12 +927,17 @@ static void fmt_uint(Buf *b, int v) {
 // — the final pending one with no content after it — is naturally dropped, and
 // blank lines (consecutive newlines) are preserved as indented blank lines.
 static int fmt_code_run(Buf *b, String s, String cont, String indent, int pending) {
-    for (isize i = 0; i < s.len; i++) {
+    for (isize i = 0; i < s.len; i += 1) {
         u8 ch = s.data[i];
-        if (ch == '\n') { pending++; continue; }
+        if (ch == '\n') {
+            pending += 1;
+            continue;
+        }
         while (pending > 0) {
-            buf_byte(b, '\n'); buf_write(b, cont); buf_write(b, indent);
-            pending--;
+            buf_byte(b, '\n');
+            buf_write(b, cont);
+            buf_write(b, indent);
+            pending -= 1;
         }
         buf_byte(b, ch);
     }
@@ -892,11 +951,12 @@ static void fmt_block(Node *n, Buf *b, String first, String cont);
 // between blocks (loose item) versus a single newline (tight item — e.g. a
 // paragraph immediately followed by a nested sublist). `outer_first` is the
 // item's first-line prefix (marker included); `cont` the continuation prefix.
-static void fmt_children(Node *parent, Buf *b, String outer_first, String outer_cont,
-                         String cont, String mark, int blank_sep) {
+static void fmt_children(
+    Node *parent, Buf *b, String outer_first, String outer_cont, String cont, String mark, int blank_sep
+) {
     u8 fb[FMT_PFX_MAX];
     int i = 0;
-    for (Node *c = parent->first_child; c; c = c->next_sibling, i++) {
+    for (Node *c = parent->first_child; c; c = c->next_sibling, i += 1) {
         String base = i == 0 ? outer_first : outer_cont;
         String cfirst = fmt_pfx(fb, base, i == 0 ? mark : S(""));
         if (i > 0) {
@@ -916,7 +976,7 @@ static void fmt_block(Node *n, Buf *b, String first, String cont) {
         case NODE_REF_DEFS: {
             // Each definition on its own line: [id]: url "title". Tight group.
             int i = 0;
-            for (Node *c = n->first_child; c; c = c->next_sibling, i++) {
+            for (Node *c = n->first_child; c; c = c->next_sibling, i += 1) {
                 if (i > 0) buf_byte(b, '\n');
                 buf_write(b, i == 0 ? first : cont);
                 LinkData ld = c->link ? *c->link : (LinkData){0};
@@ -924,13 +984,17 @@ static void fmt_block(Node *n, Buf *b, String first, String cont) {
                 buf_write(b, c->raw_text); // id
                 buf_write(b, S("]: "));
                 buf_write(b, ld.url);
-                if (ld.title.len > 0) { buf_write(b, S(" \"")); buf_write(b, ld.title); buf_byte(b, '"'); }
+                if (ld.title.len > 0) {
+                    buf_write(b, S(" \""));
+                    buf_write(b, ld.title);
+                    buf_byte(b, '"');
+                }
             }
             break;
         }
         case NODE_HEADER:
             buf_write(b, first);
-            for (int i = 0; i < n->level; i++) buf_byte(b, '#');
+            for (int i = 0; i < n->level; i += 1) buf_byte(b, '#');
             buf_byte(b, ' ');
             fmt_inline_children(n, b, cont);
             break;
@@ -947,8 +1011,9 @@ static void fmt_block(Node *n, Buf *b, String first, String cont) {
             buf_write(b, indent);
             int pending = 0;
             if (n->first_child) {
-                for (Node *c = n->first_child; c; c = c->next_sibling)
+                for (Node *c = n->first_child; c; c = c->next_sibling) {
                     pending = fmt_code_run(b, c->raw_text, cont, indent, pending);
+                }
             } else {
                 pending = fmt_code_run(b, n->raw_text, cont, indent, pending);
             }
@@ -959,12 +1024,12 @@ static void fmt_block(Node *n, Buf *b, String first, String cont) {
             if (n->first_child) {
                 for (Node *c = n->first_child; c; c = c->next_sibling) {
                     String s = c->raw_text;
-                    if (c->next_sibling == NULL && s.len > 0 && s.data[s.len - 1] == '\n') s.len--;
+                    if (c->next_sibling == NULL && s.len > 0 && s.data[s.len - 1] == '\n') s.len -= 1;
                     fmt_raw_wrapped(b, s, cont);
                 }
             } else {
                 String s = n->raw_text;
-                if (s.len > 0 && s.data[s.len - 1] == '\n') s.len--;
+                if (s.len > 0 && s.data[s.len - 1] == '\n') s.len -= 1;
                 fmt_raw_wrapped(b, s, cont);
             }
             break;
@@ -972,7 +1037,7 @@ static void fmt_block(Node *n, Buf *b, String first, String cont) {
         case NODE_BLOCKQUOTE: {
             u8 fb[FMT_PFX_MAX], cb[FMT_PFX_MAX];
             int i = 0;
-            for (Node *c = n->first_child; c; c = c->next_sibling, i++) {
+            for (Node *c = n->first_child; c; c = c->next_sibling, i += 1) {
                 String base = i == 0 ? first : cont;
                 String cfirst = fmt_pfx(fb, base, S(">   "));
                 // A wrapped paragraph uses bare 4-space lazy continuation; any
@@ -990,11 +1055,13 @@ static void fmt_block(Node *n, Buf *b, String first, String cont) {
             break;
         }
         case NODE_LIST: {
-            u8 cc[FMT_PFX_MAX], mb[16];
+            u8 cc[FMT_PFX_MAX];
+            u8 mb[16];
             String ccont = fmt_pfx(cc, cont, S("    "));
             int loose = n->list_meta.loose;
-            int num = 1, i = 0;
-            for (Node *it = n->first_child; it; it = it->next_sibling, i++) {
+            int num = 1;
+            int i = 0;
+            for (Node *it = n->first_child; it; it = it->next_sibling, i += 1) {
                 // Build this item's marker, padded so content starts at column 4
                 // with at least one trailing space.
                 Buf mk = buf_make(mb, sizeof(mb));
@@ -1036,7 +1103,7 @@ void md_render_fmt(Node *doc, char *output, int output_len) {
     Buf b = buf_make(output, output_len);
     if (doc) {
         int i = 0;
-        for (Node *c = doc->first_child; c; c = c->next_sibling, i++) {
+        for (Node *c = doc->first_child; c; c = c->next_sibling, i += 1) {
             if (i > 0) buf_write(&b, S("\n\n"));
             fmt_block(c, &b, S(""), S(""));
         }
