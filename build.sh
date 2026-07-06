@@ -25,11 +25,25 @@ CFLAGS="-O2 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -I."
 # -ffreestanding keeps the core's codegen identical to the wasm build (no hosted
 # libc assumptions in the core); libc is still linked for the consumer's IO.
 
+# No-libc check: the only undefined symbols allowed are libSystem's syscall
+# wrappers (os.c), errno (EINTR), the compiler's memcpy/memset lowerings, and
+# the stack protector runtime.
+check_nolibc() {
+    [ "${SANITIZE:-0}" = "1" ] && return 0 # sanitizer runtimes pull in libc
+    bad=$(nm -u "$1" | grep -vE '^_(read|write|open|close|mmap|munmap|memcpy|memset|bzero)$|^___(error|stack_chk_fail|stack_chk_guard)$') || true
+    if [ -n "$bad" ]; then
+        echo "$1: unexpected libc symbols:" >&2
+        echo "$bad" >&2
+        exit 1
+    fi
+}
+
 cmd=${1:-test}
 case "$cmd" in
     test)
         # Test harness: hosted consumer; test.c includes the core + os.c.
         $CC $CFLAGS -ffreestanding test/test.c -o markdown_test
+        check_nolibc markdown_test
         ./markdown_test
         ;;
     bench)
@@ -40,10 +54,12 @@ case "$cmd" in
     cli)
         # CLI: hosted consumer; markdown (file arg or stdin) -> HTML on stdout.
         $CC $CFLAGS -ffreestanding mausmark.c -o mausmark
+        check_nolibc mausmark
         ;;
     lextest)
         # Lexer only: token-level tests against the flat token stream.
         $CC $CFLAGS -ffreestanding test/lexer_test.c -o lexer_test
+        check_nolibc lexer_test
         ./lexer_test
         ;;
     lexbench)
@@ -63,13 +79,14 @@ case "$cmd" in
         WASM_LD_DIR=${WASM_LD_DIR:-$(brew --prefix lld)/bin}
         # -mbulk-memory: lower struct/loop mem ops to wasm memory.copy/fill
         # instructions instead of libc memcpy/memset calls (we have no libc).
-        # Exports: mm_convert / mm_to_tgmd / mm_parse_dom (via export_name) +
-        # __heap_base (end of static data, so JS knows where free linear
-        # memory starts).
+        # Exports: mm_parse_dom (via export_name) + __heap_base (end of static
+        # data, so JS knows where free linear memory starts).
+        # -Oz + --strip-all for download size; strip drops the name section,
+        # so wasm frames in devtools show indices, not function names.
         PATH="$WASM_LD_DIR:$PATH" "$WASM_CC" \
-            -O2 -Wall -Wextra -I. \
+            -Oz -Wall -Wextra -I. \
             --target=wasm32 -nostdlib -ffreestanding -mbulk-memory \
-            -Wl,--no-entry -Wl,--export=__heap_base \
+            -Wl,--no-entry -Wl,--export=__heap_base -Wl,--strip-all \
             wasm.c -o web/mausmark.wasm
         ls -l web/mausmark.wasm
         ;;

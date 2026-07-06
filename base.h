@@ -154,6 +154,28 @@ static inline String str_trim(String s) {
     return str_trim_right(str_trim_left(s));
 }
 
+// For the OS boundary only (argv); everything past it carries String.
+static inline String str_from_cstr(const char *s) {
+    isize n = 0;
+    while (s[n]) n++;
+    return (String){(u8 *)s, n};
+}
+
+// Decimal formatting into caller storage; buf must hold >= 21 bytes
+// (sign + 20 digits covers the i64 range). Returns a String over buf.
+static inline String str_from_i64(u8 *buf, i64 v) {
+    u8 tmp[20];
+    isize i = countof(tmp);
+    b32 neg = v < 0;
+    u64 u = neg ? (u64)-(v + 1) + 1 : (u64)v; // two-step negate: no overflow at i64 min
+    do { tmp[--i] = (u8)('0' + u % 10); u /= 10; } while (u);
+    isize n = countof(tmp) - i;
+    isize off = 0;
+    if (neg) buf[off++] = '-';
+    mem_copy(buf + off, tmp + i, n);
+    return (String){buf, off + n};
+}
+
 // -----------------------------------------------------------------------------
 // Character classification
 // -----------------------------------------------------------------------------

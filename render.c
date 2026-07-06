@@ -488,7 +488,8 @@ void md_render_html(Node *doc, char *output, int output_len, MdHtmlMode mode) {
 // =============================================================================
 
 static void dom_emit(MdDom *d, isize *cur, Node *node, LinkRef *refs) {
-    isize idx = (*cur) += 1;
+    isize idx = *cur;
+    *cur += 1;
     d->type[idx] = (u8)node->type;
     d->text[idx] = node->raw_text.data;
     d->text_len[idx] = (i32)node->raw_text.len;

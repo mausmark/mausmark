@@ -3,8 +3,16 @@
 #include "base.h"
 #include "lexer.c"
 
-#include <stdio.h>
-#include <string.h>
+#include "os.h"
+#include "os.c"
+
+static void print(String s) {
+    os_write(OS_STDOUT, s);
+}
+static void print_i64(i64 v) {
+    u8 nb[21];
+    print(str_from_i64(nb, v));
+}
 
 static int g_fail = 0;
 static u8 g_arena[1 << 20];
@@ -41,6 +49,12 @@ static const char *tok_kind_name(u8 k) {
     }
 }
 
+static void print_tok(u32 off, u32 len, const char *kind, u8 flags) {
+    print(S("    [")); print_i64(off); print(S(",")); print_i64(len);
+    print(S("] ")); print(str_from_cstr(kind));
+    print(S(" f=")); print_i64(flags); print(S("\n"));
+}
+
 static void report(const char *name, TokenStream ts, TokExp *exp, isize nexp) {
     // The stream's first token always starts a line — fold that invariant in
     // here; expectations spell out TOKF_AT_LINE_START only from line 2 on.
@@ -51,16 +65,20 @@ static void report(const char *name, TokenStream ts, TokExp *exp, isize nexp) {
         if (t.off != exp[i].off || t.len != exp[i].len || t.kind != exp[i].kind ||
             t.flags != exp[i].flags) ok = 0;
     }
-    if (ok) { printf("ok   tok: %s\n", name); return; }
+    if (ok) {
+        print(S("ok   tok: ")); print(str_from_cstr(name)); print(S("\n"));
+        return;
+    }
 
     g_fail++;
-    printf("FAIL tok: %s\n  expected %ld tokens:\n", name, (long)nexp);
+    print(S("FAIL tok: ")); print(str_from_cstr(name));
+    print(S("\n  expected ")); print_i64(nexp); print(S(" tokens:\n"));
     for (isize i = 0; i < nexp; i++)
-        printf("    [%u,%u] %s f=%u\n", exp[i].off, exp[i].len, tok_kind_name(exp[i].kind), exp[i].flags);
-    printf("  got %ld tokens:\n", (long)ts.count);
+        print_tok(exp[i].off, exp[i].len, tok_kind_name(exp[i].kind), exp[i].flags);
+    print(S("  got ")); print_i64(ts.count); print(S(" tokens:\n"));
     for (isize i = 0; i < ts.count; i++)
-        printf("    [%u,%u] %s f=%u\n", ts.tokens[i].off, ts.tokens[i].len,
-               tok_kind_name(ts.tokens[i].kind), ts.tokens[i].flags);
+        print_tok(ts.tokens[i].off, ts.tokens[i].len,
+                  tok_kind_name(ts.tokens[i].kind), ts.tokens[i].flags);
 }
 
 static void check_tokens(const char *name, const char *in, isize in_len, TokExp *exp, isize nexp) {
@@ -78,8 +96,12 @@ int main(void) {
     {
         Arena *a = arena_init(g_arena, sizeof g_arena);
         TokenStream ts = lex((String){(u8 *)"", 0}, a);
-        if (!ts.oom && ts.count == 0) printf("ok   tok: empty input\n");
-        else { g_fail++; printf("FAIL tok: empty input (got %ld tokens)\n", (long)ts.count); }
+        if (!ts.oom && ts.count == 0) print(S("ok   tok: empty input\n"));
+        else {
+            g_fail++;
+            print(S("FAIL tok: empty input (got ")); print_i64(ts.count);
+            print(S(" tokens)\n"));
+        }
     }
 
     // ---- Inline delimiters ----
@@ -229,7 +251,7 @@ int main(void) {
         char buf[80];
         for (int i = 0; i < 59; i++) buf[i] = 'a';
         buf[59] = ' ';
-        memcpy(buf + 60, "*bar*", 5);
+        mem_copy(buf + 60, "*bar*", 5);
         TokExp e19[] = {
             {0, 60, (u8)TOK_TEXT, 0}, {60, 1, (u8)TOK_EMPH, TOKF_CAN_OPEN},
             {61, 3, (u8)TOK_TEXT, 0}, {64, 1, (u8)TOK_EMPH, TOKF_CAN_CLOSE}
@@ -588,7 +610,7 @@ int main(void) {
         char buf[80];
         for (int i = 0; i < 59; i++) buf[i] = 'a';
         buf[59] = ' ';
-        memcpy(buf + 60, "<http://x>", 10);
+        mem_copy(buf + 60, "<http://x>", 10);
         TokExp e[] = {{0, 60, (u8)TOK_TEXT, 0}, {60, 10, (u8)TOK_AUTOLINK, 0}};
         check_tokens_chunk("autolink crosses chunk boundary (chunk=64)", buf, 70, 64, e, countof(e));
     }
@@ -665,7 +687,10 @@ int main(void) {
         check_tokens("ws-only line in indented code is blank", "    a\n    \n    b", 16, e, countof(e));
     }
 
-    if (g_fail) { printf("\n%d test(s) FAILED\n", g_fail); return 1; }
-    printf("\nAll lex tests PASSED\n");
+    if (g_fail) {
+        print(S("\n")); print_i64(g_fail); print(S(" test(s) FAILED\n"));
+        return 1;
+    }
+    print(S("\nAll lex tests PASSED\n"));
     return 0;
 }

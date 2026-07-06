@@ -5,13 +5,18 @@
 #include "parser.c"
 #include "render.c"
 
-#include "test.h"
-
 #include "os.h"
 #include "os.c"
 
-#include <stdio.h>
-#include <string.h>
+#include "test.h"
+
+static void print(String s)  { os_write(OS_STDOUT, s); }
+static void eprint(String s) { os_write(OS_STDERR, s); }
+static void eprint_cstr(const char *s) { eprint(str_from_cstr(s)); }
+
+static b32 cstr_eq(const char *a, const char *b) {
+    return str_eq(str_from_cstr(a), str_from_cstr(b));
+}
 
 int md_to_html(String input, char *output, int output_len, MdHtmlMode mode) {
     isize floor_size = (isize)64 * 1024 * 1024;
@@ -230,7 +235,7 @@ TEST(blockquote) {
     ASSERT(len > 0);
 
     // Quoted content is parsed as blocks (wrapped in <p>); a blank line ends it.
-    ASSERT(strcmp(output, "<blockquote><p>Hello</p></blockquote>\n\n<p>World</p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<blockquote><p>Hello</p></blockquote>\n\n<p>World</p>")));
 
     return 0;
 }
@@ -243,7 +248,7 @@ TEST(blockquote_multiparagraph) {
     ASSERT(len > 0);
 
     // Lazy line join within a quoted paragraph; ">" alone separates paragraphs.
-    ASSERT(strcmp(output, "<blockquote><p>a\nb</p><p>c</p></blockquote>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<blockquote><p>a\nb</p><p>c</p></blockquote>")));
 
     return 0;
 }
@@ -258,8 +263,7 @@ TEST(blockquote_with_code) {
     ASSERT(len > 0);
 
     // Quoted content parses as blocks: a paragraph then an indented code block.
-    ASSERT(strcmp(output,
-        "<blockquote><p>text</p><pre><code>code\n</code></pre></blockquote>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<blockquote><p>text</p><pre><code>code\n</code></pre></blockquote>")));
 
     return 0;
 }
@@ -271,7 +275,7 @@ TEST(list) {
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
 
-    ASSERT(strcmp(output, "<ul><li>Item 1</li><li>Item 2</li></ul>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<ul><li>Item 1</li><li>Item 2</li></ul>")));
 
     return 0;
 }
@@ -283,7 +287,7 @@ TEST(code_block) {
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
 
-    ASSERT(strcmp(output, "<pre><code>code\n</code></pre>\n\n<p>text</p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<pre><code>code\n</code></pre>\n\n<p>text</p>")));
 
     return 0;
 }
@@ -295,7 +299,7 @@ TEST(emphasis) {
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
 
-    ASSERT(strcmp(output, "<p><em>hello</em> world</p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<p><em>hello</em> world</p>")));
 
     return 0;
 }
@@ -307,7 +311,7 @@ TEST(code_span) {
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
 
-    ASSERT(strcmp(output, "<p><code>code</code> text</p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<p><code>code</code> text</p>")));
 
     return 0;
 }
@@ -319,7 +323,7 @@ TEST(code_span_unmatched_tick) {
     String input = S("a `b then\nmore");
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(strcmp(output, "<p>a `b then\nmore</p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<p>a `b then\nmore</p>")));
     return 0;
 }
 
@@ -333,7 +337,7 @@ TEST(code_span_wrap_is_space) {
     String input = S("wrap `a\nb` end");
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(strcmp(output, "<p>wrap <code>a b</code> end</p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<p>wrap <code>a b</code> end</p>")));
     return 0;
 }
 
@@ -344,7 +348,7 @@ TEST(strong_emphasis) {
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
 
-    ASSERT(strcmp(output, "<p><strong>bold</strong> text</p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<p><strong>bold</strong> text</p>")));
 
     return 0;
 }
@@ -358,7 +362,7 @@ TEST(html_block) {
 
     // Block-level HTML passes through verbatim (not escaped, not wrapped); the
     // following paragraph is a separate block.
-    ASSERT(strcmp(output, "<div>\n  hi\n</div>\n\n<p>text</p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<div>\n  hi\n</div>\n\n<p>text</p>")));
 
     return 0;
 }
@@ -372,8 +376,7 @@ TEST(html_block_interior_blank) {
 
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(strcmp(output,
-        "<div>\n<ol>\n\n<li>a</li>\n\n</ol>\n</div>\n\n<p>text</p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<div>\n<ol>\n\n<li>a</li>\n\n</ol>\n</div>\n\n<p>text</p>")));
 
     return 0;
 }
@@ -386,8 +389,7 @@ TEST(html_comment_blank_terminated) {
 
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(strcmp(output,
-        "<p>para</p>\n\n<!-- c -->\n\n<p>bar</p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<p>para</p>\n\n<!-- c -->\n\n<p>bar</p>")));
 
     return 0;
 }
@@ -400,8 +402,7 @@ TEST(nested_list_links) {
     ASSERT(len > 0);
 
     // List items are inline-parsed (links render); deeper indent nests a <ul>.
-    ASSERT(strcmp(output,
-        "<ul><li><a href=\"#a\">a</a><ul><li><a href=\"#b\">b</a></li></ul></li></ul>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<ul><li><a href=\"#a\">a</a><ul><li><a href=\"#b\">b</a></li></ul></li></ul>")));
 
     return 0;
 }
@@ -414,7 +415,7 @@ TEST(multiline_code_block) {
     ASSERT(len > 0);
 
     // Both indented lines belong to one block; the trailing blank ends it.
-    ASSERT(strcmp(output, "<pre><code>a\nb\n</code></pre>\n\n<p>text</p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<pre><code>a\nb\n</code></pre>\n\n<p>text</p>")));
 
     return 0;
 }
@@ -427,7 +428,7 @@ TEST(quotes_not_escaped) {
     ASSERT(len > 0);
 
     // A double quote in body text is not escaped (only attributes escape it).
-    ASSERT(strcmp(output, "<p>say \"hi\"</p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<p>say \"hi\"</p>")));
 
     return 0;
 }
@@ -440,7 +441,7 @@ TEST(reference_link) {
     ASSERT(len > 0);
 
     // [a][1] resolves against the definition; the definition line emits nothing.
-    ASSERT(strcmp(output, "<p>see <a href=\"/u\">a</a> now</p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<p>see <a href=\"/u\">a</a> now</p>")));
 
     return 0;
 }
@@ -454,7 +455,7 @@ TEST(image_inline) { // B1: real syntax is ![alt](url), not [!alt](url)
     String input = S("![alt](/u)");
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(strcmp(output, "<p><img src=\"/u\" alt=\"alt\" /></p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<p><img src=\"/u\" alt=\"alt\" /></p>")));
     return 0;
 }
 
@@ -463,7 +464,7 @@ TEST(trailing_backslash) { // B2: must not duplicate the flushed run
     String input = S("ab\\");
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(strcmp(output, "<p>ab\\</p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<p>ab\\</p>")));
     return 0;
 }
 
@@ -472,7 +473,7 @@ TEST(unclosed_emphasis_literal) { // B3: unmatched '*' stays literal
     String input = S("a*b");
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(strcmp(output, "<p>a*b</p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<p>a*b</p>")));
     return 0;
 }
 
@@ -481,7 +482,7 @@ TEST(triple_emphasis) { // B4: *** must not be silently deleted
     String input = S("***bold***");
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(strcmp(output, "<p><strong><em>bold</em></strong></p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<p><strong><em>bold</em></strong></p>")));
     return 0;
 }
 
@@ -490,7 +491,7 @@ TEST(mixed_delimiters_nest) { // B5: '*' and '_' are distinct runs
     String input = S("_*a*_");
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(strcmp(output, "<p><em><em>a</em></em></p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<p><em><em>a</em></em></p>")));
     return 0;
 }
 
@@ -504,7 +505,7 @@ TEST(intraword_asterisk) { // foo*bar*baz emphasises within the word
     String input = S("foo*bar*baz");
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(strcmp(output, "<p>foo<em>bar</em>baz</p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<p>foo<em>bar</em>baz</p>")));
     return 0;
 }
 
@@ -513,7 +514,7 @@ TEST(intraword_underscore) { // '_' behaves the same (no snake_case protection)
     String input = S("foo_bar_baz");
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(strcmp(output, "<p>foo<em>bar</em>baz</p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<p>foo<em>bar</em>baz</p>")));
     return 0;
 }
 
@@ -522,7 +523,7 @@ TEST(intraword_no_cross_word) { // mid-word opener can't reach a closer past a s
     String input = S("foo*bar baz*qux");
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(strcmp(output, "<p>foo*bar baz*qux</p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<p>foo*bar baz*qux</p>")));
     return 0;
 }
 
@@ -531,7 +532,7 @@ TEST(intraword_two_delim_cross_word) { // stray mid-word '_' + boundary closer: 
     String input = S("bl_ah blah_ blah");
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(strcmp(output, "<p>bl_ah blah_ blah</p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<p>bl_ah blah_ blah</p>")));
     return 0;
 }
 
@@ -540,7 +541,7 @@ TEST(intraword_stray_before_pair) { // stray mid-word '_' stays literal; the rea
     String input = S("bl_ah _blah_ blah");
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(strcmp(output, "<p>bl_ah <em>blah</em> blah</p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<p>bl_ah <em>blah</em> blah</p>")));
     return 0;
 }
 
@@ -549,7 +550,7 @@ TEST(intraword_no_cross_word_close) { // boundary opener, mid-word closer across
     String input = S("*blah bl*ah");
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(strcmp(output, "<p>*blah bl*ah</p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<p>*blah bl*ah</p>")));
     return 0;
 }
 
@@ -558,7 +559,7 @@ TEST(mid_word_close_across_space_literal) { // symmetric to intraword_no_cross_w
     String input = S("*a b*c");
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(strcmp(output, "<p>*a b*c</p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<p>*a b*c</p>")));
     return 0;
 }
 
@@ -567,7 +568,7 @@ TEST(punct_flanked_spans_space) { // '(' before '*' is a boundary, not a word ch
     String input = S("(*foo bar*)");
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(strcmp(output, "<p>(<em>foo bar</em>)</p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<p>(<em>foo bar</em>)</p>")));
     return 0;
 }
 
@@ -576,7 +577,7 @@ TEST(boundary_open_spans_space) { // a word-boundary opener still emphasises acr
     String input = S("*foo bar*");
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(strcmp(output, "<p><em>foo bar</em></p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<p><em>foo bar</em></p>")));
     return 0;
 }
 
@@ -585,7 +586,7 @@ TEST(dangling_opener_literal) { // leftover opener (closer consumed by inner pai
     String input = S("_a _b_");
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(strcmp(output, "<p>_a <em>b</em></p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<p>_a <em>b</em></p>")));
     return 0;
 }
 
@@ -594,7 +595,7 @@ TEST(dangling_two_openers_literal) { // two leftover openers both go literal
     String input = S("_a _b _c_");
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(strcmp(output, "<p>_a _b <em>c</em></p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<p>_a _b <em>c</em></p>")));
     return 0;
 }
 
@@ -603,7 +604,7 @@ TEST(space_after_opener_literal) { // space after the run blocks opening
     String input = S("foo* bar");
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(strcmp(output, "<p>foo* bar</p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<p>foo* bar</p>")));
     return 0;
 }
 
@@ -612,7 +613,7 @@ TEST(indented_list_marker_is_code) { // B6: 4-space indent wins over list marker
     String input = S("    * item");
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(strcmp(output, "<pre><code>* item\n</code></pre>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<pre><code>* item\n</code></pre>")));
     return 0;
 }
 
@@ -621,7 +622,7 @@ TEST(setext_only_after_paragraph) { // B7: '---' after a list line is an hr
     String input = S("* a\n---");
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(strcmp(output, "<ul><li>a</li></ul>\n\n<hr />") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<ul><li>a</li></ul>\n\n<hr />")));
     return 0;
 }
 
@@ -630,7 +631,7 @@ TEST(link_def_false_positive) { // B8: prose shaped like a def must survive
     String input = S("[word]: rest of sentence");
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(strcmp(output, "<p>[word]: rest of sentence</p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<p>[word]: rest of sentence</p>")));
     return 0;
 }
 
@@ -639,7 +640,7 @@ TEST(inline_link_title) { // B9: title must not leak into href
     String input = S("see [a](/u \"t\")");
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(strcmp(output, "<p>see <a href=\"/u\" title=\"t\">a</a></p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<p>see <a href=\"/u\" title=\"t\">a</a></p>")));
     return 0;
 }
 
@@ -651,7 +652,7 @@ TEST(link_trailing_text) {
     String input = S("[a](u) trailing text here");
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(strcmp(output, "<p><a href=\"u\">a</a> trailing text here</p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<p><a href=\"u\">a</a> trailing text here</p>")));
     return 0;
 }
 
@@ -660,7 +661,7 @@ TEST(link_surrounded_text) {
     String input = S("before [a](u) after");
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(strcmp(output, "<p>before <a href=\"u\">a</a> after</p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<p>before <a href=\"u\">a</a> after</p>")));
     return 0;
 }
 
@@ -669,7 +670,7 @@ TEST(image_trailing_text) {
     String input = S("![a](u) tail");
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(strcmp(output, "<p><img src=\"u\" alt=\"a\" /> tail</p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<p><img src=\"u\" alt=\"a\" /> tail</p>")));
     return 0;
 }
 
@@ -678,7 +679,7 @@ TEST(link_title_trailing_text) {
     String input = S("[a](/u \"t\"), then more");
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(strcmp(output, "<p><a href=\"/u\" title=\"t\">a</a>, then more</p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<p><a href=\"/u\" title=\"t\">a</a>, then more</p>")));
     return 0;
 }
 
@@ -689,7 +690,7 @@ TEST(blockquote_closed_by_blank) {
     String input = S("> q\n\nafter");
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(strcmp(output, "<blockquote><p>q</p></blockquote>\n\n<p>after</p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<blockquote><p>q</p></blockquote>\n\n<p>after</p>")));
     return 0;
 }
 
@@ -698,7 +699,7 @@ TEST(header_inline_content) { // B10: headers parse inline constructs
     String input = S("# *T*");
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(strcmp(output, "<h1><em>T</em></h1>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<h1><em>T</em></h1>")));
     return 0;
 }
 
@@ -707,7 +708,7 @@ TEST(header_closing_hashes) { // B10: trailing '#' run is stripped
     String input = S("## T ##");
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(strcmp(output, "<h2>T</h2>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<h2>T</h2>")));
     return 0;
 }
 
@@ -725,7 +726,7 @@ TEST(node_dense_input) { // B11: 64KB of tiny list items
     String input = {(u8 *)g_big_in, n};
     int len = md_to_html(input, g_big_out, sizeof(g_big_out), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(strncmp(g_big_out, "<ul><li>a</li>", 14) == 0);
+    ASSERT(str_starts_with(str_from_cstr(g_big_out), S("<ul><li>a</li>")));
     return 0;
 }
 
@@ -736,7 +737,7 @@ TEST(deep_blockquote_nesting) { // 50k '>' markers: no per-level recursion/recop
     String input = {(u8 *)g_big_in, depth + 1};
     int len = md_to_html(input, g_big_out, sizeof(g_big_out), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(strncmp(g_big_out, "<blockquote>", 12) == 0);
+    ASSERT(str_starts_with(str_from_cstr(g_big_out), S("<blockquote>")));
     return 0;
 }
 
@@ -757,14 +758,16 @@ TEST(deep_emphasis_nesting) { // "*a"*10k + "*": no per-level recursion
 
 static int check_html(const char *in, const char *expected) {
     char output[4096];
-    String input = {(u8 *)in, (int)strlen(in)};
+    String input = str_from_cstr(in);
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     if (len <= 0) {
-        fprintf(stderr, "md_to_html failed for: %s\n", in);
+        eprint(S("md_to_html failed for: ")); eprint_cstr(in); eprint(S("\n"));
         return 1;
     }
-    if (strcmp(output, expected) != 0) {
-        fprintf(stderr, "input:    %s\nexpected: %s\nactual:   %s\n", in, expected, output);
+    if (!cstr_eq(output, expected)) {
+        eprint(S("input:    ")); eprint_cstr(in);
+        eprint(S("\nexpected: ")); eprint_cstr(expected);
+        eprint(S("\nactual:   ")); eprint_cstr(output); eprint(S("\n"));
         return 1;
     }
     return 0;
@@ -841,7 +844,7 @@ TEST(quote_para_leading_trim) { // '>   text' == '> text'
     String input = S(">   text\n> y");
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(strcmp(output, "<blockquote><p>text\ny</p></blockquote>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<blockquote><p>text\ny</p></blockquote>")));
     return 0;
 }
 
@@ -852,7 +855,7 @@ TEST(hard_line_break) { // 2+ trailing spaces -> <br />
     ASSERT(len > 0);
     // Markdown.pl: s/ {2,}\n/ <br \/>\n/ — one space kept before the tag;
     // a single trailing space is not a break and stays.
-    ASSERT(strcmp(output, "<p>a <br />\nb \nc</p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<p>a <br />\nb \nc</p>")));
     return 0;
 }
 
@@ -861,7 +864,7 @@ TEST(ordered_list_ol) { // digit markers render <ol>
     String input = S("1. a\n2. b");
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(strcmp(output, "<ol><li>a</li><li>b</li></ol>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<ol><li>a</li><li>b</li></ol>")));
     return 0;
 }
 
@@ -870,7 +873,7 @@ TEST(link_def_next_line_title) { // title may sit alone on the following line
     String input = S("see [a][1]\n\n[1]: /u\n    \"t\"");
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(strcmp(output, "<p>see <a href=\"/u\" title=\"t\">a</a></p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<p>see <a href=\"/u\" title=\"t\">a</a></p>")));
     return 0;
 }
 
@@ -879,8 +882,7 @@ TEST(entity_passthrough) { // &copy; / &#169; / &#xA9; stay literal in body text
     String input = S("AT&T &copy; &#169; &#xA9; a&b &bogus &;");
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(strcmp(output,
-        "<p>AT&amp;T &copy; &#169; &#xA9; a&amp;b &amp;bogus &amp;;</p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<p>AT&amp;T &copy; &#169; &#xA9; a&amp;b &amp;bogus &amp;;</p>")));
     return 0;
 }
 
@@ -889,7 +891,7 @@ TEST(entity_in_code_escaped) { // code contexts always escape '&'
     String input = S("`&copy;`");
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(strcmp(output, "<p><code>&amp;copy;</code></p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<p><code>&amp;copy;</code></p>")));
     return 0;
 }
 
@@ -898,7 +900,7 @@ TEST(code_span_space_strip) { // `` ` `` -> <code>`</code>
     String input = S("a `` ` `` b");
     int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(strcmp(output, "<p>a <code>`</code> b</p>") == 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<p>a <code>`</code> b</p>")));
     return 0;
 }
 
@@ -973,12 +975,17 @@ static char g_fmt_arena_a[1 << 19];
 static char g_fmt_arena_b[1 << 19];
 
 static int check_fmt(const char *in, const char *expected) {
-    String input = {(u8 *)in, (isize)strlen(in)};
+    String input = str_from_cstr(in);
     Node *doc = md_parse(input, g_fmt_arena_a, (isize)sizeof g_fmt_arena_a);
-    if (!doc) { fprintf(stderr, "fmt: parse failed for [%s]\n", in); return 1; }
+    if (!doc) {
+        eprint(S("fmt: parse failed for [")); eprint_cstr(in); eprint(S("]\n"));
+        return 1;
+    }
     md_render_fmt(doc, g_fmt_out, (int)sizeof g_fmt_out);
-    if (strcmp(g_fmt_out, expected) != 0) {
-        fprintf(stderr, "FMT mismatch\n  in : [%s]\n  got: [%s]\n  exp: [%s]\n", in, g_fmt_out, expected);
+    if (!cstr_eq(g_fmt_out, expected)) {
+        eprint(S("FMT mismatch\n  in : [")); eprint_cstr(in);
+        eprint(S("]\n  got: [")); eprint_cstr(g_fmt_out);
+        eprint(S("]\n  exp: [")); eprint_cstr(expected); eprint(S("]\n"));
         return 1;
     }
     return 0;
@@ -986,14 +993,18 @@ static int check_fmt(const char *in, const char *expected) {
 
 // Parse, format, re-parse, and require an identical AST (md_ast_equal).
 static int check_roundtrip(const char *in) {
-    String input = {(u8 *)in, (isize)strlen(in)};
+    String input = str_from_cstr(in);
     Node *a = md_parse(input, g_fmt_arena_a, (isize)sizeof g_fmt_arena_a);
-    if (!a) { fprintf(stderr, "rt: parse A failed for [%s]\n", in); return 1; }
+    if (!a) {
+        eprint(S("rt: parse A failed for [")); eprint_cstr(in); eprint(S("]\n"));
+        return 1;
+    }
     md_render_fmt(a, g_fmt_out, (int)sizeof g_fmt_out);
-    String f = {(u8 *)g_fmt_out, (isize)strlen(g_fmt_out)};
+    String f = str_from_cstr(g_fmt_out);
     Node *b = md_parse(f, g_fmt_arena_b, (isize)sizeof g_fmt_arena_b);
     if (!b || !md_ast_equal(a, b)) {
-        fprintf(stderr, "ROUNDTRIP mismatch\n  in : [%s]\n  fmt: [%s]\n", in, g_fmt_out);
+        eprint(S("ROUNDTRIP mismatch\n  in : [")); eprint_cstr(in);
+        eprint(S("]\n  fmt: [")); eprint_cstr(g_fmt_out); eprint(S("]\n"));
         return 1;
     }
     return 0;
@@ -1193,36 +1204,44 @@ static char g_md_arena[4 << 20];     // 4 MB parse arena
 static char g_norm_a[1 << 19];       // normalized actual
 static char g_norm_e[1 << 17];       // normalized expected
 
-static long read_file(const char *path, char *buf, long cap) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return -1;
-    size_t n = fread(buf, 1, (size_t)cap, f);
-    fclose(f);
-    return (long)n;
+static isize read_file(String path, char *buf, isize cap) {
+    File f = os_open_read(path);
+    if (!file_valid(f)) return -1;
+    isize n = 0;
+    while (n < cap) {
+        isize got = os_read(f, (u8 *)buf + n, cap - n);
+        if (got <= 0) break;
+        n += got;
+    }
+    os_close(f);
+    return n;
 }
 
 // Write a normalized HTML buffer one token per line (newline before each '<'
 // and after each '>') so `git diff --no-index` aligns on real content changes.
-static void write_pretty(const char *path, const char *s, long n) {
-    FILE *f = fopen(path, "wb");
-    if (!f) return;
-    for (long k = 0; k < n; k++) {
-        char c = s[k];
-        if (c == '<' && k > 0) fputc('\n', f);
-        fputc(c, f);
-        if (c == '>') fputc('\n', f);
+static char g_pretty[1 << 20]; // 2x the largest normalized buffer (every byte can gain a newline)
+static void write_pretty(String path, const char *s, isize n) {
+    File f = os_create(path);
+    if (!file_valid(f)) return;
+    Buf b = buf_make(g_pretty, countof(g_pretty));
+    for (isize k = 0; k < n; k++) {
+        u8 c = (u8)s[k];
+        if (c == '<' && k > 0) buf_byte(&b, '\n');
+        buf_byte(&b, c);
+        if (c == '>') buf_byte(&b, '\n');
     }
-    fclose(f);
+    os_write(f, (String){(u8 *)b.data, b.len});
+    os_close(f);
 }
 
 // Tag-boundary normalization: drop whitespace adjacent to a tag boundary
 // (between '>' and '<'), collapse other whitespace runs to a single space, trim
 // ends. This compares HTML for functional equivalence, ignoring the formatting
 // whitespace Markdown.pl emits between/inside elements.
-static long normalize_html(const char *src, long n, char *dst, long cap) {
-    long o = 0;
+static isize normalize_html(const char *src, isize n, char *dst, isize cap) {
+    isize o = 0;
     int pending_ws = 0;
-    for (long i = 0; i < n; i++) {
+    for (isize i = 0; i < n; i++) {
         u8 c = (u8)src[i];
         if (char_is_space(c)) { pending_ws = 1; continue; }
         if (pending_ws) {
@@ -1237,45 +1256,57 @@ static long normalize_html(const char *src, long n, char *dst, long cap) {
 
 // Render one fixture and compare (tag-boundary normalized) against its golden.
 // Writes /tmp/mm_<name>_{expected,actual}.txt for `git diff --no-index`.
-static void run_conformance(const char *name, const char *text_path, const char *expected_path) {
-    long in_len  = read_file(text_path, g_md_input, (long)sizeof g_md_input);
-    long exp_len = read_file(expected_path, g_md_expected, (long)sizeof g_md_expected);
+static void conformance_status(String name, String status) {
+    print(S("CONFORMANCE[")); print(name); print(S("]: ")); print(status);
+}
+
+static void run_conformance(String name, String text_path, String expected_path) {
+    isize in_len  = read_file(text_path, g_md_input, countof(g_md_input));
+    isize exp_len = read_file(expected_path, g_md_expected, countof(g_md_expected));
     if (in_len < 0 || exp_len < 0) {
-        printf("CONFORMANCE[%s]: SKIP (fixtures not found; run from repo root)\n", name);
+        conformance_status(name, S("SKIP (fixtures not found; run from repo root)\n"));
         return;
     }
 
-    String input = {(u8 *)g_md_input, (isize)in_len};
+    String input = {(u8 *)g_md_input, in_len};
     Node *doc = md_parse(input, g_md_arena, (isize)sizeof g_md_arena);
     if (!doc) {
-        printf("CONFORMANCE[%s]: FAIL (md_parse returned NULL)\n", name);
+        conformance_status(name, S("FAIL (md_parse returned NULL)\n"));
         return;
     }
     md_render_html(doc, g_md_output, (int)sizeof g_md_output, MD_HTML_FRAGMENT);
 
-    long out_len = 0;
-    while (out_len < (long)sizeof g_md_output && g_md_output[out_len] != '\0') out_len++;
+    isize out_len = 0;
+    while (out_len < countof(g_md_output) && g_md_output[out_len] != '\0') out_len++;
 
-    long na = normalize_html(g_md_output,   out_len, g_norm_a, (long)sizeof g_norm_a);
-    long ne = normalize_html(g_md_expected, exp_len, g_norm_e, (long)sizeof g_norm_e);
+    isize na = normalize_html(g_md_output,   out_len, g_norm_a, countof(g_norm_a));
+    isize ne = normalize_html(g_md_expected, exp_len, g_norm_e, countof(g_norm_e));
 
-    char exp_file[64], act_file[64];
-    snprintf(exp_file, sizeof exp_file, "/tmp/mm_%s_expected.txt", name);
-    snprintf(act_file, sizeof act_file, "/tmp/mm_%s_actual.txt", name);
+    u8 exp_store[64], act_store[64], nb[21];
+    Buf eb = buf_make(exp_store, countof(exp_store));
+    buf_write(&eb, S("/tmp/mm_")); buf_write(&eb, name); buf_write(&eb, S("_expected.txt"));
+    Buf ab = buf_make(act_store, countof(act_store));
+    buf_write(&ab, S("/tmp/mm_")); buf_write(&ab, name); buf_write(&ab, S("_actual.txt"));
+    String exp_file = {eb.data, eb.len};
+    String act_file = {ab.data, ab.len};
     write_pretty(exp_file, g_norm_e, ne);
     write_pretty(act_file, g_norm_a, na);
 
     if (na == ne) {
-        long i = 0;
+        isize i = 0;
         while (i < na && g_norm_a[i] == g_norm_e[i]) i++;
         if (i == na) {
-            printf("CONFORMANCE[%s]: PASS (%ld normalized bytes)\n", name, na);
+            conformance_status(name, S("PASS ("));
+            print(str_from_i64(nb, na)); print(S(" normalized bytes)\n"));
             return;
         }
     }
 
-    printf("CONFORMANCE[%s]: FAIL (normalized: expected %ld bytes, actual %ld). Diff:\n", name, ne, na);
-    printf("  git diff --no-index %s %s\n", exp_file, act_file);
+    conformance_status(name, S("FAIL (normalized: expected "));
+    print(str_from_i64(nb, ne)); print(S(" bytes, actual "));
+    print(str_from_i64(nb, na)); print(S("). Diff:\n"));
+    print(S("  git diff --no-index ")); print(exp_file);
+    print(S(" ")); print(act_file); print(S("\n"));
 }
 
 static void conformance_check(void) {
@@ -1474,9 +1505,11 @@ int main(void) {
     int failed = run_all_tests();
     conformance_check(); // informational; does not affect exit status yet
     if (failed) {
-        fprintf(stderr, "\n=== %d tests FAILED ===\n", failed);
+        u8 nb[21];
+        eprint(S("\n=== ")); eprint(str_from_i64(nb, failed));
+        eprint(S(" tests FAILED ===\n"));
         return 1;
     }
-    printf("=== All tests PASSED ===\n");
+    print(S("=== All tests PASSED ===\n"));
     return 0;
 }

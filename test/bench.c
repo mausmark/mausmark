@@ -19,10 +19,10 @@
 #include "parser.c"
 #include "render.c"
 
-#include "test.h"
-
 #include "os.h"
 #include "os.c"
+
+#include "test.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

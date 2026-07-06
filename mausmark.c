@@ -8,9 +8,7 @@
 #include "os.h"
 #include "os.c"
 
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
+static void eprint(String s) { os_write(OS_STDERR, s); }
 
 // Convenience entry: provision an arena, parse, render. Buffer-size policy is an
 // OS-layer decision (this is the syscall boundary; the core stays freestanding).
@@ -41,131 +39,185 @@ int md_to_html(String input, char *output, int output_len, MdHtmlMode mode) {
 
     // Length of the NUL-terminated rendered output.
     int len = 0;
-    while (len < output_len && output[len] != '\0') len++;
+    while (len < output_len && output[len] != '\0') len += 1;
 
     os_free(arena_buf, arena_size);
     return len;
 }
 
-// Read an entire stream into a malloc'd buffer (grows as needed). Returns length,
-// or -1 on read/alloc error. Used for both files and stdin (no seek assumed).
-static long read_all(FILE *f, char **out) {
-    size_t cap = 1 << 16, n = 0;
-    char *buf = malloc(cap);
+// Read an entire stream into one large reservation: pages commit lazily on
+// first touch, so physical memory tracks the input size, not the cap (same
+// rationale as the md_to_html arena). No seek assumed, works for stdin.
+// Returns length, or -1 on read error / input exceeding the reservation.
+#define INPUT_CAP ((isize)1 << 30)
+static isize read_all(File f, u8 **out) {
+    u8 *buf = os_alloc(INPUT_CAP);
     if (!buf) return -1;
+    isize n = 0;
     for (;;) {
-        if (n == cap) {
-            cap *= 2;
-            char *grown = realloc(buf, cap);
-            if (!grown) { free(buf); return -1; }
-            buf = grown;
+        if (n == INPUT_CAP) {
+            os_free(buf, INPUT_CAP);
+            return -1;
+        } // input too large
+        isize got = os_read(f, buf + n, INPUT_CAP - n);
+        if (got < 0) {
+            os_free(buf, INPUT_CAP);
+            return -1;
         }
-        size_t got = fread(buf + n, 1, cap - n, f);
-        n += got;
         if (got == 0) break;
+        n += got;
     }
-    if (ferror(f)) { free(buf); return -1; }
     *out = buf;
-    return (long)n;
+    return n;
 }
 
 // `format` subcommand: parse, re-emit as canonical Markdown, then re-parse the
 // output and require an identical AST. A mismatch is treated as a bug — nothing
 // is written and the process exits non-zero.
-static int run_format(const char *prog, const char *path) {
-    FILE *f = path ? fopen(path, "rb") : stdin;
-    if (!f) {
-        fprintf(stderr, "%s: cannot open %s\n", prog, path);
+static int run_format(String prog, String path) {
+    File f = path.len ? os_open_read(path) : OS_STDIN;
+    if (!file_valid(f)) {
+        eprint(prog);
+        eprint(S(": cannot open "));
+        eprint(path);
+        eprint(S("\n"));
         return 1;
     }
-    char *src = NULL;
-    long n = read_all(f, &src);
-    if (path) fclose(f);
+    u8 *src = NULL;
+    isize n = read_all(f, &src);
+    if (path.len) os_close(f);
     if (n < 0) {
-        fprintf(stderr, "%s: read failed\n", prog);
+        eprint(prog);
+        eprint(S(": read failed\n"));
         return 1;
     }
 
-    int out_cap = (int)(n * 8 + (1 << 16));
+    isize out_cap = n * 8 + (1 << 16);
     isize arena_size = n * 128 + (1 << 16);
     if (arena_size < 64 * 1024 * 1024) arena_size = 64 * 1024 * 1024;
-    char *out = malloc((size_t)out_cap);
-    void *arena_a = malloc((size_t)arena_size);
-    void *arena_b = malloc((size_t)arena_size);
+    char *out = os_alloc(out_cap);
+    void *arena_a = os_alloc(arena_size);
+    void *arena_b = os_alloc(arena_size);
     if (!out || !arena_a || !arena_b) {
-        fprintf(stderr, "%s: out of memory\n", prog); return 1;
-    }
-
-    String input = {(u8 *)src, (isize)n};
-    Node *doc_a = md_parse(input, arena_a, arena_size);
-    if (!doc_a) { fprintf(stderr, "%s: parse failed\n", prog); return 1; }
-    md_render_fmt(doc_a, out, out_cap);
-    int wrote = 0;
-    while (wrote < out_cap && out[wrote] != '\0') wrote++;
-
-    String formatted = {(u8 *)out, (isize)wrote};
-    Node *doc_b = md_parse(formatted, arena_b, arena_size);
-    if (!doc_b || !md_ast_equal(doc_a, doc_b)) {
-        fprintf(stderr, "%s: format round-trip mismatch (AST changed); refusing to emit\n", prog);
+        eprint(prog);
+        eprint(S(": out of memory\n"));
         return 1;
     }
 
-    fwrite(out, 1, (size_t)wrote, stdout);
-    free(out); free(src); free(arena_a); free(arena_b);
+    String input = {src, n};
+    Node *doc_a = md_parse(input, arena_a, arena_size);
+    if (!doc_a) {
+        eprint(prog);
+        eprint(S(": parse failed\n"));
+        return 1;
+    }
+    md_render_fmt(doc_a, out, (int)out_cap);
+    isize wrote = 0;
+    while (wrote < out_cap && out[wrote] != '\0') wrote += 1;
+
+    String formatted = {(u8 *)out, wrote};
+    Node *doc_b = md_parse(formatted, arena_b, arena_size);
+    if (!doc_b || !md_ast_equal(doc_a, doc_b)) {
+        eprint(prog);
+        eprint(S(": format round-trip mismatch (AST changed); refusing to emit\n"));
+        return 1;
+    }
+
+    os_write(OS_STDOUT, formatted);
+    os_free(out, out_cap);
+    os_free(src, INPUT_CAP);
+    os_free(arena_a, arena_size);
+    os_free(arena_b, arena_size);
     return 0;
 }
 
 int main(int argc, char **argv) {
-    if (argc >= 2 && strcmp(argv[1], "format") == 0) {
-        return run_format(argv[0], argc >= 3 ? argv[2] : NULL);
+    String prog = str_from_cstr(argv[0]);
+    if (argc >= 2 && str_eq(str_from_cstr(argv[1]), S("format"))) {
+        return run_format(prog, argc >= 3 ? str_from_cstr(argv[2]) : (String){0});
     }
 
     MdHtmlMode mode = MD_HTML_FRAGMENT;
     int tgmd = 0;
-    const char *path = NULL;
+    String path = {0};
     for (int i = 1; i < argc; i += 1) {
         if (argv[i][0] == '-' && argv[i][1]) {
-            if (argv[i][1] == '-' && argv[i][2] == 'f' /* --full */) mode = MD_HTML_FULL;
-            else if (argv[i][1] == '-' && argv[i][2] == 't' /* --tgmd */) tgmd = 1;
-            else { fprintf(stderr, "usage: %s [--full|--tgmd] [file] | %s format [file]\n", argv[0], argv[0]); return 2; }
+            if (argv[i][1] == '-' && argv[i][2] == 'f' /* --full */) {
+                mode = MD_HTML_FULL;
+            } else if (argv[i][1] == '-' && argv[i][2] == 't' /* --tgmd */) {
+                tgmd = 1;
+            } else {
+                eprint(S("usage: "));
+                eprint(prog);
+                eprint(S(" [--full|--tgmd] [file] | "));
+                eprint(prog);
+                eprint(S(" format [file]\n"));
+                return 2;
+            }
         } else {
-            path = argv[i];
+            path = str_from_cstr(argv[i]);
         }
     }
 
-    FILE *f = path ? fopen(path, "rb") : stdin;
-    if (!f) { fprintf(stderr, "%s: cannot open %s\n", argv[0], path); return 1; }
+    File f = path.len ? os_open_read(path) : OS_STDIN;
+    if (!file_valid(f)) {
+        eprint(prog);
+        eprint(S(": cannot open "));
+        eprint(path);
+        eprint(S("\n"));
+        return 1;
+    }
 
-    char *src = NULL;
-    long n = read_all(f, &src);
-    if (path) fclose(f);
-    if (n < 0) { fprintf(stderr, "%s: read failed\n", argv[0]); return 1; }
+    u8 *src = NULL;
+    isize n = read_all(f, &src);
+    if (path.len) os_close(f);
+    if (n < 0) {
+        eprint(prog);
+        eprint(S(": read failed\n"));
+        return 1;
+    }
 
     // AST + HTML both run above the source size; over-provision the output buffer.
-    int out_cap = (int)(n * 8 + (1 << 16));
-    char *out = malloc((size_t)out_cap);
-    if (!out) { fprintf(stderr, "%s: out of memory\n", argv[0]); return 1; }
+    isize out_cap = n * 8 + (1 << 16);
+    char *out = os_alloc(out_cap);
+    if (!out) {
+        eprint(prog);
+        eprint(S(": out of memory\n"));
+        return 1;
+    }
 
-    String input = {(u8 *)src, (isize)n};
-    int wrote;
+    String input = {src, n};
+    isize wrote;
     if (tgmd) {
         isize arena_size = n * 128 + (1 << 16);
         if (arena_size < (isize)64 * 1024 * 1024) arena_size = (isize)64 * 1024 * 1024;
-        void *arena = malloc((size_t)arena_size);
-        if (!arena) { fprintf(stderr, "%s: out of memory\n", argv[0]); return 1; }
+        void *arena = os_alloc(arena_size);
+        if (!arena) {
+            eprint(prog);
+            eprint(S(": out of memory\n"));
+            return 1;
+        }
         Node *doc = md_parse(input, arena, arena_size);
-        if (!doc) { fprintf(stderr, "%s: conversion failed\n", argv[0]); return 1; }
-        md_render_tgmd(doc, out, out_cap);
+        if (!doc) {
+            eprint(prog);
+            eprint(S(": conversion failed\n"));
+            return 1;
+        }
+        md_render_tgmd(doc, out, (int)out_cap);
         wrote = 0;
-        while (wrote < out_cap && out[wrote] != '\0') wrote++;
-        free(arena);
+        while (wrote < out_cap && out[wrote] != '\0') wrote += 1;
+        os_free(arena, arena_size);
     } else {
-        wrote = md_to_html(input, out, out_cap, mode);
-        if (wrote < 0) { fprintf(stderr, "%s: conversion failed\n", argv[0]); return 1; }
+        wrote = md_to_html(input, out, (int)out_cap, mode);
+        if (wrote < 0) {
+            eprint(prog);
+            eprint(S(": conversion failed\n"));
+            return 1;
+        }
     }
 
-    fwrite(out, 1, (size_t)wrote, stdout);
-    free(out);
-    free(src);
+    os_write(OS_STDOUT, (String){(u8 *)out, wrote});
+    os_free(out, out_cap);
+    os_free(src, INPUT_CAP);
     return 0;
 }
