@@ -1309,6 +1309,20 @@ static int tok_is_block_starter(u8 k) {
    );
 }
 
+// Does the line [ls, nl) start a list that may interrupt a paragraph?
+// CommonMark restricts this: the item must be non-empty, and an ordered list
+// must start at 1 (so "The year is\n2. foo" stays one paragraph). A bullet or
+// "1." with content qualifies. The empty-item case shows up as a TOK_BLANK
+// immediately after the marker (lex emits it for "- " with no content).
+static int list_interrupts_para(const Token *T, isize ls, isize nl, const u8 *D) {
+    u8 k = T[ls].kind;
+    if (k != (u8)TOK_BULLET && k != (u8)TOK_ORDERED) return 0;
+    if (ls + 1 >= nl || T[ls + 1].kind == (u8)TOK_BLANK) return 0; // empty item
+    // Ordered marker token covers "<digits>."; only "1." interrupts.
+    if (k == (u8)TOK_ORDERED && !(T[ls].len == 2 && D[T[ls].off] == '1')) return 0;
+    return 1;
+}
+
 // -----------------------------------------------------------------------------
 // Block parser: walks lex's token stream line by line (TOKF_AT_LINE_START).
 // Ported from parser.c parse_blocks_tok onto lex's vocabulary: container
@@ -1703,6 +1717,7 @@ static void parse_blocks(Parser *p, Node *parent) {
                 isize nl2 = ti + 1;
                 while (nl2 < NT && !(T[nl2].flags & TOKF_AT_LINE_START)) nl2 += 1;
                 if (T[ls2].kind == (u8)TOK_BLANK) break;
+                if (list_interrupts_para(T, ls2, nl2, D)) break;
                 u32 e2 = T[nl2 - 1].off + T[nl2 - 1].len;
                 para_append(p, &para, ls2, nl2, T[ls2].off, e2);
                 ti = nl2;
