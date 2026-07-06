@@ -2,7 +2,7 @@
 set -e
 
 CC=${CC:-gcc}
-CFLAGS="-O2 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -I."
+CFLAGS="-O2 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Isrc"
 
 # Optional: Address + Undefined Behavior sanitizers
 [ "${SANITIZE:-0}" = "1" ] && CFLAGS="$CFLAGS -fsanitize=address,undefined -fno-omit-frame-pointer"
@@ -53,7 +53,7 @@ case "$cmd" in
         ;;
     cli)
         # CLI: hosted consumer; markdown (file arg or stdin) -> HTML on stdout.
-        $CC $CFLAGS -ffreestanding mausmark.c -o mausmark
+        $CC $CFLAGS -ffreestanding src/mausmark.c -o mausmark
         check_nolibc mausmark
         ;;
     lextest)
@@ -69,8 +69,8 @@ case "$cmd" in
         ;;
     debug)
         # Debug build: no optimization, debug symbols for cli.
-        CFLAGS="-O0 -g -Wall -Wextra -Wpedantic -Wshadow -Wconversion -I."
-        $CC $CFLAGS -ffreestanding mausmark.c -o mausmark_debug
+        CFLAGS="-O0 -g -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Isrc"
+        $CC $CFLAGS -ffreestanding src/mausmark.c -o mausmark_debug
         ;;
     wasm)
         # Browser build: wasm.c is a sibling os-layer (unity TU, no mmap).
@@ -84,10 +84,10 @@ case "$cmd" in
         # -Oz + --strip-all for download size; strip drops the name section,
         # so wasm frames in devtools show indices, not function names.
         PATH="$WASM_LD_DIR:$PATH" "$WASM_CC" \
-            -Oz -Wall -Wextra -I. \
+            -Oz -Wall -Wextra -Isrc \
             --target=wasm32 -nostdlib -ffreestanding -mbulk-memory \
             -Wl,--no-entry -Wl,--export=__heap_base -Wl,--strip-all \
-            wasm.c -o web/mausmark.wasm
+            src/wasm.c -o web/mausmark.wasm
         ls -l web/mausmark.wasm
         ;;
     *)
