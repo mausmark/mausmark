@@ -106,6 +106,15 @@ static inline b32 is_ascii_punct(u8 c) {
            (c >= '[' && c <= '`') || (c >= '{' && c <= '~');
 }
 
+// Word char for the intraword emphasis rule: an ASCII byte that is neither
+// whitespace nor punctuation. Non-ASCII bytes (>= 0x80) are boundaries, so
+// Unicode punctuation such as em/en-dashes and curly quotes doesn't glue
+// emphasis delimiters into a "word" (their trailing UTF-8 bytes would slip
+// past is_ascii_punct otherwise). Non-ASCII letters count as boundaries too.
+static inline b32 is_word_char(u8 c) {
+    return c != 0 && c < 0x80 && !char_is_space(c) && !is_ascii_punct(c);
+}
+
 // Canonical inline-special set (12 bytes): the only bytes the inline tokenizer
 // stops on. This 256-byte table is the SCALAR fallback (non-NEON builds and the
 // <64-byte tail of each chunk); the hot path is the nibble-pair NEON classifier
@@ -1559,8 +1568,8 @@ static isize scan_inline(String input, isize off, isize len, const u64 *sp,
             u8 next = j < n ? d[j] : 0;        // (dead prefix / seam '\n'), as the
             b32 can_open = next != 0 && !char_is_space(next);   // original lex did
             b32 can_close = prev != 0 && !char_is_space(prev);
-            b32 word_open = can_open && prev != 0 && !char_is_space(prev) && !is_ascii_punct(prev);
-            b32 word_close = can_close && next != 0 && !char_is_space(next) && !is_ascii_punct(next);
+            b32 word_open = can_open && is_word_char(prev);
+            b32 word_close = can_close && is_word_char(next);
             if (can_open || can_close) {
                 NLR_FLUSH();
                 u8 fl = (u8)((can_open ? TOKF_CAN_OPEN : 0) | (can_close ? TOKF_CAN_CLOSE : 0)

@@ -588,6 +588,15 @@ TEST(punct_flanked_spans_space) { // '(' before '*' is a boundary, not a word ch
     return 0;
 }
 
+TEST(unicode_punct_flanked_spans_space) { // em-dash before '*', curly quote after: Unicode punct is a boundary
+    char output[1024];
+    String input = S("blah\xE2\x80\x94*Some Dude*\xE2\x80\x9D");
+    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<p>blah\xE2\x80\x94<em>Some Dude</em>\xE2\x80\x9D</p>")));
+    return 0;
+}
+
 TEST(boundary_open_spans_space) { // a word-boundary opener still emphasises across spaces
     char output[1024];
     String input = S("*foo bar*");
@@ -1489,6 +1498,7 @@ int run_all_tests(void) {
     failed += test_intraword_no_cross_word_close();
     failed += test_mid_word_close_across_space_literal();
     failed += test_punct_flanked_spans_space();
+    failed += test_unicode_punct_flanked_spans_space();
     failed += test_boundary_open_spans_space();
     failed += test_dangling_opener_literal();
     failed += test_dangling_two_openers_literal();
