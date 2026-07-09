@@ -2,8 +2,10 @@
 *.o
 **/*.o
 mausmark
+mausmark_bench
 mausmark_debug
 mausmark_debug.dSYM/
+mausmark_test
 web/*.wasm
 
 # IDE/config

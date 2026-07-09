@@ -1408,11 +1408,17 @@ static NlStop scan_nl_stop(String input, Arena *a) {
     if (!r.nl || !r.stop || !r.sp) { r.nl = NULL; return r; }
     r.words = words;
     const u8 *d = input.data;
-    // Only the trailing (partial) word is OR'd by the scalar tail without a
-    // prior full-word store; zero it up front.
+#if defined(__aarch64__)
     r.nl[words - 1] = 0;
     r.stop[words - 1] = 0;
     r.sp[words - 1] = 0;
+#else
+    for (isize w = 0; w < words; w += 1) {
+        r.nl[w] = 0;
+        r.stop[w] = 0;
+        r.sp[w] = 0;
+    }
+#endif
     isize j = 0;
 #if defined(__aarch64__)
     uint8x16_t nlc = vdupq_n_u8('\n');
