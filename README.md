@@ -8,8 +8,8 @@ resolution) belong to the renderer.
     allocations, no I/O. All memory comes from a single caller-provided arena,
     so the caller controls where memory lives and how much is used, and the
     parser runs in any environment that can call a C function.
--   Fast: parses and renders a typical web article (~10 KB) in ~8 µs and a book
-    (Moby-Dick, 1.2 MB) in ~0.36 ms on an M3 Pro — ~1.3–3.2 GB/s depending on
+-   Fast: parses and renders a typical web article (~10 KB) in ~7.5 µs and a book
+    (Moby-Dick, 1.2 MB) in ~0.32 ms on an M3 Pro — ~1.3–3.6 GB/s depending on
     syntax density and size; see [Performance](#performance).
 -   Single translation unit, no build system or link step. The same source
     compiles to native or `wasm32`.
@@ -55,7 +55,12 @@ Current intentional choices and gaps:
     (`md_flatten_dom`) renderers — only `md_render_html` resolves today, so those
     paths emit an empty url for reference links;
 -   support leading whitespace before ordered-list numbers so items align by the
-    dot (` 9.` / `10.`).
+    dot (` 9.` / `10.`);
+-   review overall memory usage / arena ownership: the HTML renderer allocates
+    scratch (escape bitmap, reference-def list) into the parse arena and caches
+    it on the doc, so parse and render share one arena's lifetime and budget;
+-   inputs are limited to 4 GB: `Token.off`/`len` are `u32` to keep the token
+    at a 16-byte stride. Larger inputs are unsupported (not just untested).
 
 ## Embedding
 
@@ -88,12 +93,17 @@ are informational (single machine, M3 Pro, sanitizer-free builds).
 
 | Input                                    | scan | parse | render | parse+render | vs memcpy |
 |------------------------------------------|-----:|------:|-------:|-------------:|----------:|
-| `mobydick.md` (1.2 MB, prose ~183 B/line)      | 20.4 GB/s | 4.8 GB/s | 18.3 GB/s | 3.2 GB/s | ~25× |
-| `mobydick-hard.md` (1.2 MB, wrapped ~80 B/line) | 19.1 GB/s | 3.2 GB/s | 15.1 GB/s | 2.3 GB/s | ~35× |
+| `mobydick.md` (1.2 MB, prose ~183 B/line)      | 19.7 GB/s | 5.5 GB/s | 17.4 GB/s | 3.6 GB/s | ~22× |
+| `mobydick-hard.md` (1.2 MB, wrapped ~80 B/line) | 18.9 GB/s | 3.7 GB/s | 14.9 GB/s | 2.6 GB/s | ~31× |
 
 A typical web article (~10 KB, link/refdef-dense) runs parse+render at
-~1.3 GB/s (~8 µs). The aspirational target is parse+render within 10× of
+~1.3 GB/s (~7.5 µs). The aspirational target is parse+render within 10× of
 memcpy; the fixtures are currently over it (see the last column).
+
+The scan substrate (newline / special-byte / escape bitmaps) is SIMD on both
+targets: NEON on arm64, WebAssembly SIMD128 on `wasm32` (built with `-msimd128`,
+sharing the same nibble-pair lookup tables). The SIMD128 path is ~1.1–1.3× the
+scalar wasm build on the same inputs.
 
 ## Benchmarking & profiling
 

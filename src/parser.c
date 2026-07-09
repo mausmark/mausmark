@@ -5,28 +5,24 @@
 //
 // Amalgamation unit: #included into a platform root (mausmark.c / test.c /
 // bench.c) after base.h + parser.h, forming one TU per binary. render.c is
-// included after this and reuses neon_nonzero_mask below.
+// included after this; generic SIMD/bit helpers it shares (neon_nonzero_mask,
+// bits64) live in base.h.
 // ============================================================================
 #ifndef PARSER_C
 #define PARSER_C
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
+#elif defined(__wasm_simd128__)
+#include <wasm_simd128.h>
 #endif
 
 // ----------------------------------------------------------------------------
-// Scan + inline helpers (formerly lexer.c): token types, char classes, the
-// special-byte table, the autolink/inline-HTML span scanner, ws/indent scans,
-// and the HTML-block-start classifier. Shared by the inline resolver and the
-// block pass below.
+// Scan + inline helpers: token types, char classes, the special-byte table,
+// the autolink/inline-HTML span scanner, ws/indent scans, and the
+// HTML-block-start classifier. Shared by the inline resolver and the block
+// pass below.
 // ----------------------------------------------------------------------------
-#if defined(__aarch64__)
-static inline u64 neon_nonzero_mask(uint8x16_t v) {
-    uint8x16_t t = vtstq_u8(v, v);
-    return vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(t), 4)), 0);
-}
-// 1 bit per byte over a 64-byte block (four lanes); bit j set iff lane byte j is
-#endif
 
 typedef enum {
     // The actual content
@@ -55,7 +51,7 @@ typedef enum {
 // bytes adjacent to the run — the parser’s delimiter-stack algorithm consumes
 // these directly instead of re-reading the input. AT_LINE_START marks the
 // first token of each source line (incl. prefix markers): the parser walks
-// lines by it — there is no newline token (mirrors lexer.h TOKF_AT_LINE_START).
+// lines by it — there is no newline token.
 enum {
     TOKF_CAN_OPEN = 1,
     TOKF_CAN_CLOSE = 2,
@@ -76,6 +72,20 @@ typedef struct {
     // 4+4+1+1+2 = 12, compiler pads to 16
 } Token;
 
+// Inline construct mask: which delimiter classes the tokenizer may emit in a
+// given context. A cleared bit means those bytes stay literal text. Top-level
+// content enables everything (IM_ALL); nested contexts drop bits (e.g. link
+// text clears IM_LINK — a link cannot contain another link, so '[' is a plain
+// char there, saving the wasted link-parse attempt).
+enum {
+    IM_EMPH  = 1,   // * _  emphasis / strong
+    IM_CODE  = 2,   // `    code spans
+    IM_LINK  = 4,   // [ ] ! ( )  links / images
+    IM_ANGLE = 8,   // <    autolink / inline HTML
+    IM_CURLY = 16,  // { }  (reserved for brace extensions)
+    IM_ALL   = IM_EMPH | IM_CODE | IM_LINK | IM_ANGLE | IM_CURLY,
+};
+
 // Escapee set (original Markdown):
 // \ ` * _ { } [ ] ( ) # + - . !
 // Backslash followed by any of these: skip backslash, include char in text token.
@@ -91,30 +101,23 @@ static inline b32 is_escapee(u8 c) {
 }
 
 // ASCII punctuation — flanking neighbour class.
-static inline b32 lex_punct(u8 c) {
+static inline b32 is_ascii_punct(u8 c) {
     return (c >= '!' && c <= '/') || (c >= ':' && c <= '@') ||
            (c >= '[' && c <= '`') || (c >= '{' && c <= '~');
 }
 
-// Is byte one of the 17 specials? 256-byte table. This is the SCALAR fallback
-// (non-NEON builds, and the <64-byte tail of each chunk); the hot path is the
-// nibble-pair NEON classifier in lex_special_bitmap below.
-// Specials: \ (0x5C), ` (0x60), * (0x2A), _ (0x5F), { (0x7B), } (0x7D),
-//           [ (0x5B), ] (0x5D), ( (0x28), ) (0x29), # (0x23), + (0x2B),
-//           - (0x2D), . (0x2E), ! (0x21), < (0x3C), > (0x3E)
+// Canonical inline-special set (12 bytes): the only bytes the inline tokenizer
+// stops on. This 256-byte table is the SCALAR fallback (non-NEON builds and the
+// <64-byte tail of each chunk); the hot path is the nibble-pair NEON classifier
+// (g_lo_lut/g_hi_lut) in scan_nl_stop / leaf_sp. The two encodings must agree —
+// test.c's special_set_consistency asserts they do over all 256 bytes.
+// Specials: ! (0x21), ( (0x28), ) (0x29), * (0x2A), < (0x3C), [ (0x5B),
+//           \ (0x5C), ] (0x5D), _ (0x5F), ` (0x60), { (0x7B), } (0x7D).
+// (Block markers #, +, -, ., > carry no inline meaning and are NOT here: the
+// block pass reads content bytes directly and never consults this set.)
 static const u8 g_special[256] = {
-    ['!'] = 1, ['#'] = 1, ['('] = 1, [')'] = 1, ['*'] = 1, ['+'] = 1,
-    ['-'] = 1, ['.'] = 1, ['/'] = 0, ['0'] = 0, ['1'] = 0, ['2'] = 0, ['3'] = 0, ['4'] = 0, ['5'] = 0, ['6'] = 0,
-    ['7'] = 0, ['8'] = 0, ['9'] = 0, [':'] = 0, [';'] = 0, ['<'] = 1, ['='] = 0, ['>'] = 1,
-    ['?'] = 0, ['@'] = 0, ['A'] = 0, ['B'] = 0, ['C'] = 0, ['D'] = 0, ['E'] = 0, ['F'] = 0,
-    ['G'] = 0, ['H'] = 0, ['I'] = 0, ['J'] = 0, ['K'] = 0, ['L'] = 0, ['M'] = 0,
-    ['N'] = 0, ['O'] = 0, ['P'] = 0, ['Q'] = 0, ['R'] = 0, ['S'] = 0, ['T'] = 0,
-    ['U'] = 0, ['V'] = 0, ['W'] = 0, ['X'] = 0, ['Y'] = 0, ['Z'] = 0, ['['] = 1,
-    ['\\'] = 1, [']'] = 1, ['^'] = 0, ['_'] = 1, ['`'] = 1, ['a'] = 0, ['b'] = 0,
-    ['c'] = 0, ['d'] = 0, ['e'] = 0, ['f'] = 0, ['g'] = 0, ['h'] = 0, ['i'] = 0,
-    ['j'] = 0, ['k'] = 0, ['l'] = 0, ['m'] = 0, ['n'] = 0, ['o'] = 0, ['p'] = 0,
-    ['q'] = 0, ['r'] = 0, ['s'] = 0, ['t'] = 0, ['u'] = 0, ['v'] = 0, ['w'] = 0,
-    ['x'] = 0, ['y'] = 0, ['z'] = 0, ['{'] = 1, ['|'] = 0, ['}'] = 1, ['~'] = 0
+    ['!'] = 1, ['('] = 1, [')'] = 1, ['*'] = 1, ['<'] = 1, ['['] = 1,
+    ['\\'] = 1, [']'] = 1, ['_'] = 1, ['`'] = 1, ['{'] = 1, ['}'] = 1,
 };
 
 static inline b32 is_special(u8 c) {
@@ -125,7 +128,7 @@ static inline b32 is_special(u8 c) {
 // an autolink (<scheme:...> / <addr@domain>) or inline HTML (<tag ...>, </tag>,
 // <tag/>, <!-- ... -->). Returns the byte length of the span (covering '<'..'>'),
 // 0 if none. *kind = TOK_AUTOLINK or TOK_HTML_INLINE on success.
-static isize lex_angle(const u8 *d, isize i, isize le, u8 *kind) {
+static isize scan_angle(const u8 *d, isize i, isize le, u8 *kind) {
     // Autolink first: no whitespace or '<' inside, ends at '>'.
     {
         isize j = i + 1;
@@ -192,7 +195,7 @@ static isize lex_angle(const u8 *d, isize i, isize le, u8 *kind) {
 // fast path (columns == bytes); the per-byte column math runs only when a tab
 // is actually present in the leading run -- rare, so the hot per-line prologue
 // stays the plain byte scan it was before tabs were handled.
-static inline isize lex_ws_scan(const u8 *d, isize n, isize s, isize *colp) {
+static inline isize scan_ws(const u8 *d, isize n, isize s, isize *colp) {
     isize k = s;
     while (k < n && d[k] == ' ') k += 1;
     isize col = k - s;
@@ -207,9 +210,8 @@ static inline isize lex_ws_scan(const u8 *d, isize n, isize s, isize *colp) {
 }
 
 // One indent unit at d[pos..]: 4 spaces, or 0-3 spaces followed by a tab
-// (input is not detabbed; mirrors parser.c's scan_indent_unit). Returns bytes
-// consumed, 0 if no full unit is present.
-static inline isize lex_indent_unit(const u8 *d, isize pos, isize e) {
+// (input is not detabbed). Returns bytes consumed, 0 if no full unit present.
+static inline isize indent_unit(const u8 *d, isize pos, isize e) {
     isize i = pos;
     isize sp = 0;
     while (sp < 4 && i < e && d[i] == ' ') {
@@ -221,15 +223,13 @@ static inline isize lex_indent_unit(const u8 *d, isize pos, isize e) {
     return 0;
 }
 
-static const struct { const char *name; u8 len; } g_lex_block_tags[] = {
+static const struct { const char *name; u8 len; } g_block_tags[] = {
     {"p", 1}, {"div", 3}, {"blockquote", 10}, {"pre", 3}, {"table", 5},
     {"dl", 2}, {"ol", 2}, {"ul", 2}, {"address", 7}, {"script", 6},
     {"noscript", 8}, {"form", 4}, {"fieldset", 8}, {"iframe", 6}, {"math", 4},
     {"ins", 3}, {"del", 3}, {"h1", 2}, {"h2", 2}, {"h3", 2}, {"h4", 2},
     {"h5", 2}, {"h6", 2}, {"hr", 2},
 };
-
-static inline u8 lex_lower(u8 c) { return (c >= 'A' && c <= 'Z') ? (u8)(c + 32) : c; }
 
 static b32 is_html_block_start(const u8 *d, isize s, isize e) {
     if (s + 1 >= e || d[s] != '<') return 0;
@@ -240,11 +240,11 @@ static b32 is_html_block_start(const u8 *d, isize s, isize e) {
     while (i < e && char_is_alnum(d[i])) i += 1;
     isize len = i - ts;
     if (len == 0 || len > 10) return 0; // longest block tag: "blockquote"
-    for (isize t = 0; t < (isize)(sizeof g_lex_block_tags / sizeof *g_lex_block_tags); t += 1) {
-        if ((isize)g_lex_block_tags[t].len != len) continue;
-        const char *tag = g_lex_block_tags[t].name;
+    for (isize t = 0; t < (isize)(sizeof g_block_tags / sizeof *g_block_tags); t += 1) {
+        if ((isize)g_block_tags[t].len != len) continue;
+        const char *tag = g_block_tags[t].name;
         isize j = 0;
-        while (j < len && lex_lower(d[ts + j]) == (u8)tag[j]) j += 1;
+        while (j < len && ascii_lower(d[ts + j]) == (u8)tag[j]) j += 1;
         if (j == len) return 1;
     }
     return 0;
@@ -323,7 +323,7 @@ struct Node {
 };
 
 // -----------------------------------------------------------------------------
-// AST helpers (lexer-agnostic; duplicated from parser.c).
+// AST helpers.
 // -----------------------------------------------------------------------------
 static Node *node_create(Arena *a, NodeType type) {
     Node *n = arena_alloc(a, sizeof(Node));
@@ -354,10 +354,6 @@ static LinkData *node_link_data(Arena *a, Node *n) {
     return ld;
 }
 
-static int ascii_lower(u8 c) {
-    return (c >= 'A' && c <= 'Z') ? c + 32 : c;
-}
-
 static int str_eq_ci(String a, String b) {
     if (a.len != b.len) return 0;
     for (isize i = 0; i < a.len; i += 1) {
@@ -377,7 +373,7 @@ static LinkRef *lookup_ref(LinkRef *head, String id) {
 }
 
 // -----------------------------------------------------------------------------
-// AST-only public API (lexer-agnostic; duplicated from parser.c).
+// AST-only public API.
 // -----------------------------------------------------------------------------
 isize md_node_size(void) { return (isize)sizeof(Node); }
 
@@ -386,12 +382,6 @@ isize md_node_count(Node *doc) {
     isize n = 1;
     for (Node *c = doc->first_child; c; c = c->next_sibling) n += md_node_count(c);
     return n;
-}
-
-static int str_bytes_eq(String a, String b) {
-    if (a.len != b.len) return 0;
-    for (isize i = 0; i < a.len; i += 1) if (a.data[i] != b.data[i]) return 0;
-    return 1;
 }
 
 typedef struct { Node *cur; Node *ret[16]; int rsp; } ChildIter;
@@ -456,7 +446,7 @@ int md_ast_equal(Node *a, Node *b) {
     if (!a || !b) return 0;
     if (a->type != b->type) return 0;
     if (a->level != b->level) return 0;
-    if (!str_bytes_eq(a->raw_text, b->raw_text)) return 0;
+    if (!str_eq(a->raw_text, b->raw_text)) return 0;
     switch (a->type) {
         case NODE_LINK:
         case NODE_IMAGE:
@@ -465,7 +455,7 @@ int md_ast_equal(Node *a, Node *b) {
             String ua = la ? la->url : (String){0}, ub = lb ? lb->url : (String){0};
             String ta = la ? la->title : (String){0}, tb = lb ? lb->title : (String){0};
             String na = la ? la->label : (String){0}, nb = lb ? lb->label : (String){0};
-            if (!str_bytes_eq(ua, ub) || !str_bytes_eq(ta, tb) || !str_bytes_eq(na, nb)) return 0;
+            if (!str_eq(ua, ub) || !str_eq(ta, tb) || !str_eq(na, nb)) return 0;
             break;
         }
         case NODE_LIST:
@@ -505,40 +495,21 @@ void md_free(Node *doc) {
 // Parser context. The block pass (parse_doc, below) owns block structure in one
 // line-driven pass over the scan substrate; inline content is resolved per leaf
 // (resolve_segs -> resolve_tokens) over the raw input, zero-copy where possible.
-// This struct is a lightweight cursor: `pos` is used only by the refdef and
-// HTML-block bridges (parse_link_def / parse_html_block), which read raw lines.
+// The inline resolver needs the output arena plus a scratch arena for the
+// transient token arrays of any re-tokenized nested spans (link text).
 // =============================================================================
 typedef struct {
     Arena *arena;
-    String input;
-    int pos;          // raw cursor for the refdef / HTML-block bridges only
-    int has_refs;     // set when a link reference definition is parsed
+    Arena *scratch;
 } Parser;
-
-// -----------------------------------------------------------------------------
-// Raw-line helpers.
-// -----------------------------------------------------------------------------
-static String read_line(Parser *p) {
-    int start = p->pos;
-    p->pos = (int)scan_newline(p->input.data, start, p->input.len);
-    int len = p->pos - start;
-    if (p->pos < p->input.len) p->pos += 1; // consume '\n'
-    return (String){p->input.data + start, len};
-}
-
-static String peek_line(Parser *p) {
-    int start = p->pos;
-    int end = (int)scan_newline(p->input.data, start, p->input.len);
-    return (String){p->input.data + start, end - start};
-}
 
 static int is_blank(String s) {
     for (isize i = 0; i < s.len; i += 1) if (!char_is_space(s.data[i])) return 0;
     return 1;
 }
 
-// Setext underline (ported from parser.c parser_is_setext_underline): a line
-// of >= 3 identical '='/'-' and nothing else. 1 for h1, 2 for h2, 0 otherwise.
+// Setext underline: a line of >= 3 identical '='/'-' and nothing else.
+// 1 for h1, 2 for h2, 0 otherwise.
 static int setext_underline(String line) {
     if (line.len < 3) return 0;
     u8 c = line.data[0];
@@ -550,7 +521,7 @@ static int setext_underline(String line) {
 }
 
 // A line that is nothing but a closed quoted/paren title (any leading ws):
-// the optional continuation line of a link definition. (Ported from parser.c.)
+// the optional continuation line of a link definition.
 static int parse_title_line(String line, String *title) {
     int i = 0;
     while (i < line.len && (line.data[i] == ' ' || line.data[i] == '\t')) i += 1;
@@ -570,7 +541,6 @@ static int parse_title_line(String line, String *title) {
 
 // Parse "[id]: url \"title\"" (id up to 3 spaces indent). Returns 1 on match.
 // The title may instead sit alone on `next`; *used_next reports that.
-// (Ported from parser.c.)
 static int parse_link_def(String line, String next, String *id, String *url,
                           String *title, int *used_next) {
     *used_next = 0;
@@ -630,8 +600,9 @@ static int parse_link_def(String line, String next, String *id, String *url,
 }
 
 // -----------------------------------------------------------------------------
-// HTML block body scan (raw bridge; the ENTRY decision is lex's TOK_HTML_LINE —
-// this only finds where the block ends, spanning interior blanks for named tags).
+// HTML block body scan (raw bridge; the ENTRY decision is is_html_block_start,
+// called from parse_doc — this only finds where the block ends, spanning
+// interior blanks for named tags).
 // -----------------------------------------------------------------------------
 
 static int close_tag_at(String line, int i, String name) {
@@ -660,32 +631,39 @@ static int line_has_close_tag(String line, String name, int anywhere) {
     return 0;
 }
 
-static Node *parse_html_block(Parser *p) {
-    Node *html = node_create(p->arena, NODE_HTML);
-    if (!html) return NULL;
-    int start = p->pos;
-    String first = peek_line(p);
+// Consume an HTML block starting at `start` (input offset). Walks lines via the
+// newline bitmap; sets *pos_out to where parsing resumes and returns the node.
+static Node *parse_html_block(Arena *a, String input, const u64 *nl, isize start, isize *pos_out) {
+    const u8 *d = input.data;
+    isize n = input.len;
+    Node *html = node_create(a, NODE_HTML);
+    if (!html) { *pos_out = start; return NULL; }
+    isize first_end = bits_next(nl, start, n);
+    String first = {(u8 *)d + start, first_end - start};
     String name = {0};
     int has_close = 0;
     if (first.len >= 2 && first.data[1] != '!') {
-        int i = 1;
+        isize i = 1;
         if (first.data[i] == '/') i += 1;
-        int s = i;
+        isize s = i;
         while (i < first.len && char_is_alnum(first.data[i])) i += 1;
         name = str_slice(first, s, i - s);
         has_close = !str_eq_ci(name, S("hr"));
     }
-    int end = start;
+    isize pos = start;
+    isize end = start;
     int found = 0;
     int opening = 1;
-    int blank_end = -1;
-    int blank_pos = -1;
-    while (p->pos < p->input.len) {
-        int line_start = p->pos;
-        String line = read_line(p);
+    isize blank_end = -1;
+    isize blank_pos = -1;
+    while (pos < n) {
+        isize line_start = pos;
+        isize le = bits_next(nl, pos, n);
+        String line = {(u8 *)d + pos, le - pos};
+        pos = le < n ? le + 1 : n;
         if (is_blank(line)) {
             if (!has_close) {
-                p->pos = line_start;
+                pos = line_start;
                 break;
             }
             if (blank_end < 0) {
@@ -694,8 +672,8 @@ static Node *parse_html_block(Parser *p) {
             }
             continue;
         }
-        end = line_start + (int)line.len;
-        if (has_close && line_has_close_tag(line, name, opening)) {
+        end = line_start + line.len;
+        if (has_close && line_has_close_tag(line, name, (int)opening)) {
             found = 1;
             break;
         }
@@ -703,9 +681,10 @@ static Node *parse_html_block(Parser *p) {
     }
     if (has_close && !found && blank_end >= 0) {
         end = blank_end;
-        p->pos = blank_pos;
+        pos = blank_pos;
     }
-    html->raw_text = str_slice(p->input, start, end - start);
+    html->raw_text = str_slice(input, start, end - start);
+    *pos_out = pos;
     return html;
 }
 
@@ -720,8 +699,17 @@ static Node *parse_html_block(Parser *p) {
 
 
 // The assembled graf: token array `t[0..n)` sliced against byte store `D`,
-// content ending at byte offset `end` (in D coordinates).
-typedef struct { const u8 *D; isize end; Token *t; isize n; } Graf;
+// content ending at byte offset `end` (in D coordinates). `dlen`/`sp` describe
+// the whole byte store (length + special bitmap) so a nested span (link text)
+// can be re-tokenized in place with a reduced mask.
+typedef struct {
+    const u8 *D;
+    isize end;
+    Token *t;
+    isize n;
+    isize dlen;
+    const u64 *sp;
+} Graf;
 
 // Trim whitespace off the graf's outer edges. The edges live inside the first/
 // last TEXT tokens (markers and delimiter runs never carry outer whitespace);
@@ -750,10 +738,20 @@ static void graf_trim(Graf *g) {
     g->end = g->n ? (isize)(g->t[g->n - 1].off + g->t[g->n - 1].len) : 0;
 }
 
+// Index of the TOK_CODE that closes the code span opened at tk[i] (the next
+// equal-length backtick run), or n if the run never closes. Single source of
+// truth for code-span matching, shared by the zero-copy pre-scan below and the
+// resolver, so the two agree on where a span ends.
+static inline isize code_span_match(const Token *tk, isize n, isize i) {
+    isize j = i + 1;
+    while (j < n && !(tk[j].kind == (u8)TOK_CODE && tk[j].len == tk[i].len)) j += 1;
+    return j;
+}
+
 // A zero-copy multi-line graf can't serve constructs that need the joined
 // byte view: a code span whose closer sits on a later line (its slice would
 // carry the next line's container prefix), a link whose "](...)" completion
-// is not on its own line, and a '<' retry (lex_angle scans raw bytes past the
+// is not on its own line, and a '<' retry (scan_angle scans raw bytes past the
 // seam). Detect them on the assembled token array — TOKF_SEAM marks the line
 // boundaries — and send those grafs to the copy path. Conservative failures
 // only cost the copy, not correctness.
@@ -762,9 +760,7 @@ static int graf_zero_copy_ok(const u8 *d, isize dlen, const Token *tk, isize n) 
         Token t = tk[i];
         if (t.kind == (u8)TOK_ANGLE_OPEN) return 0;
         if (t.kind == (u8)TOK_CODE) {
-            // Mirror the resolver's matching: next TOK_CODE of equal length.
-            isize j = i + 1;
-            while (j < n && !(tk[j].kind == (u8)TOK_CODE && tk[j].len == t.len)) j += 1;
+            isize j = code_span_match(tk, n, i);
             if (j < n) {
                 for (isize s = i + 1; s < j; s += 1) if (tk[s].flags & TOKF_SEAM) return 0;
                 i = j + 1;
@@ -808,14 +804,17 @@ static int graf_zero_copy_ok(const u8 *d, isize dlen, const Token *tk, isize n) 
 }
 
 
+// Forward decl: the resolver re-tokenizes link text (defined below).
+static isize scan_inline(String input, isize off, isize len, const u64 *sp,
+                         Token *t, isize count, int at_line_start, u32 mask);
+
 // -----------------------------------------------------------------------------
-// Token-driven inline resolver (ported from parser.c resolve_inline; consumes
-// the graf's lex tokens instead of re-lexing the graf text).
+// Token-driven inline resolver: consumes the graf's tokens with a delimiter
+// stack, building the inline node subtree.
 // -----------------------------------------------------------------------------
 
 // Build a link/image from a slice starting at '[' or '!['. Sets *consumed to the
 // bytes used and returns the node, or NULL when there is no closing ']'.
-// (Ported verbatim from parser.c parse_link_slice.)
 // txt_start/txt_end (out, relative to `text`) bound the link-text bytes so the
 // caller can inline-resolve them; 0/0 for an image (alt stays literal).
 static Node *parse_link_slice(Parser *p, String text, int *consumed, int *txt_start, int *txt_end) {
@@ -920,8 +919,7 @@ static Node *parse_link_slice(Parser *p, String text, int *consumed, int *txt_st
 }
 
 // Build the node for a resolved angle span: NODE_LINK for an autolink (email
-// urls get a mailto: prefix), NODE_HTML for inline HTML. (From parser.c
-// resolve_inline's TOK_AUTOLINK / TOK_HTML_INLINE cases.)
+// urls get a mailto: prefix), NODE_HTML for inline HTML.
 static Node *angle_node(Parser *p, const u8 *D, u32 off, u32 len, u8 kind) {
     if (kind == (u8)TOK_HTML_INLINE) {
         Node *raw = node_create(p->arena, NODE_HTML);
@@ -950,7 +948,7 @@ static Node *angle_node(Parser *p, const u8 *D, u32 off, u32 len, u8 kind) {
     return link;
 }
 
-static Node *resolve_tokens(Parser *p, Graf g) {
+static Node *resolve_tokens(Parser *p, Graf g, u32 mask) {
     Node *root = node_create(p->arena, NODE_SPAN);
     if (!root || g.n == 0) return root;
     const u8 *D = g.D;
@@ -990,8 +988,7 @@ static Node *resolve_tokens(Parser *p, Graf g) {
         if ((t.flags & TOKF_AT_LINE_START) && ro >= 0 && (isize)t.off > re) FLUSH();
         switch (t.kind) {
         case TOK_CODE: {
-            isize j = i + 1;
-            while (j < n && !(tk[j].kind == (u8)TOK_CODE && tk[j].len == t.len)) j += 1;
+            isize j = code_span_match(tk, n, i);
             if (j < n) {
                 FLUSH();
                 isize cs = (isize)(t.off + t.len);
@@ -1041,7 +1038,7 @@ static Node *resolve_tokens(Parser *p, Graf g) {
             // the whole graf (the joined lines), where a multi-line tag or
             // autolink can complete — same view production's graf re-lex had.
             u8 akind = 0;
-            isize alen = lex_angle(D, t.off, g.end, &akind);
+            isize alen = scan_angle(D, t.off, g.end, &akind);
             if (alen) {
                 FLUSH();
                 node_link_child(parent, tailp, angle_node(p, D, t.off, (u32)alen, akind));
@@ -1076,20 +1073,32 @@ static Node *resolve_tokens(Parser *p, Graf g) {
             Node *link = parse_link_slice(p, sub, &consumed, &txt_s, &txt_e);
             if (link) {
                 FLUSH();
-                // Link text is inline content: resolve the tokens inside [...]
-                // into the link's children (emphasis, code, inline HTML), rather
-                // than the flat text node parse_link_slice left. (Image alt stays
-                // literal: txt_e == txt_s.)
+                // Link text is inline content: resolve it into the link's
+                // children (emphasis, code, inline HTML) rather than the flat
+                // text node parse_link_slice left. Links can't nest, so re-lex
+                // the [...] byte range with IM_LINK cleared — '[' etc. inside
+                // become literal text (no wasted link-parse attempt), and the
+                // reduced token stream resolves like any other span. (Image alt
+                // stays literal: txt_e == txt_s.)
                 if (txt_e > txt_s) {
-                    u32 a_off = t.off + (u32)txt_s, b_off = t.off + (u32)txt_e;
-                    isize a = i + 1, b = i + 1;
-                    while (b < n && (isize)(tk[b].off + tk[b].len) <= (isize)b_off) b += 1;
-                    while (a < b && (isize)tk[a].off < (isize)a_off) a += 1;
-                    if (b > a) {
-                        Graf gt = {D, (isize)b_off, (Token *)tk + a, b - a};
-                        Node *inner = resolve_tokens(p, gt);
+                    isize a_off = (isize)(t.off + (u32)txt_s);
+                    isize b_off = (isize)(t.off + (u32)txt_e);
+                    u32 child_mask = mask & ~(u32)IM_LINK;
+                    // The link-text token array is transient: it feeds this one
+                    // resolve and dies. Bracket it with a scratch mark/restore so
+                    // a paragraph packed with links reuses one region instead of
+                    // piling a per-link array on top of the leaf's token array.
+                    Arena *sc = p->scratch;
+                    u8 *save = sc->ptr;
+                    Token *lt = arena_alloc_nozero(sc, (2 * (b_off - a_off) + 2) * (isize)sizeof(Token));
+                    if (lt) {
+                        String vv = {(u8 *)D, g.dlen};
+                        isize lc = scan_inline(vv, a_off, b_off - a_off, g.sp, lt, 0, 0, child_mask);
+                        Graf gt = {D, b_off, lt, lc, g.dlen, g.sp};
+                        Node *inner = resolve_tokens(p, gt, child_mask);
                         if (inner) link->first_child = inner->first_child;
                     }
+                    sc->ptr = save;
                 }
                 node_link_child(parent, tailp, link);
                 u32 endoff = t.off + (u32)consumed;
@@ -1249,7 +1258,7 @@ static Node *resolve_tokens(Parser *p, Graf g) {
 
 // Markdown.pl's _DoHardBreaks runs after emphasis, over the whole graf:
 // " {2,}\n" -> " <br />\n". The graf was parsed with the spaces in place, so
-// split the text nodes after the fact. (Ported from parser.c para_break_pass.)
+// split the text nodes after the fact.
 static void para_break_pass(Arena *a, Node *node) {
     for (Node *child = node->first_child; child; child = child->next_sibling) {
         if (child->type == NODE_CODE_SPAN) continue;
@@ -1277,12 +1286,8 @@ static void para_break_pass(Arena *a, Node *node) {
     }
 }
 
-
-// Single-line inline content (headers): assemble tokens [ts, te) as a trimmed
-// zero-copy graf and resolve. Splices the children into `parent`.
-
 // -----------------------------------------------------------------------------
-// Container stack (blockquotes, lists, list items) — copied from parser.c.
+// Container stack (blockquotes, lists, list items).
 // -----------------------------------------------------------------------------
 enum { C_QUOTE, C_LIST, C_ITEM };
 enum { CONT_MAX = 96 };
@@ -1293,18 +1298,6 @@ typedef struct {
     Node *node;
     Node *tail;
 } Container;
-
-static int scan_indent_unit(String s, int off) {
-    int i = off;
-    int sp = 0;
-    while (sp < 4 && i < s.len && s.data[i] == ' ') {
-        i += 1;
-        sp += 1;
-    }
-    if (sp == 4) return i - off;
-    if (i < s.len && s.data[i] == '\t') return i + 1 - off;
-    return 0;
-}
 
 static int scan_quote(String s, int off) {
     int i = off;
@@ -1323,17 +1316,17 @@ static int scan_quote(String s, int off) {
     return i - off;
 }
 
-// Raw prefix match — used only by the refdef bridge's next-line lookahead
-// (the token walk uses match_prefix_tok below).
+// Match the open containers' line prefixes against a raw line; returns how many
+// levels matched and sets *off past the consumed prefix bytes.
 static int match_prefix(const Container *stk, int depth, String raw, isize *off) {
     isize o = 0;
     int m = 0;
     for (; m < depth; m += 1) {
         if (stk[m].kind == C_LIST) continue;
-        int n = (
+        isize n = (
             stk[m].kind == C_QUOTE
             ? scan_quote(raw, (int)o)
-            : scan_indent_unit(raw, (int)o)
+            : indent_unit(raw.data, o, raw.len)
         );
         if (n == 0) break;
         o += n;
@@ -1355,26 +1348,18 @@ static void cont_pop(Container *stk, int *depth) {
 // ----------------------------------------------------------------------------
 // SIMD scan substrate + block/inline driver.
 // ----------------------------------------------------------------------------
-#if defined(__aarch64__)
-// 1 bit per byte over a 64-byte block (four lanes): bit j set iff lane byte j is
-// nonzero. Same packing bits_next consumes.
-static inline u64 bits64(uint8x16_t v0, uint8x16_t v1, uint8x16_t v2, uint8x16_t v3) {
-    static const u8 bitsel[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
-    uint8x16_t bm = vld1q_u8(bitsel);
-    uint8x16_t t0 = vandq_u8(v0, bm), t1 = vandq_u8(v1, bm);
-    uint8x16_t t2 = vandq_u8(v2, bm), t3 = vandq_u8(v3, bm);
-    uint8x16_t s0 = vpaddq_u8(t0, t1), s1 = vpaddq_u8(t2, t3);
-    s0 = vpaddq_u8(s0, s1);
-    s0 = vpaddq_u8(s0, s0);
-    return vgetq_lane_u64(vreinterpretq_u64_u8(s0), 0);
-}
+#if defined(__aarch64__) || defined(__wasm_simd128__)
 // Nibble-pair special LUTs: byte c is special iff lo_lut[lo(c)] & hi_lut[hi(c)].
+// Encodes the 12-byte g_special set above (one bit per high-nibble group:
+// hi 0x2->1, 0x3->2, 0x5->4, 0x6->8, 0x7->16). Both the NEON (vqtbl1q_u8) and
+// wasm (wasm_i8x16_swizzle) classifiers index these tables; kept in sync with
+// the scalar g_special by the consistency test in test.c.
 static const u8 g_lo_lut[16] = {
-    0x02, 0x04, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00,
-    0x04, 0x04, 0x04, 0x0d, 0x11, 0x0d, 0x14, 0x01,
+    0x08, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x01, 0x01, 0x01, 0x14, 0x06, 0x14, 0x00, 0x04,
 };
 static const u8 g_hi_lut[16] = {
-    0x00, 0x00, 0x04, 0x10, 0x00, 0x01, 0x02, 0x08,
+    0x00, 0x00, 0x01, 0x02, 0x00, 0x04, 0x08, 0x10,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 };
 #endif
@@ -1396,6 +1381,22 @@ static b32 is_hr(const u8 *d, isize cs, isize le) {
 }
 
 typedef struct { u64 *nl; u64 *stop; u64 *sp; isize words; } NlStop;
+
+// Stop-bit word for a 64-byte block: for each newline in nlw, set the bit iff
+// the next byte does NOT begin a lowercase letter (a run of such lines is
+// provably paragraph continuation — the graf fast-path hops over it). Pure
+// scalar; shared by the NEON and wasm classify loops so they cannot diverge.
+static inline u64 stop_bits(const u8 *d, isize j, isize n, u64 nlw) {
+    u64 sw = 0, m = nlw;
+    while (m) {
+        isize b = __builtin_ctzll(m);
+        m &= m - 1;
+        isize i = j + b;
+        u8 c = (i + 1 < n) ? (u8)(d[i + 1] | 0x20) : 0;
+        if (!(c >= 'a' && c <= 'z')) sw |= 1ULL << b;
+    }
+    return sw;
+}
 
 static NlStop scan_nl_stop(String input, Arena *a) {
     NlStop r = {0};
@@ -1440,16 +1441,27 @@ static NlStop scan_nl_stop(String input, Arena *a) {
         uint8x16_t l3 = vqtbl1q_u8(lo_lut, vandq_u8(a3, nib)), h3 = vqtbl1q_u8(hi_lut, vshrq_n_u8(a3, 4));
         r.sp[j >> 6] = bits64(vtstq_u8(l0, h0), vtstq_u8(l1, h1),
                                   vtstq_u8(l2, h2), vtstq_u8(l3, h3));
-        u64 sw = 0;
-        u64 m = nlw;
-        while (m) {
-            isize b = __builtin_ctzll(m);
-            m &= m - 1;
-            isize i = j + b;
-            u8 c = (i + 1 < n) ? (u8)(d[i + 1] | 0x20) : 0;
-            if (!(c >= 'a' && c <= 'z')) sw |= 1ULL << b;
-        }
-        r.stop[j >> 6] = sw;
+        r.stop[j >> 6] = stop_bits(d, j, n, nlw);
+    }
+#elif defined(__wasm_simd128__)
+    v128_t nlc = wasm_i8x16_splat('\n');
+    v128_t lo_lut = wasm_v128_load(g_lo_lut), hi_lut = wasm_v128_load(g_hi_lut);
+    v128_t nib = wasm_i8x16_splat(0x0F), zero = wasm_i8x16_splat(0);
+    for (; j + 64 <= n; j += 64) {
+        v128_t a0 = wasm_v128_load(d + j), a1 = wasm_v128_load(d + j + 16);
+        v128_t a2 = wasm_v128_load(d + j + 32), a3 = wasm_v128_load(d + j + 48);
+        u64 nlw = wasm_bits64(
+            wasm_i8x16_eq(a0, nlc), wasm_i8x16_eq(a1, nlc),
+            wasm_i8x16_eq(a2, nlc), wasm_i8x16_eq(a3, nlc));
+        r.nl[j >> 6] = nlw;
+        v128_t l0 = wasm_i8x16_swizzle(lo_lut, wasm_v128_and(a0, nib)), h0 = wasm_i8x16_swizzle(hi_lut, wasm_u8x16_shr(a0, 4));
+        v128_t l1 = wasm_i8x16_swizzle(lo_lut, wasm_v128_and(a1, nib)), h1 = wasm_i8x16_swizzle(hi_lut, wasm_u8x16_shr(a1, 4));
+        v128_t l2 = wasm_i8x16_swizzle(lo_lut, wasm_v128_and(a2, nib)), h2 = wasm_i8x16_swizzle(hi_lut, wasm_u8x16_shr(a2, 4));
+        v128_t l3 = wasm_i8x16_swizzle(lo_lut, wasm_v128_and(a3, nib)), h3 = wasm_i8x16_swizzle(hi_lut, wasm_u8x16_shr(a3, 4));
+        r.sp[j >> 6] = wasm_bits64(
+            wasm_i8x16_ne(wasm_v128_and(l0, h0), zero), wasm_i8x16_ne(wasm_v128_and(l1, h1), zero),
+            wasm_i8x16_ne(wasm_v128_and(l2, h2), zero), wasm_i8x16_ne(wasm_v128_and(l3, h3), zero));
+        r.stop[j >> 6] = stop_bits(d, j, n, nlw);
     }
 #endif
     for (; j < n; j += 1) {
@@ -1480,6 +1492,20 @@ static void leaf_sp(const u8 *d, isize nn, u64 *sp) {
         uint8x16_t l3 = vqtbl1q_u8(lo_lut, vandq_u8(a3, nib)), h3 = vqtbl1q_u8(hi_lut, vshrq_n_u8(a3, 4));
         sp[j >> 6] = bits64(vtstq_u8(l0, h0), vtstq_u8(l1, h1), vtstq_u8(l2, h2), vtstq_u8(l3, h3));
     }
+#elif defined(__wasm_simd128__)
+    v128_t lo_lut = wasm_v128_load(g_lo_lut), hi_lut = wasm_v128_load(g_hi_lut);
+    v128_t nib = wasm_i8x16_splat(0x0F), zero = wasm_i8x16_splat(0);
+    for (; j + 64 <= nn; j += 64) {
+        v128_t a0 = wasm_v128_load(d + j), a1 = wasm_v128_load(d + j + 16);
+        v128_t a2 = wasm_v128_load(d + j + 32), a3 = wasm_v128_load(d + j + 48);
+        v128_t l0 = wasm_i8x16_swizzle(lo_lut, wasm_v128_and(a0, nib)), h0 = wasm_i8x16_swizzle(hi_lut, wasm_u8x16_shr(a0, 4));
+        v128_t l1 = wasm_i8x16_swizzle(lo_lut, wasm_v128_and(a1, nib)), h1 = wasm_i8x16_swizzle(hi_lut, wasm_u8x16_shr(a1, 4));
+        v128_t l2 = wasm_i8x16_swizzle(lo_lut, wasm_v128_and(a2, nib)), h2 = wasm_i8x16_swizzle(hi_lut, wasm_u8x16_shr(a2, 4));
+        v128_t l3 = wasm_i8x16_swizzle(lo_lut, wasm_v128_and(a3, nib)), h3 = wasm_i8x16_swizzle(hi_lut, wasm_u8x16_shr(a3, 4));
+        sp[j >> 6] = wasm_bits64(
+            wasm_i8x16_ne(wasm_v128_and(l0, h0), zero), wasm_i8x16_ne(wasm_v128_and(l1, h1), zero),
+            wasm_i8x16_ne(wasm_v128_and(l2, h2), zero), wasm_i8x16_ne(wasm_v128_and(l3, h3), zero));
+    }
 #endif
     for (; j < nn; j += 1) sp[j >> 6] = (sp[j >> 6] & ~(1ULL << (j & 63)))
                                         | ((u64)(is_special(d[j]) ? 1 : 0) << (j & 63));
@@ -1490,11 +1516,11 @@ static void leaf_sp(const u8 *d, isize nn, u64 *sp) {
 // specials via the shared doc bitmap `sp` — no per-leaf classify, no copy. The
 // first token emitted is flagged TOKF_AT_LINE_START when `at_line_start` (the
 // resolver flushes its text run there, so the dead container-prefix / leading-ws
-// bytes in the gap before this segment never enter a node). Inline-delimiter
-// switch; run/lookahead bounds use the whole input (matching the original
+// bytes in the gap before this segment never enter a node). Emphasis-run
+// flanking (prev/next byte) is computed against the whole input, not the segment.
 
-static isize lex_range(String input, isize off, isize len, const u64 *sp,
-                           Token *t, isize count, int at_line_start) {
+static isize scan_inline(String input, isize off, isize len, const u64 *sp,
+                           Token *t, isize count, int at_line_start, u32 mask) {
     const u8 *d = input.data;
     isize n = input.len;
     isize hi = off + len;
@@ -1517,6 +1543,7 @@ static isize lex_range(String input, isize off, isize len, const u64 *sp,
             }
             break;
         case '`': {
+            if (!(mask & IM_CODE)) break;
             isize j = p + 1;
             while (j < hi && d[j] == '`') j += 1;
             NLR_FLUSH();
@@ -1525,14 +1552,15 @@ static isize lex_range(String input, isize off, isize len, const u64 *sp,
             break;
         }
         case '*': case '_': {
+            if (!(mask & IM_EMPH)) break;
             isize j = p + 1;
             while (j < hi && d[j] == ch) j += 1;
             u8 prev = p > 0 ? d[p - 1] : 0;   // absolute: sees the real predecessor
             u8 next = j < n ? d[j] : 0;        // (dead prefix / seam '\n'), as the
             b32 can_open = next != 0 && !char_is_space(next);   // original lex did
             b32 can_close = prev != 0 && !char_is_space(prev);
-            b32 word_open = can_open && prev != 0 && !char_is_space(prev) && !lex_punct(prev);
-            b32 word_close = can_close && next != 0 && !char_is_space(next) && !lex_punct(next);
+            b32 word_open = can_open && prev != 0 && !char_is_space(prev) && !is_ascii_punct(prev);
+            b32 word_close = can_close && next != 0 && !char_is_space(next) && !is_ascii_punct(next);
             if (can_open || can_close) {
                 NLR_FLUSH();
                 u8 fl = (u8)((can_open ? TOKF_CAN_OPEN : 0) | (can_close ? TOKF_CAN_CLOSE : 0)
@@ -1546,13 +1574,14 @@ static isize lex_range(String input, isize off, isize len, const u64 *sp,
             break;
         }
         case '!':
-            if (p + 1 < hi && d[p + 1] == '[') {
+            if ((mask & IM_LINK) && p + 1 < hi && d[p + 1] == '[') {
                 NLR_FLUSH();
                 NLR_PUSH(((Token){(u32)p, 1, (u8)TOK_BANG, 0, {0}}));
                 text_start = p + 1;
             }
             break;
         case '<': {
+            if (!(mask & IM_ANGLE)) break;
             // Line end is stable between consecutive '<' on the same line; p only
             // advances, so recompute only when it crosses the cached boundary.
             if (p >= line_end) {
@@ -1561,7 +1590,7 @@ static isize lex_range(String input, isize off, isize len, const u64 *sp,
             }
             isize le = line_end;
             u8 akind = 0;
-            isize alen = lex_angle(d, p, le, &akind);
+            isize alen = scan_angle(d, p, le, &akind);
             if (alen) {
                 NLR_FLUSH();
                 NLR_PUSH(((Token){(u32)p, (u32)alen, akind, 0, {0}}));
@@ -1574,6 +1603,8 @@ static isize lex_range(String input, isize off, isize len, const u64 *sp,
             break;
         }
         case '[': case ']': case '(': case ')': case '{': case '}': {
+            int is_curly = ch == '{' || ch == '}';
+            if (!(mask & (is_curly ? IM_CURLY : IM_LINK))) break;
             static const u8 one[128] = {
                 ['['] = TOK_LINK_OPEN,  [']'] = TOK_LINK_CLOSE,
                 ['('] = TOK_PAREN_OPEN, [')'] = TOK_PAREN_CLOSE,
@@ -1585,7 +1616,7 @@ static isize lex_range(String input, isize off, isize len, const u64 *sp,
             break;
         }
         default:
-            break; // '.', '-', '+', '#', '>': no inline meaning, stays in text
+            break; // not reached: the special set only stops on the cases above
         }
     }
     if (text_start < hi)
@@ -1613,9 +1644,9 @@ static void resolve_segs(Node *node, String input, const Seg *segs, isize s0, is
             isize nlpos = pr->off + pr->len; // the '\n' that ended the prior line
             t[count++] = (Token){(u32)nlpos, 1, (u8)TOK_TEXT, (u8)TOKF_SEAM, {0}};
         }
-        count = lex_range(input, sg->off, sg->len, doc_sp, t, count, s > 0);
+        count = scan_inline(input, sg->off, sg->len, doc_sp, t, count, s > 0, IM_ALL);
     }
-    Graf g = {input.data, 0, t, count};
+    Graf g = {input.data, 0, t, count, input.len, doc_sp};
 
     if (nseg > 1 && !graf_zero_copy_ok(input.data, input.len, t, count)) {
         isize total = nseg - 1;
@@ -1632,15 +1663,16 @@ static void resolve_segs(Node *node, String input, const Seg *segs, isize s0, is
             }
             leaf_sp(buf, bn, lsp);
             String cb = {buf, bn};
-            isize c2 = lex_range(cb, 0, bn, lsp, t, 0, 0);
-            g = (Graf){buf, 0, t, c2};
+            isize c2 = scan_inline(cb, 0, bn, lsp, t, 0, 0, IM_ALL);
+            g = (Graf){buf, 0, t, c2, bn, lsp};
         }
     }
 
     graf_trim(&g);
     Parser pp = {0};
     pp.arena = a;
-    Node *r = resolve_tokens(&pp, g);
+    pp.scratch = sa;
+    Node *r = resolve_tokens(&pp, g, IM_ALL);
     if (r) node->first_child = r->first_child;
 
     if (allow_break && nl) {
@@ -1912,7 +1944,7 @@ static Node *parse_doc(String input, const u64 *nl, const u64 *stop,
         // ---- indented code: >= 4 columns (tab-aware) with no open paragraph ---
         if (rcs > 0 && !para) { // first-byte gate: only ws-led lines can qualify
             isize col;
-            lex_ws_scan(d, n, rbase, &col);
+            scan_ws(d, n, rbase, &col);
             if (col >= 4) {
                 if (!code) {
                     code = node_create(a, NODE_CODE_BLOCK);
@@ -1925,7 +1957,7 @@ static Node *parse_doc(String input, const u64 *nl, const u64 *stop,
                     node_link_child(code, &code_tail, node_create_text(a, S("\n")));
                     code_blanks -= 1;
                 }
-                isize j = rbase + lex_indent_unit(d, rbase, n); // trim one unit
+                isize j = rbase + indent_unit(d, rbase, n); // trim one unit
                 String chunk = {(u8 *)d + j, le - j};
                 if (le < n) chunk.len += 1; // adopt the source '\n'
                 node_link_child(code, &code_tail, node_create_text(a, chunk));
@@ -1964,18 +1996,14 @@ static Node *parse_doc(String input, const u64 *nl, const u64 *stop,
 
         // ---- HTML block: top level only, block-tag whitelist / '<!' -----------
         // (Inside containers, or for inline-level tags, the line is a paragraph
-        // and its tags resolve as inline HTML spans.) Extent scan reused verbatim
-        // from parser.c parse_html_block via a temp Parser cursor.
+        // and its tags resolve as inline HTML spans.)
         if (depth == 0 && rcs <= 3 && content.data[0] == '<' &&
             is_html_block_start(d, abs_cs, n)) {
             FLUSH_PARA();
-            Parser hp = {0};
-            hp.arena = a;
-            hp.input = input;
-            hp.pos = (int)abs_cs;
-            Node *html = parse_html_block(&hp);
+            isize hpos = abs_cs;
+            Node *html = parse_html_block(a, input, nl, abs_cs, &hpos);
             if (html) node_link_child(cur, cur_tail, html);
-            pos = hp.pos;
+            pos = hpos;
             continue;
         }
 

@@ -5,8 +5,12 @@
 // per binary), so it sees the parser's internal types (Node, NodeType, LinkData,
 // DocSrc) and the base-layer helpers (Buf, String, arena_*, bits_next, the
 // SWAR/NEON scanners).
-// Pure: every entry point takes a parsed AST and writes to a caller buffer; no
-// parsing, no platform decisions.
+// No parsing, no platform decisions: every entry point takes a parsed AST and
+// writes to a caller buffer. Not side-effect free, though — md_render_html
+// allocates HTML-only scratch (the escape bitmap, the reference-def list) into
+// the doc's parse arena (DocSrc.arena) and caches the bitmap on the doc, so a
+// render can trip that arena's sticky oom and mutates cached state on the tree.
+// TODO: review overall memory usage / arena ownership across parse+render.
 //
 // Targets:
 //   - md_render_html  : AST -> HTML string
@@ -74,8 +78,8 @@ static LinkRef *collect_refs(Node *doc, Arena *a) {
 
 // & < > " candidate bitmap over the input, one sweep per document. Escaping is
 // the HTML renderer's own peculiarity (a DOM renderer escapes nothing), so the
-// build lives here rather than in the lexer; the parse arena (DocSrc.arena)
-// provides the scratch, and the result is cached on the doc for repeat renders.
+// build lives here rather than in the scan substrate; the parse arena
+// (DocSrc.arena) provides the scratch, and the result is cached for repeat renders.
 static const u64 *esc_bitmap_build(const u8 *d, isize n, Arena *a) {
     isize words = (n + 63) >> 6;
     if (words == 0) words = 1;
@@ -83,8 +87,6 @@ static const u64 *esc_bitmap_build(const u8 *d, isize n, Arena *a) {
     if (!esc) return NULL;
     isize i = 0;
 #if defined(__aarch64__)
-    static const u8 bitsel[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
-    uint8x16_t bm = vld1q_u8(bitsel);
     uint8x16_t ca = vdupq_n_u8('&'), cl = vdupq_n_u8('<');
     uint8x16_t cg = vdupq_n_u8('>'), cq = vdupq_n_u8('"');
     for (; i + 64 <= n; i += 64) {
@@ -94,12 +96,20 @@ static const u64 *esc_bitmap_build(const u8 *d, isize n, Arena *a) {
             t[k] = vorrq_u8(vorrq_u8(vceqq_u8(x, ca), vceqq_u8(x, cl)),
                             vorrq_u8(vceqq_u8(x, cg), vceqq_u8(x, cq)));
         }
-        // pack 1 bit per byte across the four lanes (bits_next's layout)
-        uint8x16_t s0 = vpaddq_u8(vandq_u8(t[0], bm), vandq_u8(t[1], bm));
-        uint8x16_t s1 = vpaddq_u8(vandq_u8(t[2], bm), vandq_u8(t[3], bm));
-        s0 = vpaddq_u8(s0, s1);
-        s0 = vpaddq_u8(s0, s0);
-        esc[i >> 6] = vgetq_lane_u64(vreinterpretq_u64_u8(s0), 0);
+        esc[i >> 6] = bits64(t[0], t[1], t[2], t[3]); // 1 bit/byte, bits_next layout
+    }
+    for (isize w = i >> 6; w < words; w += 1) esc[w] = 0;
+#elif defined(__wasm_simd128__)
+    v128_t ca = wasm_i8x16_splat('&'), cl = wasm_i8x16_splat('<');
+    v128_t cg = wasm_i8x16_splat('>'), cq = wasm_i8x16_splat('"');
+    for (; i + 64 <= n; i += 64) {
+        v128_t t[4];
+        for (int k = 0; k < 4; k += 1) {
+            v128_t x = wasm_v128_load(d + i + (k << 4));
+            t[k] = wasm_v128_or(wasm_v128_or(wasm_i8x16_eq(x, ca), wasm_i8x16_eq(x, cl)),
+                                wasm_v128_or(wasm_i8x16_eq(x, cg), wasm_i8x16_eq(x, cq)));
+        }
+        esc[i >> 6] = wasm_bits64(t[0], t[1], t[2], t[3]); // 1 bit/byte, bits_next layout
     }
     for (isize w = i >> 6; w < words; w += 1) esc[w] = 0;
 #else
@@ -457,7 +467,7 @@ static void render_node(Node *node, Buf *hb, MdHtmlMode mode, const RenderSrc *s
     }
 }
 
-void md_render_html(Node *doc, char *output, int output_len, MdHtmlMode mode) {
+isize md_render_html(Node *doc, char *output, isize output_len, MdHtmlMode mode) {
     Buf hb = buf_make(output, output_len);
     RenderSrc src = {0};
     if (doc && doc->type == NODE_DOC && doc->src) {
@@ -471,9 +481,7 @@ void md_render_html(Node *doc, char *output, int output_len, MdHtmlMode mode) {
         src.refs = collect_refs(doc, ds->arena);
     }
     render_node(doc, &hb, mode, &src);
-    if (hb.len < hb.cap) {
-        output[hb.len] = '\0';
-    }
+    return hb.overflow ? -1 : hb.len;
 }
 
 // =============================================================================
@@ -728,7 +736,7 @@ static void tgmd_block(Node *node, Buf *b, LinkRef *refs) {
     }
 }
 
-void md_render_tgmd(Node *doc, char *output, int output_len) {
+isize md_render_tgmd(Node *doc, char *output, isize output_len) {
     Buf b = buf_make(output, output_len);
     if (doc) {
         LinkRef *refs = doc->src ? collect_refs(doc, doc->src->arena) : NULL;
@@ -745,7 +753,7 @@ void md_render_tgmd(Node *doc, char *output, int output_len) {
             prev = c;
         }
     }
-    if (b.len < b.cap) output[b.len] = '\0';
+    return b.overflow ? -1 : b.len;
 }
 
 // =============================================================================
@@ -1100,7 +1108,7 @@ static void fmt_block(Node *n, Buf *b, String first, String cont) {
     }
 }
 
-void md_render_fmt(Node *doc, char *output, int output_len) {
+isize md_render_fmt(Node *doc, char *output, isize output_len) {
     Buf b = buf_make(output, output_len);
     if (doc) {
         int i = 0;
@@ -1110,7 +1118,7 @@ void md_render_fmt(Node *doc, char *output, int output_len) {
         }
         buf_byte(&b, '\n'); // final newline
     }
-    if (b.len < b.cap) output[b.len] = '\0';
+    return b.overflow ? -1 : b.len;
 }
 
 #endif // RENDER_C

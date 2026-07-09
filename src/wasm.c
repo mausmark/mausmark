@@ -1,8 +1,8 @@
 // =============================================================================
 // WASM os-layer — unity build root for the browser, sibling to os.c.
 //
-// Like os.c, this includes the feature layer (lexer/parser/render) and is the only place
-// allowed to make platform decisions. There is no mmap here: linear memory IS
+// Like os.c, this includes the feature layer (parser/render) and is the only
+// place allowed to make platform decisions. There is no mmap here: linear memory IS
 // the heap. Memory layout is owned by the JS caller, which reads __heap_base to
 // find the end of static data, grows the WebAssembly.Memory as needed, and lays
 // out input / output / arena buffers above it. The core stays freestanding;

@@ -16,6 +16,15 @@ void os_free(void *ptr, isize size) {
     if (ptr) munmap(ptr, (size_t)size);
 }
 
+void os_decommit(void *ptr, isize size) {
+    // Darwin: MADV_FREE is the effective decommit (MADV_DONTNEED is a no-op on
+    // mach VM). The mapping is kept; pages become reclaimable under memory
+    // pressure. Contents are NOT zeroed — a page not yet reclaimed keeps its old
+    // bytes on the next write, so a reused arena must overwrite before reading
+    // (arena_alloc zeroes; arena_alloc_nozero callers write every byte first).
+    if (ptr && size > 0) madvise(ptr, (size_t)size, MADV_FREE);
+}
+
 static int file_fd(File f) { return (int)f.v - 1; }
 
 // open(2) needs a NUL-terminated path; the terminator exists only here, on

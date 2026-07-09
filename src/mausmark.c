@@ -11,36 +11,33 @@ static void eprint(String s) { os_write(OS_STDERR, s); }
 
 // Convenience entry: provision an arena, parse, render. Buffer-size policy is an
 // OS-layer decision (this is the syscall boundary; the core stays freestanding).
-// The arena is an anonymous mmap reservation sized for the worst-case AST
+// The arena is one anonymous mmap reservation sized for the worst-case AST
 // blowup: pages commit lazily on first touch, so physical memory tracks what
-// the parse actually allocates, not the reservation. Callers wanting a
+// the parse actually allocates, not the reservation. The reservation is held
+// across calls and only grown (never unmapped mid-run); after each call its
+// pages are decommitted so RSS drops without giving up the address space. A
+// repeated caller therefore pays at most one mmap. Callers wanting a
 // fixed/no-syscall buffer can use md_parse + md_render_html with their own
-// arena directly.
-int md_to_html(String input, char *output, int output_len, MdHtmlMode mode) {
+// arena directly. Not reentrant (single reservation); the CLI is single-threaded.
+isize md_to_html(String input, char *output, isize output_len, MdHtmlMode mode) {
+    static void *g_arena;
+    static isize g_arena_size;
     // Worst case is node-dense input (one ~3-node line per few bytes), well
     // above the ~5.4x blowup of prose; 128x covers it. Address space is cheap.
     isize floor_size = 64 * 1024 * 1024;
-    isize arena_size = input.len * 128 + (64 * 1024);
-    if (arena_size < floor_size) {
-        arena_size = floor_size;
+    isize need = input.len * 128 + (64 * 1024);
+    if (need < floor_size) need = floor_size;
+
+    if (g_arena_size < need) {
+        if (g_arena) os_free(g_arena, g_arena_size); // grow: rare, at startup
+        g_arena = os_alloc(need);
+        g_arena_size = g_arena ? need : 0;
     }
+    if (!g_arena) return -1;
 
-    void *arena_buf = os_alloc(arena_size);
-    if (!arena_buf) return -1;
-
-    Node *doc = md_parse(input, arena_buf, arena_size);
-    if (!doc) {
-        os_free(arena_buf, arena_size);
-        return -1;
-    }
-
-    md_render_html(doc, output, output_len, mode);
-
-    // Length of the NUL-terminated rendered output.
-    int len = 0;
-    while (len < output_len && output[len] != '\0') len += 1;
-
-    os_free(arena_buf, arena_size);
+    Node *doc = md_parse(input, g_arena, g_arena_size);
+    isize len = doc ? md_render_html(doc, output, output_len, mode) : -1;
+    os_decommit(g_arena, g_arena_size); // release pages, keep the reservation
     return len;
 }
 
@@ -110,9 +107,12 @@ static int run_format(String prog, String path) {
         eprint(S(": parse failed\n"));
         return 1;
     }
-    md_render_fmt(doc_a, out, (int)out_cap);
-    isize wrote = 0;
-    while (wrote < out_cap && out[wrote] != '\0') wrote += 1;
+    isize wrote = md_render_fmt(doc_a, out, out_cap);
+    if (wrote < 0) {
+        eprint(prog);
+        eprint(S(": output too large\n"));
+        return 1;
+    }
 
     String formatted = {(u8 *)out, wrote};
     Node *doc_b = md_parse(formatted, arena_b, arena_size);
@@ -123,11 +123,7 @@ static int run_format(String prog, String path) {
     }
 
     os_write(OS_STDOUT, formatted);
-    os_free(out, out_cap);
-    os_free(src, INPUT_CAP);
-    os_free(arena_a, arena_size);
-    os_free(arena_b, arena_size);
-    return 0;
+    return 0; // reservations reclaimed at process exit; no mid-run munmap
 }
 
 int main(int argc, char **argv) {
@@ -202,12 +198,14 @@ int main(int argc, char **argv) {
             eprint(S(": conversion failed\n"));
             return 1;
         }
-        md_render_tgmd(doc, out, (int)out_cap);
-        wrote = 0;
-        while (wrote < out_cap && out[wrote] != '\0') wrote += 1;
-        os_free(arena, arena_size);
+        wrote = md_render_tgmd(doc, out, out_cap);
+        if (wrote < 0) {
+            eprint(prog);
+            eprint(S(": conversion failed\n"));
+            return 1;
+        }
     } else {
-        wrote = md_to_html(input, out, (int)out_cap, mode);
+        wrote = md_to_html(input, out, out_cap, mode);
         if (wrote < 0) {
             eprint(prog);
             eprint(S(": conversion failed\n"));
@@ -215,8 +213,8 @@ int main(int argc, char **argv) {
         }
     }
 
+    // No munmap before exit: process teardown reclaims the reservations, and
+    // unmapping within a single run only burns syscalls.
     os_write(OS_STDOUT, (String){(u8 *)out, wrote});
-    os_free(out, out_cap);
-    os_free(src, INPUT_CAP);
     return 0;
 }

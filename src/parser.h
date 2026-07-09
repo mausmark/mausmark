@@ -26,8 +26,8 @@ typedef struct Node Node;
 // output: pre-allocated output buffer
 // output_len: size of output buffer
 // mode: MD_HTML_FULL or MD_HTML_FRAGMENT
-// Returns: number of bytes written to output, or -1 on error.
-int md_to_html(String input, char *output, int output_len, MdHtmlMode mode);
+// Returns: number of bytes written to output, or -1 on error / truncation.
+isize md_to_html(String input, char *output, isize output_len, MdHtmlMode mode);
 
 // Parse markdown to AST.
 // input: the markdown string
@@ -36,17 +36,19 @@ int md_to_html(String input, char *output, int output_len, MdHtmlMode mode);
 // Returns: AST root node, or NULL on error.
 Node *md_parse(String input, void *arena_buf, isize arena_size);
 
-// Render AST to HTML.
-void md_render_html(Node *doc, char *output, int output_len, MdHtmlMode mode);
+// Render AST to a caller buffer. Each returns the number of bytes written, or
+// -1 if the output did not fit (output_len too small). Output is NOT
+// NUL-terminated — callers use the returned length.
+isize md_render_html(Node *doc, char *output, isize output_len, MdHtmlMode mode);
 
 // Render AST to Telegram rich-message Markdown (the string sent verbatim in
 // sendRichMessage's rich_message.markdown). Canonicalizes the source syntax.
-void md_render_tgmd(Node *doc, char *output, int output_len);
+isize md_render_tgmd(Node *doc, char *output, isize output_len);
 
 // Render AST to canonical Markdown (the `format` command): blocks separated by
 // a blank line, marker blocks padded so content starts at column 4, continuation
 // lines indented 4 spaces. Re-parsing the output yields an identical AST.
-void md_render_fmt(Node *doc, char *output, int output_len);
+isize md_render_fmt(Node *doc, char *output, isize output_len);
 
 // Strict structural+content equality of two ASTs (round-trip verification).
 int md_ast_equal(Node *a, Node *b);

@@ -3,6 +3,11 @@
 
 void *os_alloc(isize size);
 void os_free(void *ptr, isize size);
+// Release the physical pages backing [ptr, ptr+size) without unmapping the
+// range: RSS drops now, the address space stays reserved, and the next touch
+// re-faults zero-filled. For reusing one large reservation across parses
+// instead of map/unmap churn.
+void os_decommit(void *ptr, isize size);
 
 // Opaque OS file handle. Zero value = invalid (zero-is-initialization, like
 // the rest of the project). The stored value is fd + 1 so stdin (fd 0) does

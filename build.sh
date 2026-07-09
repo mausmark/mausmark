@@ -30,7 +30,7 @@ CFLAGS="-O2 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Isrc"
 # the stack protector runtime.
 check_nolibc() {
     [ "${SANITIZE:-0}" = "1" ] && return 0 # sanitizer runtimes pull in libc
-    bad=$(nm -u "$1" | grep -vE '^_(read|write|open|close|mmap|munmap|memcpy|memset|bzero)$|^___(error|stack_chk_fail|stack_chk_guard)$') || true
+    bad=$(nm -u "$1" | grep -vE '^_(read|write|open|close|mmap|munmap|madvise|memcpy|memset|bzero)$|^___(error|stack_chk_fail|stack_chk_guard)$') || true
     if [ -n "$bad" ]; then
         echo "$1: unexpected libc symbols:" >&2
         echo "$bad" >&2
@@ -68,19 +68,33 @@ case "$cmd" in
         WASM_LD_DIR=${WASM_LD_DIR:-$(brew --prefix lld)/bin}
         # -mbulk-memory: lower struct/loop mem ops to wasm memory.copy/fill
         # instructions instead of libc memcpy/memset calls (we have no libc).
+        # -msimd128: enables the wasm_simd128 scan paths (defines __wasm_simd128__);
+        # the nl/special/escape bitmap builds vectorize via i8x16 swizzle+bitmask,
+        # mirroring the NEON substrate. Supported by all current browsers.
         # Exports: mm_parse_dom (via export_name) + __heap_base (end of static
         # data, so JS knows where free linear memory starts).
         # -Oz + --strip-all for download size; strip drops the name section,
         # so wasm frames in devtools show indices, not function names.
         PATH="$WASM_LD_DIR:$PATH" "$WASM_CC" \
             -Oz -Wall -Wextra -Isrc \
-            --target=wasm32 -nostdlib -ffreestanding -mbulk-memory \
+            --target=wasm32 -nostdlib -ffreestanding -mbulk-memory -msimd128 \
             -Wl,--no-entry -Wl,--export=__heap_base -Wl,--strip-all \
             src/wasm.c -o web/mausmark.wasm
         ls -l web/mausmark.wasm
         ;;
+    wasm-check)
+        # Build the SIMD and scalar wasm variants and diff their flattened DOM
+        # over a set of inputs (the SIMD scan must classify exactly as scalar),
+        # then report simd-vs-scalar throughput. Requires node.
+        WASM_CC=${WASM_CC:-$(brew --prefix llvm)/bin/clang}
+        WASM_LD_DIR=${WASM_LD_DIR:-$(brew --prefix lld)/bin}
+        COMMON="-Oz -Wall -Wextra -Isrc --target=wasm32 -nostdlib -ffreestanding -mbulk-memory -Wl,--no-entry -Wl,--export=__heap_base -Wl,--strip-all"
+        PATH="$WASM_LD_DIR:$PATH" "$WASM_CC" $COMMON            src/wasm.c -o web/mausmark-nosimd.wasm
+        PATH="$WASM_LD_DIR:$PATH" "$WASM_CC" $COMMON -msimd128 src/wasm.c -o web/mausmark-simd.wasm
+        node test/wasm_simd_check.mjs
+        ;;
     *)
-        echo "usage: $0 [test|bench [input-file]|cli|debug|wasm]" >&2
+        echo "usage: $0 [test|bench [input-file]|cli|debug|wasm|wasm-check]" >&2
         exit 2
         ;;
 esac

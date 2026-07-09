@@ -12,6 +12,8 @@
 #include <stddef.h>
 #if defined(__aarch64__)
 #include <arm_neon.h>
+#elif defined(__wasm_simd128__)
+#include <wasm_simd128.h>
 #endif
 
 // -----------------------------------------------------------------------------
@@ -66,18 +68,8 @@ static inline void mem_zero(void *dest, isize n) {
     if (n > 0) __builtin_memset(dest, 0, (usize)n);
 }
 
-// First '\n' at or after pos, or limit if none. SWAR over 8-byte words, byte
-// tail to land exactly. Used by the rare raw-bridge line lookups (HTML blocks,
-// link-def runs); the lexer's main loop uses the newline bitmap below.
-static inline isize scan_newline(const u8 *d, isize pos, isize limit) {
-    isize i = pos;
-    while (i + 8 <= limit && !HASZERO(load8(d + i) ^ BCAST('\n'))) i += 8;
-    while (i < limit && d[i] != '\n') i++;
-    return i;
-}
-
 // First position >= pos whose bit is set in the 1-bit-per-byte bitmap, or limit
-// if none. One ctz per set bit; the lexer's classify scan fills the maps.
+// if none. One ctz per set bit; the block/inline scan fills the maps.
 static inline isize bits_next(const u64 *bm, isize pos, isize limit) {
     if (pos >= limit) return limit;
     isize w = pos >> 6;
@@ -90,6 +82,39 @@ static inline isize bits_next(const u64 *bm, isize pos, isize limit) {
     isize r = (w << 6) + __builtin_ctzll(m);
     return r < limit ? r : limit;
 }
+
+#if defined(__aarch64__)
+// 1 bit per byte of v, set iff the byte is nonzero: pack a 16-lane compare
+// result to a u64 (low 16 bits used). Shared by the escape and inline scans.
+static inline u64 neon_nonzero_mask(uint8x16_t v) {
+    uint8x16_t t = vtstq_u8(v, v);
+    return vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(t), 4)), 0);
+}
+
+// Pack four 16-lane compare results into one 64-byte bitmap word (1 bit per
+// byte, lane 0 = bit 0), matching bits_next's layout.
+static inline u64 bits64(uint8x16_t v0, uint8x16_t v1, uint8x16_t v2, uint8x16_t v3) {
+    static const u8 bitsel[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    uint8x16_t bm = vld1q_u8(bitsel);
+    uint8x16_t t0 = vandq_u8(v0, bm), t1 = vandq_u8(v1, bm);
+    uint8x16_t t2 = vandq_u8(v2, bm), t3 = vandq_u8(v3, bm);
+    uint8x16_t s0 = vpaddq_u8(t0, t1), s1 = vpaddq_u8(t2, t3);
+    s0 = vpaddq_u8(s0, s1);
+    s0 = vpaddq_u8(s0, s0);
+    return vgetq_lane_u64(vreinterpretq_u64_u8(s0), 0);
+}
+#elif defined(__wasm_simd128__)
+// Pack four 16-lane compare results (0x00/0xFF per byte) into one 64-byte bitmap
+// word, 1 bit per byte, lane 0 = bit 0 — identical layout to the NEON bits64
+// above, so bits_next consumes either without knowing the platform.
+// wasm_i8x16_bitmask extracts the high bit of each lane; the compares produce
+// 0xFF/0x00, so the high bit is exactly "matched".
+static inline u64 wasm_bits64(v128_t a, v128_t b, v128_t c, v128_t d) {
+    u64 ma = (u16)wasm_i8x16_bitmask(a), mb = (u16)wasm_i8x16_bitmask(b);
+    u64 mc = (u16)wasm_i8x16_bitmask(c), md = (u16)wasm_i8x16_bitmask(d);
+    return ma | (mb << 16) | (mc << 32) | (md << 48);
+}
+#endif
 
 // -----------------------------------------------------------------------------
 // Sized String
@@ -187,6 +212,7 @@ static inline b32 char_is_alpha(u8 c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
 }
 static inline b32 char_is_alnum(u8 c) { return char_is_alpha(c) || char_is_digit(c); }
+static inline u8 ascii_lower(u8 c) { return (c >= 'A' && c <= 'Z') ? (u8)(c + 32) : c; }
 
 // -----------------------------------------------------------------------------
 // Arena (bump allocator, zero-is-initialization)
@@ -263,22 +289,24 @@ typedef struct {
     u8 *data;
     isize len;
     isize cap;
+    b32 overflow; // sticky: set once any write is dropped (buffer too small)
 } Buf;
 
 static inline Buf buf_make(void *storage, isize cap) {
-    return (Buf){(u8 *)storage, 0, cap};
+    return (Buf){(u8 *)storage, 0, cap, 0};
 }
 
 static inline b32 buf_write(Buf *b, String s) {
     BSTAT(buf_writes, 1); BSTAT(buf_bytes, s.len);
-    if (b->len + s.len > b->cap) return 0;
+    if (b->len + s.len > b->cap) { b->overflow = 1; return 0; }
     mem_copy(b->data + b->len, s.data, s.len);
     b->len += s.len;
     return 1;
 }
 
 static inline b32 buf_byte(Buf *b, u8 c) {
-    if (b->len + 1 > b->cap) return 0;
+    BSTAT(buf_writes, 1); BSTAT(buf_bytes, 1); // same accounting as buf_write
+    if (b->len + 1 > b->cap) { b->overflow = 1; return 0; }
     b->data[b->len++] = c;
     return 1;
 }
