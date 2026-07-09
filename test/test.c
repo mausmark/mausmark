@@ -1,6 +1,5 @@
 #include "base.h"
 
-#include "lexer.c"
 #include "parser.h"
 #include "parser.c"
 #include "render.c"
@@ -36,6 +35,19 @@ int md_to_html(String input, char *output, int output_len, MdHtmlMode mode) {
 
     os_free(arena_buf, arena_size);
     return len;
+}
+
+// Assert `input` renders to `expected` (fragment). String-input variant of
+// check_html. Returns 0 on success, 1 on mismatch.
+static int check_both(String input, const char *expected) {
+    char out[8192];
+    int l = md_to_html(input, out, (int)sizeof out, MD_HTML_FRAGMENT);
+    if (l < 0 || !cstr_eq(out, expected)) {
+        eprint_cstr("  exp <<"); eprint_cstr(expected);
+        eprint_cstr(">> got <<"); eprint(str_from_cstr(out)); eprint_cstr(">>\n");
+        return 1;
+    }
+    return 0;
 }
 
 // =============================================================================
@@ -1315,6 +1327,67 @@ static void conformance_check(void) {
     (void)run_conformance;
 }
 
+// Link text is inline content: emphasis, code, and inline HTML inside [...] must
+// be resolved, not emitted literally (regression: link text was a flat TEXT node,
+// so `*` stayed literal and inline HTML was escaped). Found via real-world corpus
+// testing against reference HTML.
+TEST(link_text_emphasis) {
+    char output[1024];
+    String input = S("[*hi* there](/u)");
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<p><a href=\"/u\"><em>hi</em> there</a></p>")));
+    return 0;
+}
+
+TEST(link_text_inline_html) {
+    char output[1024];
+    String input = S("[a<s>b</s>c](/u)");
+    int len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<p><a href=\"/u\">a<s>b</s>c</a></p>")));
+    return 0;
+}
+
+// Block-level constructs the inline cases don't stress: setext levels,
+// blockquote grouping across blanks, nesting, lazy continuation, HR-vs-list
+// precedence.
+TEST(block_setext_levels) {
+    return check_both(S("H1 Title\n========\n\nSub\n---\n\npara text."),
+        "<h1>H1 Title</h1>\n\n<h2>Sub</h2>\n\n<p>para text.</p>");
+}
+TEST(block_blockquote_split) { // blank line without '>' ends the quote: two quotes
+    return check_both(S("> a\n\n> b"),
+        "<blockquote><p>a</p></blockquote>\n\n<blockquote><p>b</p></blockquote>");
+}
+TEST(block_blockquote_joined) { // interior blank line ('>'): one quote, two paras
+    return check_both(S("> a\n>\n> b"),
+        "<blockquote><p>a</p><p>b</p></blockquote>");
+}
+TEST(block_blockquote_nested) {
+    return check_both(S("> > deep\n> back"),
+        "<blockquote><blockquote><p>deep\nback</p></blockquote></blockquote>");
+}
+TEST(block_lazy_continuation) {
+    return check_both(S("> quote start\nlazy continuation line"),
+        "<blockquote><p>quote start\nlazy continuation line</p></blockquote>");
+}
+// HR after a list: `* * *` / `- - -` parse as marker+content but are thematic
+// breaks — must not become a sibling item (HR wins over bullet).
+TEST(block_hr_after_list_star) {
+    return check_both(S("- a\n\n* * *\n"), "<ul><li>a</li></ul>\n\n<hr />");
+}
+TEST(block_hr_after_list_dash) {
+    return check_both(S("- a\n\n- - -\n"), "<ul><li>a</li></ul>\n\n<hr />");
+}
+TEST(block_hr_after_list_glued) {
+    return check_both(S("- a\n- - -\n"), "<ul><li>a</li></ul>\n\n<hr />");
+}
+TEST(block_hr_after_list_multi) {
+    return check_both(S("- nest\n  - inner\n\n* * *\n"),
+        "<ul><li>nest</li><li>inner</li></ul>\n\n<hr />");
+}
+
 // =============================================================================
 // Test Runner
 // =============================================================================
@@ -1354,6 +1427,17 @@ int run_all_tests(void) {
     failed += test_multiline_code_block();
     failed += test_quotes_not_escaped();
     failed += test_reference_link();
+    failed += test_link_text_emphasis();
+    failed += test_link_text_inline_html();
+    failed += test_block_setext_levels();
+    failed += test_block_blockquote_split();
+    failed += test_block_blockquote_joined();
+    failed += test_block_blockquote_nested();
+    failed += test_block_lazy_continuation();
+    failed += test_block_hr_after_list_star();
+    failed += test_block_hr_after_list_dash();
+    failed += test_block_hr_after_list_glued();
+    failed += test_block_hr_after_list_multi();
 
     // Bug regression tests (red until the corresponding fixes land)
     failed += test_image_inline();

@@ -11,7 +11,6 @@
 
 #include "base.h"
 
-#include "lexer.c"
 #include "parser.h"
 #include "parser.c"
 #include "render.c"

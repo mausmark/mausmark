@@ -19,9 +19,9 @@ CFLAGS="-O2 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Isrc"
 [ "${STATS:-0}" = "1" ] && CFLAGS="$CFLAGS -DBENCH_STATS"
 
 # Unity build: each binary is a single translation unit. The consumer source
-# (#includes base.h, lexer.c, parser.c, render.c, os.c) is compiled and linked
-# in one step,
-# so the core inlines into the consumer instead of crossing an object boundary.
+# (#includes base.h, parser.c, render.c, os.c) is compiled and linked in one
+# step, so the core inlines into the consumer instead of crossing an object
+# boundary.
 # -ffreestanding keeps the core's codegen identical to the wasm build (no hosted
 # libc assumptions in the core); libc is still linked for the consumer's IO.
 
@@ -42,30 +42,19 @@ cmd=${1:-test}
 case "$cmd" in
     test)
         # Test harness: hosted consumer; test.c includes the core + os.c.
-        $CC $CFLAGS -ffreestanding test/test.c -o markdown_test
-        check_nolibc markdown_test
-        ./markdown_test
+        $CC $CFLAGS -ffreestanding test/test.c -o mausmark_test
+        check_nolibc mausmark_test
+        ./mausmark_test
         ;;
     bench)
         # Benchmark harness: hosted consumer; reads a workload file and times it.
-        $CC $CFLAGS -ffreestanding test/bench.c -o markdown_bench
-        ./markdown_bench ${2:+"$2"}
+        $CC $CFLAGS -ffreestanding test/bench.c -o mausmark_bench
+        ./mausmark_bench ${2:+"$2"}
         ;;
     cli)
         # CLI: hosted consumer; markdown (file arg or stdin) -> HTML on stdout.
         $CC $CFLAGS -ffreestanding src/mausmark.c -o mausmark
         check_nolibc mausmark
-        ;;
-    lextest)
-        # Lexer only: token-level tests against the flat token stream.
-        $CC $CFLAGS -ffreestanding test/lexer_test.c -o lexer_test
-        check_nolibc lexer_test
-        ./lexer_test
-        ;;
-    lexbench)
-        # Lexer only: throughput vs memcpy, swept across chunk sizes.
-        $CC $CFLAGS -ffreestanding test/lexer_bench.c -o lexer_bench
-        ./lexer_bench ${2:+"$2"}
         ;;
     debug)
         # Debug build: no optimization, debug symbols for cli.
@@ -91,7 +80,7 @@ case "$cmd" in
         ls -l web/mausmark.wasm
         ;;
     *)
-        echo "usage: $0 [test|bench [input-file]|cli|lextest|lexbench [input-file]|debug|wasm]" >&2
+        echo "usage: $0 [test|bench [input-file]|cli|debug|wasm]" >&2
         exit 2
         ;;
 esac

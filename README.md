@@ -8,9 +8,9 @@ resolution) belong to the renderer.
     allocations, no I/O. All memory comes from a single caller-provided arena,
     so the caller controls where memory lives and how much is used, and the
     parser runs in any environment that can call a C function.
--   Fast: parses and renders a typical article (12 KB) in ~8 µs and a book
-    (Moby-Dick, 1.2 MB) in ~0.35 ms on an M3 Pro — 0.8–3.4 GB/s depending on
-    syntax density; see [Performance](#performance).
+-   Fast: parses and renders a typical web article (~10 KB) in ~8 µs and a book
+    (Moby-Dick, 1.2 MB) in ~0.36 ms on an M3 Pro — ~1.3–3.2 GB/s depending on
+    syntax density and size; see [Performance](#performance).
 -   Single translation unit, no build system or link step. The same source
     compiles to native or `wasm32`.
 
@@ -86,19 +86,21 @@ The benchmark times parse+render over a cache-resident input and reports
 throughput plus the ratio against a libc `memcpy` of the same bytes. Numbers
 are informational (single machine, M3 Pro, sanitizer-free builds).
 
-| Input                               | lex | parse | render | parse+render | vs memcpy |
-|-------------------------------------|----:|------:|-------:|-------------:|----------:|
-| `mobydick.md` (1.2 MB, prose)       | 8.4 GB/s | 4.9 GB/s | 18.1 GB/s | 3.4 GB/s | ~24× |
+| Input                                    | scan | parse | render | parse+render | vs memcpy |
+|------------------------------------------|-----:|------:|-------:|-------------:|----------:|
+| `mobydick.md` (1.2 MB, prose ~183 B/line)      | 20.4 GB/s | 4.8 GB/s | 18.3 GB/s | 3.2 GB/s | ~25× |
+| `mobydick-hard.md` (1.2 MB, wrapped ~80 B/line) | 19.1 GB/s | 3.2 GB/s | 15.1 GB/s | 2.3 GB/s | ~35× |
 
-The aspirational target is parse+render within 10× of memcpy; the fixture is
-currently over it (see the last column).
+A typical web article (~10 KB, link/refdef-dense) runs parse+render at
+~1.3 GB/s (~8 µs). The aspirational target is parse+render within 10× of
+memcpy; the fixtures are currently over it (see the last column).
 
 ## Benchmarking & profiling
 
 `./build.sh bench [input-file]` (default: `mobydick.md`) times five
-phases — lex only, parse only, render only, parse+render, memcpy baseline —
-with calibrated ~250 ms reps and median-of-5 reporting, then prints a token
-histogram (by kind), a node histogram (by type), and arena use. The two
+phases — scan only, parse only, render only, parse+render, memcpy baseline —
+with calibrated ~250 ms reps and median-of-5 reporting, then prints a node
+histogram (by type) and arena use. The two
 fixtures play different roles: `test/cases/mobydick-hard.md` (same text
 hard-wrapped to ~80 B/line) amplifies per-line and per-token overheads;
 `test/cases/mobydick.md` (1.2 MB, ~183 B/line) amortizes them and stresses
@@ -116,7 +118,7 @@ Build knobs (env vars, composable):
 Profiling hooks in the bench binary (external sampler drives the loop):
 
     MAUSMARK_PROF=<phase>[:count] ./markdown_bench <fixture>
-    # phase: lex | parse | render | combined; count absent/<=0 = run forever
+    # phase: scan | parse | render | combined; count absent/<=0 = run forever
 
 `sample <pid>` attributes at function level but collapses everything inlined
 into the phase entry. For line-level attribution set `MAUSMARK_PCSAMP=1` with

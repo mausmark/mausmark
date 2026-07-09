@@ -14,7 +14,6 @@
 // over long runs — single short samples are not comparable run to run.
 #include "base.h"
 
-#include "lexer.c"
 #include "parser.h"
 #include "parser.c"
 #include "render.c"
@@ -64,13 +63,7 @@ static long read_file(const char *path, char **out) {
 
 static volatile u32 g_sink = 0;
 
-// Event-count tables for the stats report (order matches the enums).
-static const char *tok_names[TOK__COUNT] = {
-    "TEXT", "CODE", "EMPH", "STRONG", "LINK_OPEN", "LINK_CLOSE", "PAREN_OPEN",
-    "PAREN_CLOSE", "BANG", "AUTOLINK", "HTML_INLINE", "ANGLE_OPEN",
-    "CURLY_OPEN", "CURLY_CLOSE", "ATX", "QUOTE", "BULLET", "ORDERED",
-    "ITEM_CONT", "FENCE", "HR", "BLANK", "CODE_BLOCK_LINE", "HTML_LINE",
-};
+// Event-count table for the stats report (order matches NodeType).
 static const char *node_names[] = {
     "DOC", "PARAGRAPH", "HEADER", "BLOCKQUOTE", "LIST", "LIST_ITEM",
     "CODE_BLOCK", "HR", "TEXT", "EMPH", "STRONG", "CODE_SPAN", "LINK",
@@ -193,7 +186,7 @@ int main(int argc, char **argv) {
 
     // Profiling mode: a tight per-phase loop for an external sampler (samply/
     // sample/xctrace). MAUSMARK_PROF=[phase][:count] with phase one of
-    // lex|parse|render|combined (bare count or empty phase = parse, the old
+    // scan|parse|render|combined (bare count or empty phase = parse, the old
     // form). count absent or <= 0 => run forever; a finite count lets the
     // process exit so the sampler saves.
     {
@@ -208,9 +201,9 @@ int main(int argc, char **argv) {
         if (reps <= 0) for (;;) { STMT; } \
         else for (long i = 0; i < reps; i++) { STMT; } } while (0)
             switch (prof[0]) {
-            case 'l': PROF_LOOP({ Arena *la = arena_init(arena, arena_size);
-                                  TokenStream ts = lex(input, la);
-                                  g_sink += (u32)ts.count; }); break;
+            case 's': PROF_LOOP({ Arena *la = arena_init(arena, arena_size);
+                                  NlStop ns = scan_nl_stop(input, la);
+                                  g_sink += ns.nl ? (u32)ns.nl[0] : 0u; }); break;
             case 'r': PROF_LOOP({ md_render_html(doc, out, out_cap, MD_HTML_FRAGMENT);
                                   g_sink += (u32)(u8)out[0]; }); break;
             case 'c': PROF_LOOP({ Node *d = md_parse(input, arena, arena_size);
@@ -235,14 +228,14 @@ int main(int argc, char **argv) {
     double comb_med, comb_lo, comb_hi;
     double base_med, base_lo, base_hi;
 
-    // Lex only: input -> Token[] (the front half of the parse, in isolation).
-    // The goal is content-independent throughput; compare this line across the
-    // syntax-dense and prose fixtures.
-    double lex_med, lex_lo, lex_hi;
-    TIME_PHASE(lex_med, lex_lo, lex_hi,
+    // Scan only: input -> nl/stop/special bitmaps (the stateless SIMD substrate,
+    // the front of the parse in isolation). Content-independent throughput;
+    // compare across the syntax-dense and prose fixtures.
+    double scan_med, scan_lo, scan_hi;
+    TIME_PHASE(scan_med, scan_lo, scan_hi,
                { Arena *la = arena_init(arena, arena_size);
-                 TokenStream lts = lex(input, la);
-                 g_sink += (u32)lts.count; });
+                 NlStop ns = scan_nl_stop(input, la);
+                 g_sink += ns.nl ? (u32)ns.nl[0] : 0u; });
 
     // Parse only (re-inits the arena each call).
     TIME_PHASE(parse_med, parse_lo, parse_hi,
@@ -274,8 +267,8 @@ int main(int argc, char **argv) {
     printf("nodes:        %lld (sizeof Node = %lld B)\n", (long long)nodes, (long long)node_sz);
     printf("reps:         %d, ~%.0f ms each\n", REPS, TARGET_SEC * 1e3);
     printf("\n");
-    printf("lex only:     %9.2f MB/s median (%.2f..%.2f), %.3f us/doc  (%.0f%% of parse)\n",
-           lex_med, lex_lo, lex_hi, mb / lex_med * 1e6, (1.0 / lex_med) / (1.0 / parse_med) * 100.0);
+    printf("scan only:    %9.2f MB/s median (%.2f..%.2f), %.3f us/doc  (%.0f%% of parse)\n",
+           scan_med, scan_lo, scan_hi, mb / scan_med * 1e6, (1.0 / scan_med) / (1.0 / parse_med) * 100.0);
     printf("parse only:   %9.2f MB/s median (%.2f..%.2f), %.3f us/doc\n",
            parse_med, parse_lo, parse_hi, mb / parse_med * 1e6);
     printf("render ptr:   %9.2f MB/s median (%.2f..%.2f), %.3f us/doc\n",
@@ -291,19 +284,9 @@ int main(int argc, char **argv) {
     printf("ratio:        %.2fx of median memcpy (target <10x) %s\n",
            base_med / comb_med, base_med / comb_med < 10.0 ? "OK" : "OVER TARGET");
 
-    // Event report: one fresh lex + parse + render, counted. Histograms are
-    // free (post-hoc walks); the BSTAT counters need a STATS=1 build.
+    // Event report: one fresh parse + render, counted. Histograms are free
+    // (post-hoc walks); the BSTAT counters need a STATS=1 build.
     {
-        Arena *la = arena_init(arena, arena_size);
-        TokenStream ts = lex(input, la);
-        isize by_kind[TOK__COUNT] = {0};
-        for (isize i = 0; i < ts.count; i++)
-            if (ts.tokens[i].kind < TOK__COUNT) by_kind[ts.tokens[i].kind]++;
-        printf("\ntokens:       %lld (%.2f per input byte)\n",
-               (long long)ts.count, (double)ts.count / (double)n);
-        for (int k = 0; k < TOK__COUNT; k++)
-            if (by_kind[k]) printf("  %-16s %8lld\n", tok_names[k], (long long)by_kind[k]);
-
 #ifdef BENCH_STATS
         mem_zero(&g_bstat, sizeof g_bstat);
 #endif
@@ -325,10 +308,6 @@ int main(int argc, char **argv) {
 
 #ifdef BENCH_STATS
         printf("\nevent counters (parse+render of one doc):\n");
-        printf("  graf builds        %8llu single, %llu multi zero-copy, %llu copied (%llu B copied, %llu toks rebased)\n",
-               (unsigned long long)g_bstat.graf_single, (unsigned long long)g_bstat.graf_zc,
-               (unsigned long long)g_bstat.graf_multi,
-               (unsigned long long)g_bstat.graf_copy_bytes, (unsigned long long)g_bstat.graf_toks_out);
         printf("  html_escape        %8llu calls (%llu bitmap-path, %llu len<16), %llu bytes in\n",
                (unsigned long long)g_bstat.esc_calls, (unsigned long long)g_bstat.esc_bitmap,
                (unsigned long long)g_bstat.esc_short, (unsigned long long)g_bstat.esc_bytes);
