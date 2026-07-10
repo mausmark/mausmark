@@ -184,6 +184,15 @@ int main(int argc, char **argv) {
     if (!doc) { fprintf(stderr, "bench: parse failed (arena too small for %ld bytes)\n", n); return 1; }
     md_render_html(doc, out, out_cap, MD_HTML_FRAGMENT);
 
+    // DocArena flatten scratch: same sizing convention as test.c's fixture
+    // tests (nc*64 + n/4 + 1 MiB headroom for Node16 + LinkData16 + splitting).
+    isize da_scratch_size = md_node_count(doc) * 64 + n / 4 + (1 << 20);
+    void *da_scratch = malloc((size_t)da_scratch_size);
+    if (!da_scratch) { fprintf(stderr, "bench: out of memory\n"); return 1; }
+    if (!md_flatten_arena(doc, (const u8 *)src, n, da_scratch, da_scratch_size)) {
+        fprintf(stderr, "bench: flatten failed (scratch too small for %ld bytes)\n", n); return 1;
+    }
+
     // Profiling mode: a tight per-phase loop for an external sampler (samply/
     // sample/xctrace). MAUSMARK_PROF=[phase][:count] with phase one of
     // scan|parse|render|combined (bare count or empty phase = parse, the old
@@ -225,6 +234,7 @@ int main(int argc, char **argv) {
     double mb = (double)n / (1024.0 * 1024.0);
     double parse_med, parse_lo, parse_hi;
     double rptr_med, rptr_lo, rptr_hi;
+    double flat_med, flat_lo, flat_hi;
     double comb_med, comb_lo, comb_hi;
     double base_med, base_lo, base_hi;
 
@@ -246,6 +256,13 @@ int main(int argc, char **argv) {
     TIME_PHASE(rptr_med, rptr_lo, rptr_hi,
                { md_render_html(doc, out, out_cap, MD_HTML_FRAGMENT); g_sink += (u32)(u8)out[0]; });
 
+    // Flatten only (index-based DocArena, see parser.h). Same parsed doc as
+    // render ptr above; re-inits da_scratch each call, mirroring how the
+    // parse-only phase re-inits arena each call.
+    DocArena *da = NULL;
+    TIME_PHASE(flat_med, flat_lo, flat_hi,
+               { da = md_flatten_arena(doc, (const u8 *)src, n, da_scratch, da_scratch_size);
+                 g_sink += da ? (u32)da->node_count : 0u; });
 
     // Combined parse+render (reparses the arena; doc/f are stale after this).
     TIME_PHASE(comb_med, comb_lo, comb_hi,
@@ -263,6 +280,14 @@ int main(int argc, char **argv) {
     double t_rptr  = 1.0 / rptr_med;
     double render_share = t_rptr / (t_parse + t_rptr);
 
+    // DocArena size, from the last timed flatten above (da_scratch is a
+    // buffer separate from `arena`, so it's unaffected by the reparse the
+    // combined phase just did).
+    isize da_bytes = da ? da->node_count * (isize)sizeof(Node16) +
+                          da->link_data_count * (isize)sizeof(LinkData16) +
+                          (isize)sizeof(DocArena)
+                        : 0;
+
     printf("input:        %ld bytes (%s)\n", n, path);
     printf("nodes:        %lld (sizeof Node = %lld B)\n", (long long)nodes, (long long)node_sz);
     printf("reps:         %d, ~%.0f ms each\n", REPS, TARGET_SEC * 1e3);
@@ -273,6 +298,8 @@ int main(int argc, char **argv) {
            parse_med, parse_lo, parse_hi, mb / parse_med * 1e6);
     printf("render ptr:   %9.2f MB/s median (%.2f..%.2f), %.3f us/doc\n",
            rptr_med, rptr_lo, rptr_hi, mb / rptr_med * 1e6);
+    printf("flatten arena:%9.2f MB/s median (%.2f..%.2f), %.3f us/doc  (%.0f%% of parse)\n",
+           flat_med, flat_lo, flat_hi, mb / flat_med * 1e6, (1.0 / flat_med) / (1.0 / parse_med) * 100.0);
     printf("parse+render: %9.2f MB/s median (%.2f..%.2f), %.3f us/doc\n",
            comb_med, comb_lo, comb_hi, mb / comb_med * 1e6);
     printf("memcpy:       %9.2f MB/s median (%.2f..%.2f)\n",
@@ -281,6 +308,11 @@ int main(int argc, char **argv) {
     printf("render share R:        %.1f%% of parse+render time\n", render_share * 100.0);
     printf("node memory (AoS):     %.0f KB  (%lld nodes x %lld B)\n",
            (double)(nodes * node_sz) / 1024.0, (long long)nodes, (long long)node_sz);
+    printf("DocArena (Node16 idx): %.0f KB  (%lld nodes x %lld B, %lld link entries x %lld B), %.2f B/input-byte\n",
+           (double)da_bytes / 1024.0, (long long)(da ? da->node_count : 0), (long long)sizeof(Node16),
+           (long long)(da ? da->link_data_count : 0), (long long)sizeof(LinkData16),
+           (double)da_bytes / (double)n);
+    printf("DocArena vs AoS:       %.2fx smaller\n", (double)(nodes * node_sz) / (double)da_bytes);
     printf("ratio:        %.2fx of median memcpy (target <10x) %s\n",
            base_med / comb_med, base_med / comb_med < 10.0 ? "OK" : "OVER TARGET");
 
@@ -319,6 +351,6 @@ int main(int argc, char **argv) {
     }
 
     (void)g_sink;
-    free(cp); free(out); free(arena); free(src);
+    free(da_scratch); free(cp); free(out); free(arena); free(src);
     return 0; // informational, like the conformance check
 }

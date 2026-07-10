@@ -1433,6 +1433,404 @@ TEST(special_set_consistency) {
 }
 
 // =============================================================================
+// DocArena (index-based AST, parser.h/render.c) tests.
+//
+// Two reusable checks, run over every case below: structural invariants over
+// one DocArena alone, and an equivalence walk against the pointer-based Node
+// tree it was flattened from (lockstep traversal; a split-eligible pointer
+// leaf may consume 1..k consecutive same-type arena chunks).
+// =============================================================================
+
+// Nested-range check for arena indices [lo, hi): every node's skip partitions
+// the range exactly (no gaps/overlaps into the parent's own span), and its
+// scalar fields are in bounds. Recursion depth tracks tree nesting depth, not
+// node count.
+static int da_check_range(DocArena *da, isize doc_len, isize lo, isize hi) {
+    isize i = lo;
+    while (i < hi) {
+        Node16 *nd = &da->nodes[i];
+        ASSERT(nd->skip > i);
+        ASSERT(nd->skip <= hi);
+        ASSERT(nd->type <= NODE_REF_DEF);
+        if (nd->text_off != STR_SLICE_UNREPRESENTABLE) {
+            ASSERT((isize)nd->text_off + nd->text_len <= doc_len);
+        }
+        switch (nd->type) {
+            case NODE_LINK: case NODE_IMAGE: case NODE_REF_DEF:
+                ASSERT(nd->aux >= -1 && (isize)nd->aux < da->link_data_count);
+                break;
+            case NODE_LIST: case NODE_LIST_ITEM:
+                ASSERT(((int)nd->aux & ~3) == 0);
+                break;
+            default:
+                ASSERT(nd->aux == 0);
+                break;
+        }
+        if (da_check_range(da, doc_len, i + 1, nd->skip)) return 1;
+        i = nd->skip;
+    }
+    return 0;
+}
+
+static int check_arena_invariants(DocArena *da, isize doc_len) {
+    ASSERT(da != NULL);
+    ASSERT(da->node_count > 0);
+    ASSERT(da->nodes[0].skip == da->node_count);
+    return da_check_range(da, doc_len, 0, da->node_count);
+}
+
+// Match a split-eligible pointer leaf (no children) against one or more
+// consecutive same-type/level arena chunks starting at *ai, advancing *ai past
+// all of them. A chunk run may be non-contiguous in document offset (Phase 3.5
+// copy-registry translation), so chunks are identified purely by accumulating
+// text_len until it reaches p->raw_text.len -- see parser.h's Node16 comment.
+// *chunked is set (not cleared) when this leaf consumed more than one chunk.
+static int da_eq_leaf(DocArena *da, isize *ai, Node *p, const u8 *doc_base,
+                      isize doc_len, int *chunked) {
+    ASSERT(*ai < da->node_count);
+    Node16 *first = &da->nodes[*ai];
+    ASSERT(first->type == p->type);
+    ASSERT(first->level == p->level);
+    if (p->raw_text.len == 0 || first->text_off == STR_SLICE_UNREPRESENTABLE) {
+        ASSERT(first->skip == *ai + 1); // one leaf slot either way
+        *ai += 1;
+        return 0;
+    }
+    isize want = p->raw_text.len;
+    isize consumed = 0;
+    int nchunks = 0;
+    while (consumed < want) {
+        ASSERT(*ai < da->node_count);
+        Node16 *c = &da->nodes[*ai];
+        ASSERT(c->type == p->type);
+        ASSERT(c->level == p->level);
+        ASSERT(c->skip == *ai + 1); // a split chunk is always its own leaf
+        ASSERT(c->text_off != STR_SLICE_UNREPRESENTABLE);
+        ASSERT(consumed + c->text_len <= want);
+        String got = ast_get_string(doc_base, doc_len, (StrSlice){c->text_off, c->text_len});
+        String expect = {p->raw_text.data + consumed, c->text_len};
+        ASSERT(str_eq(got, expect));
+        consumed += c->text_len;
+        nchunks += 1;
+        *ai += 1;
+    }
+    ASSERT(consumed == want);
+    if (nchunks > 1 && chunked) *chunked = 1;
+    return 0;
+}
+
+// LINK/IMAGE/REF_DEF: aux indexes link_data; compare url/title/label through
+// ast_get_string (a sentinel skips its own content compare).
+static int da_eq_link_data(DocArena *da, const u8 *doc_base, isize doc_len, i16 aux, LinkData *link) {
+    if (aux < 0) { ASSERT(link == NULL); return 0; }
+    ASSERT(aux < da->link_data_count);
+    LinkData zero = {0};
+    LinkData use = link ? *link : zero;
+    LinkData16 *l16 = &da->link_data[aux];
+    if (l16->url.off != STR_SLICE_UNREPRESENTABLE)
+        ASSERT(str_eq(ast_get_string(doc_base, doc_len, l16->url), use.url));
+    if (l16->title.off != STR_SLICE_UNREPRESENTABLE)
+        ASSERT(str_eq(ast_get_string(doc_base, doc_len, l16->title), use.title));
+    if (l16->label.off != STR_SLICE_UNREPRESENTABLE)
+        ASSERT(str_eq(ast_get_string(doc_base, doc_len, l16->label), use.label));
+    return 0;
+}
+
+static int da_eq_walk(Node *p, DocArena *da, isize *ai, const u8 *doc_base, isize doc_len, int *chunked) {
+    ASSERT(*ai < da->node_count);
+    Node16 *nd = &da->nodes[*ai];
+    ASSERT(nd->type == p->type);
+    ASSERT(nd->level == p->level);
+
+    if (is_split_eligible(p->type) && !p->first_child) {
+        return da_eq_leaf(da, ai, p, doc_base, doc_len, chunked);
+    }
+
+    i32 self_skip = nd->skip;
+    *ai += 1;
+
+    if (nd->text_off != STR_SLICE_UNREPRESENTABLE) {
+        String got = ast_get_string(doc_base, doc_len, (StrSlice){nd->text_off, nd->text_len});
+        ASSERT(str_eq(got, p->raw_text));
+    }
+
+    if (p->type == NODE_LIST || p->type == NODE_LIST_ITEM) {
+        int ordered = (nd->aux & 1) != 0;
+        int loose = (nd->aux & 2) != 0;
+        ASSERT(ordered == (p->list_meta.ordered != 0));
+        ASSERT(loose == (p->list_meta.loose != 0));
+    } else if (p->type == NODE_LINK || p->type == NODE_IMAGE || p->type == NODE_REF_DEF) {
+        if (da_eq_link_data(da, doc_base, doc_len, nd->aux, p->link)) return 1;
+    }
+
+    for (Node *c = p->first_child; c; c = c->next_sibling) {
+        if (da_eq_walk(c, da, ai, doc_base, doc_len, chunked)) return 1;
+    }
+    ASSERT(*ai == self_skip);
+    return 0;
+}
+
+// chunked (may be NULL): set to 1 if any split-eligible leaf in the walk
+// consumed more than one arena chunk (long-run split or seam reconstruction).
+static int check_arena_equiv(Node *doc, DocArena *da, const u8 *doc_base, isize doc_len, int *chunked) {
+    isize ai = 0;
+    if (da_eq_walk(doc, da, &ai, doc_base, doc_len, chunked)) return 1;
+    ASSERT(ai == da->node_count);
+    return 0;
+}
+
+static char g_da_parse[1 << 17];   // parse arena for the small hand-written cases below
+static char g_da_scratch[1 << 17]; // md_flatten_arena scratch for the same
+
+// Parse `in`, flatten it, and run both checks above. doc_out/da_out/chunked_out
+// (any may be NULL) receive the results for tests that need extra assertions.
+static int da_check(const char *in, Node **doc_out, DocArena **da_out, int *chunked_out) {
+    String input = str_from_cstr(in);
+    Node *doc = md_parse(input, g_da_parse, (isize)sizeof g_da_parse);
+    if (!doc) {
+        eprint(S("da_check: parse failed for [")); eprint_cstr(in); eprint(S("]\n"));
+        return 1;
+    }
+    DocArena *da = md_flatten_arena(doc, input.data, input.len, g_da_scratch, (isize)sizeof g_da_scratch);
+    if (!da) {
+        eprint(S("da_check: flatten failed for [")); eprint_cstr(in); eprint(S("]\n"));
+        return 1;
+    }
+    if (check_arena_invariants(da, input.len)) return 1;
+    int chunked = 0;
+    if (check_arena_equiv(doc, da, input.data, input.len, &chunked)) return 1;
+    if (doc_out) *doc_out = doc;
+    if (da_out) *da_out = da;
+    if (chunked_out) *chunked_out = chunked;
+    return 0;
+}
+
+TEST(da_simple_doc) { // heading, emphasis/strong/code span, tight+loose lists
+    // (ordered+unordered), blockquote, fenced code, thematic break.
+    return da_check(
+        "# Heading\n"
+        "\n"
+        "A para with *em* and **strong** and `code span`.\n"
+        "\n"
+        "- a\n"
+        "- b\n"
+        "\n"
+        "sep\n"
+        "\n"
+        "- c\n"
+        "\n"
+        "- d\n"
+        "\n"
+        "sep2\n"
+        "\n"
+        "1. x\n"
+        "2. y\n"
+        "\n"
+        "sep3\n"
+        "\n"
+        "1. p\n"
+        "\n"
+        "2. q\n"
+        "\n"
+        "> quoted text\n"
+        "\n"
+        "```\n"
+        "fenced code\n"
+        "```\n"
+        "\n"
+        "---\n",
+        NULL, NULL, NULL);
+}
+
+TEST(da_links) { // inline w/ and w/o title, image, full/collapsed/shortcut refs, autolinks
+    return da_check(
+        "[a](/u)\n"
+        "\n"
+        "[b](/u \"t\")\n"
+        "\n"
+        "![alt](/img.png \"it\")\n"
+        "\n"
+        "[full][1]\n"
+        "\n"
+        "[coll][]\n"
+        "\n"
+        "[short]\n"
+        "\n"
+        "[1]: /one\n"
+        "[coll]: /coll\n"
+        "[short]: /short\n"
+        "\n"
+        "<a@b.c>\n"
+        "\n"
+        "<http://x.y/>\n",
+        NULL, NULL, NULL);
+}
+
+// Blockquote, multi-line paragraph, a link whose "]("... completion lands on
+// the next line: graf_zero_copy_ok forces the copy-registry path (parser.c),
+// so translating this link's text back to doc offsets exercises the CopyMap
+// walk in translate_atomic/copymap_visit_runs (render.c).
+TEST(da_copy_path_seam_link) {
+    Node *doc; DocArena *da; int chunked = 0;
+    if (da_check("> before [a\n> b](/u) after\n", &doc, &da, &chunked)) return 1;
+    (void)doc; (void)da;
+    ASSERT(chunked); // a TEXT run reconstructed across the seam (see da_eq_leaf)
+    return 0;
+}
+
+// Same shape, but the seam falls inside a code span: CommonMark's hard-wrap
+// normalization (raw_text.c: '\n' -> ' ') rebuilds the span into a fresh arena
+// buffer that CopyMap never registers -- translate_atomic can't map it back to
+// a document range, so exactly this node sentinels (STR_SLICE_UNREPRESENTABLE)
+// while the rest of the tree (found via the paragraph's own CopyMap entry)
+// still matches byte-for-byte.
+TEST(da_sentinel_code_span_seam) {
+    Node *doc; DocArena *da; int chunked = 0;
+    if (da_check("> a `code\n> b` end\n", &doc, &da, &chunked)) return 1;
+    (void)doc; (void)chunked;
+    isize total_sentinel = 0, code_sentinel = 0;
+    for (isize i = 0; i < da->node_count; i += 1) {
+        if (da->nodes[i].text_off == STR_SLICE_UNREPRESENTABLE) {
+            total_sentinel += 1;
+            if (da->nodes[i].type == NODE_CODE_SPAN) code_sentinel += 1;
+        }
+    }
+    ASSERT(total_sentinel == 1);
+    ASSERT(code_sentinel == 1);
+    return 0;
+}
+
+TEST(da_empty_doc)   { return da_check("", NULL, NULL, NULL); }
+TEST(da_refdef_only) { return da_check("[a]: /u\n", NULL, NULL, NULL); }
+
+TEST(da_deep_nested_list) { // 6 levels
+    return da_check(
+        "- l1\n"
+        "    - l2\n"
+        "        - l3\n"
+        "            - l4\n"
+        "                - l5\n"
+        "                    - l6\n",
+        NULL, NULL, NULL);
+}
+
+// Fixtures: invariants + equivalence over every file in test/cases/*.md. Read
+// relative to CWD (repo root; see build.sh) like the conformance harness above,
+// into a heap buffer sized for these specific files -- SKIP (not FAIL) if a
+// fixture is missing, same stance as run_conformance.
+static int da_check_fixture(const char *path) {
+    isize cap = 2 * 1024 * 1024;
+    char *src = os_alloc(cap);
+    if (!src) {
+        eprint(S("da fixture: alloc failed for ")); eprint_cstr(path); eprint(S("\n"));
+        return 1;
+    }
+    isize n = read_file(str_from_cstr(path), src, cap);
+    if (n < 0) {
+        eprint(S("da fixture: SKIP (not found): ")); eprint_cstr(path); eprint(S("\n"));
+        os_free(src, cap);
+        return 0;
+    }
+    String input = {(u8 *)src, n};
+    isize arena_size = n * 128 + (1 << 20); // matches bench.c's parse-arena sizing
+    void *arena_buf = os_alloc(arena_size);
+    if (!arena_buf) {
+        eprint_cstr("da fixture: parse-arena alloc failed\n");
+        os_free(src, cap);
+        return 1;
+    }
+    Node *doc = md_parse(input, arena_buf, arena_size);
+    if (!doc) {
+        eprint(S("da fixture: parse failed for ")); eprint_cstr(path); eprint(S("\n"));
+        os_free(arena_buf, arena_size);
+        os_free(src, cap);
+        return 1;
+    }
+    isize nc = md_node_count(doc);
+    isize scratch_size = nc * 64 + n / 4 + (1 << 20); // generous: Node16 + LinkData16 + splitting + header
+    void *scratch = os_alloc(scratch_size);
+    if (!scratch) {
+        eprint_cstr("da fixture: scratch alloc failed\n");
+        os_free(arena_buf, arena_size);
+        os_free(src, cap);
+        return 1;
+    }
+    DocArena *da = md_flatten_arena(doc, input.data, input.len, scratch, scratch_size);
+    int rc = 0;
+    if (!da) {
+        eprint(S("da fixture: flatten failed for ")); eprint_cstr(path); eprint(S("\n"));
+        rc = 1;
+    } else if (check_arena_invariants(da, input.len)) {
+        rc = 1;
+    } else if (check_arena_equiv(doc, da, input.data, input.len, NULL)) {
+        rc = 1;
+    }
+    os_free(scratch, scratch_size);
+    os_free(arena_buf, arena_size);
+    os_free(src, cap);
+    return rc;
+}
+
+TEST(da_fixture_mobydick)          { return da_check_fixture("test/cases/mobydick.md"); }
+TEST(da_fixture_mobydick_hard)     { return da_check_fixture("test/cases/mobydick-hard.md"); }
+TEST(da_fixture_mobydick_hard_neu) { return da_check_fixture("test/cases/mobydick-hard-neu.md"); }
+
+// Long-text split (Phase 2): a real parse, not a hand-built tree. The fenced
+// code block stores content as per-line NODE_TEXT children (parser.c: fence
+// handling links one node_create_text per source line), so at 80 cols/line no
+// single child exceeds 65535 bytes and none of them split -- the block is here
+// for node-count/invariant coverage, not the split itself. The single-line,
+// no-newline paragraph IS one ~70000-byte NODE_TEXT leaf (zero-copy direct doc
+// slice), so that is what Phase 2's direct-slice chunking actually splits.
+TEST(da_long_text_split) {
+    isize code_n = 150000; // fenced code block: 'x', newline every 80 cols
+    isize para_n = 70000;  // one long single-line paragraph
+    isize cap = code_n + para_n + 8192;
+    char *buf = os_alloc(cap);
+    ASSERT(buf != NULL);
+
+    isize p = 0;
+    buf[p++] = '`'; buf[p++] = '`'; buf[p++] = '`'; buf[p++] = '\n';
+    isize col = 0;
+    for (isize i = 0; i < code_n; i += 1) {
+        buf[p++] = 'x';
+        col += 1;
+        if (col == 80) { buf[p++] = '\n'; col = 0; }
+    }
+    if (col != 0) buf[p++] = '\n';
+    buf[p++] = '`'; buf[p++] = '`'; buf[p++] = '`'; buf[p++] = '\n';
+    buf[p++] = '\n';
+    for (isize i = 0; i < para_n; i += 1) buf[p++] = 'a';
+    buf[p++] = '\n';
+
+    String input = {(u8 *)buf, p};
+    isize arena_size = p * 128 + (1 << 20);
+    void *arena_buf = os_alloc(arena_size);
+    ASSERT(arena_buf != NULL);
+    Node *doc = md_parse(input, arena_buf, arena_size);
+    ASSERT(doc != NULL);
+    isize md_nc = md_node_count(doc);
+
+    isize scratch_size = md_nc * 64 + p + (1 << 20);
+    void *scratch = os_alloc(scratch_size);
+    ASSERT(scratch != NULL);
+    DocArena *da = md_flatten_arena(doc, input.data, input.len, scratch, scratch_size);
+    ASSERT(da != NULL);
+
+    ASSERT(check_arena_invariants(da, input.len) == 0);
+    int chunked = 0;
+    ASSERT(check_arena_equiv(doc, da, input.data, input.len, &chunked) == 0);
+    ASSERT(da->node_count > md_nc); // the paragraph's TEXT leaf split into >1 chunks
+    ASSERT(chunked);
+    for (isize i = 0; i < da->node_count; i += 1) ASSERT(da->nodes[i].text_len <= 65535);
+
+    os_free(scratch, scratch_size);
+    os_free(arena_buf, arena_size);
+    os_free(buf, cap);
+    return 0;
+}
+
+// =============================================================================
 // Test Runner
 // =============================================================================
 
@@ -1627,6 +2025,19 @@ int run_all_tests(void) {
     failed += test_escape_braces();
     failed += test_escape_underscore();
     failed += test_escape_backtick();
+
+    // DocArena (index-based AST) tests
+    failed += test_da_simple_doc();
+    failed += test_da_links();
+    failed += test_da_copy_path_seam_link();
+    failed += test_da_sentinel_code_span_seam();
+    failed += test_da_empty_doc();
+    failed += test_da_refdef_only();
+    failed += test_da_deep_nested_list();
+    failed += test_da_fixture_mobydick();
+    failed += test_da_fixture_mobydick_hard();
+    failed += test_da_fixture_mobydick_hard_neu();
+    failed += test_da_long_text_split();
 
     return failed;
 }

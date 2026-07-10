@@ -305,7 +305,14 @@ typedef struct {
 } LinkData;                 // NODE_LINK, NODE_IMAGE, NODE_REF_DEF
 
 // Reference style of a LINK/IMAGE, stored in the node's `level` field.
-enum { REF_INLINE = 0, REF_FULL = 1, REF_COLLAPSED = 2, REF_SHORTCUT = 3 };
+// REF_AUTOLINK_EMAIL is not a reference style (no label lookup): it flags an
+// email autolink (<addr@domain>) so consumers know to prepend "mailto:" at
+// output time (see angle_node) while still treating the node as inline (not
+// resolved against collect_refs) everywhere a "!= REF_INLINE" check gates
+// reference resolution.
+enum { REF_INLINE = 0, REF_FULL = 1, REF_COLLAPSED = 2, REF_SHORTCUT = 3, REF_AUTOLINK_EMAIL = 4 };
+
+typedef struct CopyMap CopyMap; // fwd-declared; full def below Seg (parser.c, this file)
 
 typedef struct {
     const u8 *base;         // input extent the AST slices point into
@@ -313,6 +320,11 @@ typedef struct {
     const u64 *esc_bits;    // escape-candidate bitmap (NULL until a renderer builds it)
     int has_refs;           // >=1 link reference definition present; else skip collect_refs
     Arena *arena;           // parse arena; renderer scratch (esc_bits build)
+    CopyMap *copies;        // registry of arena-copied (non-zero-copy) multi-line grafs;
+                             // md_flatten_arena (render.c) walks this to translate a
+                             // StrSlice that lands inside one of these copies back to
+                             // real document offsets. NULL if the doc has none. Additive:
+                             // parsing/rendering behavior is unchanged by this field.
 } DocSrc;                   // NODE_DOC: render fast-path context
 
 struct Node {
@@ -928,7 +940,8 @@ static Node *parse_link_slice(Parser *p, String text, int *consumed, int *txt_st
 }
 
 // Build the node for a resolved angle span: NODE_LINK for an autolink (email
-// urls get a mailto: prefix), NODE_HTML for inline HTML.
+// autolinks get REF_AUTOLINK_EMAIL so consumers prepend "mailto:" at output
+// time -- see the enum comment), NODE_HTML for inline HTML.
 static Node *angle_node(Parser *p, const u8 *D, u32 off, u32 len, u8 kind) {
     if (kind == (u8)TOK_HTML_INLINE) {
         Node *raw = node_create(p->arena, NODE_HTML);
@@ -940,17 +953,15 @@ static Node *angle_node(Parser *p, const u8 *D, u32 off, u32 len, u8 kind) {
     Node *link = node_create(p->arena, NODE_LINK);
     LinkData *ld = link ? node_link_data(p->arena, link) : NULL;
     if (!link || !ld) return NULL;
-    if (is_email) {
-        isize m = 7 + inside.len;
-        u8 *url = arena_alloc(p->arena, m);
-        if (url) {
-            mem_copy(url, "mailto:", 7);
-            mem_copy(url + 7, inside.data, inside.len);
-            ld->url = (String){url, m};
-        }
-    } else {
-        ld->url = inside;
-    }
+    // url is always the bare input slice `inside` -- no arena copy, no
+    // "mailto:" prefix built here. Every AST string must be a slice of the
+    // caller's document bytes (md_flatten_arena's text_off assumption); a
+    // parse-arena-built "mailto:..." string would violate that. Consumers
+    // that render this node (html/tgmd/fmt renderers, dom_emit) add the
+    // prefix themselves when they see REF_AUTOLINK_EMAIL, so output is
+    // unchanged.
+    ld->url = inside;
+    if (is_email) link->level = REF_AUTOLINK_EMAIL;
     Node *tn = node_create_text(p->arena, inside);
     Node *lt = NULL;
     if (tn) node_link_child(link, &lt, tn);
@@ -1375,6 +1386,21 @@ static const u8 g_hi_lut[16] = {
 
 typedef struct { u32 off, len; } Seg;   // content span, prefix/ws already stripped
 
+// Registry entry for one arena-copied (non-zero-copy) multi-line graf: buf[0..
+// buf_len) is the joined-with-'\n' copy resolve_segs built from segs[0..nseg)
+// (each a Seg in document coordinates, prefix/whitespace already stripped, in
+// join order). md_flatten_arena (render.c) walks segs to translate a StrSlice
+// found inside [buf, buf+buf_len) back to real document byte ranges. Pushed
+// once per copy (list-push, LIFO) into DocSrc.copies, arena-allocated so it
+// outlives parsing exactly like the pseg array it references.
+struct CopyMap {
+    const u8 *buf;
+    isize buf_len;
+    const Seg *segs;
+    isize nseg;
+    CopyMap *next;
+};
+
 static b32 is_hr(const u8 *d, isize cs, isize le) {
     u8 f = d[cs];
     if (f != '-' && f != '*' && f != '_') return 0;
@@ -1637,7 +1663,7 @@ static isize scan_inline(String input, isize off, isize len, const u64 *sp,
 
 static void resolve_segs(Node *node, String input, const Seg *segs, isize s0, isize nseg,
                              int allow_break, Arena *a, Arena *scratch,
-                             const u64 *doc_sp, const u64 *nl) {
+                             const u64 *doc_sp, const u64 *nl, DocSrc *ds) {
     if (nseg <= 0) return;
     isize sum = 0;
     for (isize s = 0; s < nseg; s += 1) sum += segs[s0 + s].len;
@@ -1674,6 +1700,24 @@ static void resolve_segs(Node *node, String input, const Seg *segs, isize s0, is
             String cb = {buf, bn};
             isize c2 = scan_inline(cb, 0, bn, lsp, t, 0, 0, IM_ALL);
             g = (Graf){buf, 0, t, c2, bn, lsp};
+
+            // Registry push (additive, see CopyMap above): record this copy so
+            // md_flatten_arena can translate any AST StrSlice landing inside it
+            // back to real document offsets. segs+s0/nseg is the exact sub-array
+            // this copy was joined from (in document coordinates); pseg (the
+            // caller's backing array) is parse-arena allocated and outlives
+            // parsing, so pointing into it here is safe.
+            if (ds) {
+                CopyMap *cm = arena_alloc(a, sizeof(CopyMap));
+                if (cm) {
+                    cm->buf = buf;
+                    cm->buf_len = bn;
+                    cm->segs = segs + s0;
+                    cm->nseg = nseg;
+                    cm->next = ds->copies;
+                    ds->copies = cm;
+                }
+            }
         }
     }
 
@@ -1797,7 +1841,7 @@ static Node *parse_doc(String input, const u64 *nl, const u64 *stop,
 #define CUR_TAIL (depth > 0 ? &stk[depth - 1].tail : &root_tail)
 #define FLUSH_PARA() do { \
     if (para) { scratch->ptr = sb; \
-        resolve_segs(para, input, pseg, para_s0, np - para_s0, 1, a, scratch, doc_sp, nl); \
+        resolve_segs(para, input, pseg, para_s0, np - para_s0, 1, a, scratch, doc_sp, nl, ds); \
         para = NULL; } } while (0)
 
     isize pos = 0;
@@ -2145,7 +2189,7 @@ static Node *parse_doc(String input, const u64 *nl, const u64 *stop,
                         while (he > abs_cs && (d[he - 1] == ' ' || d[he - 1] == '\t')) he -= 1;
                         Seg s = {(u32)abs_cs, (u32)(he - abs_cs)};
                         scratch->ptr = sb;
-                        resolve_segs(h, input, &s, 0, 1, 0, a, scratch, doc_sp, nl);
+                        resolve_segs(h, input, &s, 0, 1, 0, a, scratch, doc_sp, nl, ds);
                         node_link_child(cur, cur_tail, h);
                     }
                     pos = le2 < n ? le2 + 1 : n; // consume both lines
@@ -2164,7 +2208,7 @@ static Node *parse_doc(String input, const u64 *nl, const u64 *stop,
                     h->level = (u8)lvl;
                     Seg s = {(u32)(rbase + hs), (u32)(he - hs)};
                     scratch->ptr = sb;
-                    resolve_segs(h, input, &s, 0, 1, 0, a, scratch, doc_sp, nl);
+                    resolve_segs(h, input, &s, 0, 1, 0, a, scratch, doc_sp, nl, ds);
                     node_link_child(cur, cur_tail, h);
                 }
                 pos = adv;

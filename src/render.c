@@ -344,7 +344,10 @@ static void render_node(Node *node, Buf *hb, MdHtmlMode mode, const RenderSrc *s
 
         case NODE_LINK: {
             LinkData ld = node->link ? *node->link : (LinkData){0};
-            if (node->level != REF_INLINE) {
+            // REF_AUTOLINK_EMAIL is not a reference style -- treat it like
+            // REF_INLINE for resolution purposes (skip label lookup), but its
+            // url is the bare email; the "mailto:" prefix is added below.
+            if (node->level != REF_INLINE && node->level != REF_AUTOLINK_EMAIL) {
                 // Reference link: resolve the label now. No definition => literal.
                 LinkRef *r = src ? lookup_ref(src->refs, ld.label) : NULL;
                 if (!r) {
@@ -355,6 +358,7 @@ static void render_node(Node *node, Buf *hb, MdHtmlMode mode, const RenderSrc *s
                 ld.title = r->title;
             }
             buf_write(hb, S("<a href=\""));
+            if (node->level == REF_AUTOLINK_EMAIL) buf_write(hb, S("mailto:"));
             html_escape(hb, ld.url, src, 1, 1);
             buf_byte(hb, '"');
             if (ld.title.len > 0) {
@@ -495,7 +499,7 @@ isize md_render_html(Node *doc, char *output, isize output_len, MdHtmlMode mode)
 // same walk over typed-array views — no per-node struct layout crosses the line.
 // =============================================================================
 
-static void dom_emit(MdDom *d, isize *cur, Node *node, LinkRef *refs) {
+static void dom_emit(MdDom *d, isize *cur, Node *node, LinkRef *refs, Arena *a) {
     isize idx = *cur;
     *cur += 1;
     d->type[idx] = (u8)node->type;
@@ -510,9 +514,25 @@ static void dom_emit(MdDom *d, isize *cur, Node *node, LinkRef *refs) {
     d->aux[idx] = aux;
     if ((node->type == NODE_LINK || node->type == NODE_IMAGE) && node->link) {
         LinkData ld = *node->link;
-        // Reference link/image: resolve the label against the collected defs.
-        // Unresolved (no matching def) keeps the empty url from the parser.
-        if (node->level != REF_INLINE) {
+        if (node->type == NODE_LINK && node->level == REF_AUTOLINK_EMAIL) {
+            // Email autolink: the parser stores the bare email (an input
+            // slice, not a copy -- see angle_node). The JS-DOM boundary reads
+            // url as a pointer+length into wasm linear memory, so it can't
+            // cheaply prepend "mailto:" the way a byte-buffer renderer can;
+            // rebuild the "mailto:"+email string here, in this flatten call's
+            // own scratch arena `a` (still linear memory JS can address), so
+            // the column keeps pointing at real, readable bytes and the JS
+            // output is byte-identical to before this change.
+            isize m = 7 + ld.url.len;
+            u8 *buf = arena_alloc_nozero(a, m);
+            if (buf) {
+                mem_copy(buf, "mailto:", 7);
+                mem_copy(buf + 7, ld.url.data, ld.url.len);
+                ld.url = (String){buf, m};
+            }
+        } else if (node->level != REF_INLINE) {
+            // Reference link/image: resolve the label against the collected
+            // defs. Unresolved (no matching def) keeps the empty url from the parser.
             LinkRef *r = lookup_ref(refs, ld.label);
             if (r) {
                 ld.url = r->url;
@@ -531,7 +551,7 @@ static void dom_emit(MdDom *d, isize *cur, Node *node, LinkRef *refs) {
     }
     for (Node *c = node->first_child; c; c = c->next_sibling) {
         if (c->type == NODE_REF_DEFS) continue; // non-visual; excluded from the DOM
-        dom_emit(d, cur, c, refs);
+        dom_emit(d, cur, c, refs, a);
     }
     d->skip[idx] = (i32)*cur;
 }
@@ -555,8 +575,356 @@ MdDom *md_flatten_dom(Node *doc, void *scratch, isize scratch_size) {
     if (a->oom) return NULL;
     LinkRef *refs = collect_refs(doc, a); // resolve reference links from the tree
     isize cur = 0;
-    dom_emit(d, &cur, doc, refs);
+    dom_emit(d, &cur, doc, refs, a);
     d->n = cur; // ref-def subtrees are skipped, so the emitted count may be < n
+    return d;
+}
+
+// =============================================================================
+// Index-based AST flatten for a document-store system.
+//
+// Same preorder/skip[] convention as md_flatten_dom above, but lossless: it
+// does not skip NODE_REF_DEFS subtrees and does not resolve reference links
+// against collect_refs (that stays a render-time derived lookup — the
+// NODE_REF_DEF nodes themselves round-trip here unresolved, exactly as
+// parsed). Node16 carries no pointers; text_off is doc_base-relative so the
+// resulting DocArena is a pure structural index over the caller's own bytes.
+// =============================================================================
+
+// Split-eligible: rendering just concatenates raw content (NODE_TEXT,
+// NODE_CODE_BLOCK, NODE_HTML, NODE_CUSTOM), so a run longer than one Node16's
+// 16-bit text_len can be represented losslessly as several consecutive
+// sibling leaves of the same type/level whose text_off/text_len chunks
+// reconstruct the original bytes when concatenated in order. Other raw_text-
+// bearing types (NODE_CODE_SPAN, NODE_IMAGE alt, NODE_REF_DEF id) are one
+// atomic token, not a concatenable run -- splitting those into siblings would
+// change rendered meaning (e.g. two <code> elements instead of one), so they
+// are truncated instead (see translate_atomic).
+static int is_split_eligible(u8 type) {
+    return type == NODE_TEXT || type == NODE_CODE_BLOCK ||
+           type == NODE_HTML || type == NODE_CUSTOM;
+}
+
+// True iff s is a slice of the document buffer itself (doc_base/doc_len) --
+// the common case: the parser is zero-copy except for the arena-copy paths
+// CopyMap exists for (resolve_segs' multi-line-graf copy, and the seam
+// code-span copy, which CopyMap does not register -- see translate_atomic).
+static int is_direct_slice(String s, const u8 *doc_base, isize doc_len) {
+    return s.data && s.data >= doc_base && s.data + s.len <= doc_base + doc_len;
+}
+
+// The CopyMap (if any, out of doc->src->copies) whose arena copy s falls
+// inside, or NULL if s isn't a slice of any registered copy.
+static CopyMap *find_copy(String s, CopyMap *copies) {
+    for (CopyMap *cm = copies; cm; cm = cm->next) {
+        if (s.data >= cm->buf && s.data + s.len <= cm->buf + cm->buf_len) return cm;
+    }
+    return NULL;
+}
+
+// Visitor callback for copymap_visit_runs: called once per doc-coordinate
+// run, in order. A run's length is arbitrary here (not yet capped at 65535);
+// callers cap/chunk as their use requires (count_run_cb/emit_run_cb split
+// further; single_run_cb just wants to know there was exactly one).
+typedef void (*RunFn)(void *ctx, u32 off, u32 len);
+
+// Walk a CopyMap's segs to translate [copy_start, copy_end) -- a byte range
+// inside the arena copy cm->buf -- into document-coordinate runs. The copy's
+// layout is segs[0] bytes, then (if nseg > 1) a '\n' seam byte, segs[1]
+// bytes, seam, ... (see resolve_segs). A seam byte between segs[i] and
+// segs[i+1] is doc-contiguous with the END of segs[i]'s range: it IS the real
+// newline byte at doc offset segs[i].off + segs[i].len -- segs[i] can only be
+// a non-final seg of a multi-seg copy if parsing continued past a real '\n'
+// there, so that byte is always present in the document (a seg is only ever
+// the LAST entry of a graf's Seg run when there's nothing after it to
+// continue past, so the "off+len is a real newline" property is never needed
+// for it, and never asserted). segs[i+1] then starts at its own, generally
+// non-contiguous, document offset (stripped continuation whitespace / a
+// blockquote prefix sits in the gap). So a run only ever grows by merging a
+// seam onto the seg immediately before it, never across that gap into the
+// next seg -- this function performs exactly that merge and calls fn once
+// per resulting maximal contiguous run, in document order.
+static void copymap_visit_runs(const CopyMap *cm, isize copy_start, isize copy_end,
+                                RunFn fn, void *ctx) {
+    isize pos = 0;
+    u32 pend_off = 0, pend_len = 0;
+    int have_pend = 0;
+    for (isize i = 0; i < cm->nseg && pos < copy_end; i += 1) {
+        Seg sg = cm->segs[i];
+        isize seg_cs = pos, seg_ce = pos + sg.len;
+        isize a = seg_cs > copy_start ? seg_cs : copy_start;
+        isize b = seg_ce < copy_end ? seg_ce : copy_end;
+        if (b > a) {
+            u32 doc_off = sg.off + (u32)(a - seg_cs);
+            u32 doc_len = (u32)(b - a);
+            if (have_pend && pend_off + pend_len == doc_off) {
+                pend_len += doc_len;
+            } else {
+                if (have_pend) fn(ctx, pend_off, pend_len);
+                pend_off = doc_off; pend_len = doc_len; have_pend = 1;
+            }
+        }
+        pos = seg_ce;
+        if (i + 1 < cm->nseg) { // the seam '\n' between this seg and the next
+            isize seam_cs = pos, seam_ce = pos + 1;
+            isize sa = seam_cs > copy_start ? seam_cs : copy_start;
+            isize sb = seam_ce < copy_end ? seam_ce : copy_end;
+            if (sb > sa) {
+                u32 doc_off = sg.off + sg.len; // the real newline byte, see comment above
+                if (have_pend && pend_off + pend_len == doc_off) {
+                    pend_len += 1;
+                } else {
+                    if (have_pend) fn(ctx, pend_off, pend_len);
+                    pend_off = doc_off; pend_len = 1; have_pend = 1;
+                }
+            }
+            pos = seam_ce;
+        }
+    }
+    if (have_pend) fn(ctx, pend_off, pend_len);
+}
+
+// count_arena_nodes' callback: total Node16 chunks (each <=65535 bytes) a
+// doc-coordinate run splits into.
+static void count_run_cb(void *ctx, u32 off, u32 len) {
+    (void)off;
+    isize *chunks = ctx;
+    *chunks += (len + 65534) / 65535; // ceil division; always >=1 since len > 0
+}
+
+// arena_emit's callback: emit one same-type/level sibling Node16 leaf per
+// <=65535-byte chunk of a doc-coordinate run (splitting further if the run
+// itself exceeds 65535 -- Phase 2's cap, applied uniformly here whether the
+// run came directly from the document or from copy-registry translation).
+typedef struct { Node16 *nodes; isize *cur; u8 type; u8 level; } EmitRunCtx;
+static void emit_run_cb(void *ctx_, u32 off, u32 len) {
+    EmitRunCtx *ctx = ctx_;
+    isize remaining = len;
+    while (remaining > 0) {
+        u16 clen = (u16)(remaining > 65535 ? 65535 : remaining);
+        isize i = *ctx->cur;
+        *ctx->cur += 1;
+        ctx->nodes[i].type = ctx->type;
+        ctx->nodes[i].level = ctx->level;
+        ctx->nodes[i].aux = 0;
+        ctx->nodes[i].text_off = off;
+        ctx->nodes[i].text_len = clen;
+        ctx->nodes[i]._pad = 0;
+        ctx->nodes[i].skip = (i32)*ctx->cur; // each chunk is its own leaf: skip = idx+1
+        off += clen;
+        remaining -= clen;
+    }
+}
+
+// translate_atomic's callback: capture the first run and count how many were
+// visited -- an atomic field is representable only if there's exactly one.
+typedef struct { u32 off; u32 len; int n; } SingleRunCtx;
+static void single_run_cb(void *ctx_, u32 off, u32 len) {
+    SingleRunCtx *ctx = ctx_;
+    if (ctx->n == 0) { ctx->off = off; ctx->len = len; }
+    ctx->n += 1;
+}
+
+// Translate one atomic (non-split-eligible) String field -- a node's raw_text
+// when the type is not split-eligible (NODE_CODE_SPAN, NODE_IMAGE alt,
+// NODE_REF_DEF id, or a plain container whose raw_text is {NULL,0}), or a
+// LinkData url/title/label -- to a single StrSlice.
+//   - NULL/empty -> {0,0} ("absent").
+//   - A direct doc slice -> its offset, truncated to 65535 bytes if longer
+//     (same accepted-limitation stance as before this change: an atomic
+//     field is one token, not a concatenable run, so it's truncated rather
+//     than split).
+//   - A slice inside a registered CopyMap that collapses to exactly one
+//     document-coordinate run (the common case: it didn't itself straddle
+//     the whitespace/prefix gap between two lines) -> that run, same
+//     truncation stance.
+//   - Anything else -- a translation spanning more than one run, or bytes
+//     the registry doesn't recognize at all (the seam-normalized code-span
+//     buffer `cp` in resolve_tokens, which replaces '\n' with ' ' and so
+//     cannot be mapped back to a verbatim document range; the static "\n"
+//     literal the block pass hangs on code blocks for blank interior lines /
+//     a missing EOF newline; any hand-built AST string) -- is
+//     unrepresentable: STR_SLICE_UNREPRESENTABLE (content exists in the
+//     tree, but retrieving it verbatim needs a reparse; ast_get_string
+//     returns empty for it).
+static StrSlice translate_atomic(String s, const u8 *doc_base, isize doc_len, CopyMap *copies) {
+    if (!s.data || s.len == 0) return (StrSlice){0, 0};
+    if (is_direct_slice(s, doc_base, doc_len)) {
+        u32 off = (u32)(s.data - doc_base);
+        u16 len = (u16)(s.len > 65535 ? 65535 : s.len);
+        return (StrSlice){off, len};
+    }
+    CopyMap *cm = find_copy(s, copies);
+    SingleRunCtx ctx = {0, 0, 0};
+    if (cm) copymap_visit_runs(cm, s.data - cm->buf, s.data - cm->buf + s.len, single_run_cb, &ctx);
+    if (cm && ctx.n == 1) {
+        u16 len = (u16)(ctx.len > 65535 ? 65535 : ctx.len);
+        return (StrSlice){ctx.off, len};
+    }
+    return (StrSlice){STR_SLICE_UNREPRESENTABLE, (u16)(s.len > 65535 ? 65535 : s.len)};
+}
+
+// Extra sibling chunks a long split-eligible run will produce, on top of the
+// 1 node/subtree-root count md_node_count already includes for it: Phase 2's
+// direct-doc-slice >65535-byte split, or (Phase 3.5) a copy-registry
+// translation whose seam-merged runs don't collapse to one (see
+// copymap_visit_runs). Also accumulates *link_count, the number of LINK/
+// IMAGE/REF_DEF nodes carrying a non-NULL ->link (i.e. how many LinkData16
+// entries md_flatten_arena needs to allocate), so one recursive walk sizes
+// both arrays. Must stay in lockstep with arena_emit's matching branch below
+// -- both share is_split_eligible/is_direct_slice/find_copy/
+// copymap_visit_runs so the classification can't drift between the two passes.
+static isize count_arena_nodes(Node *node, isize *link_count,
+                                const u8 *doc_base, isize doc_len, CopyMap *copies) {
+    isize n = 1;
+    if ((node->type == NODE_LINK || node->type == NODE_IMAGE || node->type == NODE_REF_DEF) &&
+        node->link) {
+        (*link_count)++;
+    }
+    // Leaf-invariant guard: real parser output never sets both raw_text and
+    // first_child on one node -- e.g. container-form NODE_CODE_BLOCK holds
+    // its content in per-line NODE_TEXT children instead, leaving raw_text at
+    // {NULL,0} (see arena_emit's comment). md_flatten_arena takes a generic
+    // Node*, not necessarily parser output, so !first_child is checked
+    // explicitly here rather than assumed; a node that violates it falls
+    // through to plain truncation (1 node, no extra chunks) in both this
+    // count and arena_emit below, so the two stay consistent either way.
+    if (is_split_eligible(node->type) && !node->first_child && node->raw_text.len > 0) {
+        String rt = node->raw_text;
+        if (is_direct_slice(rt, doc_base, doc_len)) {
+            if (rt.len > 65535) {
+                isize chunks = (rt.len + 65534) / 65535; // ceil division
+                n += chunks - 1; // this node already contributed 1 above
+            }
+        } else {
+            CopyMap *cm = find_copy(rt, copies);
+            isize chunks = 0;
+            if (cm) copymap_visit_runs(cm, rt.data - cm->buf, rt.data - cm->buf + rt.len, count_run_cb, &chunks);
+            n += (cm ? chunks : 1) - 1; // not found in the registry -> 1 sentinel node
+        }
+    }
+    for (Node *c = node->first_child; c; c = c->next_sibling)
+        n += count_arena_nodes(c, link_count, doc_base, doc_len, copies);
+    return n;
+}
+
+static void arena_emit(Node16 *nodes, isize *cur, Node *node,
+                        const u8 *doc_base, isize doc_len, CopyMap *copies,
+                        LinkData16 *link_data, isize *link_cur) {
+    // Long-run split (Phase 2) / copy-registry translation (Phase 3.5): see
+    // count_arena_nodes above for the matching sizing pass and the
+    // leaf-invariant guard this mirrors. A node that is split-eligible, has
+    // no children, and whose content either exceeds one Node16's text_len (a
+    // direct doc slice) or needs registry translation is emitted as a chain
+    // of same-type/level sibling leaves instead of a single (truncating)
+    // entry.
+    if (is_split_eligible(node->type) && !node->first_child && node->raw_text.len > 0) {
+        String rt = node->raw_text;
+        if (is_direct_slice(rt, doc_base, doc_len)) {
+            if (rt.len > 65535) {
+                isize remaining = rt.len;
+                u32 off = (u32)(rt.data - doc_base);
+                while (remaining > 0) {
+                    u16 chunk_len = (u16)(remaining > 65535 ? 65535 : remaining);
+                    isize i = *cur;
+                    *cur += 1;
+                    nodes[i].type = node->type;
+                    nodes[i].level = node->level;
+                    nodes[i].aux = 0;
+                    nodes[i].text_off = off;
+                    nodes[i].text_len = chunk_len;
+                    nodes[i]._pad = 0;
+                    nodes[i].skip = (i32)*cur; // each chunk is its own leaf: skip = idx+1
+                    off += chunk_len;
+                    remaining -= chunk_len;
+                }
+                return; // split-eligible leaves never have children to recurse into
+            }
+            // else: direct slice, fits in one Node16 -- fall through below.
+        } else {
+            CopyMap *cm = find_copy(rt, copies);
+            if (cm) {
+                EmitRunCtx ectx = {nodes, cur, node->type, node->level};
+                copymap_visit_runs(cm, rt.data - cm->buf, rt.data - cm->buf + rt.len, emit_run_cb, &ectx);
+            } else {
+                // Unrepresentable (see translate_atomic): single sentinel leaf.
+                isize i = *cur;
+                *cur += 1;
+                nodes[i].type = node->type;
+                nodes[i].level = node->level;
+                nodes[i].aux = 0;
+                nodes[i].text_off = STR_SLICE_UNREPRESENTABLE;
+                nodes[i].text_len = (u16)(rt.len > 65535 ? 65535 : rt.len);
+                nodes[i]._pad = 0;
+                nodes[i].skip = (i32)*cur;
+            }
+            return; // split-eligible leaves never have children to recurse into
+        }
+    }
+
+    isize idx = *cur;
+    *cur += 1;
+    nodes[idx].type = node->type;
+    nodes[idx].level = node->level;
+    nodes[idx].aux = 0;
+    if (node->type == NODE_LIST || node->type == NODE_LIST_ITEM) {
+        // DocArena packs bit0=ordered, bit1=loose here -- the opposite bit
+        // order from MdDom's dom_emit, which packs (ordered<<1)|loose. Follow
+        // the plan's DocArena layout, not MdDom's.
+        nodes[idx].aux = (i16)((node->list_meta.ordered ? 1 : 0) | (node->list_meta.loose ? 2 : 0));
+    } else if (node->type == NODE_LINK || node->type == NODE_IMAGE || node->type == NODE_REF_DEF) {
+        if (node->link) {
+            isize li = *link_cur;
+            *link_cur += 1;
+            link_data[li].url   = translate_atomic(node->link->url, doc_base, doc_len, copies);
+            link_data[li].title = translate_atomic(node->link->title, doc_base, doc_len, copies);
+            link_data[li].label = translate_atomic(node->link->label, doc_base, doc_len, copies);
+            // aux is i16: cap at 32767 entries so an oversized document
+            // degrades gracefully (aux = -1, "no link data") instead of
+            // wrapping/corrupting the index. link_data itself still holds
+            // the entry -- only the back-reference from the node is dropped.
+            nodes[idx].aux = (i16)(li < 32767 ? li : -1);
+        } else {
+            nodes[idx].aux = -1; // no link data for this node
+        }
+    }
+    // Non-split-eligible raw_text-bearing types (NODE_CODE_SPAN, NODE_IMAGE
+    // alt, NODE_REF_DEF id), any split-eligible node that unexpectedly has
+    // children (see the guard above), and split-eligible leaves whose
+    // content already fits in one Node16 all land here: translate_atomic
+    // handles direct/copy-registry/sentinel classification uniformly
+    // (truncating rather than splitting -- see its comment).
+    StrSlice ts = translate_atomic(node->raw_text, doc_base, doc_len, copies);
+    nodes[idx].text_off = ts.off;
+    nodes[idx].text_len = ts.len;
+    nodes[idx]._pad = 0;
+    for (Node *c = node->first_child; c; c = c->next_sibling) {
+        arena_emit(nodes, cur, c, doc_base, doc_len, copies, link_data, link_cur);
+    }
+    nodes[idx].skip = (i32)*cur;
+}
+
+DocArena *md_flatten_arena(Node *doc, const u8 *doc_base, isize doc_len, void *scratch, isize scratch_size) {
+    Arena *a = arena_init(scratch, scratch_size);
+    if (!a || !doc) return NULL;
+    // Registry of arena-copied (non-zero-copy) multi-line grafs -- see
+    // CopyMap (parser.c) -- hung off the doc's DocSrc. NULL for a hand-built
+    // AST (doc->src == NULL, or a root that isn't even NODE_DOC), same as if
+    // parsing had produced no copies at all: a string that isn't a direct
+    // doc_base/doc_len slice then gets the sentinel (translate_atomic).
+    CopyMap *copies = (doc->type == NODE_DOC && doc->src) ? doc->src->copies : NULL;
+    isize link_count = 0;
+    isize n = count_arena_nodes(doc, &link_count, doc_base, doc_len, copies);
+    DocArena *d = arena_alloc(a, (isize)sizeof(DocArena));
+    if (!d) return NULL;
+    d->nodes = arena_alloc(a, n * (isize)sizeof(Node16));
+    d->node_count = n;
+    d->link_data = arena_alloc(a, link_count * (isize)sizeof(LinkData16));
+    d->link_data_count = link_count;
+    if (a->oom) return NULL;
+    isize cur = 0;
+    isize link_cur = 0;
+    arena_emit(d->nodes, &cur, doc, doc_base, doc_len, copies, d->link_data, &link_cur);
     return d;
 }
 
@@ -629,13 +997,14 @@ static void tgmd_inline(Node *node, Buf *b, LinkRef *refs) {
             break;
         case NODE_LINK: {
             LinkData ld = node->link ? *node->link : (LinkData){0};
-            if (node->level != REF_INLINE) {
+            if (node->level != REF_INLINE && node->level != REF_AUTOLINK_EMAIL) {
                 LinkRef *r = lookup_ref(refs, ld.label);
                 if (r) { ld.url = r->url; ld.title = r->title; }
             }
             buf_byte(b, '[');
             tgmd_inline_children(node, b, refs);
             buf_write(b, S("]("));
+            if (node->level == REF_AUTOLINK_EMAIL) buf_write(b, S("mailto:"));
             buf_write(b, ld.url);
             buf_byte(b, ')');
             break;
@@ -838,6 +1207,8 @@ static void fmt_inline_children(Node *n, Buf *b, String cont) {
 
 // Emit the part of a link/image after the closing ']' for its reference style:
 // inline (url + optional title), full ([id]), collapsed ([]), shortcut (nothing).
+// REF_AUTOLINK_EMAIL never reaches here: fmt_inline's NODE_LINK case re-emits
+// the whole autolink as <email> (and images never carry that style).
 static void fmt_link_tail(Buf *b, int style, LinkData ld) {
     switch (style) {
         case REF_FULL:
@@ -889,6 +1260,19 @@ static void fmt_inline(Node *n, Buf *b, String cont) {
             break;
         case NODE_LINK: {
             LinkData ld = n->link ? *n->link : (LinkData){0};
+            // Email autolink: re-emit the source form <email>. ld.url is the
+            // exact input slice between the angle brackets (see angle_node),
+            // written raw -- routing it through fmt_text would escape bytes
+            // like '_' inside the address. Re-parsing yields the identical
+            // AST (level REF_AUTOLINK_EMAIL, same url slice content), which
+            // the "[text](mailto:...)" shape would not (it reparses as a
+            // plain inline link), so this keeps fmt's documented invariant.
+            if (n->level == REF_AUTOLINK_EMAIL) {
+                buf_byte(b, '<');
+                buf_write(b, ld.url);
+                buf_byte(b, '>');
+                break;
+            }
             buf_byte(b, '[');
             fmt_inline_children(n, b, cont);
             buf_byte(b, ']');

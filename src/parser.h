@@ -82,4 +82,85 @@ typedef struct MdDom {
 // Flatten doc into SoA columns carved from scratch. NULL if scratch too small.
 MdDom *md_flatten_dom(Node *doc, void *scratch, isize scratch_size);
 
+// =============================================================================
+// Index-based AST for a document-store system (see the plan for full
+// rationale). Unlike MdDom, this is lossless: NODE_REF_DEFS/NODE_REF_DEF
+// subtrees are preserved and link data is stored raw/unresolved. It owns no
+// string bytes at all — every text-bearing field is a StrSlice, an offset
+// into the *caller's own* document buffer (the same bytes md_parse saw), not
+// a copy. This makes a DocArena cheap to keep per-document at corpus scale:
+// reparse, reflatten, swap in the new array — no relinking against a string
+// pool because there isn't one.
+// =============================================================================
+
+typedef struct {
+    u32 off;   // offset into the *document's own* byte buffer (not a copy)
+    u16 len;   // max 65535 bytes; longer runs are split across sibling nodes (Phase 2)
+} StrSlice;
+
+// Sentinel StrSlice.off: the field's content exists in the AST but is not
+// representable as a verbatim slice of the document's own bytes (e.g. a
+// code span whose hard-wrap seam was normalized to a space, or an atomic
+// field whose copy-registry translation spans more than one document range
+// -- see render.c's translate_atomic / md_flatten_arena). Any real document
+// is far smaller than 4GB, so this offset alone always fails
+// ast_get_string's bounds check and yields an empty String -- callers that
+// need this content must go back to the parser (reparse), not the DocArena.
+#define STR_SLICE_UNREPRESENTABLE 0xFFFFFFFFu
+
+// A run of consecutive same-type Node16 siblings whose text_off/text_len
+// are byte-contiguous in the document (text_off[i+1] == text_off[i] +
+// text_len[i]) is a single split long-text run (Phase 2): two independently-
+// parsed blocks are never emitted at exactly touching offsets. The converse
+// does not hold for NODE_TEXT: copy-registry translation (Phase 3.5) emits a
+// seam-crossing text node as NON-contiguous sibling chunks (the stripped
+// continuation prefix sits in the gap), indistinguishable from distinct
+// siblings -- harmless, since consecutive TEXT is concatenation-equivalent
+// everywhere (rendering, md_ast_equal).
+typedef struct {
+    u8  type;      // offset 0  - NodeType
+    u8  level;     // offset 1  - header level / delim char / REF_* / list bullet
+    i16 aux;       // offset 2  - link_data index (LINK/IMAGE/REF_DEF, -1 if none),
+                   //             or packed list flags (LIST/LIST_ITEM: bit0=ordered, bit1=loose)
+    i32 skip;      // offset 4  - one past this node's subtree end (preorder; MdDom convention)
+    u32 text_off;  // offset 8  - offset into the document's bytes
+    u16 text_len;  // offset 12
+    u16 _pad;      // offset 14
+} Node16;
+
+// Compile-time layout check without relying on _Static_assert (no existing
+// convention in this codebase for one): a negative array size fails the build.
+typedef char Node16_must_be_16_bytes[(sizeof(Node16) == 16) ? 1 : -1];
+
+typedef struct {
+    StrSlice url;
+    StrSlice title;
+    StrSlice label;  // reference id, for reference-style links/defs
+} LinkData16;         // 24 bytes (StrSlice pads to 8); raw/unresolved, same as parser.c's LinkData
+
+typedef struct {
+    Node16     *nodes;      isize node_count;
+    LinkData16 *link_data;  isize link_data_count;
+} DocArena;
+
+// Resolve a StrSlice against the document bytes it was carved from (doc_base/
+// doc_len: the same buffer md_parse saw when producing the tree this DocArena
+// was flattened from). DocArena owns no bytes, so every text read goes
+// through this — returns an empty String if the slice runs past doc_len
+// (this includes STR_SLICE_UNREPRESENTABLE, whose off alone already exceeds
+// any real doc_len -- see that constant's comment).
+static inline String ast_get_string(const u8 *doc_base, isize doc_len, StrSlice s) {
+    if ((isize)s.off + s.len > doc_len) return (String){0};
+    return (String){(u8 *)doc_base + s.off, s.len};
+}
+
+// Flatten doc into a DocArena carved from scratch. NULL if scratch too small.
+// doc_base/doc_len are the same document bytes doc's raw_text/link slices
+// point into (doc_len is needed, on top of doc_base, to tell a direct slice
+// of the document from an arena copy some other parser path made -- see
+// render.c's CopyMap-based translation); text_off fields are computed
+// relative to doc_base. Lossless: unlike md_flatten_dom, this keeps
+// NODE_REF_DEFS/NODE_REF_DEF and does not resolve reference links.
+DocArena *md_flatten_arena(Node *doc, const u8 *doc_base, isize doc_len, void *scratch, isize scratch_size);
+
 #endif // MARKDOWN_H
