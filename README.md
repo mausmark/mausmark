@@ -8,8 +8,8 @@ resolution) belong to the renderer.
     allocations, no I/O. All memory comes from a single caller-provided arena,
     so the caller controls where memory lives and how much is used, and the
     parser runs in any environment that can call a C function.
--   Fast: parses and renders a typical web article (~10 KB) in ~7.5 µs and a book
-    (Moby-Dick, 1.2 MB) in ~0.32 ms on an M3 Pro — ~1.3–3.6 GB/s depending on
+-   Fast: parses and renders a typical web article (~10 KB) in ~6.9 µs and a book
+    (Moby-Dick, 1.2 MB) in ~0.31 ms on an M3 Pro — ~1.5–3.8 GB/s depending on
     syntax density and size; see [Performance](#performance).
 -   Single translation unit, no build system or link step. The same source
     compiles to native or `wasm32`.
@@ -93,11 +93,11 @@ are informational (single machine, M3 Pro, sanitizer-free builds).
 
 | Input                                    | scan | parse | render | parse+render | vs memcpy |
 |------------------------------------------|-----:|------:|-------:|-------------:|----------:|
-| `mobydick.md` (1.2 MB, prose ~183 B/line)      | 19.7 GB/s | 5.5 GB/s | 17.4 GB/s | 3.6 GB/s | ~22× |
-| `mobydick-hard.md` (1.2 MB, wrapped ~80 B/line) | 18.9 GB/s | 3.7 GB/s | 14.9 GB/s | 2.6 GB/s | ~31× |
+| `mobydick.md` (1.2 MB, prose ~183 B/line)      | 20.3 GB/s | 5.7 GB/s | 17.9 GB/s | 3.8 GB/s | ~21× |
+| `mobydick-hard.md` (1.2 MB, wrapped ~80 B/line) | 19.3 GB/s | 4.3 GB/s | 14.7 GB/s | 2.6 GB/s | ~30× |
 
 A typical web article (~10 KB, link/refdef-dense) runs parse+render at
-~1.3 GB/s (~7.5 µs). The aspirational target is parse+render within 10× of
+~1.5 GB/s (~6.9 µs). The aspirational target is parse+render within 10× of
 memcpy; the fixtures are currently over it (see the last column).
 
 The scan substrate (newline / special-byte / escape bitmaps) is SIMD on both

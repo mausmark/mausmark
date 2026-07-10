@@ -133,6 +133,10 @@ static inline b32 is_special(u8 c) {
     return g_special[c];
 }
 
+// Forward decl: SIMD helper lives with the rest of the scan section below,
+// but scan_angle here (and the link-def parsing further down) want it too.
+static isize find_any4(const u8 *d, isize i, isize e, u8 c0, u8 c1, u8 c2, u8 c3);
+
 // A '<'-initiated span that is self-delimited within the line (ends before le):
 // an autolink (<scheme:...> / <addr@domain>) or inline HTML (<tag ...>, </tag>,
 // <tag/>, <!-- ... -->). Returns the byte length of the span (covering '<'..'>'),
@@ -140,16 +144,9 @@ static inline b32 is_special(u8 c) {
 static isize scan_angle(const u8 *d, isize i, isize le, u8 *kind) {
     // Autolink first: no whitespace or '<' inside, ends at '>'.
     {
-        isize j = i + 1;
-        b32 has_at = 0;
-        b32 has_colon = 0;
-        while (j < le) {
-            u8 b = d[j];
-            if (b == '>' || b == '<' || b == ' ' || b == '\t') break;
-            if (b == '@') has_at = 1;
-            if (b == ':') has_colon = 1;
-            j += 1;
-        }
+        isize j = find_any4(d, i + 1, le, '>', '<', ' ', '\t');
+        b32 has_at = find_any4(d, i + 1, j, '@', '@', '@', '@') < j;
+        b32 has_colon = find_any4(d, i + 1, j, ':', ':', ':', ':') < j;
         if (j < le && d[j] == '>' && j > i + 1) {
             isize len = j - (i + 1);
             const u8 *s = d + i + 1;
@@ -169,7 +166,12 @@ static isize scan_angle(const u8 *d, isize i, isize le, u8 *kind) {
     // Inline HTML: comment, or a tag whose name begins with a letter.
     if (i + 3 < le && d[i + 1] == '!' && d[i + 2] == '-' && d[i + 3] == '-') {
         isize e = i + 4;
-        while (e + 2 < le && !(d[e] == '-' && d[e + 1] == '-' && d[e + 2] == '>')) e += 1;
+        isize bound = le - 2; // e must stay < bound for d[e+1], d[e+2] to be in range
+        while (e < bound) {
+            e = find_any4(d, e, bound, '-', '-', '-', '-');
+            if (e >= bound || (d[e + 1] == '-' && d[e + 2] == '>')) break;
+            e += 1;
+        }
         if (e + 2 < le) {
             *kind = (u8)TOK_HTML_INLINE;
             return e + 3 - i;
@@ -182,13 +184,13 @@ static isize scan_angle(const u8 *d, isize i, isize le, u8 *kind) {
         t += 1;
         while (t < le && char_is_alnum(d[t])) t += 1;
         isize e = t;
-        while (e < le && d[e] != '>' && d[e] != '<') {
+        for (;;) {
+            e = find_any4(d, e, le, '>', '<', '"', '\'');
+            if (e >= le) break;
             u8 q = d[e];
-            if (q == '"' || q == '\'') { // quoted attribute value may hold '>'
-                e += 1;
-                while (e < le && d[e] != q) e += 1;
-                if (e >= le) return 0;
-            }
+            if (q != '"' && q != '\'') break; // '>' or '<': terminator
+            e = find_any4(d, e + 1, le, q, q, q, q); // quoted attribute value may hold '>'
+            if (e >= le) return 0;
             e += 1;
         }
         if (e < le && d[e] == '>') {
@@ -552,7 +554,7 @@ static int parse_title_line(String line, String *title) {
     u8 close = q == '(' ? ')' : q;
     i += 1;
     int ts = i;
-    while (i < line.len && line.data[i] != close) i += 1;
+    i = (int)find_any4(line.data, i, line.len, close, close, close, close);
     if (i >= line.len) return 0;
     *title = str_slice(line, ts, i - ts);
     i += 1;
@@ -571,7 +573,7 @@ static int parse_link_def(String line, String next, String *id, String *url,
     if (i >= line.len || line.data[i] != '[') return 0;
     i += 1;
     int id_start = i;
-    while (i < line.len && line.data[i] != ']') i += 1;
+    i = (int)find_any4(line.data, i, line.len, ']', ']', ']', ']');
     if (i >= line.len) return 0;
     *id = str_slice(line, id_start, i - id_start);
     i += 1; // ]
@@ -584,12 +586,12 @@ static int parse_link_def(String line, String next, String *id, String *url,
     if (i < line.len && line.data[i] == '<') {
         i += 1;
         url_start = i;
-        while (i < line.len && line.data[i] != '>') i += 1;
+        i = (int)find_any4(line.data, i, line.len, '>', '>', '>', '>');
         url_end = i;
         if (i < line.len) i += 1;
     } else {
         url_start = i;
-        while (i < line.len && line.data[i] != ' ' && line.data[i] != '\t') i += 1;
+        i = (int)find_any4(line.data, i, line.len, ' ', '\t', ' ', '\t');
         url_end = i;
     }
     if (url_end == url_start) return 0; // empty url => not a definition
@@ -610,7 +612,7 @@ static int parse_link_def(String line, String next, String *id, String *url,
         u8 close = q == '(' ? ')' : q;
         i += 1;
         int ts = i;
-        while (i < line.len && line.data[i] != close) i += 1;
+        i = (int)find_any4(line.data, i, line.len, close, close, close, close);
         if (i >= line.len) return 0; // unterminated title
         *title = str_slice(line, ts, i - ts);
         i += 1;
@@ -848,7 +850,7 @@ static Node *parse_link_slice(Parser *p, String text, int *consumed, int *txt_st
     }
     i += 1; // consume '['
     int text_start = i;
-    while (i < text.len && text.data[i] != ']') i += 1;
+    i = (int)find_any4(text.data, i, text.len, ']', ']', ']', ']');
     if (i >= text.len || text.data[i] != ']') return NULL;
     String link_text = str_slice(text, text_start, i - text_start);
     if (!is_image) { *txt_start = text_start; *txt_end = i; } // [text_start, ']')
@@ -860,7 +862,7 @@ static Node *parse_link_slice(Parser *p, String text, int *consumed, int *txt_st
     if (after < text.len && text.data[after] == '[') {
         int j = after + 1;
         int id_start = j;
-        while (j < text.len && text.data[j] != ']') j += 1;
+        j = (int)find_any4(text.data, j, text.len, ']', ']', ']', ']');
         if (j < text.len && text.data[j] == ']') {
             String ref_id = str_slice(text, id_start, j - id_start);
             int collapsed = ref_id.len == 0;
@@ -887,13 +889,12 @@ static Node *parse_link_slice(Parser *p, String text, int *consumed, int *txt_st
     if (i < text.len && text.data[i] == '(') {
         int k = i + 1;
         int url_start = k;
-        while (k < text.len && text.data[k] != ')') k += 1;
+        k = (int)find_any4(text.data, k, text.len, ')', ')', ')', ')');
         if (k < text.len && text.data[k] == ')') {
             String inside = str_slice(text, url_start, k - url_start);
             String url = inside;
             String title = {0};
-            isize sp = 0;
-            while (sp < inside.len && inside.data[sp] != ' ' && inside.data[sp] != '\t') sp += 1;
+            isize sp = find_any4(inside.data, 0, inside.len, ' ', '\t', ' ', '\t');
             if (sp < inside.len) {
                 String r = str_trim((String){inside.data + sp, inside.len - sp});
                 u8 q = r.len >= 2 ? r.data[0] : 0;
@@ -995,6 +996,10 @@ static Node *resolve_tokens(Parser *p, Graf g, u32 mask) {
     // the run across them).
     isize ro = -1;
     isize re = 0;
+    // Cursor for the LINK_OPEN/BANG seam cap below: since `i` only increases
+    // across this loop (every path advances it), the next SEAM token after `i`
+    // only moves forward too — track it instead of rescanning from i+1 each time.
+    isize seam = 0;
 #define FLUSH() do { if (ro >= 0 && re > ro) node_link_child(parent, tailp, node_create_text(p->arena, (String){(u8 *)D + ro, re - ro})); ro = -1; } while (0)
 #define ADD(O, L) do { isize _o = (O); \
     if (ro >= 0 && _o > re && D[re] == '\\') FLUSH(); \
@@ -1081,13 +1086,11 @@ static Node *resolve_tokens(Parser *p, Graf g, u32 mask) {
             // pre-scan guaranteed completion); cap the slice at the next seam
             // so the byte scan cannot walk into the next line's prefix.
             // Copied grafs carry no seam tokens: the cap stays g.end.
-            isize lend = g.end;
-            for (isize s = i + 1; s < n; s += 1) {
-                if (tk[s].flags & TOKF_SEAM) {
-                    lend = (isize)tk[s].off;
-                    break;
-                }
-            }
+            // `seam` only advances: re-advance past any seam index the cursor
+            // already passed relative to a smaller i (seam <= i), then it's
+            // either n or the first SEAM token strictly after i.
+            while (seam < n && (seam <= i || !(tk[seam].flags & TOKF_SEAM))) seam += 1;
+            isize lend = seam < n ? (isize)tk[seam].off : g.end;
             String sub = {(u8 *)D + t.off, lend - t.off};
             int consumed = 0, txt_s = 0, txt_e = 0;
             Node *link = parse_link_slice(p, sub, &consumed, &txt_s, &txt_e);
@@ -1546,6 +1549,41 @@ static void leaf_sp(const u8 *d, isize nn, u64 *sp) {
                                         | ((u64)(is_special(d[j]) ? 1 : 0) << (j & 63));
 }
 
+// Index of the first byte in d[i..e) equal to any of c0..c3, or e. Unlike
+// scan_nl_stop/leaf_sp (whole-input, 64B-aligned), this serves arbitrary
+// [i, e) sub-spans handed in by per-line scans, so it must never read past
+// e: 16B chunks only while a full chunk fits, scalar for the rest (short
+// spans fall straight through to the scalar loop). A single-byte search
+// passes that byte four times, e.g. find_any4(d, i, e, '\n', '\n', '\n', '\n').
+static isize find_any4(const u8 *d, isize i, isize e, u8 c0, u8 c1, u8 c2, u8 c3) {
+#if defined(__aarch64__)
+    uint8x16_t v0 = vdupq_n_u8(c0), v1 = vdupq_n_u8(c1);
+    uint8x16_t v2 = vdupq_n_u8(c2), v3 = vdupq_n_u8(c3);
+    for (; i + 16 <= e; i += 16) {
+        uint8x16_t x = vld1q_u8(d + i);
+        uint8x16_t m = vorrq_u8(vorrq_u8(vceqq_u8(x, v0), vceqq_u8(x, v1)),
+                                vorrq_u8(vceqq_u8(x, v2), vceqq_u8(x, v3)));
+        u64 bm = neon_nonzero_mask(m);
+        if (bm) return i + (__builtin_ctzll(bm) >> 2);
+    }
+#elif defined(__wasm_simd128__)
+    v128_t v0 = wasm_i8x16_splat(c0), v1 = wasm_i8x16_splat(c1);
+    v128_t v2 = wasm_i8x16_splat(c2), v3 = wasm_i8x16_splat(c3);
+    for (; i + 16 <= e; i += 16) {
+        v128_t x = wasm_v128_load(d + i);
+        v128_t m = wasm_v128_or(wasm_v128_or(wasm_i8x16_eq(x, v0), wasm_i8x16_eq(x, v1)),
+                                wasm_v128_or(wasm_i8x16_eq(x, v2), wasm_i8x16_eq(x, v3)));
+        u32 bm = (u32)(u16)wasm_i8x16_bitmask(m);
+        if (bm) return i + __builtin_ctz(bm);
+    }
+#endif
+    for (; i < e; i += 1) {
+        u8 c = d[i];
+        if (c == c0 || c == c1 || c == c2 || c == c3) return i;
+    }
+    return e;
+}
+
 // Inline tokenizer over one segment's input range [off, off+len), appending to
 // t[count..] (input-absolute offsets) and returning the new count. Jumps between
 // specials via the shared doc bitmap `sp` — no per-leaf classify, no copy. The
@@ -1620,8 +1658,7 @@ static isize scan_inline(String input, isize off, isize len, const u64 *sp,
             // Line end is stable between consecutive '<' on the same line; p only
             // advances, so recompute only when it crosses the cached boundary.
             if (p >= line_end) {
-                line_end = p + 1;
-                while (line_end < hi && d[line_end] != '\n') line_end += 1;
+                line_end = find_any4(d, p + 1, hi, '\n', '\n', '\n', '\n');
             }
             isize le = line_end;
             u8 akind = 0;
@@ -2073,9 +2110,16 @@ static Node *parse_doc(String input, const u64 *nl, const u64 *stop,
             // fails. Reference-style link lines (`[text][id]`) start with `[` and
             // hit this path in prose — skip the lookahead+parse when no `]:`.
             int has_colon = 0;
-            if (lead < defline.len && defline.data[lead] == '[')
-                for (isize q = lead + 1; q + 1 < defline.len; q += 1)
-                    if (defline.data[q] == ']' && defline.data[q + 1] == ':') { has_colon = 1; break; }
+            if (lead < defline.len && defline.data[lead] == '[') {
+                isize qend = defline.len - 1; // last q with q+1 still in range
+                isize q = lead + 1;
+                while (q < qend) {
+                    q = find_any4(defline.data, q, qend, ']', ']', ']', ']');
+                    if (q >= qend) break;
+                    if (defline.data[q + 1] == ':') { has_colon = 1; break; }
+                    q += 1;
+                }
+            }
             if (has_colon) {
                 String id, url, title; int used_next = 0;
                 String nx = {0};
