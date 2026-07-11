@@ -1,5 +1,5 @@
 // Benchmark harness — a hosted consumer (libc, unity build) mirroring the
-// test runner. Measures lex / parse / render / parse+render throughput against
+// test runner. Measures scan / parse / render / parse+render throughput against
 // a memory-copy baseline. Target: parse+render within 10x of memcpy speed
 // (README, Performance).
 //
@@ -12,6 +12,24 @@
 // repetitions with median/best/worst reported and ratios taken from medians.
 // Core migration and frequency noise on heterogeneous CPUs only average out
 // over long runs — single short samples are not comparable run to run.
+//
+// Build knobs (env vars for build.sh, composable):
+//   PROF=1   ./build.sh bench   # -g -fno-omit-frame-pointer, still -O2
+//   STATS=1  ./build.sh bench   # -DBENCH_STATS event counters (graf copies,
+//                               # html_escape paths, buf_write calls); counting
+//                               # build — do not record throughput from it
+//
+// Profiling hooks (an external sampler drives the loop):
+//   MAUSMARK_PROF=<phase>[:count] ./markdown_bench <fixture>
+//   # phase: scan | parse | render | combined; count absent/<=0 = run forever
+//
+// `sample <pid>` attributes at function level but collapses everything inlined
+// into the phase entry. For line-level attribution set MAUSMARK_PCSAMP=1 with
+// a finite count: a SIGPROF handler records the interrupted PC every ~1 ms of
+// CPU and dumps a per-PC histogram (with the image load address) to stderr on
+// exit. Symbolize with `llvm-symbolizer --obj=<bin>.dSYM/...` (inline-aware;
+// build the dSYM via compile-then-link + dsymutil, since a one-step
+// compile+link discards the DWARF-bearing object).
 #include "base.h"
 
 #include "parser.h"

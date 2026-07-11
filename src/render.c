@@ -1432,13 +1432,13 @@ static void fmt_block(Node *n, Buf *b, String first, String cont) {
             int i = 0;
             for (Node *c = n->first_child; c; c = c->next_sibling, i += 1) {
                 String base = i == 0 ? first : cont;
-                String cfirst = fmt_pfx(fb, base, S(">   "));
-                // A wrapped paragraph uses bare 4-space lazy continuation; any
+                String cfirst = fmt_pfx(fb, base, S("> "));
+                // A wrapped paragraph uses bare 2-space lazy continuation; any
                 // other block keeps the quote marker on every line so it stays
                 // inside the quote on re-parse (lazy continuation is paragraph-only).
                 String ccont = c->type == NODE_PARAGRAPH
-                    ? fmt_pfx(cb, cont, S("    "))
-                    : fmt_pfx(cb, cont, S(">   "));
+                    ? fmt_pfx(cb, cont, S("  "))
+                    : fmt_pfx(cb, cont, S("> "));
                 if (i > 0) {
                     buf_byte(b, '\n');
                     buf_write(b, cont); buf_byte(b, '>'); buf_byte(b, '\n');

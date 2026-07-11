@@ -271,9 +271,9 @@ TEST(blockquote_multiparagraph) {
 
 TEST(blockquote_with_code) {
     char output[1024];
-    // The quote marker consumes '>' + up to 3 spaces (so the formatter's 4-column
-    // ">   " round-trips), so indented code inside a quote needs '>' + 3 + 4 spaces.
-    String input = S("> text\n>\n>       code");
+    // The quote marker is '>' + one optional space (original Markdown), so
+    // indented code inside a quote is '>' + 1 + 4 spaces.
+    String input = S("> text\n>\n>     code");
 
     isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
@@ -1043,7 +1043,7 @@ static int check_roundtrip(const char *in) {
 TEST(fmt_bullet_padded)   { return check_fmt("- a", "-   a\n"); }
 TEST(fmt_bullet_star_kept){ return check_fmt("* a", "*   a\n"); }       // bullet char preserved
 TEST(fmt_ordered_padded)  { return check_fmt("1. a\n2. b", "1.  a\n2.  b\n"); }
-TEST(fmt_quote_padded)    { return check_fmt("> a", ">   a\n"); }
+TEST(fmt_quote_padded)    { return check_fmt(">    a", "> a\n"); }
 TEST(fmt_emph_underscore) { return check_fmt("a _b_ c", "a _b_ c\n"); } // delimiter preserved
 TEST(fmt_emph_star)       { return check_fmt("a *b* c", "a *b* c\n"); }
 TEST(fmt_blocks_blank_separated) { return check_fmt("# H\n\np", "# H\n\np\n"); }
@@ -1052,7 +1052,7 @@ TEST(fmt_list_continuation_indent) { // wrapped item line indents 4 spaces
     return check_fmt("- a\nb", "-   a\n    b\n");
 }
 TEST(fmt_quote_multi_para) { // bare '>' separates the two paragraphs
-    return check_fmt("> a\n>\n> b", ">   a\n>\n>   b\n");
+    return check_fmt("> a\n>\n> b", "> a\n>\n> b\n");
 }
 
 TEST(rt_tight_list)        { return check_roundtrip("- a\n- b\n- c"); }

@@ -73,10 +73,12 @@ case "$cmd" in
         # mirroring the NEON substrate. Supported by all current browsers.
         # Exports: mm_parse_dom (via export_name) + __heap_base (end of static
         # data, so JS knows where free linear memory starts).
-        # -Oz + --strip-all for download size; strip drops the name section,
-        # so wasm frames in devtools show indices, not function names.
+        # -O2: ~1.3x the throughput of -Oz for ~13 KB more (40 KB vs 27 KB);
+        # worth it over download size at this binary size. --strip-all still
+        # drops the name section, so wasm frames in devtools show indices,
+        # not function names.
         PATH="$WASM_LD_DIR:$PATH" "$WASM_CC" \
-            -Oz -Wall -Wextra -Isrc \
+            -O2 -Wall -Wextra -Isrc \
             --target=wasm32 -nostdlib -ffreestanding -mbulk-memory -msimd128 \
             -Wl,--no-entry -Wl,--export=__heap_base -Wl,--strip-all \
             src/wasm.c -o web/mausmark.wasm
@@ -88,7 +90,7 @@ case "$cmd" in
         # then report simd-vs-scalar throughput. Requires node.
         WASM_CC=${WASM_CC:-$(brew --prefix llvm)/bin/clang}
         WASM_LD_DIR=${WASM_LD_DIR:-$(brew --prefix lld)/bin}
-        COMMON="-Oz -Wall -Wextra -Isrc --target=wasm32 -nostdlib -ffreestanding -mbulk-memory -Wl,--no-entry -Wl,--export=__heap_base -Wl,--strip-all"
+        COMMON="-O2 -Wall -Wextra -Isrc --target=wasm32 -nostdlib -ffreestanding -mbulk-memory -Wl,--no-entry -Wl,--export=__heap_base -Wl,--strip-all"
         PATH="$WASM_LD_DIR:$PATH" "$WASM_CC" $COMMON            src/wasm.c -o web/mausmark-nosimd.wasm
         PATH="$WASM_LD_DIR:$PATH" "$WASM_CC" $COMMON -msimd128 src/wasm.c -o web/mausmark-simd.wasm
         node test/wasm_simd_check.mjs

@@ -1331,11 +1331,9 @@ static int scan_quote(String s, int off) {
     }
     if (i >= s.len || s.data[i] != '>') return 0;
     i += 1;
-    int qsp = 0;
-    while (qsp < 3 && i < s.len && s.data[i] == ' ') {
-        i += 1;
-        qsp += 1;
-    }
+    // Original Markdown: the marker is '>' plus one optional space
+    // (Markdown.pl strips /^[ ]*>[ ]?/); further spaces are content.
+    if (i < s.len && s.data[i] == ' ') i += 1;
     return i - off;
 }
 
