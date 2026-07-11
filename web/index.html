@@ -97,9 +97,41 @@ function slice(ptr, len) {
   return len > 0 ? dec.decode(new Uint8Array(ex.memory.buffer, ptr, len)) : '';
 }
 
+// Void elements: an open tag never takes children.
+const VOID = new Set(['area','base','br','col','embed','hr','img','input','link','meta','param','source','track','wbr']);
+
 // Append the children of node i (preorder span (i, skip[i])) into `parent`.
+// Inline raw HTML arrives as separate open/close tag nodes; the HTML string
+// renderer nests them by concatenation, but a per-node <template> would emit
+// an auto-closed empty element. Track lone open tags as an insertion-point
+// stack so `blah<sup>[1]</sup>` nests the link inside the <sup>.
 function children(d, i, parent) {
-  for (let j = i + 1; j < d.skip[i]; j = d.skip[j]) build(d, j, parent);
+  const stack = [parent];
+  for (let j = i + 1; j < d.skip[i]; j = d.skip[j]) {
+    const top = stack[stack.length - 1];
+    if (d.type[j] === T.HTML && d.skip[j] === j + 1) {
+      const raw = slice(d.text[j], d.textLen[j]);
+      let m;
+      if ((m = /^<\/([a-zA-Z][a-zA-Z0-9-]*)\s*>$/.exec(raw))) {
+        // Pop only a matching open; a stray close tag is dropped (as innerHTML would).
+        if (stack.length > 1 && top.tagName.toLowerCase() === m[1].toLowerCase()) stack.pop();
+        continue;
+      }
+      if ((m = /^<([a-zA-Z][a-zA-Z0-9-]*)(\s[^>]*)?>$/.exec(raw))
+          && !raw.endsWith('/>') && !VOID.has(m[1].toLowerCase())) {
+        const tpl = document.createElement('template');
+        tpl.innerHTML = raw;
+        const el = tpl.content.firstElementChild;
+        if (el) {
+          el.dataset.nodeIndex = j;
+          top.appendChild(el);
+          stack.push(el);
+          continue;
+        }
+      }
+    }
+    build(d, j, top);
+  }
 }
 
 // Build node i and append it to `parent`. Mirrors render_node's element mapping.
@@ -158,8 +190,11 @@ function build(d, i, parent) {
       // parser (javascript:, inline event handlers and <script> pass through) —
       // for untrusted markdown, sanitize before inserting.
       let html = '';
-      if (d.skip[i] > i + 1) for (let j = i + 1; j < d.skip[i]; j = d.skip[j]) html += slice(d.text[j], d.textLen[j]);
-      else html = slice(d.text[i], d.textLen[i]);
+      if (d.skip[i] > i + 1) {
+        for (let j = i + 1; j < d.skip[i]; j = d.skip[j]) html += slice(d.text[j], d.textLen[j]);
+      } else {
+        html = slice(d.text[i], d.textLen[i]);
+      }
       const tpl = document.createElement('template');
       tpl.innerHTML = html;
       // Tag each top-level injected element so hovering resolves to this node
@@ -368,3 +403,4 @@ inEl.addEventListener('input', render);
 inEl.textContent = SEED;
 render();
 </script>
+
