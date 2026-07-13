@@ -1373,7 +1373,7 @@ static void fmt_block(Node *n, Buf *b, String first, String cont) {
                 if (i > 0) buf_byte(b, '\n');
                 buf_write(b, i == 0 ? first : cont);
                 LinkData ld = c->link ? *c->link : (LinkData){0};
-                buf_byte(b, '[');
+                buf_write(b, S("  ["));
                 buf_write(b, c->raw_text); // id
                 buf_write(b, S("]: "));
                 buf_write(b, ld.url);

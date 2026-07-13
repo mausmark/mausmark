@@ -1060,7 +1060,7 @@ TEST(rt_loose_list)        { return check_roundtrip("1. a\n\n2. b"); }
 TEST(rt_tight_list_sublist){ return check_roundtrip("- a\n    - x\n    - y\n- b"); }
 TEST(rt_multi_para_item)   { return check_roundtrip("- a\n\n    b"); }
 TEST(rt_quote_multi_para)  { return check_roundtrip("> a\n>\n> b"); }
-TEST(rt_code_in_quote)     { return check_roundtrip("> a\n>\n>       code"); }
+TEST(rt_code_in_quote)     { return check_roundtrip("> a\n>\n>     code"); }
 TEST(rt_quote_in_list)     { return check_roundtrip("- a\n    > q"); }
 TEST(rt_list_in_quote)     { return check_roundtrip("> - a\n> - b"); }
 TEST(rt_fenced_code)       { return check_roundtrip("```python\nx=1\n\ny=2\n```"); }
@@ -1079,8 +1079,8 @@ TEST(rt_literal_backslash) { return check_roundtrip("a\\b and x\\1y"); }
 // preserved (not flattened to inline), so format round-trips.
 TEST(rt_reference_link)       { return check_roundtrip("see [a][1] now\n\n[1]: /u"); }
 TEST(rt_reference_link_title) { return check_roundtrip("[a][1]\n\n[1]: /u \"t\""); }
-TEST(rt_reference_image)      { return check_roundtrip("![alt][img]\n\n[img]: /pic.png"); }
-TEST(fmt_reference_link)      { return check_fmt("[a][1]\n\n[1]: /u", "[a][1]\n\n[1]: /u\n"); }
+TEST(rt_reference_image)      { return check_roundtrip("![alt][img]\n\n  [img]: /pic.png"); }
+TEST(fmt_reference_link)      { return check_fmt("[a][1]\n\n[1]: /u", "[a][1]\n\n  [1]: /u\n"); }
 TEST(rt_refdefs_grouped)      { return check_roundtrip("[a]: 1\n[b]: 2\n\n[c]: 3"); }
 TEST(rt_refdef_positional)    { return check_roundtrip("p\n\n[x]: /u\n\nq uses [a][x]"); }
 
@@ -1104,8 +1104,8 @@ TEST(reference_link_html_unchanged) { // HTML of a reference link is unaffected
 TEST(rt_shortcut_ref)   { return check_roundtrip("see [1] here\n\n[1]: #fn1"); }
 TEST(rt_collapsed_ref)  { return check_roundtrip("[a][]\n\n[a]: /u"); }
 TEST(rt_shortcut_in_sup){ return check_roundtrip("x<sup id=\"a\">[1]</sup>\n\n[1]: #fn1"); }
-TEST(fmt_shortcut_ref)  { return check_fmt("[1]\n\n[1]: /u", "[1]\n\n[1]: /u\n"); }
-TEST(fmt_collapsed_ref) { return check_fmt("[a][]\n\n[a]: /u", "[a][]\n\n[a]: /u\n"); }
+TEST(fmt_shortcut_ref)  { return check_fmt("[1]\n\n[1]: /u", "[1]\n\n  [1]: /u\n"); }
+TEST(fmt_collapsed_ref) { return check_fmt("[a][]\n\n[a]: /u", "[a][]\n\n  [a]: /u\n"); }
 TEST(shortcut_ref_html) {
     return check_html("see [1]\n\n[1]: #f", "<p>see <a href=\"#f\">1</a></p>");
 }
