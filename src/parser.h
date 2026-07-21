@@ -73,7 +73,8 @@ typedef struct MdDom {
     isize n;                     // node count
     u8 *type;                    // u8[n]   NodeType
     i32 *skip;                   // i32[n]  one past subtree end
-    i32 *aux;                    // i32[n]  header level, or (ordered<<1)|loose
+    i32 *aux;                    // i32[n]  header/list metadata; unresolved refs
+                                 // use bit 8 plus REF_* in the upper bits
     const u8 **text;  i32 *text_len;   // raw_text slice (TEXT/CODE/HTML/img alt)
     const u8 **url;   i32 *url_len;     // LINK/IMAGE url
     const u8 **title; i32 *title_len;   // LINK/IMAGE title

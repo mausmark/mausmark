@@ -766,6 +766,63 @@ TEST(deep_blockquote_nesting) { // 50k '>' markers: no per-level recursion/recop
     return 0;
 }
 
+TEST(container_depth_limit) {
+    isize n = 0;
+    for (int i = 0; i < 32; i += 1) { g_big_in[n++] = '>'; g_big_in[n++] = ' '; }
+    g_big_in[n++] = 'x'; g_big_in[n++] = '\n';
+    for (int i = 0; i < 33; i += 1) { g_big_in[n++] = '>'; g_big_in[n++] = ' '; }
+    g_big_in[n++] = 'y';
+    char arena[32768];
+    Node *doc = md_parse((String){(u8 *)g_big_in, n}, arena, sizeof arena);
+    ASSERT(doc != NULL);
+    isize out = md_render_html(doc, g_big_out, sizeof g_big_out, MD_HTML_FRAGMENT);
+    ASSERT(out > 0);
+    int literal = 0;
+    for (isize i = 0; i + 6 <= out; i += 1)
+        if (str_eq((String){(u8 *)g_big_out + i, 6}, S("&gt; y"))) literal = 1;
+    ASSERT(literal); // excess marker stayed paragraph text
+    return 0;
+}
+
+TEST(parse_scratch_oom) {
+    char input[900], arena[4096];
+    for (isize i = 0; i < (isize)sizeof input; i += 1) input[i] = 'a';
+    ASSERT(md_parse((String){(u8 *)input, sizeof input}, arena, sizeof arena) == NULL);
+    return 0;
+}
+
+TEST(repeated_render_refs) {
+    char arena[16384], one[1024], two[1024];
+    Node *doc = md_parse(S("[a][x]\n\n[x]: /u"), arena, sizeof arena);
+    ASSERT(doc != NULL);
+    isize n1 = md_render_html(doc, one, sizeof one, MD_HTML_FRAGMENT);
+    isize n2 = md_render_html(doc, two, sizeof two, MD_HTML_FRAGMENT);
+    ASSERT(n1 > 0 && n1 == n2 && str_eq((String){(u8 *)one, n1}, (String){(u8 *)two, n2}));
+    Arena *a = doc->src->arena;
+    u8 *saved = a->ptr;
+    a->ptr = a->base + a->size - 1; // refs cannot fit, but this is not persistent state
+    ASSERT(md_render_html(doc, two, sizeof two, MD_HTML_FRAGMENT) == -1);
+    ASSERT(a->ptr == a->base + a->size - 1 && !a->oom);
+    a->ptr = saved;
+    isize n3 = md_render_html(doc, two, sizeof two, MD_HTML_FRAGMENT);
+    ASSERT(n3 == n1 && str_eq((String){(u8 *)one, n1}, (String){(u8 *)two, n3}));
+    return 0;
+}
+
+TEST(flatten_ref_scratch_oom) {
+    char input[1024], arena[16384], scratch[1600];
+    isize n = 0;
+    for (int i = 0; i < 20; i += 1) {
+        input[n++] = '['; input[n++] = 'x'; input[n++] = ']'; input[n++] = ':'; input[n++] = ' ';
+        input[n++] = '/'; input[n++] = 'u'; input[n++] = '\n';
+    }
+    Node *doc = md_parse((String){(u8 *)input, n}, arena, sizeof arena);
+    ASSERT(doc != NULL);
+    // This accommodates the fixed SoA columns but not the derived ref list.
+    ASSERT(md_flatten_dom(doc, scratch, sizeof scratch) == NULL);
+    return 0;
+}
+
 TEST(deep_emphasis_nesting) { // "*a"*10k + "*": no per-level recursion
     isize pairs = 10 * 1000;
     isize n = 0;
@@ -900,6 +957,11 @@ TEST(link_def_next_line_title) { // title may sit alone on the following line
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<p>see <a href=\"/u\" title=\"t\">a</a></p>")));
     return 0;
+}
+
+TEST(link_destination_parens) {
+    return check_html("[x](/a(b)c) [y](/a\\)b)",
+                      "<p><a href=\"/a(b)c\">x</a> <a href=\"/a)b\">y</a></p>");
 }
 
 TEST(entity_passthrough) { // &copy; / &#169; / &#xA9; stay literal in body text
@@ -1067,6 +1129,16 @@ TEST(rt_fenced_code)       { return check_roundtrip("```python\nx=1\n\ny=2\n```"
 TEST(rt_escaped_emphasis)  { return check_roundtrip("a \\*not emph\\* b"); }
 TEST(rt_hard_break)        { return check_roundtrip("a  \nb"); }
 TEST(rt_wrapped_paragraph) { return check_roundtrip("one two three\nfour five six"); }
+TEST(rt_formatted_block_starters) {
+    if (check_roundtrip("\\# literal")) return 1;
+    if (check_roundtrip("\\* literal")) return 1;
+    if (check_roundtrip("\\- literal")) return 1;
+    if (check_roundtrip("1986\\. literal")) return 1;
+    return check_roundtrip("\\-\\-\\-");
+}
+TEST(rt_formatted_continuation_starter) { return check_roundtrip("a\n\\# literal"); }
+TEST(rt_link_destinations) { return check_roundtrip("[x](/a(b)c) [y](/a\\)b)"); }
+TEST(empty_link_destination) { return check_html("[x]()", "<p><a href=\"\">x</a></p>"); }
 
 // Backslash escapes: only the documented set is escapable; a backslash before
 // anything else is a literal backslash.
@@ -1079,6 +1151,7 @@ TEST(rt_literal_backslash) { return check_roundtrip("a\\b and x\\1y"); }
 // preserved (not flattened to inline), so format round-trips.
 TEST(rt_reference_link)       { return check_roundtrip("see [a][1] now\n\n[1]: /u"); }
 TEST(rt_reference_link_title) { return check_roundtrip("[a][1]\n\n[1]: /u \"t\""); }
+TEST(rt_reference_title_quotes) { return check_roundtrip("[a][id]\n\n[id]: /u 'say \"hi\"'"); }
 TEST(rt_reference_image)      { return check_roundtrip("![alt][img]\n\n  [img]: /pic.png"); }
 TEST(fmt_reference_link)      { return check_fmt("[a][1]\n\n[1]: /u", "[a][1]\n\n  [1]: /u\n"); }
 TEST(rt_refdefs_grouped)      { return check_roundtrip("[a]: 1\n[b]: 2\n\n[c]: 3"); }
@@ -1914,6 +1987,10 @@ int run_all_tests(void) {
     failed += test_header_closing_hashes();
     failed += test_node_dense_input();
     failed += test_deep_blockquote_nesting();
+    failed += test_container_depth_limit();
+    failed += test_parse_scratch_oom();
+    failed += test_repeated_render_refs();
+    failed += test_flatten_ref_scratch_oom();
     failed += test_deep_emphasis_nesting();
 
     failed += test_code_span_space_strip();
@@ -1927,6 +2004,7 @@ int run_all_tests(void) {
     failed += test_entity_passthrough();
     failed += test_entity_in_code_escaped();
     failed += test_link_def_next_line_title();
+    failed += test_link_destination_parens();
     failed += test_ordered_list_ol();
     failed += test_hard_line_break();
     failed += test_quote_para_leading_trim();
@@ -1973,12 +2051,17 @@ int run_all_tests(void) {
     failed += test_rt_escaped_emphasis();
     failed += test_rt_hard_break();
     failed += test_rt_wrapped_paragraph();
+    failed += test_rt_formatted_block_starters();
+    failed += test_rt_formatted_continuation_starter();
+    failed += test_rt_link_destinations();
+    failed += test_empty_link_destination();
     failed += test_backslash_escapable();
     failed += test_backslash_literal();
     failed += test_backslash_before_digit_literal();
     failed += test_rt_literal_backslash();
     failed += test_rt_reference_link();
     failed += test_rt_reference_link_title();
+    failed += test_rt_reference_title_quotes();
     failed += test_rt_reference_image();
     failed += test_fmt_reference_link();
     failed += test_rt_refdefs_grouped();

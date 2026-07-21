@@ -562,6 +562,60 @@ static int parse_title_line(String line, String *title) {
     return i >= line.len;
 }
 
+// Scan a destination without normalizing it: AST/formatter users need the raw
+// source spelling. Parentheses nest in bare destinations; a backslash protects
+// Markdown punctuation (including a closing delimiter).
+static int scan_destination(String s, int i, int require_close, String *url, String *title, int *end) {
+    *title = (String){0};
+    if (i >= s.len) return 0;
+    if (s.data[i] == '<') {
+        int start = ++i;
+        while (i < s.len) {
+            if (s.data[i] == '\\' && i + 1 < s.len && is_escapee(s.data[i + 1])) { i += 2; continue; }
+            if (s.data[i] == '>') break;
+            i += 1;
+        }
+        if (i >= s.len) return 0;
+        *url = str_slice(s, start, i - start);
+        i += 1;
+    } else {
+        int start = i, depth = 0;
+        for (; i < s.len; i += 1) {
+            u8 c = s.data[i];
+            if (c == '\\' && i + 1 < s.len && is_escapee(s.data[i + 1])) { i += 1; continue; }
+            if (c == '(') { depth += 1; continue; }
+            if (c == ')') {
+                if (depth == 0) break;
+                depth -= 1;
+                continue;
+            }
+            if ((c == ' ' || c == '\t') && depth == 0) break;
+        }
+        // An empty destination is valid for an inline link: [text]().
+        if ((i == start && !(require_close && i < s.len && s.data[i] == ')')) || depth != 0) return 0;
+        *url = str_slice(s, start, i - start);
+    }
+    while (i < s.len && (s.data[i] == ' ' || s.data[i] == '\t')) i += 1;
+    if (i < s.len && s.data[i] != ')') {
+        u8 q = s.data[i];
+        if (q != '"' && q != '\'' && q != '(') return 0;
+        u8 close = q == '(' ? ')' : q;
+        int start = ++i;
+        while (i < s.len) {
+            if (s.data[i] == '\\' && i + 1 < s.len && is_escapee(s.data[i + 1])) { i += 2; continue; }
+            if (s.data[i] == close) break;
+            i += 1;
+        }
+        if (i >= s.len) return 0;
+        *title = str_slice(s, start, i - start);
+        i += 1;
+        while (i < s.len && (s.data[i] == ' ' || s.data[i] == '\t')) i += 1;
+    }
+    if (require_close && (i >= s.len || s.data[i] != ')')) return 0;
+    *end = i;
+    return 1;
+}
+
 // Parse "[id]: url \"title\"" (id up to 3 spaces indent). Returns 1 on match.
 // The title may instead sit alone on `next`; *used_next reports that.
 static int parse_link_def(String line, String next, String *id, String *url,
@@ -581,45 +635,15 @@ static int parse_link_def(String line, String next, String *id, String *url,
     i += 1; // :
     while (i < line.len && (line.data[i] == ' ' || line.data[i] == '\t')) i += 1;
 
-    int url_start;
-    int url_end;
-    if (i < line.len && line.data[i] == '<') {
-        i += 1;
-        url_start = i;
-        i = (int)find_any4(line.data, i, line.len, '>', '>', '>', '>');
-        url_end = i;
-        if (i < line.len) i += 1;
-    } else {
-        url_start = i;
-        i = (int)find_any4(line.data, i, line.len, ' ', '\t', ' ', '\t');
-        url_end = i;
-    }
-    if (url_end == url_start) return 0; // empty url => not a definition
-    *url = str_slice(line, url_start, url_end - url_start);
-
-    while (i < line.len && (line.data[i] == ' ' || line.data[i] == '\t')) i += 1;
-    *title = (String){0};
+    int end = 0;
+    if (!scan_destination(line, i, 0, url, title, &end)) return 0;
+    i = end;
     if (i >= line.len) {
         // Bare url: the title may follow alone on the next line.
         if (parse_title_line(next, title)) *used_next = 1;
         return 1;
     }
-    if (i < line.len) {
-        // Anything after the url must be a properly closed title; otherwise the
-        // line is prose that merely looks like a definition.
-        u8 q = line.data[i];
-        if (q != '"' && q != '\'' && q != '(') return 0;
-        u8 close = q == '(' ? ')' : q;
-        i += 1;
-        int ts = i;
-        i = (int)find_any4(line.data, i, line.len, close, close, close, close);
-        if (i >= line.len) return 0; // unterminated title
-        *title = str_slice(line, ts, i - ts);
-        i += 1;
-        while (i < line.len && (line.data[i] == ' ' || line.data[i] == '\t')) i += 1;
-        if (i < line.len) return 0; // trailing garbage
-    }
-    return 1;
+    return i == line.len;
 }
 
 // -----------------------------------------------------------------------------
@@ -888,21 +912,8 @@ static Node *parse_link_slice(Parser *p, String text, int *consumed, int *txt_st
 
     if (i < text.len && text.data[i] == '(') {
         int k = i + 1;
-        int url_start = k;
-        k = (int)find_any4(text.data, k, text.len, ')', ')', ')', ')');
-        if (k < text.len && text.data[k] == ')') {
-            String inside = str_slice(text, url_start, k - url_start);
-            String url = inside;
-            String title = {0};
-            isize sp = find_any4(inside.data, 0, inside.len, ' ', '\t', ' ', '\t');
-            if (sp < inside.len) {
-                String r = str_trim((String){inside.data + sp, inside.len - sp});
-                u8 q = r.len >= 2 ? r.data[0] : 0;
-                if ((q == '"' || q == '\'') && r.data[r.len - 1] == q) {
-                    url = (String){inside.data, sp};
-                    title = (String){r.data + 1, r.len - 2};
-                }
-            }
+        String url, title;
+        if (scan_destination(text, k, 1, &url, &title, &k)) {
             Node *link = node_create(p->arena, is_image ? NODE_IMAGE : NODE_LINK);
             LinkData *ld = link ? node_link_data(p->arena, link) : NULL;
             if (link && ld) {
@@ -1313,7 +1324,7 @@ static void para_break_pass(Arena *a, Node *node) {
 // Container stack (blockquotes, lists, list items).
 // -----------------------------------------------------------------------------
 enum { C_QUOTE, C_LIST, C_ITEM };
-enum { CONT_MAX = 96 };
+enum { CONT_MAX = 32 };
 
 typedef struct {
     u8 kind;
@@ -2002,12 +2013,12 @@ static Node *parse_doc(String input, const u64 *nl, const u64 *stop,
             FLUSH_PARA();
             code = NULL;
             code_blanks = 0;
+            if (depth >= CONT_MAX) break;
             Node *bq = node_create(a, NODE_BLOCKQUOTE);
             if (!bq) break;
             node_link_child(CUR, CUR_TAIL, bq);
             stk[depth++] = (Container){C_QUOTE, 0, bq, NULL};
             rest = (String){rest.data + q, rest.len - q};
-            if (depth >= CONT_MAX) break;
         }
 
         Node *cur = CUR;
@@ -2326,7 +2337,7 @@ Node *md_parse(String input, void *arena_buf, isize arena_size) {
     NlStop ns = scan_nl_stop(input, arena);
     if (!ns.nl) return NULL;
     Node *doc = parse_doc(input, ns.nl, ns.stop, ns.sp, arena, scratch);
-    if (arena->oom) return NULL;
+    if (arena->oom || scratch->oom) return NULL;
     return doc;
 }
 

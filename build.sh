@@ -94,6 +94,7 @@ case "$cmd" in
         PATH="$WASM_LD_DIR:$PATH" "$WASM_CC" $COMMON            src/wasm.c -o web/mausmark-nosimd.wasm
         PATH="$WASM_LD_DIR:$PATH" "$WASM_CC" $COMMON -msimd128 src/wasm.c -o web/mausmark-simd.wasm
         node test/wasm_simd_check.mjs
+        node test/dom_equiv.mjs
         ;;
     *)
         echo "usage: $0 [test|bench [input-file]|cli|debug|wasm|wasm-check]" >&2

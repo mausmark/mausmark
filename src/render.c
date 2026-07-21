@@ -225,6 +225,32 @@ static void html_escape(Buf *hb, String s, const RenderSrc *src, int quote, int 
     if (i > run) buf_write(hb, (String){s.data + run, i - run});
 }
 
+// Destinations are kept losslessly in the AST, but Markdown backslash escapes
+// are syntax, not part of the URL seen by output consumers.
+static void html_escape_destination(Buf *hb, String s, const RenderSrc *src) {
+    isize start = 0;
+    for (isize i = 0; i < s.len; i += 1) {
+        if (s.data[i] != '\\' || i + 1 >= s.len || !is_escapee(s.data[i + 1])) continue;
+        html_escape(hb, (String){s.data + start, i - start}, src, 1, 1);
+        start = ++i;
+    }
+    html_escape(hb, (String){s.data + start, s.len - start}, src, 1, 1);
+}
+
+static String destination_unescape(String s, Arena *a) {
+    isize i = 0;
+    while (i + 1 < s.len && !(s.data[i] == '\\' && is_escapee(s.data[i + 1]))) i += 1;
+    if (i + 1 >= s.len) return s;
+    u8 *out = arena_alloc_nozero(a, s.len);
+    if (!out) return (String){0};
+    isize n = 0;
+    for (i = 0; i < s.len; i += 1) {
+        if (s.data[i] == '\\' && i + 1 < s.len && is_escapee(s.data[i + 1])) i += 1;
+        out[n++] = s.data[i];
+    }
+    return (String){out, n};
+}
+
 static void render_node(Node *node, Buf *hb, MdHtmlMode mode, const RenderSrc *src);
 
 static void render_children(Node *node, Buf *hb, MdHtmlMode mode, const RenderSrc *src) {
@@ -359,7 +385,7 @@ static void render_node(Node *node, Buf *hb, MdHtmlMode mode, const RenderSrc *s
             }
             buf_write(hb, S("<a href=\""));
             if (node->level == REF_AUTOLINK_EMAIL) buf_write(hb, S("mailto:"));
-            html_escape(hb, ld.url, src, 1, 1);
+            html_escape_destination(hb, ld.url, src);
             buf_byte(hb, '"');
             if (ld.title.len > 0) {
                 buf_write(hb, S(" title=\""));
@@ -381,7 +407,7 @@ static void render_node(Node *node, Buf *hb, MdHtmlMode mode, const RenderSrc *s
                 ld.title = r->title;
             }
             buf_write(hb, S("<img src=\""));
-            html_escape(hb, ld.url, src, 1, 1);
+            html_escape_destination(hb, ld.url, src);
             buf_write(hb, S("\" alt=\""));
             html_escape(hb, node->raw_text, src, 1, 1);
             if (ld.title.len > 0) {
@@ -476,13 +502,32 @@ isize md_render_html(Node *doc, char *output, isize output_len, MdHtmlMode mode)
     RenderSrc src = {0};
     if (doc && doc->type == NODE_DOC && doc->src) {
         DocSrc *ds = doc->src;
+        if (ds->arena && ds->arena->oom) return -1;
         if (!ds->esc_bits && ds->arena && ds->len) {
+            u8 *mark = ds->arena->ptr;
             ds->esc_bits = esc_bitmap_build(ds->base, ds->len, ds->arena);
+            if (ds->arena->oom) {
+                // The bitmap is only an optimization; render without it when
+                // the parse arena has no room for the persistent cache.
+                ds->arena->ptr = mark;
+                ds->arena->oom = 0;
+                ds->esc_bits = NULL;
+            }
         }
         src.base = ds->base;
         src.len = ds->len;
         src.esc = ds->esc_bits;
+        u8 *mark = ds->arena ? ds->arena->ptr : NULL;
+        int old_oom = ds->arena ? ds->arena->oom : 0;
         src.refs = collect_refs(doc, ds->arena);
+        if (ds->arena && ds->arena->oom) {
+            ds->arena->ptr = mark;
+            ds->arena->oom = old_oom;
+            return -1;
+        }
+        render_node(doc, &hb, mode, &src);
+        if (ds->arena) { ds->arena->ptr = mark; ds->arena->oom = old_oom; }
+        return hb.overflow ? -1 : hb.len;
     }
     render_node(doc, &hb, mode, &src);
     return hb.overflow ? -1 : hb.len;
@@ -514,6 +559,7 @@ static void dom_emit(MdDom *d, isize *cur, Node *node, LinkRef *refs, Arena *a) 
     d->aux[idx] = aux;
     if ((node->type == NODE_LINK || node->type == NODE_IMAGE) && node->link) {
         LinkData ld = *node->link;
+        int unresolved = 0;
         if (node->type == NODE_LINK && node->level == REF_AUTOLINK_EMAIL) {
             // Email autolink: the parser stores the bare email (an input
             // slice, not a copy -- see angle_node). The JS-DOM boundary reads
@@ -537,8 +583,12 @@ static void dom_emit(MdDom *d, isize *cur, Node *node, LinkRef *refs, Arena *a) 
             if (r) {
                 ld.url = r->url;
                 ld.title = r->title;
-            }
+            } else { unresolved = 1; ld.title = ld.label; }
         }
+        if (unresolved) aux |= 0x100 | ((i32)node->level << 9);
+        d->aux[idx] = aux;
+        ld.url = destination_unescape(ld.url, a);
+        if (a->oom) return;
         d->url[idx] = ld.url.data;
         d->url_len[idx] = (i32)ld.url.len;
         d->title[idx] = ld.title.data;
@@ -574,8 +624,10 @@ MdDom *md_flatten_dom(Node *doc, void *scratch, isize scratch_size) {
     d->title_len = arena_alloc(a, n * (isize)sizeof(i32));
     if (a->oom) return NULL;
     LinkRef *refs = collect_refs(doc, a); // resolve reference links from the tree
+    if (a->oom) return NULL;
     isize cur = 0;
     dom_emit(d, &cur, doc, refs, a);
+    if (a->oom) return NULL;
     d->n = cur; // ref-def subtrees are skipped, so the emitted count may be < n
     return d;
 }
@@ -968,6 +1020,13 @@ static void tgmd_uint(Buf *b, int v) {
     while (n > 0) buf_byte(b, tmp[--n]);
 }
 
+static void tgmd_destination(Buf *b, String s) {
+    for (isize i = 0; i < s.len; i += 1) {
+        if (s.data[i] == '\\' && i + 1 < s.len && is_escapee(s.data[i + 1])) i += 1;
+        buf_byte(b, s.data[i]);
+    }
+}
+
 static void tgmd_inline(Node *node, Buf *b, LinkRef *refs);
 static void tgmd_block(Node *node, Buf *b, LinkRef *refs);
 
@@ -1005,7 +1064,7 @@ static void tgmd_inline(Node *node, Buf *b, LinkRef *refs) {
             tgmd_inline_children(node, b, refs);
             buf_write(b, S("]("));
             if (node->level == REF_AUTOLINK_EMAIL) buf_write(b, S("mailto:"));
-            buf_write(b, ld.url);
+            tgmd_destination(b, ld.url);
             buf_byte(b, ')');
             break;
         }
@@ -1018,7 +1077,7 @@ static void tgmd_inline(Node *node, Buf *b, LinkRef *refs) {
             buf_write(b, S("!["));
             buf_write(b, node->raw_text); // alt
             buf_write(b, S("]("));
-            buf_write(b, ld.url);
+            tgmd_destination(b, ld.url);
             buf_byte(b, ')');
             break;
         }
@@ -1108,7 +1167,11 @@ static void tgmd_block(Node *node, Buf *b, LinkRef *refs) {
 isize md_render_tgmd(Node *doc, char *output, isize output_len) {
     Buf b = buf_make(output, output_len);
     if (doc) {
-        LinkRef *refs = doc->src ? collect_refs(doc, doc->src->arena) : NULL;
+        Arena *a = doc->src ? doc->src->arena : NULL;
+        u8 *mark = a ? a->ptr : NULL;
+        int old_oom = a ? a->oom : 0;
+        LinkRef *refs = doc->src ? collect_refs(doc, a) : NULL;
+        if (a && a->oom) { a->ptr = mark; a->oom = old_oom; return -1; }
         Node *prev = 0;
         for (Node *c = doc->first_child; c; c = c->next_sibling) {
             if (prev) buf_write(&b, S("\n\n"));
@@ -1121,6 +1184,7 @@ isize md_render_tgmd(Node *doc, char *output, isize output_len) {
             tgmd_block(c, &b, refs);
             prev = c;
         }
+        if (a) { a->ptr = mark; a->oom = old_oom; }
     }
     return b.overflow ? -1 : b.len;
 }
@@ -1171,18 +1235,87 @@ static void fmt_code_span(Buf *b, String s) {
     for (int i = 0; i < fence; i += 1) buf_byte(b, '`');
 }
 
+static isize fmt_ordered_period(String s) {
+    isize i = 0;
+    while (i < s.len && char_is_digit(s.data[i])) i += 1;
+    return i > 0 && i + 1 < s.len && s.data[i] == '.' &&
+           (s.data[i + 1] == ' ' || s.data[i + 1] == '\t') ? i : -1;
+}
+
+static int fmt_needs_block_escape(String s) {
+    if (s.len == 0) return 0;
+    u8 c = s.data[0];
+    if (c == '#') {
+        isize i = 0;
+        while (i < s.len && s.data[i] == '#') i += 1;
+        return i <= 6 && (i == s.len || s.data[i] == ' ' || s.data[i] == '\t');
+    }
+    if ((c == '+' || c == '-') &&
+        (s.len == 1 || s.data[1] == ' ' || s.data[1] == '\t')) return 1;
+    if (c == '-') {
+        isize marks = 0;
+        for (isize i = 0; i < s.len; i += 1) {
+            if (s.data[i] == '-') marks += 1;
+            else if (s.data[i] != ' ' && s.data[i] != '\t') return 0;
+        }
+        return marks >= 3;
+    }
+    return 0; // '*' and '_' are already escaped by md_escape.
+}
+
+// line_state: 1 at content start, 2 after an all-digit text node at content
+// start (an escaped ordered-list period may be in the next text node), 0 after
+// ordinary content.
+static void fmt_text_part(Buf *b, String s, int *line_state) {
+    if (*line_state == 2) {
+        if (s.len > 1 && s.data[0] == '.' && (s.data[1] == ' ' || s.data[1] == '\t'))
+            buf_byte(b, '\\');
+        md_escape(b, s, 0);
+        if (s.len > 0) *line_state = 0;
+        return;
+    }
+    if (*line_state == 1) {
+        isize period = fmt_ordered_period(s);
+        if (period >= 0) {
+            md_escape(b, (String){s.data, period}, 0);
+            buf_byte(b, '\\');
+            md_escape(b, (String){s.data + period, s.len - period}, 0);
+            *line_state = 0;
+            return;
+        }
+        if (fmt_needs_block_escape(s)) buf_byte(b, '\\');
+    }
+    md_escape(b, s, 0);
+    if (s.len > 0) {
+        isize i = 0;
+        while (i < s.len && char_is_digit(s.data[i])) i += 1;
+        *line_state = (*line_state == 1 && i == s.len) ? 2 : 0;
+    }
+}
+
 // Escaped inline text, translating soft-break '\n' into newline + continuation.
-static void fmt_text(Buf *b, String s, String cont) {
+static void fmt_text(Buf *b, String s, String cont, int *line_state) {
     isize start = 0;
     for (isize i = 0; i < s.len; i += 1) {
         if (s.data[i] == '\n') {
-            md_escape(b, (String){s.data + start, i - start}, 0);
+            String part = {s.data + start, i - start};
+            fmt_text_part(b, part, line_state);
             buf_byte(b, '\n');
             buf_write(b, cont);
+            *line_state = 1;
             start = i + 1;
         }
     }
-    md_escape(b, (String){s.data + start, s.len - start}, 0);
+    String part = {s.data + start, s.len - start};
+    fmt_text_part(b, part, line_state);
+}
+
+static void fmt_title(Buf *b, String title) {
+    u8 open = '"', close = '"';
+    if (str_find_char(title, '"') >= 0) { open = '\''; close = '\''; }
+    if (str_find_char(title, '"') >= 0 && str_find_char(title, '\'') >= 0) { open = '('; close = ')'; }
+    if (close == ')' && str_find_char(title, ')') >= 0) { b->overflow = 1; return; }
+    buf_byte(b, ' '); buf_byte(b, open); buf_write(b, title); buf_byte(b, close);
 }
 
 // Raw (unescaped) multi-line content, translating '\n' into newline + cont.
@@ -1199,10 +1332,10 @@ static void fmt_raw_wrapped(Buf *b, String s, String cont) {
     buf_write(b, (String){s.data + start, s.len - start});
 }
 
-static void fmt_inline(Node *n, Buf *b, String cont);
+static void fmt_inline(Node *n, Buf *b, String cont, int *line_start);
 
-static void fmt_inline_children(Node *n, Buf *b, String cont) {
-    for (Node *c = n->first_child; c; c = c->next_sibling) fmt_inline(c, b, cont);
+static void fmt_inline_children(Node *n, Buf *b, String cont, int *line_start) {
+    for (Node *c = n->first_child; c; c = c->next_sibling) fmt_inline(c, b, cont, line_start);
 }
 
 // Emit the part of a link/image after the closing ']' for its reference style:
@@ -1224,38 +1357,37 @@ static void fmt_link_tail(Buf *b, int style, LinkData ld) {
         default: // REF_INLINE
             buf_byte(b, '(');
             buf_write(b, ld.url);
-            if (ld.title.len > 0) {
-                buf_write(b, S(" \""));
-                buf_write(b, ld.title);
-                buf_byte(b, '"');
-            }
+            if (ld.title.len > 0) fmt_title(b, ld.title);
             buf_byte(b, ')');
             break;
     }
 }
 
-static void fmt_inline(Node *n, Buf *b, String cont) {
+static void fmt_inline(Node *n, Buf *b, String cont, int *line_start) {
     switch (n->type) {
         case NODE_TEXT:
-            fmt_text(b, n->raw_text, cont);
+            fmt_text(b, n->raw_text, cont, line_start);
             break;
         case NODE_STRONG: {
             u8 d = n->level ? (u8)n->level : '*';
+            *line_start = 0;
             buf_byte(b, d);
             buf_byte(b, d);
-            fmt_inline_children(n, b, cont);
+            fmt_inline_children(n, b, cont, line_start);
             buf_byte(b, d);
             buf_byte(b, d);
             break;
         }
         case NODE_EMPH: {
             u8 d = n->level ? (u8)n->level : '*';
+            *line_start = 0;
             buf_byte(b, d);
-            fmt_inline_children(n, b, cont);
+            fmt_inline_children(n, b, cont, line_start);
             buf_byte(b, d);
             break;
         }
         case NODE_CODE_SPAN:
+            *line_start = 0;
             fmt_code_span(b, n->raw_text);
             break;
         case NODE_LINK: {
@@ -1268,19 +1400,22 @@ static void fmt_inline(Node *n, Buf *b, String cont) {
             // the "[text](mailto:...)" shape would not (it reparses as a
             // plain inline link), so this keeps fmt's documented invariant.
             if (n->level == REF_AUTOLINK_EMAIL) {
+                *line_start = 0;
                 buf_byte(b, '<');
                 buf_write(b, ld.url);
                 buf_byte(b, '>');
                 break;
             }
+            *line_start = 0;
             buf_byte(b, '[');
-            fmt_inline_children(n, b, cont);
+            fmt_inline_children(n, b, cont, line_start);
             buf_byte(b, ']');
             fmt_link_tail(b, n->level, ld);
             break;
         }
         case NODE_IMAGE: {
             LinkData ld = n->link ? *n->link : (LinkData){0};
+            *line_start = 0;
             buf_write(b, S("!["));
             buf_write(b, n->raw_text); // alt
             buf_byte(b, ']');
@@ -1293,11 +1428,12 @@ static void fmt_inline(Node *n, Buf *b, String cont) {
             buf_write(b, S("  "));
             break;
         case NODE_HTML:
+            *line_start = 0;
             fmt_raw_wrapped(b, n->raw_text, cont);
             break;
         case NODE_SPAN:
         default:
-            fmt_inline_children(n, b, cont);
+            fmt_inline_children(n, b, cont, line_start);
             break;
     }
 }
@@ -1364,7 +1500,7 @@ static void fmt_block(Node *n, Buf *b, String first, String cont) {
     switch (n->type) {
         case NODE_PARAGRAPH:
             buf_write(b, first);
-            fmt_inline_children(n, b, cont);
+            { int line_start = 1; fmt_inline_children(n, b, cont, &line_start); }
             break;
         case NODE_REF_DEFS: {
             // Each definition on its own line: [id]: url "title". Tight group.
@@ -1377,11 +1513,7 @@ static void fmt_block(Node *n, Buf *b, String first, String cont) {
                 buf_write(b, c->raw_text); // id
                 buf_write(b, S("]: "));
                 buf_write(b, ld.url);
-                if (ld.title.len > 0) {
-                    buf_write(b, S(" \""));
-                    buf_write(b, ld.title);
-                    buf_byte(b, '"');
-                }
+                if (ld.title.len > 0) fmt_title(b, ld.title);
             }
             break;
         }
@@ -1389,7 +1521,7 @@ static void fmt_block(Node *n, Buf *b, String first, String cont) {
             buf_write(b, first);
             for (int i = 0; i < n->level; i += 1) buf_byte(b, '#');
             buf_byte(b, ' ');
-            fmt_inline_children(n, b, cont);
+            { int line_start = 0; fmt_inline_children(n, b, cont, &line_start); }
             break;
         case NODE_HR:
             buf_write(b, first);
@@ -1487,7 +1619,7 @@ static void fmt_block(Node *n, Buf *b, String first, String cont) {
             break;
         default:
             buf_write(b, first);
-            fmt_inline(n, b, cont);
+            { int line_start = 0; fmt_inline(n, b, cont, &line_start); }
             break;
     }
 }

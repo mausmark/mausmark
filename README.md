@@ -57,6 +57,11 @@ Known limits:
     and render currently share one arena’s lifetime and budget.
 -   No tables yet.
 
+TODO:
+
+-   Recheck `md_flatten_arena` throughput on `mobydick-hard.md`: one
+    before/after run showed a ~4.4% drop while parse-and-render stayed flat.
+
 ## Embedding
 
 The API is not settled yet; embedding docs will come once it is. For now the

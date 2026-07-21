@@ -1,10 +1,10 @@
 // SoA-column equivalence check: walk mm_parse_dom's columns to re-emit the HTML
-// string exactly as render_node would, then compare byte-for-byte to mm_convert.
+// string exactly as render_node would, then compare byte-for-byte to mm_to_html.
 // Validates the JS-DOM wire format (column data + tree structure) without a DOM.
 // Run: node test/dom_equiv.mjs
 import { readFileSync } from 'node:fs';
 
-const wasm = readFileSync(new URL('../web/mausmark.wasm', import.meta.url));
+const wasm = readFileSync(new URL('../web/mausmark-simd.wasm', import.meta.url));
 const ex = (await WebAssembly.instantiate(wasm, {})).instance.exports;
 const heapBase = ex.__heap_base.value;
 const enc = new TextEncoder(), dec = new TextDecoder();
@@ -53,10 +53,10 @@ function emit(d, i, out) {
     case T.EMPH: out.push('<em>'); kids(out); out.push('</em>'); return;
     case T.STRONG: out.push('<strong>'); kids(out); out.push('</strong>'); return;
     case T.CODE_SPAN: out.push('<code>'+escCode(sl(d.text[i], d.textLen[i]))+'</code>'); return;
-    case T.LINK: { out.push('<a href="'+esc(sl(d.url[i],d.urlLen[i]),true)+'"');
+    case T.LINK: { if (d.aux[i] & 0x100) { out.push('['); kids(out); out.push(']'); const style=d.aux[i]>>9; if(style===1) out.push('['+esc(sl(d.title[i],d.titleLen[i]),false)+']'); else if(style===2) out.push('[]'); return; } out.push('<a href="'+esc(sl(d.url[i],d.urlLen[i]),true)+'"');
       if (d.titleLen[i] > 0) out.push(' title="'+esc(sl(d.title[i],d.titleLen[i]),true)+'"');
       out.push('>'); kids(out); out.push('</a>'); return; }
-    case T.IMAGE: { out.push('<img src="'+esc(sl(d.url[i],d.urlLen[i]),true)+'" alt="'+esc(sl(d.text[i],d.textLen[i]),true)+'"');
+    case T.IMAGE: { if (d.aux[i] & 0x100) { out.push('!['+esc(sl(d.text[i],d.textLen[i]),false)+']'); const style=d.aux[i]>>9; if(style===1) out.push('['+esc(sl(d.title[i],d.titleLen[i]),false)+']'); else if(style===2) out.push('[]'); return; } out.push('<img src="'+esc(sl(d.url[i],d.urlLen[i]),true)+'" alt="'+esc(sl(d.text[i],d.textLen[i]),true)+'"');
       if (d.titleLen[i] > 0) out.push(' title="'+esc(sl(d.title[i],d.titleLen[i]),true));
       out.push('" />'); return; }
     case T.HR: out.push('<hr />'); return;
@@ -84,13 +84,16 @@ function mmConvert(md) {
   const needed = aPtr + aSize, have = ex.memory.buffer.byteLength;
   if (needed > have) ex.memory.grow(Math.ceil((needed - have) / 65536));
   new Uint8Array(ex.memory.buffer, inPtr, inLen).set(bytes);
-  const n = ex.mm_convert(inPtr, inLen, outPtr, outCap, aPtr, aSize, 1);
+  const n = ex.mm_to_html(inPtr, inLen, aPtr, aSize, outPtr, outCap, 1);
   return n < 0 ? null : dec.decode(new Uint8Array(ex.memory.buffer, outPtr, n));
 }
 
 let fail = 0;
-for (const name of ['mobydick', 'mobydick-hard']) {
-  const md = readFileSync(new URL(`../test/cases/${name}.md`, import.meta.url), 'utf8');
+for (const [name, md] of [
+  ...['mobydick', 'mobydick-hard'].map(name => [name, readFileSync(new URL(`../test/cases/${name}.md`, import.meta.url), 'utf8')]),
+  ['unresolved-reference', 'x [missing][nope] y'],
+  ['entities', '[x](/a&amp;b "t&amp;q") &amp;'],
+]) {
   const want = mmConvert(md);          // reference HTML string
   const d = dom(md);                   // SoA columns (separate call, fresh layout)
   const out = []; emit(d, 0, out);

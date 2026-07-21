@@ -96,6 +96,11 @@ function parse(md) {
 function slice(ptr, len) {
   return len > 0 ? dec.decode(new Uint8Array(ex.memory.buffer, ptr, len)) : '';
 }
+function semanticText(s) {
+  if (!s.includes('&')) return s;
+  const t = document.createElement('textarea'); t.innerHTML = s;
+  return t.value;
+}
 
 // Void elements: an open tag never takes children.
 const VOID = new Set(['area','base','br','col','embed','hr','img','input','link','meta','param','source','track','wbr']);
@@ -143,7 +148,7 @@ function build(d, i, parent) {
       children(d, i, parent);
       return;
     case T.TEXT:
-      parent.appendChild(document.createTextNode(slice(d.text[i], d.textLen[i])));
+      parent.appendChild(document.createTextNode(semanticText(slice(d.text[i], d.textLen[i]))));
       return;
     case T.CODE_SPAN: {
       const code = document.createElement('code');
@@ -155,20 +160,34 @@ function build(d, i, parent) {
     case T.HR:         { const el = document.createElement('hr'); el.dataset.nodeIndex = i; parent.appendChild(el); return; }
     case T.LINE_BREAK: { const el = document.createElement('br'); el.dataset.nodeIndex = i; parent.appendChild(el); return; }
     case T.LINK: {
+      if (d.aux[i] & 0x100) {
+        parent.append('['); children(d, i, parent); parent.append(']');
+        const style = d.aux[i] >> 9;
+        if (style === 1) parent.append('[' + semanticText(slice(d.title[i], d.titleLen[i])) + ']');
+        else if (style === 2) parent.append('[]');
+        return;
+      }
       const a = document.createElement('a');
       a.dataset.nodeIndex = i;
-      a.setAttribute('href', slice(d.url[i], d.urlLen[i]));
-      if (d.titleLen[i] > 0) a.setAttribute('title', slice(d.title[i], d.titleLen[i]));
+      a.setAttribute('href', semanticText(slice(d.url[i], d.urlLen[i])));
+      if (d.titleLen[i] > 0) a.setAttribute('title', semanticText(slice(d.title[i], d.titleLen[i])));
       children(d, i, a);
       parent.appendChild(a);
       return;
     }
     case T.IMAGE: {
+      if (d.aux[i] & 0x100) {
+        let s = '![' + semanticText(slice(d.text[i], d.textLen[i])) + ']';
+        const style = d.aux[i] >> 9;
+        if (style === 1) s += '[' + semanticText(slice(d.title[i], d.titleLen[i])) + ']';
+        else if (style === 2) s += '[]';
+        parent.append(s); return;
+      }
       const img = document.createElement('img');
       img.dataset.nodeIndex = i;
-      img.setAttribute('src', slice(d.url[i], d.urlLen[i]));
-      img.setAttribute('alt', slice(d.text[i], d.textLen[i]));
-      if (d.titleLen[i] > 0) img.setAttribute('title', slice(d.title[i], d.titleLen[i]));
+      img.setAttribute('src', semanticText(slice(d.url[i], d.urlLen[i])));
+      img.setAttribute('alt', semanticText(slice(d.text[i], d.textLen[i])));
+      if (d.titleLen[i] > 0) img.setAttribute('title', semanticText(slice(d.title[i], d.titleLen[i])));
       parent.appendChild(img);
       return;
     }
@@ -403,4 +422,3 @@ inEl.addEventListener('input', render);
 inEl.textContent = SEED;
 render();
 </script>
-
