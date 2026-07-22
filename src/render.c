@@ -228,6 +228,13 @@ static void html_escape(Buf *hb, String s, const RenderSrc *src, int quote, int 
 // Destinations are kept losslessly in the AST, but Markdown backslash escapes
 // are syntax, not part of the URL seen by output consumers.
 static void html_escape_destination(Buf *hb, String s, const RenderSrc *src) {
+    // Backslash escapes are rare in URLs; SIMD-scan for one and take the single
+    // html_escape pass when there is none (avoids a second per-byte walk of the
+    // whole URL on the common path).
+    if (find_any4(s.data, 0, s.len, '\\', '\\', '\\', '\\') >= s.len) {
+        html_escape(hb, s, src, 1, 1);
+        return;
+    }
     isize start = 0;
     for (isize i = 0; i < s.len; i += 1) {
         if (s.data[i] != '\\' || i + 1 >= s.len || !is_escapee(s.data[i + 1])) continue;
@@ -514,19 +521,27 @@ isize md_render_html(Node *doc, char *output, isize output_len, MdHtmlMode mode)
                 ds->esc_bits = NULL;
             }
         }
+        // Reference table: derived from the tree and cached on the doc on first
+        // render, like esc_bits above. A doc with ref defs renders wrong without
+        // it (unresolved links), so a build that cannot fit fails the render
+        // (-1) and leaves the arena untouched — rather than emit degraded output
+        // or rebuild-and-grow the arena on every repeat render.
+        if (ds->has_refs && !ds->refs && ds->arena) {
+            u8 *mark = ds->arena->ptr;
+            int old_oom = ds->arena->oom;
+            ds->refs = collect_refs(doc, ds->arena);
+            if (ds->arena->oom) {
+                ds->arena->ptr = mark;
+                ds->arena->oom = old_oom;
+                ds->refs = NULL;
+                return -1;
+            }
+        }
         src.base = ds->base;
         src.len = ds->len;
         src.esc = ds->esc_bits;
-        u8 *mark = ds->arena ? ds->arena->ptr : NULL;
-        int old_oom = ds->arena ? ds->arena->oom : 0;
-        src.refs = collect_refs(doc, ds->arena);
-        if (ds->arena && ds->arena->oom) {
-            ds->arena->ptr = mark;
-            ds->arena->oom = old_oom;
-            return -1;
-        }
+        src.refs = ds->refs;
         render_node(doc, &hb, mode, &src);
-        if (ds->arena) { ds->arena->ptr = mark; ds->arena->oom = old_oom; }
         return hb.overflow ? -1 : hb.len;
     }
     render_node(doc, &hb, mode, &src);

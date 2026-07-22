@@ -795,17 +795,23 @@ TEST(repeated_render_refs) {
     char arena[16384], one[1024], two[1024];
     Node *doc = md_parse(S("[a][x]\n\n[x]: /u"), arena, sizeof arena);
     ASSERT(doc != NULL);
-    isize n1 = md_render_html(doc, one, sizeof one, MD_HTML_FRAGMENT);
-    isize n2 = md_render_html(doc, two, sizeof two, MD_HTML_FRAGMENT);
-    ASSERT(n1 > 0 && n1 == n2 && str_eq((String){(u8 *)one, n1}, (String){(u8 *)two, n2}));
     Arena *a = doc->src->arena;
+    // First render with the arena artificially full: the ref table cannot be
+    // built, so the render fails (-1) without caching it or corrupting arena
+    // state (a doc with refs renders wrong without the table).
     u8 *saved = a->ptr;
-    a->ptr = a->base + a->size - 1; // refs cannot fit, but this is not persistent state
-    ASSERT(md_render_html(doc, two, sizeof two, MD_HTML_FRAGMENT) == -1);
-    ASSERT(a->ptr == a->base + a->size - 1 && !a->oom);
+    a->ptr = a->base + a->size - 1;
+    ASSERT(md_render_html(doc, one, sizeof one, MD_HTML_FRAGMENT) == -1);
+    ASSERT(a->ptr == a->base + a->size - 1 && !a->oom && doc->src->refs == NULL);
     a->ptr = saved;
-    isize n3 = md_render_html(doc, two, sizeof two, MD_HTML_FRAGMENT);
-    ASSERT(n3 == n1 && str_eq((String){(u8 *)one, n1}, (String){(u8 *)two, n3}));
+    // With room, render succeeds and caches the ref table on the doc; repeat
+    // renders reuse it — identical output, and no further arena allocation.
+    isize n1 = md_render_html(doc, one, sizeof one, MD_HTML_FRAGMENT);
+    ASSERT(n1 > 0 && doc->src->refs != NULL);
+    u8 *after = a->ptr;
+    isize n2 = md_render_html(doc, two, sizeof two, MD_HTML_FRAGMENT);
+    ASSERT(n2 == n1 && str_eq((String){(u8 *)one, n1}, (String){(u8 *)two, n2}));
+    ASSERT(a->ptr == after); // cached: the second render allocated nothing
     return 0;
 }
 

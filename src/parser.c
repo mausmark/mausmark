@@ -320,8 +320,9 @@ typedef struct {
     const u8 *base;         // input extent the AST slices point into
     isize len;
     const u64 *esc_bits;    // escape-candidate bitmap (NULL until a renderer builds it)
+    LinkRef *refs;          // resolved ref-def table (NULL until a renderer builds it), cached like esc_bits
     int has_refs;           // >=1 link reference definition present; else skip collect_refs
-    Arena *arena;           // parse arena; renderer scratch (esc_bits build)
+    Arena *arena;           // parse arena; renderer scratch (esc_bits/refs build)
     CopyMap *copies;        // registry of arena-copied (non-zero-copy) multi-line grafs;
                              // md_flatten_arena (render.c) walks this to translate a
                              // StrSlice that lands inside one of these copies back to
@@ -570,26 +571,37 @@ static int scan_destination(String s, int i, int require_close, String *url, Str
     if (i >= s.len) return 0;
     if (s.data[i] == '<') {
         int start = ++i;
-        while (i < s.len) {
-            if (s.data[i] == '\\' && i + 1 < s.len && is_escapee(s.data[i + 1])) { i += 2; continue; }
-            if (s.data[i] == '>') break;
-            i += 1;
+        for (;;) {
+            i = (int)find_any4(s.data, i, s.len, '>', '\\', '>', '\\');
+            if (i >= s.len || s.data[i] == '>') break;
+            i += (i + 1 < s.len && is_escapee(s.data[i + 1])) ? 2 : 1; // '\' escape, else literal
         }
         if (i >= s.len) return 0;
         *url = str_slice(s, start, i - start);
         i += 1;
     } else {
         int start = i, depth = 0;
-        for (; i < s.len; i += 1) {
-            u8 c = s.data[i];
-            if (c == '\\' && i + 1 < s.len && is_escapee(s.data[i + 1])) { i += 1; continue; }
-            if (c == '(') { depth += 1; continue; }
-            if (c == ')') {
-                if (depth == 0) break;
-                depth -= 1;
-                continue;
+        // Fast path: a destination with no '(' or '\' before the first
+        // terminator {space, tab, ')'} has no nesting or escapes, so the SIMD
+        // terminator scan lands exactly where the byte loop below would. Only
+        // fall to the scalar walk when a complex byte actually precedes the
+        // terminator (nested parens, escaped delimiter, space inside parens).
+        isize term = find_any4(s.data, i, s.len, ' ', '\t', ')', ')');
+        isize cplx = find_any4(s.data, i, term, '\\', '(', '\\', '(');
+        if (cplx >= term) {
+            i = (int)term;
+        } else {
+            for (i = start; i < s.len; i += 1) {
+                u8 c = s.data[i];
+                if (c == '\\' && i + 1 < s.len && is_escapee(s.data[i + 1])) { i += 1; continue; }
+                if (c == '(') { depth += 1; continue; }
+                if (c == ')') {
+                    if (depth == 0) break;
+                    depth -= 1;
+                    continue;
+                }
+                if ((c == ' ' || c == '\t') && depth == 0) break;
             }
-            if ((c == ' ' || c == '\t') && depth == 0) break;
         }
         // An empty destination is valid for an inline link: [text]().
         if ((i == start && !(require_close && i < s.len && s.data[i] == ')')) || depth != 0) return 0;
@@ -601,10 +613,10 @@ static int scan_destination(String s, int i, int require_close, String *url, Str
         if (q != '"' && q != '\'' && q != '(') return 0;
         u8 close = q == '(' ? ')' : q;
         int start = ++i;
-        while (i < s.len) {
-            if (s.data[i] == '\\' && i + 1 < s.len && is_escapee(s.data[i + 1])) { i += 2; continue; }
-            if (s.data[i] == close) break;
-            i += 1;
+        for (;;) {
+            i = (int)find_any4(s.data, i, s.len, close, '\\', close, '\\');
+            if (i >= s.len || s.data[i] == close) break;
+            i += (i + 1 < s.len && is_escapee(s.data[i + 1])) ? 2 : 1; // '\' escape, else literal
         }
         if (i >= s.len) return 0;
         *title = str_slice(s, start, i - start);
@@ -1862,7 +1874,7 @@ static Node *parse_doc(String input, const u64 *nl, const u64 *stop,
     if (!doc) return NULL;
     DocSrc *ds = arena_alloc(a, sizeof *ds);
     if (!ds) return NULL;
-    ds->base = d; ds->len = n; ds->esc_bits = NULL; ds->has_refs = 0; ds->arena = a;
+    ds->base = d; ds->len = n; ds->esc_bits = NULL; ds->refs = NULL; ds->has_refs = 0; ds->arena = a;
     doc->src = ds;
 
     isize words = (n + 63) >> 6; if (words == 0) words = 1;
