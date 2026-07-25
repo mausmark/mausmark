@@ -79,6 +79,28 @@ static long read_file(const char *path, char **out) {
     return n;
 }
 
+// Read all of stdin into a malloc'd buffer. A pipe is not seekable, so grow the
+// buffer geometrically instead of stat-then-read. Returns length, or -1 on error.
+static long read_stdin(char **out) {
+    size_t cap = 1 << 16, len = 0;
+    char *buf = malloc(cap);
+    if (!buf) return -1;
+    for (;;) {
+        if (len == cap) {
+            cap *= 2;
+            char *nb = realloc(buf, cap);
+            if (!nb) { free(buf); return -1; }
+            buf = nb;
+        }
+        size_t got = fread(buf + len, 1, cap - len, stdin);
+        len += got;
+        if (got == 0) break;
+    }
+    if (ferror(stdin)) { free(buf); return -1; }
+    *out = buf;
+    return (long)len;
+}
+
 static volatile u32 g_sink = 0;
 
 // Event-count table for the stats report (order matches NodeType).
@@ -182,10 +204,15 @@ static void pcsamp_report(void) {
 
 int main(int argc, char **argv) {
     const char *path = argc > 1 ? argv[1] : "test/cases/mobydick.md";
+    int use_stdin = strcmp(path, "-") == 0;
 
     char *src = NULL;
-    long n = read_file(path, &src);
-    if (n <= 0) { fprintf(stderr, "bench: cannot read %s\n", path); return 1; }
+    long n = use_stdin ? read_stdin(&src) : read_file(path, &src);
+    if (n <= 0) {
+        fprintf(stderr, "bench: cannot read %s\n", use_stdin ? "<stdin>" : path);
+        return 1;
+    }
+    if (use_stdin) path = "<stdin>";
     String input = {(u8 *)src, (isize)n};
 
     // This parser's AST runs well above the source size; over-provision and let
