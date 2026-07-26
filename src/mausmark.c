@@ -138,13 +138,15 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i += 1) {
         if (argv[i][0] == '-' && argv[i][1]) {
             if (argv[i][1] == '-' && argv[i][2] == 'f' /* --full */) {
-                mode = MD_HTML_FULL;
+                mode = (MdHtmlMode)((unsigned)mode & ~(unsigned)MD_HTML_FRAGMENT);
+            } else if (argv[i][1] == '-' && argv[i][2] == 'c' /* --cm */) {
+                mode = (MdHtmlMode)(mode | MD_HTML_CM);
             } else if (argv[i][1] == '-' && argv[i][2] == 't' /* --tgmd */) {
                 tgmd = 1;
             } else {
                 eprint(S("usage: "));
                 eprint(prog);
-                eprint(S(" [--full|--tgmd] [file] | "));
+                eprint(S(" [--full] [--cm] [--tgmd] [file] | "));
                 eprint(prog);
                 eprint(S(" format [file]\n"));
                 return 2;

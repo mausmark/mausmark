@@ -5,10 +5,16 @@
 // HTML Output Mode
 // =============================================================================
 
+// Bit field: bit 0 picks document vs fragment, bit 1 picks the newline
+// convention, so the two axes compose (MD_HTML_FULL | MD_HTML_CM is valid).
 typedef enum {
-    MD_HTML_FULL = 0,     // minimal valid HTML5 document (doctype, charset,
-                          // <title> from the first header)
-    MD_HTML_FRAGMENT = 1  // Just the parsed content
+    MD_HTML_FULL = 0,      // minimal valid HTML5 document (doctype, charset,
+                           // <title> from the first header)
+    MD_HTML_FRAGMENT = 1,  // Just the parsed content
+    MD_HTML_CM = 2         // OR with either: CommonMark's newline convention
+                           // (every block self-terminates with '\n', no blank
+                           // line between blocks) instead of the default
+                           // Markdown.pl blank-line separation.
 } MdHtmlMode;
 
 // =============================================================================

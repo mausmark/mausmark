@@ -1,7 +1,16 @@
 // Benchmark harness — a hosted consumer (libc, unity build) mirroring the
-// test runner. Measures scan / parse / render / parse+render throughput against
-// a memory-copy baseline. Target: parse+render within 10x of memcpy speed
-// (README, Performance).
+// test runner.
+//
+// Output is two levels. First the pipelines a caller actually runs, which are
+// the same two the README's Performance table reports: source -> AST
+// (md_parse) and source -> HTML (md_parse + md_render_html), each against a
+// memory-copy baseline. Target: source -> HTML within 10x of memcpy.
+// Then, nested under those, the parts each decomposes into.
+//
+// source -> AST is md_parse, not md_parse + md_flatten_arena: the pointer tree
+// is what every renderer consumes, so it is the AST anything downstream sees.
+// DocArena is a derived compaction with no in-tree reader yet, so it nests
+// rather than standing beside them.
 //
 // It calls md_parse / md_render_html directly (not md_to_html) so the timed
 // loop reuses one allocation instead of paying md_to_html's per-call
@@ -333,33 +342,53 @@ int main(int argc, char **argv) {
                           (isize)sizeof(DocArena)
                         : 0;
 
-    printf("input:        %ld bytes (%s)\n", n, path);
-    printf("nodes:        %lld (sizeof Node = %lld B)\n", (long long)nodes, (long long)node_sz);
-    printf("reps:         %d, ~%.0f ms each\n", REPS, TARGET_SEC * 1e3);
-    printf("\n");
-    printf("scan only:    %9.2f MB/s median (%.2f..%.2f), %.3f us/doc  (%.0f%% of parse)\n",
-           scan_med, scan_lo, scan_hi, mb / scan_med * 1e6, (1.0 / scan_med) / (1.0 / parse_med) * 100.0);
-    printf("parse only:   %9.2f MB/s median (%.2f..%.2f), %.3f us/doc\n",
-           parse_med, parse_lo, parse_hi, mb / parse_med * 1e6);
-    printf("render ptr:   %9.2f MB/s median (%.2f..%.2f), %.3f us/doc\n",
-           rptr_med, rptr_lo, rptr_hi, mb / rptr_med * 1e6);
-    printf("flatten arena:%9.2f MB/s median (%.2f..%.2f), %.3f us/doc  (%.0f%% of parse)\n",
-           flat_med, flat_lo, flat_hi, mb / flat_med * 1e6, (1.0 / flat_med) / (1.0 / parse_med) * 100.0);
-    printf("parse+render: %9.2f MB/s median (%.2f..%.2f), %.3f us/doc\n",
-           comb_med, comb_lo, comb_hi, mb / comb_med * 1e6);
-    printf("memcpy:       %9.2f MB/s median (%.2f..%.2f)\n",
-           base_med, base_lo, base_hi);
-    printf("\n");
-    printf("render share R:        %.1f%% of parse+render time\n", render_share * 100.0);
-    printf("node memory (AoS):     %.0f KB  (%lld nodes x %lld B)\n",
-           (double)(nodes * node_sz) / 1024.0, (long long)nodes, (long long)node_sz);
-    printf("DocArena (Node16 idx): %.0f KB  (%lld nodes x %lld B, %lld link entries x %lld B), %.2f B/input-byte\n",
+    // Two levels: the two end-to-end pipelines a caller actually runs, then the
+    // parts each decomposes into. "source -> AST" is md_parse: the pointer tree
+    // is what every renderer consumes, so it is the AST anything downstream
+    // sees. DocArena is a derived compaction with no in-tree reader yet, so it
+    // nests under the AST rather than standing beside it.
+    double x_ast  = base_med / parse_med;
+    double x_html = base_med / comb_med;
+
+    printf("%s\n", path);
+    printf("%ld bytes, %lld nodes, %d reps ~%.0f ms each\n\n",
+           n, (long long)nodes, REPS, TARGET_SEC * 1e3);
+
+    // Spread as +-% of the median rather than raw lo..hi: what the reader wants
+    // from it is "is this run trustworthy", and a percentage answers that
+    // without a second number to compare against.
+    #define SPREAD(lo, hi, med) ((hi) - (lo)) / (2.0 * (med)) * 100.0
+
+    printf("  source -> AST  %9.0f MB/s %8.1f us  %6.1fx memcpy  +-%.1f%%\n",
+           parse_med, mb / parse_med * 1e6, x_ast, SPREAD(parse_lo, parse_hi, parse_med));
+    printf("  source -> HTML %9.0f MB/s %8.1f us  %6.1fx memcpy  +-%.1f%%   (target <10x, %s)\n",
+           comb_med, mb / comb_med * 1e6, x_html, SPREAD(comb_lo, comb_hi, comb_med),
+           x_html < 10.0 ? "OK" : "OVER");
+    printf("  memcpy         %9.0f MB/s %8.1f us                  +-%.1f%%\n\n",
+           base_med, mb / base_med * 1e6, SPREAD(base_lo, base_hi, base_med));
+
+    printf("  AST\n");
+    printf("    scan         %9.0f MB/s %8.1f us  %5.0f%% of AST   +-%.1f%%\n",
+           scan_med, mb / scan_med * 1e6,
+           (1.0 / scan_med) / (1.0 / parse_med) * 100.0, SPREAD(scan_lo, scan_hi, scan_med));
+    printf("    node memory  %9.0f KB           %lld x %lld B, %.1fx input\n\n",
+           (double)(nodes * node_sz) / 1024.0, (long long)nodes, (long long)node_sz,
+           (double)(nodes * node_sz) / (double)n);
+
+    printf("  HTML\n");
+    printf("    render       %9.0f MB/s %8.1f us  %5.0f%% of HTML  +-%.1f%%  (from a parsed doc)\n\n",
+           rptr_med, mb / rptr_med * 1e6, render_share * 100.0, SPREAD(rptr_lo, rptr_hi, rptr_med));
+
+    printf("  DocArena  (index AST; storage format, nothing renders from it yet)\n");
+    printf("    flatten      %9.0f MB/s %8.1f us  %5.0f%% of AST   +-%.1f%%  (from a parsed doc)\n",
+           flat_med, mb / flat_med * 1e6,
+           (1.0 / flat_med) / (1.0 / parse_med) * 100.0, SPREAD(flat_lo, flat_hi, flat_med));
+    printf("    size         %9.0f KB           %lld x %lld B + %lld links x %lld B, %.2f B/input-byte\n",
            (double)da_bytes / 1024.0, (long long)(da ? da->node_count : 0), (long long)sizeof(Node16),
            (long long)(da ? da->link_data_count : 0), (long long)sizeof(LinkData16),
            (double)da_bytes / (double)n);
-    printf("DocArena vs AoS:       %.2fx smaller\n", (double)(nodes * node_sz) / (double)da_bytes);
-    printf("ratio:        %.2fx of median memcpy (target <10x) %s\n",
-           base_med / comb_med, base_med / comb_med < 10.0 ? "OK" : "OVER TARGET");
+    printf("    vs AoS       %9.2fx smaller\n\n", (double)(nodes * node_sz) / (double)da_bytes);
+    #undef SPREAD
 
     // Event report: one fresh parse + render, counted. Histograms are free
     // (post-hoc walks); the BSTAT counters need a STATS=1 build.
@@ -370,28 +399,28 @@ int main(int argc, char **argv) {
         Node *d1 = md_parse(input, arena, arena_size);
         md_render_html(d1, out, out_cap, MD_HTML_FRAGMENT);
 
-        isize by_type[countof(node_names)] = {0};
-        count_nodes(d1, by_type);
-        printf("nodes:        %lld (%.1f B input per node)\n",
-               (long long)nodes, (double)n / (double)nodes);
-        for (isize k = 0; k < countof(node_names); k++)
-            if (by_type[k]) printf("  %-16s %8lld\n", node_names[k], (long long)by_type[k]);
-
         // Arena header sits at the aligned start of the malloc'd buffer.
         Arena *ar = (Arena *)(((uintptr_t)arena + 15) & ~(uintptr_t)15);
-        printf("arena used:   %lld KB after parse+render (%.1fx input)\n",
+        printf("  arena\n");
+        printf("    used         %9lld KB           %.1fx input, after parse+render\n\n",
                (long long)((ar->ptr - ar->base) / 1024),
                (double)(ar->ptr - ar->base) / (double)n);
 
+        isize by_type[countof(node_names)] = {0};
+        count_nodes(d1, by_type);
+        printf("  node types  (%.1f B input per node)\n", (double)n / (double)nodes);
+        for (isize k = 0; k < countof(node_names); k++)
+            if (by_type[k]) printf("    %-16s %8lld\n", node_names[k], (long long)by_type[k]);
+
 #ifdef BENCH_STATS
-        printf("\nevent counters (parse+render of one doc):\n");
-        printf("  html_escape        %8llu calls (%llu bitmap-path, %llu len<16), %llu bytes in\n",
+        printf("\n  event counters  (parse+render of one doc)\n");
+        printf("    html_escape     %8llu calls (%llu bitmap-path, %llu len<16), %llu bytes in\n",
                (unsigned long long)g_bstat.esc_calls, (unsigned long long)g_bstat.esc_bitmap,
                (unsigned long long)g_bstat.esc_short, (unsigned long long)g_bstat.esc_bytes);
-        printf("  buf_write          %8llu calls, %llu bytes (%.1f B/call)\n",
+        printf("    buf_write       %8llu calls, %llu bytes (%.1f B/call)\n",
                (unsigned long long)g_bstat.buf_writes, (unsigned long long)g_bstat.buf_bytes,
                g_bstat.buf_writes ? (double)g_bstat.buf_bytes / (double)g_bstat.buf_writes : 0.0);
-        printf("  entity_len         %8llu calls\n", (unsigned long long)g_bstat.entity_checks);
+        printf("    entity_len      %8llu calls\n", (unsigned long long)g_bstat.entity_checks);
 #endif
     }
 

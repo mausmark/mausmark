@@ -1296,6 +1296,154 @@ TEST(escape_underscore)    { return check_html("a\\_b", "<p>a_b</p>"); }
 TEST(escape_backtick)      { return check_html("\\`x", "<p>`x</p>"); }
 
 // =============================================================================
+// MD_HTML_CM: CommonMark's newline convention
+//
+// Opt-in bit on top of FULL/FRAGMENT. Every block self-terminates with '\n' and
+// no blank line separates blocks, which is what the spec's expected output uses.
+// The default modes are unchanged — every other test in this file asserts that.
+// =============================================================================
+
+static int check_cm(const char *in, const char *expected) {
+    char output[4096];
+    String input = str_from_cstr(in);
+    isize len = md_to_html(input, output, sizeof(output),
+                           (MdHtmlMode)(MD_HTML_FRAGMENT | MD_HTML_CM));
+    if (len <= 0) {
+        eprint(S("md_to_html failed for: ")); eprint_cstr(in); eprint(S("\n"));
+        return 1;
+    }
+    if (!out_eq(output, len, expected)) {
+        eprint(S("input:    ")); eprint_cstr(in);
+        eprint(S("\nexpected: ")); eprint_cstr(expected);
+        eprint(S("\nactual:   ")); eprint_cstr(output); eprint(S("\n"));
+        return 1;
+    }
+    return 0;
+}
+
+TEST(cm_blocks_self_terminate) {
+    return check_cm("# h\n\npara\n\n***\n\nx",
+                    "<h1>h</h1>\n<p>para</p>\n<hr />\n<p>x</p>\n");
+}
+
+// Tight item: the paragraph writes no tags, so its text lands right after <li>
+// and no cr is inserted before </li>.
+TEST(cm_list_tight) {
+    return check_cm("- a\n- b", "<ul>\n<li>a</li>\n<li>b</li>\n</ul>\n");
+}
+
+// Loose item: the child <p>'s own leading cr is what turns "<li>" into "<li>\n".
+TEST(cm_list_loose) {
+    return check_cm("- a\n\n- b",
+                    "<ul>\n<li>\n<p>a</p>\n</li>\n<li>\n<p>b</p>\n</li>\n</ul>\n");
+}
+
+// A block child of a tight item: the blockquote's own leading cr is what breaks
+// the line after "<li>", and </li> still gets no cr of its own.
+TEST(cm_list_item_block_child) {
+    return check_cm("- > q",
+                    "<ul>\n<li>\n<blockquote>\n<p>q</p>\n</blockquote>\n</li>\n</ul>\n");
+}
+
+TEST(cm_blockquote) {
+    return check_cm("> q", "<blockquote>\n<p>q</p>\n</blockquote>\n");
+}
+
+TEST(cm_code_block) {
+    return check_cm("    x", "<pre><code>x\n</code></pre>\n");
+}
+
+// The CM bit composes with FULL: <body>\n already ends in a newline, so the
+// first block's cr is a no-op, and </body> gets one cr and no more.
+TEST(cm_full_document) {
+    char output[1024];
+    isize len = md_to_html(S("# T\n\npara"), output, sizeof(output),
+                           (MdHtmlMode)(MD_HTML_FULL | MD_HTML_CM));
+    ASSERT(len > 0);
+    ASSERT(out_eq(output, len,
+                  "<!doctype html>\n<html>\n"
+                  "<head><meta charset=\"utf-8\"><title>T</title></head>\n<body>\n"
+                  "<h1>T</h1>\n<p>para</p>\n</body>\n</html>"));
+    return 0;
+}
+
+// The default modes must be byte-identical to what they were before the bit
+// existed: blank line between blocks, no trailing newline.
+TEST(cm_default_unchanged) {
+    return check_html("# h\n\npara", "<h1>h</h1>\n\n<p>para</p>");
+}
+
+// =============================================================================
+// Destination percent-encoding
+//
+// Unconditional, in every mode: producing a valid href is part of rendering to
+// an HTML string, the same job as the HTML escaping it wraps. Renderers with a
+// different target (md_flatten_dom's url column) hand out the raw slice.
+// =============================================================================
+
+// A URL of entirely href-safe bytes must come through untouched — this is also
+// the path href_first_unsafe short-circuits, so it is the one that must not
+// disturb the existing escaping.
+TEST(href_safe_untouched) {
+    return check_html("[a](/u?x=1&y=2#f)", "<p><a href=\"/u?x=1&amp;y=2#f\">a</a></p>");
+}
+
+TEST(href_encodes_non_ascii) {
+    return check_html("[a](/f\xc3\xb6\xc3\xb6)", "<p><a href=\"/f%C3%B6%C3%B6\">a</a></p>");
+}
+
+// '"' reaches the URL as %22, not &quot; — percent-encoding runs before the
+// HTML escape, not after.
+TEST(href_encodes_quote) {
+    return check_html("[a](\"t\")", "<p><a href=\"%22t%22\">a</a></p>");
+}
+
+// A backslash that is not a markdown escape stays in the URL, then encodes.
+TEST(href_encodes_backslash) {
+    return check_html("[a](foo\\bar)", "<p><a href=\"foo%5Cbar\">a</a></p>");
+}
+
+TEST(href_encodes_brackets) {
+    return check_html("[a](/x[y])", "<p><a href=\"/x%5By%5D\">a</a></p>");
+}
+
+TEST(img_src_encoded) {
+    return check_html("![a](/f\xc3\xb6\xc3\xb6)", "<p><img src=\"/f%C3%B6%C3%B6\" alt=\"a\" /></p>");
+}
+
+// An unsafe byte past the first SIMD chunk: exercises the tail of
+// href_first_unsafe, not just its early-exit.
+TEST(href_encodes_late_unsafe) {
+    return check_html("[a](/aaaaaaaaaaaaaaaaaaaaaaaa\"b)",
+                      "<p><a href=\"/aaaaaaaaaaaaaaaaaaaaaaaa%22b\">a</a></p>");
+}
+
+// href_is_safe must match the documented set, and the SIMD nibble LUTs must
+// match href_is_safe, over all 256 bytes.
+TEST(href_safe_set) {
+    const char *safe = "!#$%&'()*+,-./:;=?@_~";
+    u8 buf[256];
+    for (int c = 0; c < 256; c += 1) {
+        int want = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+        for (const char *p = safe; *p; p += 1) if (*p == (char)c) want = 1;
+        ASSERT(href_is_safe((u8)c) == (b32)want);
+        buf[c] = (u8)c;
+    }
+    // Every byte, scanned vectorized: the first unsafe one is 0x00.
+    ASSERT(href_first_unsafe(buf, 256) == 0);
+    // A run of safe bytes followed by one unsafe byte, at every alignment the
+    // 16-byte loop can land on.
+    for (isize pad = 0; pad < 40; pad += 1) {
+        u8 t[64];
+        for (isize i = 0; i < pad; i += 1) t[i] = 'a';
+        t[pad] = ' ';
+        ASSERT(href_first_unsafe(t, pad + 1) == pad);
+        ASSERT(href_first_unsafe(t, pad) == pad);
+    }
+    return 0;
+}
+
+// =============================================================================
 // Conformance check (informational, north-star)
 //
 // Feeds the official Markdown source through the engine and compares against a
@@ -2114,6 +2262,26 @@ int run_all_tests(void) {
     failed += test_escape_braces();
     failed += test_escape_underscore();
     failed += test_escape_backtick();
+
+    // MD_HTML_CM newline convention
+    failed += test_cm_blocks_self_terminate();
+    failed += test_cm_list_tight();
+    failed += test_cm_list_loose();
+    failed += test_cm_list_item_block_child();
+    failed += test_cm_blockquote();
+    failed += test_cm_code_block();
+    failed += test_cm_full_document();
+    failed += test_cm_default_unchanged();
+
+    // Destination percent-encoding
+    failed += test_href_safe_untouched();
+    failed += test_href_encodes_non_ascii();
+    failed += test_href_encodes_quote();
+    failed += test_href_encodes_backslash();
+    failed += test_href_encodes_brackets();
+    failed += test_img_src_encoded();
+    failed += test_href_encodes_late_unsafe();
+    failed += test_href_safe_set();
 
     // DocArena (index-based AST) tests
     failed += test_da_simple_doc();

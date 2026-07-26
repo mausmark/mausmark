@@ -225,23 +225,125 @@ static void html_escape(Buf *hb, String s, const RenderSrc *src, int quote, int 
     if (i > run) buf_write(hb, (String){s.data + run, i - run});
 }
 
+// Bytes that survive a URL verbatim (cmark's houdini HREF_SAFE set). Note '&'
+// is href-safe but still HTML-escapes to &amp; downstream, while < > " are all
+// unsafe here — so a safe run can hold no HTML special other than '&', which is
+// why href_write can hand safe runs straight to html_escape.
+// A 128-bit bitmap, not a switch: this runs per URL byte, and the equivalent
+// case-list compiled to a comparison chain that cost ~20% of render throughput
+// on link-dense input. Bytes >= 0x80 fall out as unsafe without a branch, which
+// is what percent-encodes UTF-8 a byte at a time.
+// Set is alnum + !#$%&'()*+,-./:;=?@_~  (test_href_safe_set asserts this).
+#define HREF_SAFE_LO 0xAFFFFFFA00000000ull  // 0x00..0x3F
+#define HREF_SAFE_HI 0x47FFFFFE87FFFFFFull  // 0x40..0x7F
+
+static b32 href_is_safe(u8 c) {
+    u64 m = (c < 64) ? HREF_SAFE_LO : HREF_SAFE_HI;
+    return c < 128 && ((m >> (c & 63)) & 1);
+}
+
+#if defined(__aarch64__) || defined(__wasm_simd128__)
+// Nibble-pair LUTs for the *unsafe* ASCII bytes, same construction as parser.c's
+// g_lo_lut/g_hi_lut: c is unsafe-ASCII iff lo[lo(c)] & hi[hi(c)]. Only high
+// nibbles 0..7 get a bit, so >= 0x80 reads as safe here and is caught by a
+// separate compare -- which is what makes every UTF-8 byte encode.
+// test_href_safe_set checks these against href_is_safe over all 256 bytes.
+static const u8 g_href_lo_lut[16] = {
+    0x47, 0x03, 0x07, 0x03, 0x03, 0x03, 0x03, 0x03,
+    0x03, 0x03, 0x03, 0xA3, 0xAB, 0xA3, 0x2B, 0x83,
+};
+static const u8 g_href_hi_lut[16] = {
+    0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+};
+#endif
+
+// Index of the first byte needing percent-encoding, or n if there is none.
+// Vectorized because the answer is almost always "none": a scalar walk of every
+// URL cost 12-30% of render throughput on link-dense input, where html_escape
+// itself resolves a clean slice through the esc bitmap in about one query.
+static isize href_first_unsafe(const u8 *d, isize n) {
+    isize i = 0;
+#if defined(__aarch64__)
+    uint8x16_t lo_lut = vld1q_u8(g_href_lo_lut), hi_lut = vld1q_u8(g_href_hi_lut);
+    uint8x16_t nib = vdupq_n_u8(0x0F), hib = vdupq_n_u8(0x80);
+    for (; i + 16 <= n; i += 16) {
+        uint8x16_t x = vld1q_u8(d + i);
+        uint8x16_t l = vqtbl1q_u8(lo_lut, vandq_u8(x, nib));
+        uint8x16_t h = vqtbl1q_u8(hi_lut, vshrq_n_u8(x, 4));
+        uint8x16_t bad = vorrq_u8(vtstq_u8(l, h), vtstq_u8(x, hib));
+        u64 m = neon_nonzero_mask(bad);
+        if (m) return i + (isize)(__builtin_ctzll(m) >> 2);
+    }
+#elif defined(__wasm_simd128__)
+    v128_t lo_lut = wasm_v128_load(g_href_lo_lut), hi_lut = wasm_v128_load(g_href_hi_lut);
+    v128_t nib = wasm_i8x16_splat(0x0F), zero = wasm_i8x16_splat(0);
+    for (; i + 16 <= n; i += 16) {
+        v128_t x = wasm_v128_load(d + i);
+        v128_t l = wasm_i8x16_swizzle(lo_lut, wasm_v128_and(x, nib));
+        v128_t h = wasm_i8x16_swizzle(hi_lut, wasm_u8x16_shr(x, 4));
+        v128_t bad = wasm_v128_or(wasm_i8x16_ne(wasm_v128_and(l, h), zero),
+                                  wasm_i8x16_lt(x, zero)); // signed lt 0 == byte >= 0x80
+        if (wasm_v128_any_true(bad)) {
+            for (isize k = i; k < i + 16; k += 1) if (!href_is_safe(d[k])) return k;
+        }
+    }
+#endif
+    for (; i < n; i += 1) if (!href_is_safe(d[i])) return i;
+    return n;
+}
+
+// Percent-encode a backslash-free destination segment, then HTML-escape it.
+// Order matters: '"' has to reach the URL as %22, not &quot; (CommonMark).
+// Multi-byte UTF-8 is encoded byte by byte, which is what yields %C3%B6 per
+// codepoint.
+//
+// Percent-encode a backslash-free destination segment, then HTML-escape it.
+// Order matters: '"' has to reach the URL as %22, not &quot; (CommonMark).
+// Multi-byte UTF-8 encodes a byte at a time, which is what yields %C3%B6 per
+// codepoint.
+//
+// This is unconditional, like the HTML escaping it wraps. Both turn AST content
+// into a valid HTML *string*, which is this renderer's job -- there is no
+// dialect in which a raw space or quote belongs in an href. Consumers that
+// build DOM nodes instead (md_flatten_dom's url column) get the raw slice and
+// let the browser normalize.
+static void href_write(Buf *hb, String s, const RenderSrc *src) {
+    static const char hex[] = "0123456789ABCDEF";
+    isize run = href_first_unsafe(s.data, s.len);
+    if (run >= s.len) { // overwhelmingly the common case
+        html_escape(hb, s, src, 1, 1);
+        return;
+    }
+    html_escape(hb, (String){s.data, run}, src, 1, 1);
+    for (isize i = run; i < s.len; i += 1) {
+        if (href_is_safe(s.data[i])) continue;
+        if (i > run) html_escape(hb, (String){s.data + run, i - run}, src, 1, 1);
+        buf_byte(hb, '%');
+        buf_byte(hb, (u8)hex[s.data[i] >> 4]);
+        buf_byte(hb, (u8)hex[s.data[i] & 15]);
+        run = i + 1;
+    }
+    if (s.len > run) html_escape(hb, (String){s.data + run, s.len - run}, src, 1, 1);
+}
+
 // Destinations are kept losslessly in the AST, but Markdown backslash escapes
 // are syntax, not part of the URL seen by output consumers.
 static void html_escape_destination(Buf *hb, String s, const RenderSrc *src) {
     // Backslash escapes are rare in URLs; SIMD-scan for one and take the single
-    // html_escape pass when there is none (avoids a second per-byte walk of the
+    // href_write pass when there is none (avoids a second per-byte walk of the
     // whole URL on the common path).
     if (find_any4(s.data, 0, s.len, '\\', '\\', '\\', '\\') >= s.len) {
-        html_escape(hb, s, src, 1, 1);
+        href_write(hb, s, src);
         return;
     }
     isize start = 0;
     for (isize i = 0; i < s.len; i += 1) {
         if (s.data[i] != '\\' || i + 1 >= s.len || !is_escapee(s.data[i + 1])) continue;
-        html_escape(hb, (String){s.data + start, i - start}, src, 1, 1);
+        href_write(hb, (String){s.data + start, i - start}, src);
         start = ++i;
     }
-    html_escape(hb, (String){s.data + start, s.len - start}, src, 1, 1);
+    href_write(hb, (String){s.data + start, s.len - start}, src);
 }
 
 static String destination_unescape(String s, Arena *a) {
@@ -256,6 +358,16 @@ static String destination_unescape(String s, Arena *a) {
         out[n++] = s.data[i];
     }
     return (String){out, n};
+}
+
+// MD_HTML_CM's whole convention, in one helper: a newline before a block's open
+// tag unless one is already there, and a newline after its close tag. Every
+// block therefore self-terminates and no block ever doubles a separator, which
+// is what makes tight/loose <li> fall out for free -- a tight item's paragraph
+// writes no tags so its text lands right after "<li>", while a block child's
+// own leading cr turns "<li>" into "<li>\n".
+static void buf_cr(Buf *b) {
+    if (b->len > 0 && b->data[b->len - 1] != '\n') buf_byte(b, '\n');
 }
 
 static void render_node(Node *node, Buf *hb, MdHtmlMode mode, const RenderSrc *src);
@@ -305,9 +417,11 @@ static void title_text(Node *node, Buf *hb, const RenderSrc *src, int *wrote) {
 static void render_node(Node *node, Buf *hb, MdHtmlMode mode, const RenderSrc *src) {
     if (!node) return;
 
+    int cm = mode & MD_HTML_CM;
+
     switch (node->type) {
         case NODE_DOC: {
-            if (mode == MD_HTML_FULL) {
+            if (!(mode & MD_HTML_FRAGMENT)) {
                 // Minimal valid HTML5 document; a non-empty <title> is
                 // required, taken from the first top-level header.
                 buf_write(hb, S("<!doctype html>\n<html>\n<head><meta charset=\"utf-8\"><title>"));
@@ -318,29 +432,35 @@ static void render_node(Node *node, Buf *hb, MdHtmlMode mode, const RenderSrc *s
                 if (!wrote) buf_write(hb, S("Document"));
                 buf_write(hb, S("</title></head>\n<body>\n"));
             }
-            // Top-level blocks are separated by a blank line (Markdown.pl style).
+            // Top-level blocks are separated by a blank line (Markdown.pl style);
+            // under MD_HTML_CM each block self-terminates instead, so no separator.
             // Reference-definition blocks are invisible: skip them entirely so no
             // separator is emitted around them (HTML stays as if they weren't there).
             int first = 1;
             for (Node *child = node->first_child; child; child = child->next_sibling) {
                 if (child->type == NODE_REF_DEFS) continue;
-                if (!first) buf_write(hb, S("\n\n"));
+                if (!first && !cm) buf_write(hb, S("\n\n"));
                 first = 0;
                 render_node(child, hb, mode, src);
             }
-            if (mode == MD_HTML_FULL) {
-                buf_write(hb, S("\n</body>\n</html>"));
+            if (!(mode & MD_HTML_FRAGMENT)) {
+                if (!cm) buf_byte(hb, '\n');
+                else buf_cr(hb);
+                buf_write(hb, S("</body>\n</html>"));
             }
             break;
         }
 
         case NODE_PARAGRAPH:
+            if (cm) buf_cr(hb);
             buf_write(hb, S("<p>"));
             render_children(node, hb, mode, src);
             buf_write(hb, S("</p>"));
+            if (cm) buf_byte(hb, '\n');
             break;
 
         case NODE_HEADER:
+            if (cm) buf_cr(hb);
             buf_byte(hb, '<');
             buf_byte(hb, 'h');
             buf_byte(hb, (u8)('0' + node->level));
@@ -351,6 +471,7 @@ static void render_node(Node *node, Buf *hb, MdHtmlMode mode, const RenderSrc *s
             buf_byte(hb, 'h');
             buf_byte(hb, (u8)('0' + node->level));
             buf_byte(hb, '>');
+            if (cm) buf_byte(hb, '\n');
             break;
 
         case NODE_TEXT:
@@ -426,11 +547,14 @@ static void render_node(Node *node, Buf *hb, MdHtmlMode mode, const RenderSrc *s
         }
 
         case NODE_HR:
+            if (cm) buf_cr(hb);
             buf_write(hb, S("<hr />"));
+            if (cm) buf_byte(hb, '\n');
             break;
 
         case NODE_CODE_BLOCK:
             // Content is either child text slices (parser) or raw_text (custom AST).
+            if (cm) buf_cr(hb);
             buf_write(hb, S("<pre><code>"));
             if (node->first_child) {
                 for (Node *child = node->first_child; child; child = child->next_sibling) {
@@ -440,21 +564,30 @@ static void render_node(Node *node, Buf *hb, MdHtmlMode mode, const RenderSrc *s
                 html_escape(hb, node->raw_text, src, 0, 0);
             }
             buf_write(hb, S("</code></pre>"));
+            if (cm) buf_byte(hb, '\n');
             break;
 
         case NODE_BLOCKQUOTE:
-            buf_write(hb, S("<blockquote>"));
+            if (cm) buf_cr(hb);
+            buf_write(hb, cm ? S("<blockquote>\n") : S("<blockquote>"));
             render_children(node, hb, mode, src);
+            if (cm) buf_cr(hb);
             buf_write(hb, S("</blockquote>"));
+            if (cm) buf_byte(hb, '\n');
             break;
 
         case NODE_LIST:
+            if (cm) buf_cr(hb);
             buf_write(hb, node->list_meta.ordered ? S("<ol>") : S("<ul>"));
+            if (cm) buf_byte(hb, '\n');
             render_children(node, hb, mode, src);
+            if (cm) buf_cr(hb);
             buf_write(hb, node->list_meta.ordered ? S("</ol>") : S("</ul>"));
+            if (cm) buf_byte(hb, '\n');
             break;
 
         case NODE_LIST_ITEM:
+            if (cm) buf_cr(hb);
             buf_write(hb, S("<li>"));
             if (node->list_meta.loose) {
                 render_children(node, hb, mode, src);
@@ -468,12 +601,19 @@ static void render_node(Node *node, Buf *hb, MdHtmlMode mode, const RenderSrc *s
                     }
                 }
             }
+            // No cr before </li>: a block child already left a '\n', a tight
+            // item's inline content must not gain one.
             buf_write(hb, S("</li>"));
+            if (cm) buf_byte(hb, '\n');
             break;
 
         case NODE_HTML:
             // Either one raw input slice (top level) or per-line child slices
             // (block assembled inside containers).
+            // No cr under MD_HTML_CM: NODE_HTML is both the block and the inline
+            // raw-HTML node (parser.c parse_html_block / angle_node), and nothing
+            // here tells them apart, so a cr would break inline HTML mid-paragraph.
+            // Block-level HTML carries its own line structure in the slice anyway.
             if (node->first_child) {
                 for (Node *child = node->first_child; child; child = child->next_sibling) {
                     buf_write(hb, child->raw_text);

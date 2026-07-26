@@ -41,6 +41,22 @@ const esc = (s, q) => { let r = s.replace(/&(?![#a-zA-Z0-9]+;)/g,'&amp;').replac
   .replace(/</g,'&lt;').replace(/>/g,'&gt;'); return q ? r.replace(/"/g,'&quot;') : r; };
 // keep_entities=0 escaping (code/raw url contexts): escape every &
 const escCode = s => s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+// Mirrors render.c href_write: percent-encode the raw UTF-8 bytes, then apply
+// the normal attribute escaping to each safe run (per run, not to the joined
+// string, so an entity can never be read across a %XX boundary). A JS consumer
+// building real DOM nodes would skip this and assign the raw url; this file
+// re-emits the HTML *string*, so it has to match.
+const HREF_SAFE = new Set([...`-_.+!*'(),%#@?=;:/$&~`]);
+const escHref = s => {
+  let out = '', run = '';
+  for (const b of enc.encode(s)) {
+    const c = String.fromCharCode(b);
+    if (/[a-zA-Z0-9]/.test(c) || HREF_SAFE.has(c)) { run += c; continue; }
+    if (run) { out += esc(run, true); run = ''; }
+    out += '%' + b.toString(16).toUpperCase().padStart(2, '0');
+  }
+  return run ? out + esc(run, true) : out;
+};
 
 // Re-emit HTML from columns, mirroring render_node (fragment mode).
 function emit(d, i, out) {
@@ -53,10 +69,10 @@ function emit(d, i, out) {
     case T.EMPH: out.push('<em>'); kids(out); out.push('</em>'); return;
     case T.STRONG: out.push('<strong>'); kids(out); out.push('</strong>'); return;
     case T.CODE_SPAN: out.push('<code>'+escCode(sl(d.text[i], d.textLen[i]))+'</code>'); return;
-    case T.LINK: { if (d.aux[i] & 0x100) { out.push('['); kids(out); out.push(']'); const style=d.aux[i]>>9; if(style===1) out.push('['+esc(sl(d.title[i],d.titleLen[i]),false)+']'); else if(style===2) out.push('[]'); return; } out.push('<a href="'+esc(sl(d.url[i],d.urlLen[i]),true)+'"');
+    case T.LINK: { if (d.aux[i] & 0x100) { out.push('['); kids(out); out.push(']'); const style=d.aux[i]>>9; if(style===1) out.push('['+esc(sl(d.title[i],d.titleLen[i]),false)+']'); else if(style===2) out.push('[]'); return; } out.push('<a href="'+escHref(sl(d.url[i],d.urlLen[i]))+'"');
       if (d.titleLen[i] > 0) out.push(' title="'+esc(sl(d.title[i],d.titleLen[i]),true)+'"');
       out.push('>'); kids(out); out.push('</a>'); return; }
-    case T.IMAGE: { if (d.aux[i] & 0x100) { out.push('!['+esc(sl(d.text[i],d.textLen[i]),false)+']'); const style=d.aux[i]>>9; if(style===1) out.push('['+esc(sl(d.title[i],d.titleLen[i]),false)+']'); else if(style===2) out.push('[]'); return; } out.push('<img src="'+esc(sl(d.url[i],d.urlLen[i]),true)+'" alt="'+esc(sl(d.text[i],d.textLen[i]),true)+'"');
+    case T.IMAGE: { if (d.aux[i] & 0x100) { out.push('!['+esc(sl(d.text[i],d.textLen[i]),false)+']'); const style=d.aux[i]>>9; if(style===1) out.push('['+esc(sl(d.title[i],d.titleLen[i]),false)+']'); else if(style===2) out.push('[]'); return; } out.push('<img src="'+escHref(sl(d.url[i],d.urlLen[i]))+'" alt="'+esc(sl(d.text[i],d.textLen[i]),true));
       if (d.titleLen[i] > 0) out.push(' title="'+esc(sl(d.title[i],d.titleLen[i]),true));
       out.push('" />'); return; }
     case T.HR: out.push('<hr />'); return;
@@ -93,6 +109,7 @@ for (const [name, md] of [
   ...['mobydick', 'mobydick-hard'].map(name => [name, readFileSync(new URL(`../test/cases/${name}.md`, import.meta.url), 'utf8')]),
   ['unresolved-reference', 'x [missing][nope] y'],
   ['entities', '[x](/a&amp;b "t&amp;q") &amp;'],
+  ['pct-encoded-url', '[a](/föö "t") ![b](/x%20y) [c](/a$b&c) [d](/u)'],
 ]) {
   const want = mmConvert(md);          // reference HTML string
   const d = dom(md);                   // SoA columns (separate call, fresh layout)
