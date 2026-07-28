@@ -1,60 +1,139 @@
-// test/bench_wasm.mjs - WASM benchmark harness
-// Run: node test/bench_wasm.mjs [file.md] [reps]
-import { readFileSync } from 'node:fs';
+// WASM benchmark harness — the shipping path's throughput.
+//
+//   node test/bench_wasm.mjs [--scalar|--simd|--both] [file.md|dir ...]
+//
+// Defaults to --both over test/cases. Pass a directory to sweep it, which is how
+// the df corpus gets measured:
+//
+//   node test/bench_wasm.mjs ~/projects/mausmark-corpora/df
+//
+// Reported per fixture, mirroring test/bench.c so wasm and native numbers read the
+// same way: each phase is calibrated to ~250 ms, then the median of 5 reps with the
+// min..max spread.
+//
+// Two things this harness exists to get right, both of which the version before it
+// got wrong:
+//
+//   - Warmup. V8 runs wasm through a baseline tier before optimizing it, and three
+//     or five iterations do not escape it -- the same fixtures read 40-70% low.
+//     Calibration doubles as warmup, floored at WARMUP_MIN iterations.
+//   - Timing only mm_parse_dom. Reading the node array back into JS (to hash or
+//     unpack it) costs more than the parse itself on a large fixture, so nothing
+//     but the export call is inside the timed loop.
+//
+// It also reports bytes/node, the variable that predicts both the SIMD gain and the
+// wasm/native ratio: the SIMD scan pays off on byte-dense prose (~3.4x at 145
+// B/node) and much less on node-dense reference-heavy articles (~1.3x at 34
+// B/node), because those are branch-bound rather than scan-bound.
+import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { dirname, resolve } from 'node:path';
+import { dirname, resolve, join, basename } from 'node:path';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const path = process.argv[2] ? resolve(__dirname, '..', process.argv[2]) : resolve(__dirname, '../test/cases/mobydick.md');
-const reps = parseInt(process.argv[3] || '100');
-const warmup = 5;
-
-const wasmPath = resolve(__dirname, '../web/mausmark.wasm');
-const wasm = readFileSync(wasmPath);
-const { instance } = await WebAssembly.instantiate(wasm, {});
-const ex = instance.exports;
-const mem = ex.memory;
-const heapBase = ex.__heap_base.value;
-
 const enc = new TextEncoder();
 const align = n => (n + 15) & ~15;
 
-const input = readFileSync(path, 'utf8');
-const bytes = enc.encode(input);
-const inLen = bytes.length;
+const TARGET_SEC = 0.25;
+const REPS = 5;
+const WARMUP_MIN = 20;
+const WARM_SEC = 0.3;   // per module, before any timing (see warm())
 
-// Layout memory: input + parse arena + flatten arena
-const inPtr = align(heapBase);
-const pSize = Math.max(inLen * 128 + 65536, 64 * 1024 * 1024);
-const pPtr = align(inPtr + inLen);
-const fSize = inLen * 64 + 65536;
-const fPtr = align(pPtr + pSize);
-const needed = fPtr + fSize;
-const have = mem.buffer.byteLength;
-if (needed > have) ex.memory.grow(Math.ceil((needed - have) / 65536));
+const argv = process.argv.slice(2);
+const want = argv.includes('--scalar') ? ['scalar']
+           : argv.includes('--simd') ? ['simd']
+           : ['scalar', 'simd'];
+const paths = argv.filter(a => !a.startsWith('--'));
 
-// Copy input into WASM memory
-new Uint8Array(mem.buffer, inPtr, inLen).set(bytes);
+// A directory argument expands to its .md files, so a whole corpus is one argument.
+function expand(p) {
+    const abs = resolve(p);
+    if (statSync(abs).isDirectory()) {
+        return readdirSync(abs).filter(f => f.endsWith('.md')).sort().map(f => join(abs, f));
+    }
+    return [abs];
+}
+const files = paths.length ? paths.flatMap(expand) : expand(resolve(__dirname, 'cases'));
 
-// Warmup
-for (let i = 0; i < warmup; i++) {
-    ex.mm_parse_dom(inPtr, inLen, pPtr, pSize, fPtr, fSize);
+const MODULES = { scalar: '../web/mausmark-nosimd.wasm', simd: '../web/mausmark-simd.wasm' };
+
+async function load(rel) {
+    const p = resolve(__dirname, rel);
+    const { instance } = await WebAssembly.instantiate(readFileSync(p), {});
+    return instance.exports;
+}
+// Deliberately NOT instantiated up front. Two live modules mean two 64 MB+ linear
+// memories in one process and background compilation of one while the other is
+// timed; that showed up as +-16% spread on whichever went first, against +-0.7%
+// for the same module alone. Each module gets the process to itself for its pass
+// (see below), and results are buffered so the report still reads per fixture.
+
+// Lay the input and arena out in linear memory once per (module, fixture), so the
+// timed loop below is the parse and nothing else.
+function setup(mod, bytes) {
+    const inLen = bytes.length;
+    const inPtr = align(mod.__heap_base.value);
+    const pSize = Math.max(inLen * 128 + 65536, 64 * 1024 * 1024);
+    const pPtr = align(inPtr + inLen);
+    const need = pPtr + pSize, have = mod.memory.buffer.byteLength;
+    if (need > have) mod.memory.grow(Math.ceil((need - have) / 65536));
+    new Uint8Array(mod.memory.buffer, inPtr, inLen).set(bytes);
+    return { inPtr, inLen, pPtr, pSize };
 }
 
-// Benchmark
-const start = performance.now();
-for (let i = 0; i < reps; i++) {
-    ex.mm_parse_dom(inPtr, inLen, pPtr, pSize, fPtr, fSize);
+// Node count for the bytes/node column: one parse, read outside any timing. The
+// MdDoc header is two i32 on wasm32 (nodes pointer, node count) and that is all.
+function nodeCount(mod, s) {
+    const h = mod.mm_parse_dom(s.inPtr, s.inLen, s.pPtr, s.pSize);
+    return h < 0 ? -1 : new Int32Array(mod.memory.buffer, h, 2)[1];
 }
-const end = performance.now();
 
-const totalMs = end - start;
-const perRunMs = totalMs / reps;
-const mb = inLen / (1024 * 1024);
-const mbps = mb * reps * 1000 / totalMs;
+const median = xs => { const a = [...xs].sort((x, y) => x - y); return a[a.length >> 1]; };
 
-console.log(`File: ${path} (${(inLen / 1024 / 1024).toFixed(2)} MB)`);
-console.log(`Reps: ${reps}, Warmup: ${warmup}`);
-console.log(`Total: ${totalMs.toFixed(2)} ms`);
-console.log(`Per run: ${perRunMs.toFixed(4)} ms`);
-console.log(`Throughput: ${mbps.toFixed(2)} MB/s`);
+const runner = (mod, s) => n => {
+    const t0 = performance.now();
+    for (let i = 0; i < n; i++) mod.mm_parse_dom(s.inPtr, s.inLen, s.pPtr, s.pSize);
+    return (performance.now() - t0) / 1000;
+};
+
+// Calibrate iterations to ~TARGET_SEC (which also tiers the module up), spend a
+// further WARM_SEC there, then time REPS reps of that count.
+function timePhase(mod, s) {
+    const run = runner(mod, s);
+    let iters = 1, dt = 0;
+    while ((dt = run(iters)) < TARGET_SEC && iters < (1 << 28)) iters *= 2;
+    iters = Math.max(WARMUP_MIN, Math.ceil(iters * TARGET_SEC / Math.max(dt, 1e-6)));
+    const w0 = performance.now();
+    do { run(iters); } while (performance.now() - w0 < WARM_SEC * 1000);
+    const mb = s.inLen / (1024 * 1024), runs = [];
+    for (let r = 0; r < REPS; r++) runs.push(mb * iters / run(iters));
+    return { med: median(runs), lo: Math.min(...runs), hi: Math.max(...runs) };
+}
+
+// One module at a time, all fixtures, then drop it before loading the next.
+const res = new Map();   // file -> { bytes, nodes, <variant>: timing }
+for (const k of want) {
+    const mod = await load(MODULES[k]);
+    for (const f of files) {
+        const bytes = enc.encode(readFileSync(f, 'utf8'));
+        const s = setup(mod, bytes);
+        const n = nodeCount(mod, s);
+        if (!res.has(f)) res.set(f, { bytes: bytes.length, nodes: n });
+        if (n < 0) continue;
+        res.get(f)[k] = timePhase(mod, s);
+    }
+}
+
+for (const [f, r] of res) {
+    if (r.nodes < 0) { console.log(`${f}\nparse failed\n`); continue; }
+    console.log(`${f}\n${r.bytes} bytes, ${r.nodes} nodes, ${(r.bytes / r.nodes).toFixed(1)} B/node, ` +
+                `${REPS} reps ~${TARGET_SEC * 1000} ms each\n`);
+    for (const k of want) {
+        const t = r[k];
+        if (!t) continue;
+        console.log(`  parse ${k.padEnd(7)} ${t.med.toFixed(0).padStart(8)} MB/s ` +
+                    `${(r.bytes / (t.med * 1.048576)).toFixed(1).padStart(9)} us` +
+                    `  +-${((t.hi - t.lo) / t.med * 100).toFixed(1)}%`);
+    }
+    if (r.scalar && r.simd) console.log(`  simd gain  ${(r.simd.med / r.scalar.med).toFixed(2)}x`);
+    console.log();
+}

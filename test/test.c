@@ -31,7 +31,7 @@ isize md_to_html(String input, char *output, isize output_len, MdHtmlMode mode) 
     void *arena_buf = os_alloc(arena_size);
     if (!arena_buf) return -1;
 
-    Node *doc = md_parse(input, arena_buf, arena_size);
+    MdDoc *doc = md_parse(input, arena_buf, arena_size);
     if (!doc) { os_free(arena_buf, arena_size); return -1; }
 
     isize len = md_render_html(doc, output, output_len, mode);
@@ -142,11 +142,127 @@ TEST(char_classification) {
     return 0;
 }
 
+// Double-ended arena: the head and tail regions grow toward each other out of
+// one buffer, never overlap, and both trip the same sticky oom when they meet.
+TEST(arena_double_ended) {
+    char buf[1024];
+    Arena *a = arena_init(buf, (isize)sizeof(buf));
+    ASSERT(a != NULL);
+    ASSERT(a->end == a->base + a->size);
+
+    u8 *h1 = arena_alloc(a, 32);
+    u8 *t1 = arena_alloc_tail(a, 32);
+    ASSERT(h1 && t1);
+    ASSERT(h1 == a->base);                       // head starts at base
+    ASSERT(t1 + 32 <= a->base + a->size);        // tail block stays in the buffer
+    ASSERT(h1 + 32 <= t1);                       // regions disjoint
+    ASSERT(((uintptr_t)t1 & 15) == 0);           // tail is 16-byte aligned too
+
+    // Writing both regions in full must not disturb the other.
+    mem_zero(h1, 32);
+    for (isize i = 0; i < 32; i += 1) t1[i] = (u8)(i + 1);
+    for (isize i = 0; i < 32; i += 1) ASSERT(h1[i] == 0);
+    for (isize i = 0; i < 32; i += 1) ASSERT(t1[i] == (u8)(i + 1));
+
+    u8 *t2 = arena_alloc_tail(a, 16);
+    ASSERT(t2 && t2 + 16 <= t1);                 // second tail block sits below the first
+    return 0;
+}
+
+TEST(arena_double_ended_exhaustion) {
+    char buf[512];
+    Arena *a = arena_init(buf, (isize)sizeof(buf));
+    ASSERT(a != NULL);
+    isize room = a->end - a->ptr;
+
+    // A tail request larger than the gap fails and sets oom, without moving end.
+    u8 *saved_end = a->end;
+    ASSERT(arena_alloc_tail(a, room + 1) == NULL);
+    ASSERT(a->oom == 1 && a->end == saved_end);
+
+    a->oom = 0;
+    ASSERT(arena_alloc_tail(a, room) != NULL);   // exactly the gap fits
+    ASSERT(a->end == a->ptr);
+    ASSERT(arena_alloc(a, 1) == NULL);           // head now has nowhere to go
+    ASSERT(a->oom == 1);
+    return 0;
+}
+
+// The parse arena's head holds the working node array and nothing else: every
+// other allocation goes to the tail. That is what lets the conversion to MdDoc
+// be a contiguous 1:1 pass, so assert it directly rather than trusting the call
+// sites. sizeof(Node) is a multiple of the 16-byte arena alignment, so
+// consecutive nodes are exactly adjacent and head usage divides evenly by it.
+TEST(arena_head_is_nodes_only) {
+    static char arena_buf[1 << 22];
+    String input = S(
+        "# h\n\n"
+        "para with *emph* and `code` and [a](/u \"t\") and ![alt](/i)\n\n"
+        "> quote\n> - item one\n>   - nested\n\n"
+        "    indented code\n\n"
+        "```\nfenced\n```\n\n"
+        "wrapped `span\nacross` a seam, and a  \nhard break\n\n"
+        "[ref]: /target \"ti\"\n");
+    MdDoc *doc = md_parse(input, arena_buf, (isize)sizeof(arena_buf));
+    ASSERT(doc != NULL);
+
+    Arena *a = (Arena *)(((uintptr_t)arena_buf + 15) & ~(uintptr_t)15);
+    isize head = a->ptr - a->base;
+    ASSERT(head > 0);
+    ASSERT(head % (isize)sizeof(Node) == 0);
+    // 1:1 conversion, so the head's node count is exactly the document's.
+    ASSERT(head / (isize)sizeof(Node) == doc->node_count);
+    ASSERT(a->end < a->base + a->size); // the tail really is in use
+    return 0;
+}
+
+// The core invariant the whole representation rests on: a node's children tile
+// [i+1, skip) exactly, in index order. That makes the array preorder, gap-free,
+// and walkable by skip alone. Checking it on the public structure also covers
+// the conversion, not just the parser's bookkeeping.
+static int skip_check(MdDoc *d, isize i) {
+    isize expect = i + 1; // where the next child must start
+    for (isize j = i + 1; j < d->nodes[i].skip; j = d->nodes[j].skip) {
+        if (j != expect) return 0;              // gap, or out of order
+        if (d->nodes[j].skip <= j) return 0;    // a subtree must advance
+        if (d->nodes[j].skip > d->nodes[i].skip) return 0; // and stay inside its parent
+        if (!skip_check(d, j)) return 0;
+        expect = d->nodes[j].skip;
+    }
+    return expect == d->nodes[i].skip;
+}
+
+TEST(node_skip_is_well_formed) {
+    static char arena_buf[1 << 22];
+    static const char *cases[] = {
+        "# h\n\npara *em* `code` [a](/u) ![alt](/i)\n",
+        "> q\n> - one\n>   - nested\n>\n>     code\n",
+        "1. a\n\n2. b\n\n   more\n",
+        "```\nfenced\n\nblank interior\n```\n",
+        "    indented\n\n    code\n",
+        "wrapped `span\nacross` seam and [link\ntext](/u) here\n",
+        "a  \nhard break\n\n[ref]: /t \"ti\"\n\nuse [ref] and [missing][no]\n",
+        "*unclosed **nested\n",
+        "<div>\nblock html\n</div>\n",
+        "x <b>inline\nhtml</b> y\n",
+        "",
+    };
+    for (isize k = 0; k < (isize)countof(cases); k += 1) {
+        String in = str_from_cstr(cases[k]);
+        MdDoc *doc = md_parse(in, arena_buf, (isize)sizeof(arena_buf));
+        ASSERT(doc != NULL);
+        if (!skip_check(doc, 0)) { eprint(S("skip malformed for case ")); eprint_cstr(cases[k]); eprint(S("\n")); }
+        ASSERT(skip_check(doc, 0));
+        ASSERT(doc->nodes[0].skip == (i32)doc->node_count); // the root spans all
+    }
+    return 0;
+}
+
 TEST(parser_basic) {
     char arena_buf[4096];
     String input = S("# Hello\n\nWorld");
     
-    Node *doc = md_parse(input, arena_buf, (isize)sizeof(arena_buf));
+    MdDoc *doc = md_parse(input, arena_buf, (isize)sizeof(arena_buf));
     ASSERT(doc != NULL);
     
     // For now, just check that parsing doesn't crash
@@ -354,6 +470,37 @@ TEST(code_span_wrap_is_space) {
     isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<p>wrap <code>a b</code> end</p>")));
+    return 0;
+}
+
+// Code-span content and image alt are held by TEXT children, not raw_text, so
+// content that crosses a soft-wrap seam still renders as one <code> / one alt
+// attribute rather than one element per chunk.
+TEST(code_span_wrap_single_element) {
+    char output[1024];
+    String input = S("a `one\ntwo\nthree` b");
+    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<p>a <code>one two three</code> b</p>")));
+    return 0;
+}
+
+TEST(image_alt_wrap) {
+    char output[1024];
+    String input = S("x ![alt\ntext](/u) y");
+    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(str_eq(str_from_cstr(output),
+                  S("<p>x <img src=\"/u\" alt=\"alt\ntext\" /> y</p>")));
+    return 0;
+}
+
+TEST(image_alt_empty) {
+    char output[1024];
+    String input = S("![](/u)");
+    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
+    ASSERT(len > 0);
+    ASSERT(str_eq(str_from_cstr(output), S("<p><img src=\"/u\" alt=\"\" /></p>")));
     return 0;
 }
 
@@ -773,7 +920,7 @@ TEST(container_depth_limit) {
     for (int i = 0; i < 33; i += 1) { g_big_in[n++] = '>'; g_big_in[n++] = ' '; }
     g_big_in[n++] = 'y';
     char arena[32768];
-    Node *doc = md_parse((String){(u8 *)g_big_in, n}, arena, sizeof arena);
+    MdDoc *doc = md_parse((String){(u8 *)g_big_in, n}, arena, sizeof arena);
     ASSERT(doc != NULL);
     isize out = md_render_html(doc, g_big_out, sizeof g_big_out, MD_HTML_FRAGMENT);
     ASSERT(out > 0);
@@ -793,21 +940,21 @@ TEST(parse_scratch_oom) {
 
 TEST(repeated_render_refs) {
     char arena[16384], one[1024], two[1024];
-    Node *doc = md_parse(S("[a][x]\n\n[x]: /u"), arena, sizeof arena);
+    MdDoc *doc = md_parse(S("[a][x]\n\n[x]: /u"), arena, sizeof arena);
     ASSERT(doc != NULL);
-    Arena *a = doc->src->arena;
+    Arena *a = doc->arena;
     // First render with the arena artificially full: the ref table cannot be
     // built, so the render fails (-1) without caching it or corrupting arena
     // state (a doc with refs renders wrong without the table).
     u8 *saved = a->ptr;
     a->ptr = a->base + a->size - 1;
     ASSERT(md_render_html(doc, one, sizeof one, MD_HTML_FRAGMENT) == -1);
-    ASSERT(a->ptr == a->base + a->size - 1 && !a->oom && doc->src->refs == NULL);
+    ASSERT(a->ptr == a->base + a->size - 1 && !a->oom && doc->refs == NULL);
     a->ptr = saved;
     // With room, render succeeds and caches the ref table on the doc; repeat
     // renders reuse it — identical output, and no further arena allocation.
     isize n1 = md_render_html(doc, one, sizeof one, MD_HTML_FRAGMENT);
-    ASSERT(n1 > 0 && doc->src->refs != NULL);
+    ASSERT(n1 > 0 && doc->refs != NULL);
     u8 *after = a->ptr;
     isize n2 = md_render_html(doc, two, sizeof two, MD_HTML_FRAGMENT);
     ASSERT(n2 == n1 && str_eq((String){(u8 *)one, n1}, (String){(u8 *)two, n2}));
@@ -815,17 +962,18 @@ TEST(repeated_render_refs) {
     return 0;
 }
 
-TEST(flatten_ref_scratch_oom) {
-    char input[1024], arena[16384], scratch[1600];
+// An arena too small to hold the parse result must fail cleanly rather than
+// write past it. The flat array now comes out of the same arena as the parse,
+// so this is md_parse's own failure path.
+TEST(parse_arena_too_small_for_result) {
+    char input[1024], arena[600];
     isize n = 0;
     for (int i = 0; i < 20; i += 1) {
         input[n++] = '['; input[n++] = 'x'; input[n++] = ']'; input[n++] = ':'; input[n++] = ' ';
         input[n++] = '/'; input[n++] = 'u'; input[n++] = '\n';
     }
-    Node *doc = md_parse((String){(u8 *)input, n}, arena, sizeof arena);
-    ASSERT(doc != NULL);
-    // This accommodates the fixed SoA columns but not the derived ref list.
-    ASSERT(md_flatten_dom(doc, scratch, sizeof scratch) == NULL);
+    String in = {(u8 *)input, n};
+    ASSERT(md_parse(in, arena, sizeof arena) == NULL);
     return 0;
 }
 
@@ -1069,7 +1217,7 @@ static char g_fmt_arena_b[1 << 19];
 
 static int check_fmt(const char *in, const char *expected) {
     String input = str_from_cstr(in);
-    Node *doc = md_parse(input, g_fmt_arena_a, (isize)sizeof g_fmt_arena_a);
+    MdDoc *doc = md_parse(input, g_fmt_arena_a, (isize)sizeof g_fmt_arena_a);
     if (!doc) {
         eprint(S("fmt: parse failed for [")); eprint_cstr(in); eprint(S("]\n"));
         return 1;
@@ -1088,7 +1236,7 @@ static int check_fmt(const char *in, const char *expected) {
 // Parse, format, re-parse, and require an identical AST (md_ast_equal).
 static int check_roundtrip(const char *in) {
     String input = str_from_cstr(in);
-    Node *a = md_parse(input, g_fmt_arena_a, (isize)sizeof g_fmt_arena_a);
+    MdDoc *a = md_parse(input, g_fmt_arena_a, (isize)sizeof g_fmt_arena_a);
     if (!a) {
         eprint(S("rt: parse A failed for [")); eprint_cstr(in); eprint(S("]\n"));
         return 1;
@@ -1099,7 +1247,7 @@ static int check_roundtrip(const char *in) {
         return 1;
     }
     String f = {(u8 *)g_fmt_out, fn};
-    Node *b = md_parse(f, g_fmt_arena_b, (isize)sizeof g_fmt_arena_b);
+    MdDoc *b = md_parse(f, g_fmt_arena_b, (isize)sizeof g_fmt_arena_b);
     if (!b || !md_ast_equal(a, b)) {
         eprint(S("ROUNDTRIP mismatch\n  in : [")); eprint_cstr(in);
         eprint(S("]\n  fmt: [")); eprint_cstr(g_fmt_out); eprint(S("]\n"));
@@ -1166,8 +1314,8 @@ TEST(rt_refdef_positional)    { return check_roundtrip("p\n\n[x]: /u\n\nq uses [
 TEST(ast_equal_ref_vs_inline) { // a reference link must not equal an inline link
     String ia = S("[a][1]\n\n[1]: /u");
     String ib = S("[a](/u)");
-    Node *a = md_parse(ia, g_fmt_arena_a, (isize)sizeof g_fmt_arena_a);
-    Node *b = md_parse(ib, g_fmt_arena_b, (isize)sizeof g_fmt_arena_b);
+    MdDoc *a = md_parse(ia, g_fmt_arena_a, (isize)sizeof g_fmt_arena_a);
+    MdDoc *b = md_parse(ib, g_fmt_arena_b, (isize)sizeof g_fmt_arena_b);
     ASSERT(a && b);
     ASSERT(!md_ast_equal(a, b));
     return 0;
@@ -1198,8 +1346,8 @@ TEST(undef_collapsed_ref_html){ return check_html("see [a][] now", "<p>see [a][]
 TEST(ast_equal_shortcut_vs_full) { // shortcut [1] != full [1][1] (different style)
     String ia = S("[1]\n\n[1]: /u");
     String ib = S("[1][1]\n\n[1]: /u");
-    Node *a = md_parse(ia, g_fmt_arena_a, (isize)sizeof g_fmt_arena_a);
-    Node *b = md_parse(ib, g_fmt_arena_b, (isize)sizeof g_fmt_arena_b);
+    MdDoc *a = md_parse(ia, g_fmt_arena_a, (isize)sizeof g_fmt_arena_a);
+    MdDoc *b = md_parse(ib, g_fmt_arena_b, (isize)sizeof g_fmt_arena_b);
     ASSERT(a && b);
     ASSERT(!md_ast_equal(a, b));
     return 0;
@@ -1210,8 +1358,8 @@ TEST(fmt_hr_spaced) { return check_fmt("a\n\n---\n\nb", "a\n\n- - -\n\nb\n"); }
 TEST(ast_equal_detects_change) { // a corrupted re-parse must be caught
     String ia = S("hello *world*");
     String ib = S("hello world"); // emphasis dropped
-    Node *a = md_parse(ia, g_fmt_arena_a, (isize)sizeof g_fmt_arena_a);
-    Node *b = md_parse(ib, g_fmt_arena_b, (isize)sizeof g_fmt_arena_b);
+    MdDoc *a = md_parse(ia, g_fmt_arena_a, (isize)sizeof g_fmt_arena_a);
+    MdDoc *b = md_parse(ib, g_fmt_arena_b, (isize)sizeof g_fmt_arena_b);
     ASSERT(a && b);
     ASSERT(md_ast_equal(a, a));
     ASSERT(!md_ast_equal(a, b));
@@ -1378,7 +1526,7 @@ TEST(cm_default_unchanged) {
 //
 // Unconditional, in every mode: producing a valid href is part of rendering to
 // an HTML string, the same job as the HTML escaping it wraps. Renderers with a
-// different target (md_flatten_dom's url column) hand out the raw slice.
+// different target (a DOM consumer reading the flat AST) hand out the raw slice.
 // =============================================================================
 
 // A URL of entirely href-safe bytes must come through untouched — this is also
@@ -1526,7 +1674,7 @@ static void run_conformance(String name, String text_path, String expected_path)
     }
 
     String input = {(u8 *)g_md_input, in_len};
-    Node *doc = md_parse(input, g_md_arena, (isize)sizeof g_md_arena);
+    MdDoc *doc = md_parse(input, g_md_arena, (isize)sizeof g_md_arena);
     if (!doc) {
         conformance_status(name, S("FAIL (md_parse returned NULL)\n"));
         return;
@@ -1660,10 +1808,10 @@ TEST(special_set_consistency) {
 }
 
 // =============================================================================
-// DocArena (index-based AST, parser.h/render.c) tests.
+// MdDoc (index-based AST, parser.h/render.c) tests.
 //
 // Two reusable checks, run over every case below: structural invariants over
-// one DocArena alone, and an equivalence walk against the pointer-based Node
+// one MdDoc alone, and an equivalence walk against the pointer-based Node
 // tree it was flattened from (lockstep traversal; a split-eligible pointer
 // leaf may consume 1..k consecutive same-type arena chunks).
 // =============================================================================
@@ -1672,163 +1820,77 @@ TEST(special_set_consistency) {
 // the range exactly (no gaps/overlaps into the parent's own span), and its
 // scalar fields are in bounds. Recursion depth tracks tree nesting depth, not
 // node count.
-static int da_check_range(DocArena *da, isize doc_len, isize lo, isize hi) {
+// `parent_type` is the type of the node whose children [lo, hi) are, or -1 at the
+// root: link-field nodes are only legal directly under a LINK / IMAGE / REF_DEF,
+// and only as a leading run, which this checks.
+static int da_check_range(MdDoc *da, isize doc_len, isize lo, isize hi, int parent_type) {
     isize i = lo;
+    int seen_content = 0; // a field child may not follow a content child
     while (i < hi) {
-        Node16 *nd = &da->nodes[i];
+        MdNode *nd = &da->nodes[i];
         ASSERT(nd->skip > i);
         ASSERT(nd->skip <= hi);
-        ASSERT(nd->type <= NODE_REF_DEF);
+        ASSERT(nd->type <= NODE_LABEL);
         if (nd->text_off != STR_SLICE_UNREPRESENTABLE) {
             ASSERT((isize)nd->text_off + nd->text_len <= doc_len);
         }
         switch (nd->type) {
-            case NODE_LINK: case NODE_IMAGE: case NODE_REF_DEF:
-                ASSERT(nd->aux >= -1 && (isize)nd->aux < da->link_data_count);
+            case NODE_URL: case NODE_TITLE: case NODE_LABEL:
+                ASSERT(parent_type == NODE_LINK || parent_type == NODE_IMAGE ||
+                       parent_type == NODE_REF_DEF);
+                ASSERT(!seen_content);       // fields lead; link_fields_end relies on it
+                ASSERT(nd->skip == i + 1);   // and are leaves
+                ASSERT(nd->aux == 0);
                 break;
             case NODE_LIST: case NODE_LIST_ITEM:
                 ASSERT(((int)nd->aux & ~3) == 0);
+                seen_content = 1;
                 break;
             default:
                 ASSERT(nd->aux == 0);
+                seen_content = 1;
                 break;
         }
-        if (da_check_range(da, doc_len, i + 1, nd->skip)) return 1;
+        if (da_check_range(da, doc_len, i + 1, nd->skip, nd->type)) return 1;
         i = nd->skip;
     }
     return 0;
 }
 
-static int check_arena_invariants(DocArena *da, isize doc_len) {
+static int check_arena_invariants(MdDoc *da, isize doc_len) {
     ASSERT(da != NULL);
     ASSERT(da->node_count > 0);
     ASSERT(da->nodes[0].skip == da->node_count);
-    return da_check_range(da, doc_len, 0, da->node_count);
+    return da_check_range(da, doc_len, 0, da->node_count, -1);
 }
 
 // Match a split-eligible pointer leaf (no children) against one or more
 // consecutive same-type/level arena chunks starting at *ai, advancing *ai past
 // all of them. A chunk run may be non-contiguous in document offset (Phase 3.5
 // copy-registry translation), so chunks are identified purely by accumulating
-// text_len until it reaches p->raw_text.len -- see parser.h's Node16 comment.
+// text_len until it reaches p->raw_text.len -- see parser.h's MdNode comment.
 // *chunked is set (not cleared) when this leaf consumed more than one chunk.
-static int da_eq_leaf(DocArena *da, isize *ai, Node *p, const u8 *doc_base,
-                      isize doc_len, int *chunked) {
-    ASSERT(*ai < da->node_count);
-    Node16 *first = &da->nodes[*ai];
-    ASSERT(first->type == p->type);
-    ASSERT(first->level == p->level);
-    if (p->raw_text.len == 0 || first->text_off == STR_SLICE_UNREPRESENTABLE) {
-        ASSERT(first->skip == *ai + 1); // one leaf slot either way
-        *ai += 1;
-        return 0;
-    }
-    isize want = p->raw_text.len;
-    isize consumed = 0;
-    int nchunks = 0;
-    while (consumed < want) {
-        ASSERT(*ai < da->node_count);
-        Node16 *c = &da->nodes[*ai];
-        ASSERT(c->type == p->type);
-        ASSERT(c->level == p->level);
-        ASSERT(c->skip == *ai + 1); // a split chunk is always its own leaf
-        ASSERT(c->text_off != STR_SLICE_UNREPRESENTABLE);
-        ASSERT(consumed + c->text_len <= want);
-        String got = ast_get_string(doc_base, doc_len, (StrSlice){c->text_off, c->text_len});
-        String expect = {p->raw_text.data + consumed, c->text_len};
-        ASSERT(str_eq(got, expect));
-        consumed += c->text_len;
-        nchunks += 1;
-        *ai += 1;
-    }
-    ASSERT(consumed == want);
-    if (nchunks > 1 && chunked) *chunked = 1;
-    return 0;
-}
+static char g_da_parse[1 << 17]; // parse arena for the small cases below
 
-// LINK/IMAGE/REF_DEF: aux indexes link_data; compare url/title/label through
-// ast_get_string (a sentinel skips its own content compare).
-static int da_eq_link_data(DocArena *da, const u8 *doc_base, isize doc_len, i16 aux, LinkData *link) {
-    if (aux < 0) { ASSERT(link == NULL); return 0; }
-    ASSERT(aux < da->link_data_count);
-    LinkData zero = {0};
-    LinkData use = link ? *link : zero;
-    LinkData16 *l16 = &da->link_data[aux];
-    if (l16->url.off != STR_SLICE_UNREPRESENTABLE)
-        ASSERT(str_eq(ast_get_string(doc_base, doc_len, l16->url), use.url));
-    if (l16->title.off != STR_SLICE_UNREPRESENTABLE)
-        ASSERT(str_eq(ast_get_string(doc_base, doc_len, l16->title), use.title));
-    if (l16->label.off != STR_SLICE_UNREPRESENTABLE)
-        ASSERT(str_eq(ast_get_string(doc_base, doc_len, l16->label), use.label));
-    return 0;
-}
-
-static int da_eq_walk(Node *p, DocArena *da, isize *ai, const u8 *doc_base, isize doc_len, int *chunked) {
-    ASSERT(*ai < da->node_count);
-    Node16 *nd = &da->nodes[*ai];
-    ASSERT(nd->type == p->type);
-    ASSERT(nd->level == p->level);
-
-    if (is_split_eligible(p->type) && !p->first_child) {
-        return da_eq_leaf(da, ai, p, doc_base, doc_len, chunked);
-    }
-
-    i32 self_skip = nd->skip;
-    *ai += 1;
-
-    if (nd->text_off != STR_SLICE_UNREPRESENTABLE) {
-        String got = ast_get_string(doc_base, doc_len, (StrSlice){nd->text_off, nd->text_len});
-        ASSERT(str_eq(got, p->raw_text));
-    }
-
-    if (p->type == NODE_LIST || p->type == NODE_LIST_ITEM) {
-        int ordered = (nd->aux & 1) != 0;
-        int loose = (nd->aux & 2) != 0;
-        ASSERT(ordered == (p->list_meta.ordered != 0));
-        ASSERT(loose == (p->list_meta.loose != 0));
-    } else if (p->type == NODE_LINK || p->type == NODE_IMAGE || p->type == NODE_REF_DEF) {
-        if (da_eq_link_data(da, doc_base, doc_len, nd->aux, p->link)) return 1;
-    }
-
-    for (Node *c = p->first_child; c; c = c->next_sibling) {
-        if (da_eq_walk(c, da, ai, doc_base, doc_len, chunked)) return 1;
-    }
-    ASSERT(*ai == self_skip);
-    return 0;
-}
-
-// chunked (may be NULL): set to 1 if any split-eligible leaf in the walk
-// consumed more than one arena chunk (long-run split or seam reconstruction).
-static int check_arena_equiv(Node *doc, DocArena *da, const u8 *doc_base, isize doc_len, int *chunked) {
-    isize ai = 0;
-    if (da_eq_walk(doc, da, &ai, doc_base, doc_len, chunked)) return 1;
-    ASSERT(ai == da->node_count);
-    return 0;
-}
-
-static char g_da_parse[1 << 17];   // parse arena for the small hand-written cases below
-static char g_da_scratch[1 << 17]; // md_flatten_arena scratch for the same
-
-// Parse `in`, flatten it, and run both checks above. doc_out/da_out/chunked_out
-// (any may be NULL) receive the results for tests that need extra assertions.
-static int da_check(const char *in, Node **doc_out, DocArena **da_out, int *chunked_out) {
+// Parse `in` and check the document's structural invariants. doc_out (may be
+// NULL) receives the result for tests that need extra assertions.
+//
+// There is no longer a second representation to diff against: the parser's
+// working tree is private and the flat array IS the parse result, so these
+// invariants plus the byte-equality of rendered output are what pin it down.
+static int da_check(const char *in, MdDoc **doc_out) {
     String input = str_from_cstr(in);
-    Node *doc = md_parse(input, g_da_parse, (isize)sizeof g_da_parse);
+    MdDoc *doc = md_parse(input, g_da_parse, (isize)sizeof g_da_parse);
     if (!doc) {
         eprint(S("da_check: parse failed for [")); eprint_cstr(in); eprint(S("]\n"));
         return 1;
     }
-    DocArena *da = md_flatten_arena(doc, input.data, input.len, g_da_scratch, (isize)sizeof g_da_scratch);
-    if (!da) {
-        eprint(S("da_check: flatten failed for [")); eprint_cstr(in); eprint(S("]\n"));
+    if (check_arena_invariants(doc, input.len)) return 1;
+    if (!skip_check(doc, 0)) {
+        eprint(S("da_check: malformed skip for [")); eprint_cstr(in); eprint(S("]\n"));
         return 1;
     }
-    if (check_arena_invariants(da, input.len)) return 1;
-    int chunked = 0;
-    if (check_arena_equiv(doc, da, input.data, input.len, &chunked)) return 1;
     if (doc_out) *doc_out = doc;
-    if (da_out) *da_out = da;
-    if (chunked_out) *chunked_out = chunked;
     return 0;
 }
 
@@ -1866,7 +1928,7 @@ TEST(da_simple_doc) { // heading, emphasis/strong/code span, tight+loose lists
         "```\n"
         "\n"
         "---\n",
-        NULL, NULL, NULL);
+        NULL);
 }
 
 TEST(da_links) { // inline w/ and w/o title, image, full/collapsed/shortcut refs, autolinks
@@ -1890,45 +1952,104 @@ TEST(da_links) { // inline w/ and w/o title, image, full/collapsed/shortcut refs
         "<a@b.c>\n"
         "\n"
         "<http://x.y/>\n",
-        NULL, NULL, NULL);
+        NULL);
 }
 
-// Blockquote, multi-line paragraph, a link whose "]("... completion lands on
-// the next line: graf_zero_copy_ok forces the copy-registry path (parser.c),
-// so translating this link's text back to doc offsets exercises the CopyMap
-// walk in translate_atomic/copymap_visit_runs (render.c).
+// One past a LINK / IMAGE / REF_DEF's leading run of url/title/label children,
+// i.e. where its *content* children (link text, image alt) begin.
+//
+// This lives here rather than in render.c because no renderer needs it: they all
+// read the url through node_link, which hands back the same boundary in
+// content_out for free. See the note there for why the generic child walk does
+// not skip the field run itself.
+static isize link_fields_end(const MdDoc *da, isize i) {
+    isize j = i + 1, end = da->nodes[i].skip;
+    for (; j < end; j = da->nodes[j].skip) {
+        u8 t = da->nodes[j].type;
+        if (t != NODE_URL && t != NODE_TITLE && t != NODE_LABEL) break;
+    }
+    return j;
+}
+
+// Blockquote, multi-line paragraph, a link whose "](" completion lands on the
+// next line: graf_zero_copy_ok forces the joined-copy path, so the resolver's
+// byte store is the copy rather than the document. The parser translates each
+// emitted string back through the segment map at emit time, so the link's text
+// arrives as two TEXT chunks -- one per source line -- and every chunk is a
+// verbatim document slice with no sentinel anywhere.
 TEST(da_copy_path_seam_link) {
-    Node *doc; DocArena *da; int chunked = 0;
-    if (da_check("> before [a\n> b](/u) after\n", &doc, &da, &chunked)) return 1;
-    (void)doc; (void)da;
-    ASSERT(chunked); // a TEXT run reconstructed across the seam (see da_eq_leaf)
+    MdDoc *da;
+    if (da_check("> before [a\n> b](/u) after\n", &da)) return 1;
+
+    isize link = -1;
+    for (isize i = 0; i < da->node_count; i += 1) {
+        ASSERT(da->nodes[i].text_off != STR_SLICE_UNREPRESENTABLE);
+        if (da->nodes[i].type == NODE_LINK) { ASSERT(link < 0); link = i; }
+    }
+    ASSERT(link >= 0);
+
+    // The link text spans the seam, so it is two chunks; each resolves inside
+    // the document and they concatenate back to the source text. The walk starts
+    // past the url/title/label children, which lead.
+    isize nchunk = 0;
+    for (isize j = link_fields_end(da, link); j < da->nodes[link].skip; j = da->nodes[j].skip) {
+        ASSERT(da->nodes[j].type == NODE_TEXT);
+        ASSERT(da->nodes[j].level == JOIN_NONE); // plain concatenation
+        ASSERT((isize)da->nodes[j].text_off + da->nodes[j].text_len <= 26);
+        nchunk += 1;
+    }
+    ASSERT(nchunk == 2);
     return 0;
 }
 
-// Same shape, but the seam falls inside a code span: CommonMark's hard-wrap
-// normalization (raw_text.c: '\n' -> ' ') rebuilds the span into a fresh arena
-// buffer that CopyMap never registers -- translate_atomic can't map it back to
-// a document range, so exactly this node sentinels (STR_SLICE_UNREPRESENTABLE)
-// while the rest of the tree (found via the paragraph's own CopyMap entry)
-// still matches byte-for-byte.
-TEST(da_sentinel_code_span_seam) {
-    Node *doc; DocArena *da; int chunked = 0;
-    if (da_check("> a `code\n> b` end\n", &doc, &da, &chunked)) return 1;
-    (void)doc; (void)chunked;
-    isize total_sentinel = 0, code_sentinel = 0;
+// Same shape, but the seam falls inside a code span. CommonMark renders the
+// hard wrap as a single space; that space is carried by JOIN_SPACE on the
+// following chunk rather than by rewriting the bytes into a scratch buffer, so
+// every chunk stays a verbatim slice of the document and NOTHING sentinels.
+// Splitting at the seam also puts each chunk strictly inside one source line, so
+// the paragraph's segment map takes each to exactly one document range.
+TEST(da_code_span_seam_is_chunked) {
+    MdDoc *da;
+    if (da_check("> a `code\n> b` end\n", &da)) return 1;
+
+    isize cs = -1;
     for (isize i = 0; i < da->node_count; i += 1) {
-        if (da->nodes[i].text_off == STR_SLICE_UNREPRESENTABLE) {
-            total_sentinel += 1;
-            if (da->nodes[i].type == NODE_CODE_SPAN) code_sentinel += 1;
+        ASSERT(da->nodes[i].text_off != STR_SLICE_UNREPRESENTABLE); // no sentinels left
+        if (da->nodes[i].type == NODE_CODE_SPAN) { ASSERT(cs < 0); cs = i; }
+    }
+    ASSERT(cs >= 0);
+
+    // Two chunks ("code" / "b"), the second joined by a space.
+    isize nchunk = 0;
+    for (isize j = cs + 1; j < da->nodes[cs].skip; j = da->nodes[j].skip) {
+        ASSERT(da->nodes[j].type == NODE_TEXT);
+        ASSERT(da->nodes[j].level == (nchunk == 0 ? JOIN_NONE : JOIN_SPACE));
+        nchunk += 1;
+    }
+    ASSERT(nchunk == 2);
+    return 0;
+}
+
+// A code block whose final line has no trailing newline: the newline it renders
+// has no byte in the document, so it is a zero-length JOIN_NL chunk.
+TEST(da_code_block_eof_newline_is_join) {
+    MdDoc *da;
+    if (da_check("    code", &da)) return 1;
+
+    isize joins = 0;
+    for (isize i = 0; i < da->node_count; i += 1) {
+        ASSERT(da->nodes[i].text_off != STR_SLICE_UNREPRESENTABLE);
+        if (da->nodes[i].type == NODE_TEXT && da->nodes[i].level == JOIN_NL) {
+            ASSERT(da->nodes[i].text_len == 0); // the join *is* the content
+            joins += 1;
         }
     }
-    ASSERT(total_sentinel == 1);
-    ASSERT(code_sentinel == 1);
+    ASSERT(joins == 1);
     return 0;
 }
 
-TEST(da_empty_doc)   { return da_check("", NULL, NULL, NULL); }
-TEST(da_refdef_only) { return da_check("[a]: /u\n", NULL, NULL, NULL); }
+TEST(da_empty_doc)   { return da_check("", NULL); }
+TEST(da_refdef_only) { return da_check("[a]: /u\n", NULL); }
 
 TEST(da_deep_nested_list) { // 6 levels
     return da_check(
@@ -1938,7 +2059,7 @@ TEST(da_deep_nested_list) { // 6 levels
         "            - l4\n"
         "                - l5\n"
         "                    - l6\n",
-        NULL, NULL, NULL);
+        NULL);
 }
 
 // Fixtures: invariants + equivalence over every file in test/cases/*.md. Read
@@ -1966,33 +2087,19 @@ static int da_check_fixture(const char *path) {
         os_free(src, cap);
         return 1;
     }
-    Node *doc = md_parse(input, arena_buf, arena_size);
+    MdDoc *doc = md_parse(input, arena_buf, arena_size);
     if (!doc) {
         eprint(S("da fixture: parse failed for ")); eprint_cstr(path); eprint(S("\n"));
         os_free(arena_buf, arena_size);
         os_free(src, cap);
         return 1;
     }
-    isize nc = md_node_count(doc);
-    isize scratch_size = nc * 64 + n / 4 + (1 << 20); // generous: Node16 + LinkData16 + splitting + header
-    void *scratch = os_alloc(scratch_size);
-    if (!scratch) {
-        eprint_cstr("da fixture: scratch alloc failed\n");
-        os_free(arena_buf, arena_size);
-        os_free(src, cap);
-        return 1;
-    }
-    DocArena *da = md_flatten_arena(doc, input.data, input.len, scratch, scratch_size);
     int rc = 0;
-    if (!da) {
-        eprint(S("da fixture: flatten failed for ")); eprint_cstr(path); eprint(S("\n"));
-        rc = 1;
-    } else if (check_arena_invariants(da, input.len)) {
-        rc = 1;
-    } else if (check_arena_equiv(doc, da, input.data, input.len, NULL)) {
+    if (check_arena_invariants(doc, input.len)) rc = 1;
+    else if (!skip_check(doc, 0)) {
+        eprint(S("da fixture: malformed skip for ")); eprint_cstr(path); eprint(S("\n"));
         rc = 1;
     }
-    os_free(scratch, scratch_size);
     os_free(arena_buf, arena_size);
     os_free(src, cap);
     return rc;
@@ -2002,13 +2109,16 @@ TEST(da_fixture_mobydick)          { return da_check_fixture("test/cases/mobydic
 TEST(da_fixture_mobydick_hard)     { return da_check_fixture("test/cases/mobydick-hard.md"); }
 TEST(da_fixture_mobydick_hard_neu) { return da_check_fixture("test/cases/mobydick-hard-neu.md"); }
 
-// Long-text split (Phase 2): a real parse, not a hand-built tree. The fenced
-// code block stores content as per-line NODE_TEXT children (parser.c: fence
-// handling links one node_create_text per source line), so at 80 cols/line no
-// single child exceeds 65535 bytes and none of them split -- the block is here
-// for node-count/invariant coverage, not the split itself. The single-line,
-// no-newline paragraph IS one ~70000-byte NODE_TEXT leaf (zero-copy direct doc
-// slice), so that is what Phase 2's direct-slice chunking actually splits.
+// Long-text split: a real parse, not a hand-built tree. The fenced code block
+// stores content as per-line children, so at 80 cols/line none of them exceed a
+// flat node's 16-bit text_len -- the block is here for node-count/invariant
+// coverage, not the split. The single-line, no-newline paragraph IS one ~70000-
+// byte run, so that is what gets chunked.
+//
+// The chunking happens in the *parser* now (emit_capped), not during flattening,
+// which is what makes the flat conversion 1:1 -- so node counts match exactly,
+// and skip survives the conversion untouched. Were flatten still inserting
+// nodes, every index after a split would shift.
 TEST(da_long_text_split) {
     isize code_n = 150000; // fenced code block: 'x', newline every 80 cols
     isize para_n = 70000;  // one long single-line paragraph
@@ -2034,24 +2144,19 @@ TEST(da_long_text_split) {
     isize arena_size = p * 128 + (1 << 20);
     void *arena_buf = os_alloc(arena_size);
     ASSERT(arena_buf != NULL);
-    Node *doc = md_parse(input, arena_buf, arena_size);
+    MdDoc *doc = md_parse(input, arena_buf, arena_size);
     ASSERT(doc != NULL);
-    isize md_nc = md_node_count(doc);
+    ASSERT(check_arena_invariants(doc, input.len) == 0);
+    ASSERT(skip_check(doc, 0));
 
-    isize scratch_size = md_nc * 64 + p + (1 << 20);
-    void *scratch = os_alloc(scratch_size);
-    ASSERT(scratch != NULL);
-    DocArena *da = md_flatten_arena(doc, input.data, input.len, scratch, scratch_size);
-    ASSERT(da != NULL);
+    // The over-long paragraph is present as several chunks, each addressable.
+    isize big = 0;
+    for (isize i = 0; i < doc->node_count; i += 1) {
+        ASSERT(doc->nodes[i].text_len <= 65535);
+        if (doc->nodes[i].text_len == 65535) big += 1;
+    }
+    ASSERT(big >= 1); // a full-width chunk means the 70000-byte run was split
 
-    ASSERT(check_arena_invariants(da, input.len) == 0);
-    int chunked = 0;
-    ASSERT(check_arena_equiv(doc, da, input.data, input.len, &chunked) == 0);
-    ASSERT(da->node_count > md_nc); // the paragraph's TEXT leaf split into >1 chunks
-    ASSERT(chunked);
-    for (isize i = 0; i < da->node_count; i += 1) ASSERT(da->nodes[i].text_len <= 65535);
-
-    os_free(scratch, scratch_size);
     os_free(arena_buf, arena_size);
     os_free(buf, cap);
     return 0;
@@ -2074,6 +2179,10 @@ int run_all_tests(void) {
     failed += test_char_classification();
     
     // Parser tests
+    failed += test_arena_double_ended();
+    failed += test_arena_double_ended_exhaustion();
+    failed += test_arena_head_is_nodes_only();
+    failed += test_node_skip_is_well_formed();
     failed += test_parser_basic();
     failed += test_html_rendering();
     failed += test_html_full_document();
@@ -2089,6 +2198,9 @@ int run_all_tests(void) {
     failed += test_code_span();
     failed += test_code_span_unmatched_tick();
     failed += test_code_span_wrap_is_space();
+    failed += test_code_span_wrap_single_element();
+    failed += test_image_alt_wrap();
+    failed += test_image_alt_empty();
     failed += test_strong_emphasis();
     failed += test_html_block();
     failed += test_html_block_interior_blank();
@@ -2144,7 +2256,7 @@ int run_all_tests(void) {
     failed += test_container_depth_limit();
     failed += test_parse_scratch_oom();
     failed += test_repeated_render_refs();
-    failed += test_flatten_ref_scratch_oom();
+    failed += test_parse_arena_too_small_for_result();
     failed += test_deep_emphasis_nesting();
 
     failed += test_code_span_space_strip();
@@ -2283,11 +2395,12 @@ int run_all_tests(void) {
     failed += test_href_encodes_late_unsafe();
     failed += test_href_safe_set();
 
-    // DocArena (index-based AST) tests
+    // MdDoc (index-based AST) tests
     failed += test_da_simple_doc();
     failed += test_da_links();
     failed += test_da_copy_path_seam_link();
-    failed += test_da_sentinel_code_span_seam();
+    failed += test_da_code_span_seam_is_chunked();
+    failed += test_da_code_block_eof_newline_is_join();
     failed += test_da_empty_doc();
     failed += test_da_refdef_only();
     failed += test_da_deep_nested_list();

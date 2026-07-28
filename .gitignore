@@ -3,10 +3,16 @@
 **/*.o
 mausmark
 mausmark_bench
+mausmark_bench_layout
+mausmark_bench_layout_ref
+mausmark_bench_layout.tsv
 mausmark_debug
 mausmark_debug.dSYM/
 mausmark_test
 web/*.wasm
+
+# Fetched on first ./build.sh spec run; not a source artifact.
+test/spec-*.json
 
 # IDE/config
 .vibe/

@@ -51,6 +51,99 @@ case "$cmd" in
         $CC $CFLAGS -ffreestanding test/bench.c -o mausmark_bench
         ./mausmark_bench ${2:+"$2"}
         ;;
+    bench-layout)
+        # Layout-ensemble A/B: is a few-percent delta real, or one draw from the
+        # code-layout distribution?
+        #
+        # A single build cannot resolve a few percent on the megabyte fixtures.
+        # Building the *same source* ten ways with only semantics-preserving
+        # alignment flags moves mobydick-hard's end-to-end number by ~8.5%, so
+        # comparing two revisions one-build-each puts the delta anywhere in an
+        # ~12-point span. This builds both revisions under each layout, pairs
+        # them, and reports the median delta together with how many of the ten
+        # pairs the working tree won. Treat under 8/10 as unproven — the median
+        # alone is not a result.
+        #
+        #   ./build.sh bench-layout <ref-dir> <fixture> [fixture...]
+        #
+        # <ref-dir> is a source tree at the revision to compare against (a git
+        # worktree), not a binary: the sign test needs both sides built with the
+        # same flags, which a prebuilt reference cannot provide.
+        shift
+        ref_dir=$1
+        [ -d "$ref_dir/src" ] || { echo "bench-layout: <ref-dir> must be a source tree (got '$ref_dir')" >&2; exit 2; }
+        shift
+        [ $# -gt 0 ] || { echo "bench-layout: need at least one fixture" >&2; exit 2; }
+        out_dir=$(pwd)
+
+        # Semantics-preserving only: these perturb function and block alignment,
+        # not function order, so the spread they show is a lower bound on true
+        # layout sensitivity.
+        i=0
+        for fl in "" "-falign-functions=16" "-falign-functions=32" \
+                  "-falign-functions=64" "-falign-functions=128" \
+                  "-mllvm -align-all-functions=4" "-mllvm -align-all-functions=5" \
+                  "-mllvm -align-all-functions=6" \
+                  "-mllvm -align-all-nofallthru-blocks=4" \
+                  "-mllvm -align-all-nofallthru-blocks=5"; do
+            i=$((i + 1))
+            # $fl must word-split, so it is deliberately unquoted. Abort on a
+            # failed build rather than silently re-measuring the previous
+            # layout's binary, which is how a bogus 10/10 gets manufactured.
+            $CC $CFLAGS $fl -ffreestanding test/bench.c -o mausmark_bench_layout \
+                || { echo "bench-layout: layout $i failed to build (flags: $fl)" >&2; exit 1; }
+            ( cd "$ref_dir" && $CC $CFLAGS $fl -ffreestanding test/bench.c \
+                -o "$out_dir/mausmark_bench_layout_ref" ) \
+                || { echo "bench-layout: layout $i failed to build in $ref_dir (flags: $fl)" >&2; exit 1; }
+            for f in "$@"; do
+                for w in cur ref; do
+                    [ "$w" = cur ] && b=./mausmark_bench_layout || b=./mausmark_bench_layout_ref
+                    "$b" "$f" | awk -v i="$i" -v f="$f" -v w="$w" '
+                        /source -> AST/  { print i"\t"f"\t"w"\tAST\t"$4 }
+                        /source -> HTML/ { print i"\t"f"\t"w"\tHTML\t"$4 }
+                        /^ *render /     { print i"\t"f"\t"w"\trender\t"$2 }'
+                done
+            done
+        done > mausmark_bench_layout.tsv
+
+        awk -F'\t' '
+            { v[$2 SUBSEP $4 SUBSEP $3 SUBSEP $1] = $5
+              if (!(($2 SUBSEP $4) in seen)) { seen[$2 SUBSEP $4] = 1; ord[++nk] = $2 SUBSEP $4 }
+              if ($1 > nl) nl = $1 }
+            function med(f, m, w,   a, c, j, k, t) {
+                c = 0
+                for (j = 1; j <= nl; j++) if ((f SUBSEP m SUBSEP w SUBSEP j) in v) a[++c] = v[f SUBSEP m SUBSEP w SUBSEP j] + 0
+                for (j = 1; j <= c; j++) for (k = j + 1; k <= c; k++) if (a[k] < a[j]) { t = a[j]; a[j] = a[k]; a[k] = t }
+                return c ? a[int((c + 1) / 2)] : 0
+            }
+            function lo(f, m, w,   j, r, x) { r = 0
+                for (j = 1; j <= nl; j++) if ((f SUBSEP m SUBSEP w SUBSEP j) in v) { x = v[f SUBSEP m SUBSEP w SUBSEP j] + 0; if (!r || x < r) r = x }
+                return r }
+            function hi(f, m, w,   j, r, x) { r = 0
+                for (j = 1; j <= nl; j++) if ((f SUBSEP m SUBSEP w SUBSEP j) in v) { x = v[f SUBSEP m SUBSEP w SUBSEP j] + 0; if (x > r) r = x }
+                return r }
+            END {
+                printf "\n%-24s %-7s %19s %19s %8s %7s\n", \
+                       "fixture", "metric", "cur  min..max (med)", "ref  min..max (med)", "delta", "won"
+                for (n = 1; n <= nk; n++) {
+                    split(ord[n], p, SUBSEP); f = p[1]; m = p[2]
+                    c = med(f, m, "cur"); r = med(f, m, "ref")
+                    won = 0; pairs = 0
+                    for (j = 1; j <= nl; j++) {
+                        if (!((f SUBSEP m SUBSEP "cur" SUBSEP j) in v)) continue
+                        if (!((f SUBSEP m SUBSEP "ref" SUBSEP j) in v)) continue
+                        pairs++
+                        if (v[f SUBSEP m SUBSEP "cur" SUBSEP j] + 0 > v[f SUBSEP m SUBSEP "ref" SUBSEP j] + 0) won++
+                    }
+                    b = f; sub(/.*\//, "", b)
+                    printf "%-24s %-7s %6.0f..%-6.0f (%5.0f) %6.0f..%-6.0f (%5.0f) %+7.1f%% %4d/%-2d%s\n", \
+                           b, m, lo(f,m,"cur"), hi(f,m,"cur"), c, lo(f,m,"ref"), hi(f,m,"ref"), r, \
+                           r ? 100 * (c - r) / r : 0, won, pairs, \
+                           (won >= 8 || pairs - won >= 8) ? "" : "  (unproven)"
+                }
+                printf "\nMB/s, higher is better. Raw pairs in mausmark_bench_layout.tsv.\n"
+            }' mausmark_bench_layout.tsv
+        ;;
     cli)
         # CLI: hosted consumer; markdown (file arg or stdin) -> HTML on stdout.
         $CC $CFLAGS -ffreestanding src/mausmark.c -o mausmark
@@ -60,6 +153,15 @@ case "$cmd" in
         # Debug build: no optimization, debug symbols for cli.
         CFLAGS="-O0 -g -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Isrc"
         $CC $CFLAGS -ffreestanding src/mausmark.c -o mausmark_debug
+        ;;
+    spec)
+        # CommonMark conformance: pipes every spec example through the CLI and
+        # gates on the recorded baseline. Requires node; fetches (and caches)
+        # spec.json on first run.
+        $CC $CFLAGS -ffreestanding src/mausmark.c -o mausmark
+        check_nolibc mausmark
+        shift
+        node test/spec.mjs "$@"
         ;;
     wasm)
         # Browser build: wasm.c is a sibling os-layer (unity TU, no mmap).
@@ -85,9 +187,11 @@ case "$cmd" in
         ls -l web/mausmark.wasm
         ;;
     wasm-check)
-        # Build the SIMD and scalar wasm variants and diff their flattened DOM
-        # over a set of inputs (the SIMD scan must classify exactly as scalar),
-        # then report simd-vs-scalar throughput. Requires node.
+        # Build the SIMD and scalar wasm variants and diff their node arrays over a
+        # set of inputs (the SIMD scan must classify exactly as scalar), then check
+        # the JS-built DOM against the C renderer's HTML. Correctness only --
+        # throughput is `node test/bench_wasm.mjs` (which these two builds feed).
+        # Requires node.
         WASM_CC=${WASM_CC:-$(brew --prefix llvm)/bin/clang}
         WASM_LD_DIR=${WASM_LD_DIR:-$(brew --prefix lld)/bin}
         COMMON="-O2 -Wall -Wextra -Isrc --target=wasm32 -nostdlib -ffreestanding -mbulk-memory -Wl,--no-entry -Wl,--export=__heap_base -Wl,--strip-all"
@@ -97,7 +201,7 @@ case "$cmd" in
         node test/dom_equiv.mjs
         ;;
     *)
-        echo "usage: $0 [test|bench [input-file]|cli|debug|wasm|wasm-check]" >&2
+        echo "usage: $0 [test|bench [input-file]|bench-layout <ref-dir> <fixture>...|spec [--failures] [--section=NAME]|cli|debug|wasm|wasm-check]" >&2
         exit 2
         ;;
 esac

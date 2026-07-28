@@ -28,11 +28,15 @@
 </main>
 
 <script type="module">
-// The wasm module parses to an AST and flattens it to struct-of-arrays columns
-// in linear memory (mm_parse_dom). JS reads those columns as typed-array views
-// and builds the DOM with createElement/appendChild — no HTML string crosses the
-// boundary. The module owns no allocator: JS lays out the input and two arenas
-// (parse / flatten) above __heap_base, mirroring the "caller provides the buffer"
+// The wasm module parses to a flat index AST in linear memory (mm_parse_dom):
+// one packed 16-byte record per node, every text field a (offset, length) pair
+// into the input buffer rather than a pointer. JS reads the records with strided
+// typed-array views and builds the DOM with createElement/appendChild — no HTML
+// string crosses the boundary. The AST is lossless, so this side owns reference
+// resolution, "mailto:" for email autolinks, and destination unescaping.
+//
+// The module owns no allocator: JS lays out the input and two arenas
+// (input / parse arena) above __heap_base, mirroring the "caller provides the buffer"
 // design. instantiateStreaming needs an application/wasm MIME; fall back to a
 // buffer instantiate so this works under any static file server.
 async function load() {
@@ -53,42 +57,113 @@ const T = {
   DOC: 0, PARAGRAPH: 1, HEADER: 2, BLOCKQUOTE: 3, LIST: 4, LIST_ITEM: 5,
   CODE_BLOCK: 6, HR: 7, TEXT: 8, EMPH: 9, STRONG: 10, CODE_SPAN: 11,
   LINK: 12, IMAGE: 13, HTML: 14, LINE_BREAK: 15, SPAN: 16, CUSTOM: 17,
+  REF_DEFS: 18, REF_DEF: 19,
+  URL: 20, TITLE: 21, LABEL: 22,
 };
+// A LINK/IMAGE's `level` is its reference style (REF_* in parser.c).
+const REF = { INLINE: 0, FULL: 1, COLLAPSED: 2, SHORTCUT: 3, AUTOLINK_EMAIL: 4 };
+// A link's parts are the leading children of its LINK / IMAGE / REF_DEF node, so
+// every walk that wants content children starts past them (d.fieldsEnd).
+const isField = t => t === T.URL || t === T.TITLE || t === T.LABEL;
 
-// Parse `md` and return SoA column views over linear memory, or null on failure.
+// Parse `md` and return accessors over the flat AST, or null on failure.
+//
+// MdDoc header: two i32 (nodes ptr, node count). There is no second array -- a
+// link's url/title/label are child nodes. MdNode is a packed 16-byte record:
+//   0 u8 type | 1 u8 level | 2 i16 aux | 4 i32 skip | 8 u32 text_off | 12 u16 text_len
+// Offsets are relative to the input buffer, so they survive any arena move and
+// need no base subtraction to become source positions.
 function parse(md) {
   const bytes = enc.encode(md);
   const inLen = bytes.length;
   const inPtr = align(heapBase);
   const pSize = Math.max(inLen * 128 + 65536, 64 * 1024 * 1024); // parse arena
   const pPtr = align(inPtr + inLen);
-  const fSize = inLen * 64 + 65536;                              // flatten arena
-  const fPtr = align(pPtr + pSize);
-
-  const needed = fPtr + fSize;
+  const needed = pPtr + pSize;
   const have = ex.memory.buffer.byteLength;
   if (needed > have) ex.memory.grow(Math.ceil((needed - have) / 65536));
 
   new Uint8Array(ex.memory.buffer, inPtr, inLen).set(bytes);
-  const h = ex.mm_parse_dom(inPtr, inLen, pPtr, pSize, fPtr, fSize);
+  const h = ex.mm_parse_dom(inPtr, inLen, pPtr, pSize);
   if (h < 0) return null;
 
-  // MdDom header: 10 consecutive i32 (n + 9 column base pointers).
   const buf = ex.memory.buffer;
-  const hdr = new Int32Array(buf, h, 10);
-  const n = hdr[0];
-  const i32 = p => new Int32Array(buf, p, n);
-  return {
-    n,
-    type:      new Uint8Array(buf, hdr[1], n),
-    skip:      i32(hdr[2]),
-    aux:       i32(hdr[3]),
-    text:      i32(hdr[4]), textLen:  i32(hdr[5]),
-    url:       i32(hdr[6]), urlLen:   i32(hdr[7]),
-    title:     i32(hdr[8]), titleLen: i32(hdr[9]),
-    inPtr, inLen, // input base/length: source byte offset = text[i] - inPtr
-    src: bytes,   // UTF-8 source bytes (JS-side copy), for line-start scans
+  const hdr = new Int32Array(buf, h, 2);
+  const nodesPtr = hdr[0], n = hdr[1];
+  const b8  = new Uint8Array(buf, nodesPtr, n * 16);
+  const b16 = new Int16Array(buf, nodesPtr, n * 8);
+  const b32 = new Int32Array(buf, nodesPtr, n * 4);
+  const u32 = new Uint32Array(buf, nodesPtr, n * 4);
+  const u16 = new Uint16Array(buf, nodesPtr, n * 8);
+
+  const d = {
+    n, inPtr, inLen,
+    src: bytes,  // UTF-8 source bytes (JS-side copy), for line-start scans
+    type: i => b8[i * 16],
+    level: i => b8[i * 16 + 1],
+    aux:  i => b16[i * 8 + 1],
+    skip: i => b32[i * 4 + 1],
+    off:  i => u32[i * 4 + 2],
+    len:  i => u16[i * 8 + 6],
   };
+  d.txt = i => slice(inPtr + d.off(i), d.len(i));
+  // One past the leading link-field children: where content children begin.
+  // Mirrors render.c's link_fields_end.
+  d.fieldsEnd = i => { let j = i + 1; while (j < d.skip(i) && isField(d.type(j))) j = d.skip(j); return j; };
+  // A link's parts, off those children. An absent part comes back '', which is
+  // what every caller tests for. Mirrors render.c's node_link.
+  d.link = i => {
+    const r = { url: '', title: '', label: '' };
+    for (let j = i + 1; j < d.skip(i); j = d.skip(j)) {
+      const t = d.type(j);
+      if (t === T.URL) r.url = d.txt(j);
+      else if (t === T.TITLE) r.title = d.txt(j);
+      else if (t === T.LABEL) r.label = d.txt(j);
+      else break;
+    }
+    return r;
+  };
+  d.refs = refTable(d);
+  return d;
+}
+
+// Reference definitions survive in the flat AST and links are left unresolved,
+// so build the label table here. Last definition wins (matching render.c), and
+// labels compare case-insensitively.
+function refTable(d) {
+  const m = new Map();
+  for (let i = 0; i < d.n; i += 1) {
+    if (d.type(i) !== T.REF_DEF) continue;
+    const l = d.link(i);
+    m.set(l.label.toLowerCase(), { url: l.url, title: l.title });
+  }
+  return m;
+}
+
+// Backslash unescaping for a destination/title (render.c destination_unescape).
+const ESCAPEE = new Set([...`\\\`*_{}[]()#+-.!`]);
+function unescapeDest(s) {
+  if (!s.includes('\\')) return s;
+  let out = '';
+  for (let i = 0; i < s.length; i += 1) {
+    if (s[i] === '\\' && i + 1 < s.length && ESCAPEE.has(s[i + 1])) { out += s[++i]; continue; }
+    out += s[i];
+  }
+  return out;
+}
+
+// Resolve a LINK/IMAGE to {url, title}, or null if a reference has no definition
+// (the caller then re-emits the literal source text).
+function resolveLink(d, i) {
+  const style = d.level(i), l = d.link(i);
+  let url = l.url, title = l.title;
+  if (style === REF.AUTOLINK_EMAIL) return { url: 'mailto:' + url, title };
+  if (style !== REF.INLINE) {
+    const r = d.refs.get(l.label.toLowerCase());
+    if (!r) return null;
+    url = r.url; title = r.title;
+  }
+  return { url: unescapeDest(url), title };
 }
 
 // Decode a slice column entry (ptr/len) to a string. Re-fetch the buffer view
@@ -102,6 +177,17 @@ function semanticText(s) {
   return t.value;
 }
 
+// Concatenate a run of chunk children, honouring each chunk's join code (JOIN_*
+// in parser.c, carried in `level` on TEXT): the byte a run renders that the
+// source does not contain -- a code span's hard-wrap space, a code block's
+// blank interior line.
+const JOIN = ['', ' ', '\n'];
+function chunkText(d, i) {
+  let t = '';
+  for (let j = d.fieldsEnd(i); j < d.skip(i); j = d.skip(j)) t += JOIN[d.level(j)] + d.txt(j);
+  return t;
+}
+
 // Void elements: an open tag never takes children.
 const VOID = new Set(['area','base','br','col','embed','hr','img','input','link','meta','param','source','track','wbr']);
 
@@ -112,10 +198,10 @@ const VOID = new Set(['area','base','br','col','embed','hr','img','input','link'
 // stack so `blah<sup>[1]</sup>` nests the link inside the <sup>.
 function children(d, i, parent) {
   const stack = [parent];
-  for (let j = i + 1; j < d.skip[i]; j = d.skip[j]) {
+  for (let j = d.fieldsEnd(i); j < d.skip(i); j = d.skip(j)) {
     const top = stack[stack.length - 1];
-    if (d.type[j] === T.HTML && d.skip[j] === j + 1) {
-      const raw = slice(d.text[j], d.textLen[j]);
+    if (d.type(j) === T.HTML && d.skip(j) === j + 1) {
+      const raw = d.txt(j);
       let m;
       if ((m = /^<\/([a-zA-Z][a-zA-Z0-9-]*)\s*>$/.exec(raw))) {
         // Pop only a matching open; a stray close tag is dropped (as innerHTML would).
@@ -141,53 +227,60 @@ function children(d, i, parent) {
 
 // Build node i and append it to `parent`. Mirrors render_node's element mapping.
 function build(d, i, parent) {
-  const t = d.type[i];
+  const t = d.type(i);
   switch (t) {
     case T.DOC:
     case T.SPAN: // inline container: no wrapper element
       children(d, i, parent);
       return;
     case T.TEXT:
-      parent.appendChild(document.createTextNode(semanticText(slice(d.text[i], d.textLen[i]))));
+      parent.appendChild(document.createTextNode(semanticText(d.txt(i))));
       return;
     case T.CODE_SPAN: {
+      // Content is the concatenation of chunk children (same shape as
+      // CODE_BLOCK below); a span whose source wrapped arrives as >1 chunk.
       const code = document.createElement('code');
       code.dataset.nodeIndex = i;
-      code.appendChild(document.createTextNode(slice(d.text[i], d.textLen[i])));
+      code.appendChild(document.createTextNode(chunkText(d, i)));
       parent.appendChild(code);
       return;
     }
     case T.HR:         { const el = document.createElement('hr'); el.dataset.nodeIndex = i; parent.appendChild(el); return; }
     case T.LINE_BREAK: { const el = document.createElement('br'); el.dataset.nodeIndex = i; parent.appendChild(el); return; }
     case T.LINK: {
-      if (d.aux[i] & 0x100) {
+      const r = resolveLink(d, i);
+      if (!r) { // unresolved reference: re-emit the literal source text
         parent.append('['); children(d, i, parent); parent.append(']');
-        const style = d.aux[i] >> 9;
-        if (style === 1) parent.append('[' + semanticText(slice(d.title[i], d.titleLen[i])) + ']');
-        else if (style === 2) parent.append('[]');
+        const style = d.level(i);
+        if (style === REF.FULL) parent.append('[' + semanticText(d.link(i).label) + ']');
+        else if (style === REF.COLLAPSED) parent.append('[]');
         return;
       }
       const a = document.createElement('a');
       a.dataset.nodeIndex = i;
-      a.setAttribute('href', semanticText(slice(d.url[i], d.urlLen[i])));
-      if (d.titleLen[i] > 0) a.setAttribute('title', semanticText(slice(d.title[i], d.titleLen[i])));
+      a.setAttribute('href', semanticText(r.url));
+      if (r.title.length) a.setAttribute('title', semanticText(r.title));
       children(d, i, a);
       parent.appendChild(a);
       return;
     }
     case T.IMAGE: {
-      if (d.aux[i] & 0x100) {
-        let s = '![' + semanticText(slice(d.text[i], d.textLen[i])) + ']';
-        const style = d.aux[i] >> 9;
-        if (style === 1) s += '[' + semanticText(slice(d.title[i], d.titleLen[i])) + ']';
-        else if (style === 2) s += '[]';
-        parent.append(s); return;
+      // alt is the concatenation of the chunk children, like CODE_SPAN above.
+      const alt = chunkText(d, i);
+      const r = resolveLink(d, i);
+      if (!r) {
+        let lit = '![' + semanticText(alt) + ']';
+        const style = d.level(i);
+        if (style === REF.FULL) lit += '[' + semanticText(d.link(i).label) + ']';
+        else if (style === REF.COLLAPSED) lit += '[]';
+        parent.append(lit);
+        return;
       }
       const img = document.createElement('img');
       img.dataset.nodeIndex = i;
-      img.setAttribute('src', semanticText(slice(d.url[i], d.urlLen[i])));
-      img.setAttribute('alt', semanticText(slice(d.text[i], d.textLen[i])));
-      if (d.titleLen[i] > 0) img.setAttribute('title', semanticText(slice(d.title[i], d.titleLen[i])));
+      img.setAttribute('src', semanticText(r.url));
+      img.setAttribute('alt', semanticText(alt));
+      if (r.title.length) img.setAttribute('title', semanticText(r.title));
       parent.appendChild(img);
       return;
     }
@@ -195,54 +288,43 @@ function build(d, i, parent) {
       const pre = document.createElement('pre');
       pre.dataset.nodeIndex = i;
       const code = document.createElement('code');
-      let text = '';
-      if (d.skip[i] > i + 1) for (let j = i + 1; j < d.skip[i]; j = d.skip[j]) text += slice(d.text[j], d.textLen[j]);
-      else text = slice(d.text[i], d.textLen[i]);
-      code.appendChild(document.createTextNode(text));
+      code.appendChild(document.createTextNode(d.skip(i) > i + 1 ? chunkText(d, i) : d.txt(i)));
       pre.appendChild(code);
       parent.appendChild(pre);
       return;
     }
     case T.HTML: {
-      // Raw passthrough: the one case that can't use createElement. Parse the
-      // raw markup into nodes via a <template>. SECURITY: no sanitization in the
-      // parser (javascript:, inline event handlers and <script> pass through) —
-      // for untrusted markdown, sanitize before inserting.
-      let html = '';
-      if (d.skip[i] > i + 1) {
-        for (let j = i + 1; j < d.skip[i]; j = d.skip[j]) html += slice(d.text[j], d.textLen[j]);
-      } else {
-        html = slice(d.text[i], d.textLen[i]);
-      }
+      const raw = d.skip(i) > i + 1 ? chunkText(d, i) : d.txt(i);
       const tpl = document.createElement('template');
-      tpl.innerHTML = html;
-      // Tag each top-level injected element so hovering resolves to this node
-      // (deeper injected nodes fall back to the nearest tagged ancestor).
-      for (const el of tpl.content.children) el.dataset.nodeIndex = i;
-      parent.appendChild(tpl.content);
+      tpl.innerHTML = raw;
+      parent.append(...tpl.content.childNodes);
       return;
     }
+    case T.REF_DEFS:
+    case T.REF_DEF:
+      return; // non-visual: definitions produce no output
     case T.CUSTOM:
-      if (d.textLen[i] > 0) parent.appendChild(document.createTextNode(slice(d.text[i], d.textLen[i])));
+      if (d.len(i) > 0) parent.appendChild(document.createTextNode(d.txt(i)));
       return;
   }
   // Container elements with a wrapping tag.
   let el;
   if (t === T.PARAGRAPH)       el = document.createElement('p');
-  else if (t === T.HEADER)     el = document.createElement('h' + d.aux[i]);
+  else if (t === T.HEADER)     el = document.createElement('h' + d.level(i));
   else if (t === T.BLOCKQUOTE) el = document.createElement('blockquote');
-  else if (t === T.LIST)       el = document.createElement((d.aux[i] & 2) ? 'ol' : 'ul');
+  // MdNode.aux packs list flags bit0 = ordered, bit1 = loose (parser.h).
+  else if (t === T.LIST)       el = document.createElement((d.aux(i) & 1) ? 'ol' : 'ul');
   else if (t === T.EMPH)       el = document.createElement('em');
   else if (t === T.STRONG)     el = document.createElement('strong');
   else if (t === T.LIST_ITEM) {
     el = document.createElement('li');
     el.dataset.nodeIndex = i;
-    if (d.aux[i] & 1) {
+    if (d.aux(i) & 2) {
       children(d, i, el); // loose: render item content as-is (paragraphs kept)
     } else {
       // Tight item: a child paragraph's content renders without a <p> wrapper.
-      for (let j = i + 1; j < d.skip[i]; j = d.skip[j]) {
-        if (d.type[j] === T.PARAGRAPH) children(d, j, el);
+      for (let j = i + 1; j < d.skip(i); j = d.skip(j)) {
+        if (d.type(j) === T.PARAGRAPH) children(d, j, el);
         else build(d, j, el);
       }
     }
@@ -295,17 +377,21 @@ function buildRanges(d) {
   const parent   = new Int32Array(d.n).fill(-1);
   function walk(i) {
     let lo = Infinity, hi = -Infinity;
-    if (d.textLen[i] > 0) {
-      const off = d.text[i] - d.inPtr;
-      if (off >= 0 && off + d.textLen[i] <= d.inLen) { lo = off; hi = off + d.textLen[i]; }
-    }
-    for (let j = i + 1; j < d.skip[i]; j = d.skip[j]) {
+    // text_off is already a source offset, for every node: the parser resolves
+    // its multi-line copy buffer back to document coordinates at emit time. The
+    // old columns held raw pointers, some into the parse arena, and those leaves
+    // (multi-line code spans and links) had to be dropped from the ranges --
+    // which is why they could not be highlighted.
+    if (d.len(i) > 0) { lo = d.off(i); hi = lo + d.len(i); }
+    // Field children are skipped, so a link's range stays its text rather than
+    // widening over its destination -- the same ranges as before they were nodes.
+    for (let j = d.fieldsEnd(i); j < d.skip(i); j = d.skip(j)) {
       parent[j] = i;
       const r = walk(j);
       if (r) { if (r[0] < lo) lo = r[0]; if (r[1] > hi) hi = r[1]; }
     }
     if (lo === Infinity) return null;
-    if (BLOCK_PREFIX.has(d.type[i])) {          // extend to start of the first line
+    if (BLOCK_PREFIX.has(d.type(i))) {          // extend to start of the first line
       while (lo > 0 && d.src[lo - 1] !== 10) lo--;
     }
     rangeOff[i] = lo; rangeLen[i] = hi - lo;
@@ -329,7 +415,7 @@ let inputSpans = [];
 // because content-only ranges nest; bytes between/around children stay bare.
 function emitChildren(d, r, i, from, to, parent) {
   let cur = from;
-  for (let j = i + 1; j < d.skip[i]; j = d.skip[j]) {
+  for (let j = d.fieldsEnd(i); j < d.skip(i); j = d.skip(j)) {
     const off = r.rangeOff[j];
     if (off < 0 || off < cur) continue;
     const len = r.rangeLen[j];

@@ -18,10 +18,10 @@ typedef enum {
 } MdHtmlMode;
 
 // =============================================================================
-// Node Type (Opaque)
+// Document (opaque handle; layout below)
 // =============================================================================
 
-typedef struct Node Node;
+typedef struct MdDoc MdDoc;
 
 // =============================================================================
 // Public API
@@ -35,139 +35,183 @@ typedef struct Node Node;
 // Returns: number of bytes written to output, or -1 on error / truncation.
 isize md_to_html(String input, char *output, isize output_len, MdHtmlMode mode);
 
-// Parse markdown to AST.
-// input: the markdown string
-// arena_buf: pre-allocated memory for parsing
-// arena_size: size of arena_buf
-// Returns: AST root node, or NULL on error.
-Node *md_parse(String input, void *arena_buf, isize arena_size);
+// Parse markdown to the flat AST.
+// input: the markdown string. The document keeps no copy of these bytes and
+//        every text field is an offset into them, so `input` must outlive it.
+// arena_buf/arena_size: all memory the parse and any later render will use.
+// Returns: the document, or NULL on error.
+MdDoc *md_parse(String input, void *arena_buf, isize arena_size);
 
-// Render AST to a caller buffer. Each returns the number of bytes written, or
-// -1 if the output did not fit (output_len too small). Output is NOT
-// NUL-terminated — callers use the returned length.
-isize md_render_html(Node *doc, char *output, isize output_len, MdHtmlMode mode);
+// Render to a caller buffer. Each returns the number of bytes written, or -1 if
+// the output did not fit (output_len too small). Output is NOT NUL-terminated —
+// callers use the returned length.
+isize md_render_html(MdDoc *doc, char *output, isize output_len, MdHtmlMode mode);
 
-// Render AST to Telegram rich-message Markdown (the string sent verbatim in
-// sendRichMessage's rich_message.markdown). Canonicalizes the source syntax.
-isize md_render_tgmd(Node *doc, char *output, isize output_len);
-
-// Render AST to canonical Markdown (the `format` command): blocks separated by
-// a blank line, marker blocks padded so content starts at column 4, continuation
+// Render to canonical Markdown (the `format` command): blocks separated by a
+// blank line, marker blocks padded so content starts at column 4, continuation
 // lines indented 4 spaces. Re-parsing the output yields an identical AST.
-isize md_render_fmt(Node *doc, char *output, isize output_len);
+isize md_render_fmt(MdDoc *doc, char *output, isize output_len);
 
-// Strict structural+content equality of two ASTs (round-trip verification).
-int md_ast_equal(Node *a, Node *b);
+// Strict structural+content equality of two documents (round-trip verification).
+int md_ast_equal(MdDoc *a, MdDoc *b);
 
-// Free AST (no-op for arena allocation; kept for API stability).
-void md_free(Node *doc);
+// Free (no-op for arena allocation; kept for API stability).
+void md_free(MdDoc *doc);
 
-// Node count (DFS) and sizeof(Node).
-isize md_node_count(Node *doc);
+// Node count, and the size of one node record.
+isize md_node_count(MdDoc *doc);
 isize md_node_size(void);
 
 // =============================================================================
-// SoA flatten for the JS-DOM boundary (WASM mm_parse_dom export).
-// Preorder columns; skip[i] is one past node i's subtree end, so the tree is
-// walkable without sibling pointers: first_child = i+1 iff skip[i] > i+1, and
-// the sibling step is j = skip[j]. text/url/title hold slice-start pointers into
-// linear memory (NULL when absent); on wasm32 each is a 4-byte offset JS reads
-// directly as an Int32 index into memory.buffer. JS walks these typed-array
-// columns to build the DOM — no per-node struct layout crosses the boundary.
-// =============================================================================
-typedef struct MdDom {
-    isize n;                     // node count
-    u8 *type;                    // u8[n]   NodeType
-    i32 *skip;                   // i32[n]  one past subtree end
-    i32 *aux;                    // i32[n]  header/list metadata; unresolved refs
-                                 // use bit 8 plus REF_* in the upper bits
-    const u8 **text;  i32 *text_len;   // raw_text slice (TEXT/CODE/HTML/img alt)
-    const u8 **url;   i32 *url_len;     // LINK/IMAGE url
-    const u8 **title; i32 *title_len;   // LINK/IMAGE title
-} MdDom;
-
-// Flatten doc into SoA columns carved from scratch. NULL if scratch too small.
-MdDom *md_flatten_dom(Node *doc, void *scratch, isize scratch_size);
-
-// =============================================================================
-// Index-based AST for a document-store system (see the plan for full
-// rationale). Unlike MdDom, this is lossless: NODE_REF_DEFS/NODE_REF_DEF
-// subtrees are preserved and link data is stored raw/unresolved. It owns no
-// string bytes at all — every text-bearing field is a StrSlice, an offset
-// into the *caller's own* document buffer (the same bytes md_parse saw), not
-// a copy. This makes a DocArena cheap to keep per-document at corpus scale:
-// reparse, reflatten, swap in the new array — no relinking against a string
-// pool because there isn't one.
+// The document: one flat preorder array of fixed-size nodes, and nothing else.
+// Lossless -- NODE_REF_DEFS/NODE_REF_DEF subtrees are preserved and link data is
+// stored raw and unresolved, so a renderer decides what a reference means. It
+// owns no string bytes at all: every text-bearing field is a StrSlice, an offset
+// into the *caller's own* document buffer (the bytes md_parse was given), never a
+// copy. That makes a document cheap to keep at corpus scale -- reparse and swap
+// in the new array, with no string pool to relink against.
+//
+// A link's url, title and label are the *leading children* of its LINK / IMAGE /
+// REF_DEF node (NODE_URL / NODE_TITLE / NODE_LABEL, in that order, each present
+// only when the source had it), the same shape an image's alt text and a code
+// span's content already use. They were a side array indexed from the node until
+// that array proved to be both the one piece of the document living outside the
+// tree and, with an i16 index, unaddressable past 32767 entries. Now the array
+// alone reproduces the source.
 // =============================================================================
 
 typedef struct {
     u32 off;   // offset into the *document's own* byte buffer (not a copy)
-    u16 len;   // max 65535 bytes; longer runs are split across sibling nodes (Phase 2)
+    u16 len;   // max 65535 bytes; the parser splits a longer run into chunks
 } StrSlice;
 
-// Sentinel StrSlice.off: the field's content exists in the AST but is not
-// representable as a verbatim slice of the document's own bytes (e.g. a
-// code span whose hard-wrap seam was normalized to a space, or an atomic
-// field whose copy-registry translation spans more than one document range
-// -- see render.c's translate_atomic / md_flatten_arena). Any real document
-// is far smaller than 4GB, so this offset alone always fails
-// ast_get_string's bounds check and yields an empty String -- callers that
-// need this content must go back to the parser (reparse), not the DocArena.
+// Sentinel StrSlice.off: the field is not a slice of the document at all. Any
+// real document is far smaller than 4GB, so this offset alone always fails
+// ast_get_string's bounds check and yields an empty String.
+//
+// Parser output never sets it: every string the parser emits is a verbatim
+// document slice, because it translates its multi-line copy buffer back through
+// the segment map at emit time. Content that renders a byte the document does
+// not contain -- a code span's hard-wrap space, a code block's blank interior
+// line or missing final newline -- is carried by the join code in MdNode.level
+// (JOIN_* in parser.c) over chunks that each stay verbatim; content that spans a
+// seam becomes several chunks. An atomic field (a link url/title/label) that has
+// no single document range is emitted empty instead, so a multi-line
+// reference-def label simply fails its lookup and the link renders as its
+// literal source text. Measured over the CommonMark 0.31.2 suite and the repo
+// fixtures: zero sentinels. (Now that these fields are child nodes they *could*
+// carry a seam-crossing value as several chunks, which would close that gap --
+// the README TODO. The empty-on-seam outcome is kept deliberately for now.)
+//
+// It remains as the defensive answer for a string that points somewhere other
+// than the document, which the conversion cannot express as an offset.
 #define STR_SLICE_UNREPRESENTABLE 0xFFFFFFFFu
 
-// A run of consecutive same-type Node16 siblings whose text_off/text_len
-// are byte-contiguous in the document (text_off[i+1] == text_off[i] +
-// text_len[i]) is a single split long-text run (Phase 2): two independently-
-// parsed blocks are never emitted at exactly touching offsets. The converse
-// does not hold for NODE_TEXT: copy-registry translation (Phase 3.5) emits a
-// seam-crossing text node as NON-contiguous sibling chunks (the stripped
-// continuation prefix sits in the gap), indistinguishable from distinct
-// siblings -- harmless, since consecutive TEXT is concatenation-equivalent
-// everywhere (rendering, md_ast_equal).
+typedef enum {
+    NODE_DOC,
+    NODE_PARAGRAPH,
+    NODE_HEADER,
+    NODE_BLOCKQUOTE,
+    NODE_LIST,
+    NODE_LIST_ITEM,
+    NODE_CODE_BLOCK,
+    NODE_HR,
+    NODE_TEXT,
+    NODE_EMPH,
+    NODE_STRONG,
+    NODE_CODE_SPAN,
+    NODE_LINK,
+    NODE_IMAGE,
+    NODE_HTML,
+    NODE_LINE_BREAK,
+    NODE_SPAN,   // inline container: renders children with no wrapping tag
+    NODE_CUSTOM,
+    NODE_REF_DEFS, // block of one or more link reference definitions (not rendered)
+    NODE_REF_DEF,  // one "[id]: url \"title\"" definition
+    // A link's parts, as the leading children of a LINK / IMAGE / REF_DEF, in
+    // this order, each present only when the source had it. Never appear anywhere
+    // else, so a walk that wants a node's *content* children (its link text, an
+    // image's alt) skips the leading run of them.
+    NODE_URL,
+    NODE_TITLE,
+    NODE_LABEL,    // reference id, for reference-style links and definitions
+} NodeType;
+
+// Reference style of a LINK/IMAGE, in the node's `level`. Anything other than
+// REF_INLINE means the destination is not on the node: resolve `level`'s label
+// child against the document's NODE_REF_DEF nodes. Resolution policy is the
+// consumer's -- this parser deliberately ships no reference index (see the
+// lossless note above), and the bundled HTML renderer's own choice
+// (last-definition-wins, case-insensitive) is not privileged.
+//
+// REF_AUTOLINK_EMAIL is not a reference style and takes no label lookup: it flags
+// an email autolink (<addr@domain>) so a consumer knows to prepend "mailto:" at
+// output time, while every "!= REF_INLINE" reference-resolution gate still skips
+// it.
+enum { REF_INLINE = 0, REF_FULL = 1, REF_COLLAPSED = 2, REF_SHORTCUT = 3, REF_AUTOLINK_EMAIL = 4 };
+
+// Join code, in a NODE_TEXT chunk's otherwise-unused `level`: what a consumer
+// must emit *before* this chunk when concatenating a run of sibling chunks (a
+// code span's content, a code block's lines).
+//
+// This is what keeps every chunk a verbatim slice of the document. The two places
+// a run's rendered text contains a byte the source does not — a code span whose
+// hard wrap becomes a space, and a code block's blank interior line or missing
+// final newline — are expressed by the join rather than by copying bytes into the
+// arena and pointing at those. JOIN_NL chunks are typically zero-length: the join
+// *is* the content.
+enum { JOIN_NONE = 0, JOIN_SPACE = 1, JOIN_NL = 2 };
+
+// LIST / LIST_ITEM `aux` bits. Looseness is denormalized onto every item, so an
+// item can be rendered without consulting its list.
+enum { AUX_ORDERED = 1, AUX_LOOSE = 2 };
+
+// Consecutive same-type sibling chunks concatenate back to one logical run, and
+// a consumer should treat them that way rather than as distinct content. They
+// arise two ways: a run longer than text_len's 16 bits, split into byte-
+// contiguous pieces; and a run crossing a soft-wrap seam, whose pieces are NOT
+// contiguous (the stripped continuation prefix sits in the gap). So contiguity
+// identifies the first kind but its absence does not rule out a run -- which is
+// harmless, since consecutive same-type chunks are concatenation-equivalent
+// everywhere (rendering, md_ast_equal), modulo each chunk's JOIN_* code.
 typedef struct {
     u8  type;      // offset 0  - NodeType
-    u8  level;     // offset 1  - header level / delim char / REF_* / list bullet
-    i16 aux;       // offset 2  - link_data index (LINK/IMAGE/REF_DEF, -1 if none),
-                   //             or packed list flags (LIST/LIST_ITEM: bit0=ordered, bit1=loose)
-    i32 skip;      // offset 4  - one past this node's subtree end (preorder; MdDom convention)
+    u8  level;     // offset 1  - header level / delim char / REF_* / list bullet,
+                   //             or, on a NODE_TEXT chunk, its JOIN_* code: the
+                   //             byte to emit before this chunk when concatenating
+                   //             a run. Only the first piece of a further-split
+                   //             chunk carries it.
+    i16 aux;       // offset 2  - packed list flags (AUX_* : LIST/LIST_ITEM only);
+                   //             unused on every other type
+    i32 skip;      // offset 4  - one past this node's subtree end (preorder)
     u32 text_off;  // offset 8  - offset into the document's bytes
     u16 text_len;  // offset 12
     u16 _pad;      // offset 14
-} Node16;
+} MdNode;
 
 // Compile-time layout check without relying on _Static_assert (no existing
 // convention in this codebase for one): a negative array size fails the build.
-typedef char Node16_must_be_16_bytes[(sizeof(Node16) == 16) ? 1 : -1];
+typedef char MdNode_must_be_16_bytes[(sizeof(MdNode) == 16) ? 1 : -1];
 
-typedef struct {
-    StrSlice url;
-    StrSlice title;
-    StrSlice label;  // reference id, for reference-style links/defs
-} LinkData16;         // 24 bytes (StrSlice pads to 8); raw/unresolved, same as parser.c's LinkData
+// The first two fields are the wire format the wasm boundary hands to JS (two
+// i32 on wasm32); everything after is private bookkeeping that JS never reads.
+struct MdDoc {
+    MdNode *nodes;      isize node_count;
 
-typedef struct {
-    Node16     *nodes;      isize node_count;
-    LinkData16 *link_data;  isize link_data_count;
-} DocArena;
+    const u8 *base;     isize len;   // the document bytes the offsets index
+    Arena *arena;                    // parse arena, reused for render scratch
+    const u64 *esc_bits;             // HTML escape-candidate bitmap; built lazily
+    struct LinkRef *refs;            // reference table; built lazily, cached here
+    int has_refs;                    // >=1 reference definition present
+};
 
-// Resolve a StrSlice against the document bytes it was carved from (doc_base/
-// doc_len: the same buffer md_parse saw when producing the tree this DocArena
-// was flattened from). DocArena owns no bytes, so every text read goes
-// through this — returns an empty String if the slice runs past doc_len
-// (this includes STR_SLICE_UNREPRESENTABLE, whose off alone already exceeds
-// any real doc_len -- see that constant's comment).
+// Resolve a StrSlice against the document bytes it was carved from. The document
+// owns no bytes, so every text read goes through this — it returns an empty
+// String if the slice runs past doc_len, which includes
+// STR_SLICE_UNREPRESENTABLE (whose off alone exceeds any real doc_len).
 static inline String ast_get_string(const u8 *doc_base, isize doc_len, StrSlice s) {
     if ((isize)s.off + s.len > doc_len) return (String){0};
     return (String){(u8 *)doc_base + s.off, s.len};
 }
-
-// Flatten doc into a DocArena carved from scratch. NULL if scratch too small.
-// doc_base/doc_len are the same document bytes doc's raw_text/link slices
-// point into (doc_len is needed, on top of doc_base, to tell a direct slice
-// of the document from an arena copy some other parser path made -- see
-// render.c's CopyMap-based translation); text_off fields are computed
-// relative to doc_base. Lossless: unlike md_flatten_dom, this keeps
-// NODE_REF_DEFS/NODE_REF_DEF and does not resolve reference links.
-DocArena *md_flatten_arena(Node *doc, const u8 *doc_base, isize doc_len, void *scratch, isize scratch_size);
 
 #endif // MARKDOWN_H

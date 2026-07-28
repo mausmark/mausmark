@@ -1,6 +1,8 @@
-// SoA-column equivalence check: walk mm_parse_dom's columns to re-emit the HTML
+// Flat-AST equivalence check: walk mm_parse_dom's node array to re-emit the HTML
 // string exactly as render_node would, then compare byte-for-byte to mm_to_html.
-// Validates the JS-DOM wire format (column data + tree structure) without a DOM.
+// Validates the JS wire format (record layout + tree structure) without a DOM,
+// including the work the C side no longer does for JS: reference resolution,
+// "mailto:" for email autolinks, and destination unescaping.
 // Run: node test/dom_equiv.mjs
 import { readFileSync } from 'node:fs';
 
@@ -11,30 +13,66 @@ const enc = new TextEncoder(), dec = new TextDecoder();
 const align = n => (n + 15) & ~15;
 
 const T = { DOC:0,PARAGRAPH:1,HEADER:2,BLOCKQUOTE:3,LIST:4,LIST_ITEM:5,CODE_BLOCK:6,
-  HR:7,TEXT:8,EMPH:9,STRONG:10,CODE_SPAN:11,LINK:12,IMAGE:13,HTML:14,LINE_BREAK:15,SPAN:16,CUSTOM:17 };
+  HR:7,TEXT:8,EMPH:9,STRONG:10,CODE_SPAN:11,LINK:12,IMAGE:13,HTML:14,LINE_BREAK:15,SPAN:16,CUSTOM:17,
+  REF_DEFS:18,REF_DEF:19,URL:20,TITLE:21,LABEL:22 };
+// A link's parts are the leading children of its LINK / IMAGE / REF_DEF node, so
+// every walk that wants content children starts past them (fieldsEnd).
+const isField = t => t === T.URL || t === T.TITLE || t === T.LABEL;
+// Node.level on a LINK/IMAGE is its reference style (REF_* in parser.c).
+const REF = { INLINE:0, FULL:1, COLLAPSED:2, SHORTCUT:3, AUTOLINK_EMAIL:4 };
 
 function layout(inLen) {
   const inPtr = align(heapBase);
   const pSize = Math.max(inLen * 128 + 65536, 64 * 1024 * 1024);
   const pPtr = align(inPtr + inLen);
-  const fSize = inLen * 64 + 65536;
-  const fPtr = align(pPtr + pSize);
-  const needed = fPtr + fSize, have = ex.memory.buffer.byteLength;
+  const needed = pPtr + pSize, have = ex.memory.buffer.byteLength;
   if (needed > have) ex.memory.grow(Math.ceil((needed - have) / 65536));
-  return { inPtr, pPtr, pSize, fPtr, fSize };
+  return { inPtr, pPtr, pSize };
 }
 
+// MdDoc header: two i32 on wasm32 (nodes, node_count). There is no second array
+// -- a link's url/title/label are child nodes. MdNode is a packed 16-byte record;
+// read each field with a strided typed-array view rather than unpacking into
+// columns.
+//   0 u8 type | 1 u8 level | 2 i16 aux | 4 i32 skip | 8 u32 text_off | 12 u16 text_len
 function dom(md) {
   const bytes = enc.encode(md), inLen = bytes.length;
   const L = layout(inLen);
   new Uint8Array(ex.memory.buffer, L.inPtr, inLen).set(bytes);
-  const h = ex.mm_parse_dom(L.inPtr, inLen, L.pPtr, L.pSize, L.fPtr, L.fSize);
+  const h = ex.mm_parse_dom(L.inPtr, inLen, L.pPtr, L.pSize);
   if (h < 0) return null;
-  const buf = ex.memory.buffer, hdr = new Int32Array(buf, h, 10), n = hdr[0];
-  const i32 = p => new Int32Array(buf, p, n);
-  return { n, type: new Uint8Array(buf, hdr[1], n), skip: i32(hdr[2]), aux: i32(hdr[3]),
-    text: i32(hdr[4]), textLen: i32(hdr[5]), url: i32(hdr[6]), urlLen: i32(hdr[7]),
-    title: i32(hdr[8]), titleLen: i32(hdr[9]) };
+  const buf = ex.memory.buffer;
+  const hdr = new Int32Array(buf, h, 2);
+  const nodesPtr = hdr[0], n = hdr[1];
+  const b  = new Uint8Array(buf, nodesPtr, n * 16);
+  const i16 = new Int16Array(buf, nodesPtr, n * 8);
+  const i32 = new Int32Array(buf, nodesPtr, n * 4);
+  const u32 = new Uint32Array(buf, nodesPtr, n * 4);
+  const u16 = new Uint16Array(buf, nodesPtr, n * 8);
+  const d = {
+    n, inPtr: L.inPtr, inLen,
+    type: i => b[i * 16], level: i => b[i * 16 + 1],
+    aux:  i => i16[i * 8 + 1], skip: i => i32[i * 4 + 1],
+    off:  i => u32[i * 4 + 2], len:  i => u16[i * 8 + 6],
+  };
+  d.txt = i => sl(L.inPtr + d.off(i), d.len(i));
+  // One past the leading link-field children: where content children begin.
+  // Mirrors render.c's link_fields_end.
+  d.fieldsEnd = i => { let j = i + 1; while (j < d.skip(i) && isField(d.type(j))) j = d.skip(j); return j; };
+  // A link's parts, off those children. Absent part -> '', which is what every
+  // caller tests for. Mirrors render.c's node_link.
+  d.link = i => {
+    const r = { url: '', title: '', label: '' };
+    for (let j = i + 1; j < d.skip(i); j = d.skip(j)) {
+      const t = d.type(j);
+      if (t === T.URL) r.url = d.txt(j);
+      else if (t === T.TITLE) r.title = d.txt(j);
+      else if (t === T.LABEL) r.label = d.txt(j);
+      else break;
+    }
+    return r;
+  };
+  return d;
 }
 const sl = (p, l) => l > 0 ? dec.decode(new Uint8Array(ex.memory.buffer, p, l)) : '';
 const esc = (s, q) => { let r = s.replace(/&(?![#a-zA-Z0-9]+;)/g,'&amp;').replace(/&([#a-zA-Z0-9]+;)/g,'&$1')
@@ -58,37 +96,114 @@ const escHref = s => {
   return run ? out + esc(run, true) : out;
 };
 
-// Re-emit HTML from columns, mirroring render_node (fragment mode).
-function emit(d, i, out) {
-  const t = d.type[i], kids = (p) => { for (let j = i+1; j < d.skip[i]; j = d.skip[j]) emit(d, j, p); };
+// Concatenate a run of chunk children, honouring each chunk's join code (JOIN_*
+// in parser.c, carried in `level` on TEXT): the byte a run renders that the
+// document does not contain -- a code span's hard-wrap space, a code block's
+// blank interior line.
+const JOIN = ['', ' ', '\n'];
+const chunks = (d, i) => {
+  let t = '';
+  for (let j = d.fieldsEnd(i); j < d.skip(i); j = d.skip(j)) t += JOIN[d.level(j)] + d.txt(j);
+  return t;
+};
+
+// Backslash unescaping for a link destination/title, mirroring render.c's
+// destination_unescape: the flat AST stores the raw source slice.
+const ESCAPEE = new Set([...`\\\`*_{}[]()#+-.!`]);
+const unescape = s => {
+  let out = '';
+  for (let i = 0; i < s.length; i += 1) {
+    if (s[i] === '\\' && i + 1 < s.length && ESCAPEE.has(s[i + 1])) { out += s[++i]; continue; }
+    out += s[i];
+  }
+  return out;
+};
+
+// Reference definitions are preserved in the flat AST and links are left
+// unresolved, so build the label table here. render.c's collect_refs prepends,
+// making the LAST definition win; match that. Labels compare case-insensitively.
+function refTable(d) {
+  const m = new Map();
+  for (let i = 0; i < d.n; i += 1) {
+    if (d.type(i) !== T.REF_DEF) continue;
+    const l = d.link(i);
+    m.set(l.label.toLowerCase(), { url: l.url, title: l.title });
+  }
+  return m;
+}
+
+// Resolve a LINK/IMAGE to {url, title}, or null when a reference has no
+// definition (the caller then re-emits the literal source text).
+function resolve(d, i, refs) {
+  const style = d.level(i), l = d.link(i);
+  let url = l.url, title = l.title;
+  if (style === REF.AUTOLINK_EMAIL) return { url: 'mailto:' + url, title };
+  if (style !== REF.INLINE) {
+    const r = refs.get(l.label.toLowerCase());
+    if (!r) return null;
+    url = r.url; title = r.title;
+  }
+  return { url: unescape(url), title };
+}
+
+// The literal source text of an unresolved reference: the bracketed content plus
+// the style-specific tail (mirrors render.c's render_ref_literal).
+function refLiteral(d, i, out, emitKids) {
+  if (d.type(i) === T.IMAGE) out.push('![' + esc(chunks(d, i), false));
+  else { out.push('['); emitKids(); }
+  out.push(']');
+  const style = d.level(i);
+  if (style === REF.FULL) out.push('[' + esc(d.link(i).label, false) + ']');
+  else if (style === REF.COLLAPSED) out.push('[]');
+}
+
+// Re-emit HTML from the flat AST, mirroring render_node (fragment mode).
+function emit(d, i, out, refs) {
+  const t = d.type(i);
+  const kids = (p) => { for (let j = d.fieldsEnd(i); j < d.skip(i); j = d.skip(j)) emit(d, j, p, refs); };
   switch (t) {
-    case T.DOC: { let first = 1; for (let j = i+1; j < d.skip[i]; j = d.skip[j]) { if (!first) out.push('\n\n'); first = 0; emit(d, j, out); } return; }
+    case T.DOC: { let first = 1;
+      for (let j = i + 1; j < d.skip(i); j = d.skip(j)) {
+        if (d.type(j) === T.REF_DEFS) continue; // non-visual
+        if (!first) out.push('\n\n'); first = 0; emit(d, j, out, refs);
+      } return; }
     case T.PARAGRAPH: out.push('<p>'); kids(out); out.push('</p>'); return;
-    case T.HEADER: out.push('<h'+d.aux[i]+'>'); kids(out); out.push('</h'+d.aux[i]+'>'); return;
-    case T.TEXT: out.push(esc(sl(d.text[i], d.textLen[i]), false)); return;
+    case T.HEADER: out.push('<h'+d.level(i)+'>'); kids(out); out.push('</h'+d.level(i)+'>'); return;
+    case T.TEXT: out.push(esc(d.txt(i), false)); return;
     case T.EMPH: out.push('<em>'); kids(out); out.push('</em>'); return;
     case T.STRONG: out.push('<strong>'); kids(out); out.push('</strong>'); return;
-    case T.CODE_SPAN: out.push('<code>'+escCode(sl(d.text[i], d.textLen[i]))+'</code>'); return;
-    case T.LINK: { if (d.aux[i] & 0x100) { out.push('['); kids(out); out.push(']'); const style=d.aux[i]>>9; if(style===1) out.push('['+esc(sl(d.title[i],d.titleLen[i]),false)+']'); else if(style===2) out.push('[]'); return; } out.push('<a href="'+escHref(sl(d.url[i],d.urlLen[i]))+'"');
-      if (d.titleLen[i] > 0) out.push(' title="'+esc(sl(d.title[i],d.titleLen[i]),true)+'"');
+    case T.CODE_SPAN: out.push('<code>'+escCode(chunks(d,i))+'</code>'); return;
+    case T.LINK: {
+      const r = resolve(d, i, refs);
+      if (!r) { refLiteral(d, i, out, () => kids(out)); return; }
+      out.push('<a href="'+escHref(r.url)+'"');
+      if (r.title.length) out.push(' title="'+esc(r.title,true)+'"');
       out.push('>'); kids(out); out.push('</a>'); return; }
-    case T.IMAGE: { if (d.aux[i] & 0x100) { out.push('!['+esc(sl(d.text[i],d.textLen[i]),false)+']'); const style=d.aux[i]>>9; if(style===1) out.push('['+esc(sl(d.title[i],d.titleLen[i]),false)+']'); else if(style===2) out.push('[]'); return; } out.push('<img src="'+escHref(sl(d.url[i],d.urlLen[i]))+'" alt="'+esc(sl(d.text[i],d.textLen[i]),true));
-      if (d.titleLen[i] > 0) out.push(' title="'+esc(sl(d.title[i],d.titleLen[i]),true));
+    case T.IMAGE: {
+      const r = resolve(d, i, refs);
+      if (!r) { refLiteral(d, i, out, () => kids(out)); return; }
+      out.push('<img src="'+escHref(r.url)+'" alt="'+esc(chunks(d,i),true));
+      if (r.title.length) out.push('" title="'+esc(r.title,true));
       out.push('" />'); return; }
     case T.HR: out.push('<hr />'); return;
-    case T.CODE_BLOCK: { out.push('<pre><code>'); let txt='';
-      if (d.skip[i] > i+1) for (let j=i+1;j<d.skip[i];j=d.skip[j]) txt += sl(d.text[j],d.textLen[j]);
-      else txt = sl(d.text[i],d.textLen[i]); out.push(escCode(txt)); out.push('</code></pre>'); return; }
+    case T.CODE_BLOCK: { const txt = d.skip(i) > i+1 ? chunks(d,i) : d.txt(i);
+      out.push('<pre><code>'+escCode(txt)+'</code></pre>'); return; }
     case T.BLOCKQUOTE: out.push('<blockquote>'); kids(out); out.push('</blockquote>'); return;
-    case T.LIST: out.push((d.aux[i]&2)?'<ol>':'<ul>'); kids(out); out.push((d.aux[i]&2)?'</ol>':'</ul>'); return;
+    case T.LIST: { const ol = (d.aux(i) & 1) !== 0; // bit0 ordered, bit1 loose
+      out.push(ol?'<ol>':'<ul>'); kids(out); out.push(ol?'</ol>':'</ul>'); return; }
     case T.LIST_ITEM: { out.push('<li>');
-      if (d.aux[i]&1) kids(out);
-      else for (let j=i+1;j<d.skip[i];j=d.skip[j]) { if (d.type[j]===T.PARAGRAPH) { for (let k=j+1;k<d.skip[j];k=d.skip[k]) emit(d,k,out); } else emit(d,j,out); }
+      if (d.aux(i) & 2) kids(out); // loose
+      else for (let j=i+1;j<d.skip(i);j=d.skip(j)) {
+        if (d.type(j)===T.PARAGRAPH) { for (let k=j+1;k<d.skip(j);k=d.skip(k)) emit(d,k,out,refs); }
+        else emit(d,j,out,refs);
+      }
       out.push('</li>'); return; }
-    case T.HTML: { if (d.skip[i] > i+1) for (let j=i+1;j<d.skip[i];j=d.skip[j]) out.push(sl(d.text[j],d.textLen[j])); else out.push(sl(d.text[i],d.textLen[i])); return; }
+    case T.HTML: { if (d.skip(i) > i+1) for (let j=i+1;j<d.skip(i);j=d.skip(j)) out.push(d.txt(j));
+      else out.push(d.txt(i)); return; }
     case T.LINE_BREAK: out.push('<br />'); return;
     case T.SPAN: kids(out); return;
-    case T.CUSTOM: if (d.textLen[i] > 0) out.push(sl(d.text[i],d.textLen[i])); return;
+    case T.CUSTOM: if (d.len(i) > 0) out.push(d.txt(i)); return;
+    case T.REF_DEFS: case T.REF_DEF: return; // produce no HTML
   }
 }
 
@@ -110,10 +225,16 @@ for (const [name, md] of [
   ['unresolved-reference', 'x [missing][nope] y'],
   ['entities', '[x](/a&amp;b "t&amp;q") &amp;'],
   ['pct-encoded-url', '[a](/föö "t") ![b](/x%20y) [c](/a$b&c) [d](/u)'],
+  // Content held by chunk children rather than one raw_text slice: the seam
+  // cases are the reason for that shape, so cover them over the wire.
+  ['code-span-seam', 'a `one\ntwo\nthree` b'],
+  ['code-span-seam-quoted', '> a `code\n> b` end'],
+  ['image-alt-seam', 'x ![alt\ntext](/u) y'],
+  ['entity-seam', 'a &amp;\n&amp;amp; b'],
 ]) {
   const want = mmConvert(md);          // reference HTML string
   const d = dom(md);                   // SoA columns (separate call, fresh layout)
-  const out = []; emit(d, 0, out);
+  const out = []; emit(d, 0, out, refTable(d));
   const got = out.join('');
   if (got === want) { console.log(`${name}: PASS (${d.n} nodes)`); }
   else {

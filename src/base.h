@@ -83,6 +83,21 @@ static inline isize bits_next(const u64 *bm, isize pos, isize limit) {
     return r < limit ? r : limit;
 }
 
+// Set bits in [pos, limit). Only instrumentation calls this (BENCH_STATS), so it
+// stays a plain word-at-a-time popcount; being static inline it emits nothing in
+// a normal build.
+static inline isize bits_count(const u64 *bm, isize pos, isize limit) {
+    if (pos >= limit) return 0;
+    isize w = pos >> 6, lw = (limit - 1) >> 6, c = 0;
+    u64 m = bm[w] & (~0ULL << (pos & 63));
+    while (w < lw) {
+        c += __builtin_popcountll(m);
+        m = bm[++w];
+    }
+    u64 hi = (limit & 63) ? (~0ULL >> (64 - (limit & 63))) : ~0ULL;
+    return c + __builtin_popcountll(m & hi);
+}
+
 #if defined(__aarch64__)
 // 1 bit per byte of v, set iff the byte is nonzero: pack a 16-lane compare
 // result to a u64 (low 16 bits used). Shared by the escape and inline scans.
@@ -215,12 +230,21 @@ static inline b32 char_is_alnum(u8 c) { return char_is_alpha(c) || char_is_digit
 static inline u8 ascii_lower(u8 c) { return (c >= 'A' && c <= 'Z') ? (u8)(c + 32) : c; }
 
 // -----------------------------------------------------------------------------
-// Arena (bump allocator, zero-is-initialization)
+// Arena (double-ended bump allocator, zero-is-initialization)
 // arena_alloc returns zeroed memory, so a zeroed struct is always a valid value.
+//
+// Two regions grow toward each other out of one caller buffer and meet at
+// exhaustion: [base, ptr) from the head via arena_alloc, and [end, base + size)
+// from the tail via arena_alloc_tail. Neither side needs its share fixed in
+// advance, which is the point — a fixed split has to guess the ratio, and
+// guessing wrong wastes real memory on wasm, where linear memory is grown rather
+// than reserved. Use the head for the one allocation that must come back as a
+// single contiguous array, and the tail for everything else.
 // -----------------------------------------------------------------------------
 typedef struct Arena {
     u8 *base;
-    u8 *ptr;
+    u8 *ptr;   // head bump: [base, ptr) is allocated
+    u8 *end;   // tail bump: [end, base + size) is allocated
     isize size;
     int oom; // sticky: set once any allocation fails, so callers can bail
 } Arena;
@@ -231,11 +255,16 @@ static inline Arena *arena_init(void *buf, isize size) {
     uintptr_t raw = (uintptr_t)buf;
     uintptr_t aligned = (raw + (ARENA_ALIGN - 1)) & ~(uintptr_t)(ARENA_ALIGN - 1);
     isize pad = (isize)(aligned - raw);
-    if (!buf || size < pad + (isize)sizeof(Arena) + ARENA_ALIGN) return NULL;
+    // Round the header's size up so base is itself ARENA_ALIGN-aligned: both
+    // bump ends align to that boundary, and a tail allocation rounds *down*, so
+    // an unaligned base would make the two regions unable to meet exactly.
+    isize hdr = ((isize)sizeof(Arena) + (ARENA_ALIGN - 1)) & ~(isize)(ARENA_ALIGN - 1);
+    if (!buf || size < pad + hdr + ARENA_ALIGN) return NULL;
     Arena *a = (Arena *)aligned;
-    a->base = (u8 *)aligned + sizeof(Arena);
+    a->base = (u8 *)aligned + hdr;
     a->ptr  = a->base;
-    a->size = size - pad - (isize)sizeof(Arena);
+    a->size = size - pad - hdr;
+    a->end  = a->base + a->size;
     a->oom  = 0;
     return a;
 }
@@ -251,7 +280,7 @@ static inline void *arena_alloc_nozero(Arena *a, isize n) {
     uintptr_t cur = (uintptr_t)a->ptr;
     uintptr_t aligned = (cur + (ALIGN - 1)) & ~(uintptr_t)(ALIGN - 1);
     isize pad = (isize)(aligned - cur);
-    if (a->ptr + pad + n > a->base + a->size) { a->oom = 1; return NULL; } // out of memory
+    if (a->ptr + pad + n > a->end) { a->oom = 1; return NULL; } // meets the tail
     a->ptr += pad;
     void *p = a->ptr;
     a->ptr += n;
@@ -264,6 +293,26 @@ static inline void *arena_alloc(Arena *a, isize n) {
     return p;
 }
 
+// Bump down from the tail. Same contract as arena_alloc_nozero otherwise: the
+// caller must fully initialize the bytes before any read. Alignment rounds the
+// base of the block down, so the returned pointer is 16-byte aligned like the
+// head allocator's.
+static inline void *arena_alloc_tail_nozero(Arena *a, isize n) {
+    if (n < 0) return NULL;
+    enum { ALIGN = 16 };
+    if (n > a->end - a->ptr) { a->oom = 1; return NULL; } // no room before the head
+    uintptr_t aligned = ((uintptr_t)a->end - (uintptr_t)n) & ~(uintptr_t)(ALIGN - 1);
+    if ((u8 *)aligned < a->ptr) { a->oom = 1; return NULL; }
+    a->end = (u8 *)aligned;
+    return a->end;
+}
+
+static inline void *arena_alloc_tail(Arena *a, isize n) {
+    void *p = arena_alloc_tail_nozero(a, n);
+    if (p) mem_zero(p, n);
+    return p;
+}
+
 // -----------------------------------------------------------------------------
 // Bench-only event counters (-DBENCH_STATS, set by STATS=1 in build.sh): plain
 // u64 adds at a few hot sites, compiled out otherwise. Read/reset by bench.c.
@@ -271,8 +320,11 @@ static inline void *arena_alloc(Arena *a, isize n) {
 #ifdef BENCH_STATS
 static struct {
     u64 graf_single, graf_zc, graf_multi; // graf builds: single-line / multi-line zero-copy / arena copy
-    u64 graf_copy_bytes, graf_toks_out;   // bytes copied / tokens after rebase
+    u64 graf_copy_bytes, graf_toks_out;   // bytes copied / tokens emitted
+    u64 hop_tries, hop_hits, hop_lines;   // stop-map hop: attempts / advances / lines swallowed
+    u64 hop_loop_lines;                   // paragraph lines the per-line loop handled instead
     u64 esc_calls, esc_bitmap, esc_short, esc_bytes; // html_escape: total / bitmap path / len<16 / bytes in
+    u64 esc_cand, esc_real, esc_fp_quote, esc_fp_entity; // candidates examined / escaped / '"' in text / kept entity
     u64 buf_writes, buf_bytes;          // buf_write calls / bytes appended
     u64 entity_checks;                  // entity_len calls
 } g_bstat;

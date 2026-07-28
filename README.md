@@ -13,8 +13,8 @@ It parses Markdown into a document tree and ships a renderer for HTML.
     including `wasm32` with no runtime shims.
 -   **No build system** Single translation unit, one compiler invocation,
     no build system or link step. The same source compiles to native or wasm.
--   **Fast.** A typical web article (~10 KB) parses and renders in ~6.9 µs;
-    a book (Moby-Dick, 1.2 MB) in ~0.32 ms on an M3 Pro. See
+-   **Fast.** A real-world article (~7 KB) parses and renders in ~4 µs; a book
+    (Moby-Dick, 1.2 MB) in ~0.33 ms on an M3 Pro. See
     [Performance](#performance).
 
 ## Quick start
@@ -59,8 +59,10 @@ Known limits:
 
 TODO:
 
--   Recheck `md_flatten_arena` throughput on `mobydick-hard.md`: one
-    before/after run showed a ~4.4% drop while parse-and-render stayed flat.
+-   A link url/title/label that spans a soft-wrap seam renders empty, so a
+    multi-line reference definition fails its lookup. Now that these are child
+    nodes they could carry the value as several chunks, the way link text
+    already does.
 
 ## Embedding
 
@@ -74,9 +76,11 @@ public surface is `src/parser.h`, and the consumer roots (`src/mausmark.c`,
 invocation; there is no library to install.
 
     ./build.sh test                # build + run the test harness
+    ./build.sh spec                # CommonMark conformance (gated; needs node)
     ./build.sh bench [input-file]  # build + run the benchmark (default: mobydick.md)
     ./build.sh cli                 # build ./mausmark
     ./build.sh wasm                # build web/mausmark.wasm (browser demo in web/)
+    ./build.sh wasm-check          # SIMD vs scalar wasm + JS-DOM equivalence
 
 The wasm target uses Homebrew `llvm` + `lld` (Apple clang ships no wasm
 backend); override with `WASM_CC` / `WASM_LD_DIR`.
@@ -90,17 +94,17 @@ Strict mode (lint + Address/UB sanitizers, warnings as errors):
 Measured on an M3 Pro over cache-resident inputs (`./build.sh bench <file>`
 reproduces; sanitizer-free build, median of 5).
 
-| Input                                           | to AST   | to HTML | vs memcpy |
-|-------------------------------------------------|---------:|--------:|----------:|
-| `mobydick.md` (1.2 MB, prose ~183 B/line)       | 5.6 GB/s | 3.6 GB/s (~0.32 ms) | ~21× |
-| `mobydick-hard.md` (1.2 MB, wrapped ~62 B/line) | 3.9 GB/s | 2.6 GB/s (~0.45 ms) | ~31× |
+| Input                                                | to AST   | to HTML             | vs memcpy |
+|------------------------------------------------------|---------:|--------------------:|----------:|
+| `mobydick.md` (1.2 MB, prose ~183 B/line)            | 5.2 GB/s | 3.5 GB/s (~0.33 ms) |      ~22× |
+| `mobydick-hard.md` (1.2 MB, wrapped ~62 B/line)      | 4.2 GB/s | 2.6 GB/s (~0.44 ms) |      ~30× |
+| 10 real articles, mean 6.8 KB (link/ref-heavy)       | 2.3 GB/s | 1.6 GB/s (~4.2 µs)  |      ~51× |
 
-A typical web article (~10 KB, link/refdef-dense) parses and renders at
-~1.5 GB/s (~6.9 µs).
+Sizing the arena: the document is 16 B per node — 130 KB for Moby-Dick's 8346
+nodes, ~0.1× the input. Total arena use after parse and render is ~0.8× the input
+for a book and ~1.3× for a small article.
 
-The wasm build runs at roughly two-thirds of native speed: parsing the same
-fixtures to a DOM-ready tree in V8 (Node, same machine) runs at ~2.5 and
-~1.7 GB/s.
+The wasm build runs at ~0.55–0.65× native speed, on every input tested.
 
 ## Status
 

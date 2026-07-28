@@ -15,22 +15,28 @@
 #include "parser.c"
 #include "render.c"
 
-// Parse markdown and flatten it to SoA columns for the JS DOM builder. The
-// browser demo uses this: it renders from the columns in JS. Parse and flatten
-// each re-init their arena, so they take separate regions: the tree lives in
-// p_arena, the columns (and the MdDom header) in f_arena. The columns hold
-// slice pointers into in / p_arena, both of which stay live. Returns the MdDom
-// header's offset in linear memory (JS reads n + column base offsets from it),
-// or -1 on parse / flatten failure.
+// Parse markdown and hand JS the flat index AST, which md_parse produces
+// directly out of p_arena. There is no second arena: the node array IS the parse
+// result, so nothing is flattened into a separate buffer.
+//
+// The array is a pure structural index over `in`: every text field is a (offset,
+// length) pair into the input buffer, not a pointer, so JS resolves content
+// against the same bytes it uploaded. It is also lossless -- reference
+// definitions are present and links are left unresolved -- so the JS side owns
+// label lookup, "mailto:" for email autolinks, and destination unescaping. In
+// exchange it gets `level` (the REF_* style), which the old SoA columns could
+// not express at all.
+//
+// Returns the MdDoc header's offset in linear memory: two i32 on wasm32 -- nodes
+// pointer and node count. Or -1 on failure. There is no second array to read: a
+// link's url/title/label are the leading children of its node (NODE_URL /
+// NODE_TITLE / NODE_LABEL), so the node array alone carries the whole document.
 __attribute__((export_name("mm_parse_dom")))
-int mm_parse_dom(char *in, int in_len, void *p_arena, int p_size,
-                 void *f_arena, int f_size) {
+int mm_parse_dom(char *in, int in_len, void *p_arena, int p_size) {
     String input = {(u8 *)in, (isize)in_len};
-    Node *doc = md_parse(input, p_arena, (isize)p_size);
+    MdDoc *doc = md_parse(input, p_arena, (isize)p_size);
     if (!doc) return -1;
-    MdDom *d = md_flatten_dom(doc, f_arena, (isize)f_size);
-    if (!d) return -1;
-    return (int)(isize)d; // wasm32: pointer == offset into linear memory
+    return (int)(isize)doc; // wasm32: pointer == offset into linear memory
 }
 
 // Parse markdown straight to an HTML string in a caller-provided output
@@ -42,7 +48,7 @@ __attribute__((export_name("mm_to_html")))
 int mm_to_html(char *in, int in_len, void *p_arena, int p_size,
                char *out, int out_len, int mode) {
     String input = {(u8 *)in, (isize)in_len};
-    Node *doc = md_parse(input, p_arena, (isize)p_size);
+    MdDoc *doc = md_parse(input, p_arena, (isize)p_size);
     if (!doc) return -1;
     return (int)md_render_html(doc, out, (isize)out_len, (MdHtmlMode)mode);
 }

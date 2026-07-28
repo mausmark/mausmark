@@ -7,10 +7,9 @@
 // memory-copy baseline. Target: source -> HTML within 10x of memcpy.
 // Then, nested under those, the parts each decomposes into.
 //
-// source -> AST is md_parse, not md_parse + md_flatten_arena: the pointer tree
-// is what every renderer consumes, so it is the AST anything downstream sees.
-// DocArena is a derived compaction with no in-tree reader yet, so it nests
-// rather than standing beside them.
+// source -> AST is md_parse, which produces MdDoc: the flat node array the
+// renderers read directly. There is no second representation and no conversion
+// on the render path.
 //
 // It calls md_parse / md_render_html directly (not md_to_html) so the timed
 // loop reuses one allocation instead of paying md_to_html's per-call
@@ -117,13 +116,12 @@ static const char *node_names[] = {
     "DOC", "PARAGRAPH", "HEADER", "BLOCKQUOTE", "LIST", "LIST_ITEM",
     "CODE_BLOCK", "HR", "TEXT", "EMPH", "STRONG", "CODE_SPAN", "LINK",
     "IMAGE", "HTML", "LINE_BREAK", "SPAN", "CUSTOM", "REF_DEFS", "REF_DEF",
+    "URL", "TITLE", "LABEL",
 };
 
-static void count_nodes(Node *nd, isize *by_type) {
-    for (; nd; nd = nd->next_sibling) {
-        if (nd->type < countof(node_names)) by_type[nd->type]++;
-        if (nd->first_child) count_nodes(nd->first_child, by_type);
-    }
+static void count_nodes(MdDoc *doc, isize *by_type) {
+    for (isize i = 0; i < doc->node_count; i += 1)
+        if (doc->nodes[i].type < countof(node_names)) by_type[doc->nodes[i].type]++;
 }
 
 // In-process PC sampler (MAUSMARK_PCSAMP=1 with a finite MAUSMARK_PROF count):
@@ -234,18 +232,9 @@ int main(int argc, char **argv) {
     if (!arena || !out || !cp) { fprintf(stderr, "bench: out of memory\n"); return 1; }
 
     // Correctness gate: one parse must succeed before timing anything.
-    Node *doc = md_parse(input, arena, arena_size);
+    MdDoc *doc = md_parse(input, arena, arena_size);
     if (!doc) { fprintf(stderr, "bench: parse failed (arena too small for %ld bytes)\n", n); return 1; }
     md_render_html(doc, out, out_cap, MD_HTML_FRAGMENT);
-
-    // DocArena flatten scratch: same sizing convention as test.c's fixture
-    // tests (nc*64 + n/4 + 1 MiB headroom for Node16 + LinkData16 + splitting).
-    isize da_scratch_size = md_node_count(doc) * 64 + n / 4 + (1 << 20);
-    void *da_scratch = malloc((size_t)da_scratch_size);
-    if (!da_scratch) { fprintf(stderr, "bench: out of memory\n"); return 1; }
-    if (!md_flatten_arena(doc, (const u8 *)src, n, da_scratch, da_scratch_size)) {
-        fprintf(stderr, "bench: flatten failed (scratch too small for %ld bytes)\n", n); return 1;
-    }
 
     // Profiling mode: a tight per-phase loop for an external sampler (samply/
     // sample/xctrace). MAUSMARK_PROF=[phase][:count] with phase one of
@@ -269,10 +258,10 @@ int main(int argc, char **argv) {
                                   g_sink += ns.nl ? (u32)ns.nl[0] : 0u; }); break;
             case 'r': PROF_LOOP({ md_render_html(doc, out, out_cap, MD_HTML_FRAGMENT);
                                   g_sink += (u32)(u8)out[0]; }); break;
-            case 'c': PROF_LOOP({ Node *d = md_parse(input, arena, arena_size);
+            case 'c': PROF_LOOP({ MdDoc *d = md_parse(input, arena, arena_size);
                                   md_render_html(d, out, out_cap, MD_HTML_FRAGMENT);
                                   g_sink += (u32)(u8)out[0]; }); break;
-            default:  PROF_LOOP({ Node *d = md_parse(input, arena, arena_size);
+            default:  PROF_LOOP({ MdDoc *d = md_parse(input, arena, arena_size);
                                   g_sink += d ? 1u : 0u; }); break;
             }
 #undef PROF_LOOP
@@ -288,7 +277,6 @@ int main(int argc, char **argv) {
     double mb = (double)n / (1024.0 * 1024.0);
     double parse_med, parse_lo, parse_hi;
     double rptr_med, rptr_lo, rptr_hi;
-    double flat_med, flat_lo, flat_hi;
     double comb_med, comb_lo, comb_hi;
     double base_med, base_lo, base_hi;
 
@@ -303,24 +291,17 @@ int main(int argc, char **argv) {
 
     // Parse only (re-inits the arena each call).
     TIME_PHASE(parse_med, parse_lo, parse_hi,
-               { Node *d = md_parse(input, arena, arena_size); g_sink += d ? 1u : 0u; });
+               { MdDoc *d = md_parse(input, arena, arena_size); g_sink += d ? 1u : 0u; });
 
     // Render only, pointer tree. Parse once and keep doc valid in the arena.
     doc = md_parse(input, arena, arena_size);
     TIME_PHASE(rptr_med, rptr_lo, rptr_hi,
                { md_render_html(doc, out, out_cap, MD_HTML_FRAGMENT); g_sink += (u32)(u8)out[0]; });
 
-    // Flatten only (index-based DocArena, see parser.h). Same parsed doc as
-    // render ptr above; re-inits da_scratch each call, mirroring how the
-    // parse-only phase re-inits arena each call.
-    DocArena *da = NULL;
-    TIME_PHASE(flat_med, flat_lo, flat_hi,
-               { da = md_flatten_arena(doc, (const u8 *)src, n, da_scratch, da_scratch_size);
-                 g_sink += da ? (u32)da->node_count : 0u; });
 
     // Combined parse+render (reparses the arena; doc/f are stale after this).
     TIME_PHASE(comb_med, comb_lo, comb_hi,
-               { Node *d = md_parse(input, arena, arena_size);
+               { MdDoc *d = md_parse(input, arena, arena_size);
                  md_render_html(d, out, out_cap, MD_HTML_FRAGMENT);
                  g_sink += (u32)(u8)out[0]; });
 
@@ -334,19 +315,15 @@ int main(int argc, char **argv) {
     double t_rptr  = 1.0 / rptr_med;
     double render_share = t_rptr / (t_parse + t_rptr);
 
-    // DocArena size, from the last timed flatten above (da_scratch is a
-    // buffer separate from `arena`, so it's unaffected by the reparse the
-    // combined phase just did).
-    isize da_bytes = da ? da->node_count * (isize)sizeof(Node16) +
-                          da->link_data_count * (isize)sizeof(LinkData16) +
-                          (isize)sizeof(DocArena)
-                        : 0;
+    // Node array size, straight off the parse result. One array is all there is:
+    // a link's url/title/label are child nodes, so they are already counted.
+    isize da_bytes = doc ? doc->node_count * (isize)sizeof(MdNode) + (isize)sizeof(MdDoc)
+                         : 0;
 
     // Two levels: the two end-to-end pipelines a caller actually runs, then the
-    // parts each decomposes into. "source -> AST" is md_parse: the pointer tree
-    // is what every renderer consumes, so it is the AST anything downstream
-    // sees. DocArena is a derived compaction with no in-tree reader yet, so it
-    // nests under the AST rather than standing beside it.
+    // parts each decomposes into. "source -> AST" is md_parse, which writes the
+    // node array the renderers read directly -- there is no second representation
+    // and nothing is converted between the two.
     double x_ast  = base_med / parse_med;
     double x_html = base_med / comb_med;
 
@@ -379,15 +356,11 @@ int main(int argc, char **argv) {
     printf("    render       %9.0f MB/s %8.1f us  %5.0f%% of HTML  +-%.1f%%  (from a parsed doc)\n\n",
            rptr_med, mb / rptr_med * 1e6, render_share * 100.0, SPREAD(rptr_lo, rptr_hi, rptr_med));
 
-    printf("  DocArena  (index AST; storage format, nothing renders from it yet)\n");
-    printf("    flatten      %9.0f MB/s %8.1f us  %5.0f%% of AST   +-%.1f%%  (from a parsed doc)\n",
-           flat_med, mb / flat_med * 1e6,
-           (1.0 / flat_med) / (1.0 / parse_med) * 100.0, SPREAD(flat_lo, flat_hi, flat_med));
-    printf("    size         %9.0f KB           %lld x %lld B + %lld links x %lld B, %.2f B/input-byte\n",
-           (double)da_bytes / 1024.0, (long long)(da ? da->node_count : 0), (long long)sizeof(Node16),
-           (long long)(da ? da->link_data_count : 0), (long long)sizeof(LinkData16),
-           (double)da_bytes / (double)n);
-    printf("    vs AoS       %9.2fx smaller\n\n", (double)(nodes * node_sz) / (double)da_bytes);
+    printf("  node array\n");
+    printf("    size         %9.0f KB           %lld x %lld B, %.2f B/input-byte\n",
+           (double)da_bytes / 1024.0, (long long)(doc ? doc->node_count : 0),
+           (long long)sizeof(MdNode), (double)da_bytes / (double)n);
+
     #undef SPREAD
 
     // Event report: one fresh parse + render, counted. Histograms are free
@@ -396,15 +369,25 @@ int main(int argc, char **argv) {
 #ifdef BENCH_STATS
         mem_zero(&g_bstat, sizeof g_bstat);
 #endif
-        Node *d1 = md_parse(input, arena, arena_size);
+        MdDoc *d1 = md_parse(input, arena, arena_size);
         md_render_html(d1, out, out_cap, MD_HTML_FRAGMENT);
 
-        // Arena header sits at the aligned start of the malloc'd buffer.
+        // Arena header sits at the aligned start of the malloc'd buffer. The
+        // main arena is double-ended: the head is the node array and nothing
+        // else, the tail is everything else that outlives the parse (scan
+        // bitmaps, link data, graf copies, render caches). Report both — head
+        // alone would look like the parse got dramatically cheaper when work
+        // merely moved to the other end.
         Arena *ar = (Arena *)(((uintptr_t)arena + 15) & ~(uintptr_t)15);
+        isize head = ar->ptr - ar->base;
+        isize tail = (ar->base + ar->size) - ar->end;
         printf("  arena\n");
+        printf("    head         %9lld KB           %.1fx input, nodes\n",
+               (long long)(head / 1024), (double)head / (double)n);
+        printf("    tail         %9lld KB           %.1fx input, bitmaps/links/copies/caches\n",
+               (long long)(tail / 1024), (double)tail / (double)n);
         printf("    used         %9lld KB           %.1fx input, after parse+render\n\n",
-               (long long)((ar->ptr - ar->base) / 1024),
-               (double)(ar->ptr - ar->base) / (double)n);
+               (long long)((head + tail) / 1024), (double)(head + tail) / (double)n);
 
         isize by_type[countof(node_names)] = {0};
         count_nodes(d1, by_type);
@@ -414,9 +397,24 @@ int main(int argc, char **argv) {
 
 #ifdef BENCH_STATS
         printf("\n  event counters  (parse+render of one doc)\n");
+        printf("    graf builds     %8llu single-line, %llu multi-line zero-copy, %llu arena copy (%llu B copied)\n",
+               (unsigned long long)g_bstat.graf_single, (unsigned long long)g_bstat.graf_zc,
+               (unsigned long long)g_bstat.graf_multi, (unsigned long long)g_bstat.graf_copy_bytes);
+        printf("    tokens out      %8llu (%.3f per input byte; the array reserves ~2)\n",
+               (unsigned long long)g_bstat.graf_toks_out, (double)g_bstat.graf_toks_out / (double)n);
+        printf("    stop-map hop    %8llu tries, %llu hits (%.0f%%), %llu lines swallowed (%.1f per hit)\n",
+               (unsigned long long)g_bstat.hop_tries, (unsigned long long)g_bstat.hop_hits,
+               g_bstat.hop_tries ? 100.0 * (double)g_bstat.hop_hits / (double)g_bstat.hop_tries : 0.0,
+               (unsigned long long)g_bstat.hop_lines,
+               g_bstat.hop_hits ? (double)g_bstat.hop_lines / (double)g_bstat.hop_hits : 0.0);
+        printf("    para lines      %8llu hopped, %llu through the per-line loop\n",
+               (unsigned long long)g_bstat.hop_lines, (unsigned long long)g_bstat.hop_loop_lines);
         printf("    html_escape     %8llu calls (%llu bitmap-path, %llu len<16), %llu bytes in\n",
                (unsigned long long)g_bstat.esc_calls, (unsigned long long)g_bstat.esc_bitmap,
                (unsigned long long)g_bstat.esc_short, (unsigned long long)g_bstat.esc_bytes);
+        printf("      candidates    %8llu examined, %llu escaped, %llu false '\"', %llu kept entity\n",
+               (unsigned long long)g_bstat.esc_cand, (unsigned long long)g_bstat.esc_real,
+               (unsigned long long)g_bstat.esc_fp_quote, (unsigned long long)g_bstat.esc_fp_entity);
         printf("    buf_write       %8llu calls, %llu bytes (%.1f B/call)\n",
                (unsigned long long)g_bstat.buf_writes, (unsigned long long)g_bstat.buf_bytes,
                g_bstat.buf_writes ? (double)g_bstat.buf_bytes / (double)g_bstat.buf_writes : 0.0);
@@ -425,6 +423,6 @@ int main(int argc, char **argv) {
     }
 
     (void)g_sink;
-    free(da_scratch); free(cp); free(out); free(arena); free(src);
+    free(cp); free(out); free(arena); free(src);
     return 0; // informational, like the conformance check
 }

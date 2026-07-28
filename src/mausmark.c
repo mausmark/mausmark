@@ -35,7 +35,7 @@ isize md_to_html(String input, char *output, isize output_len, MdHtmlMode mode) 
     }
     if (!g_arena) return -1;
 
-    Node *doc = md_parse(input, g_arena, g_arena_size);
+    MdDoc *doc = md_parse(input, g_arena, g_arena_size);
     isize len = doc ? md_render_html(doc, output, output_len, mode) : -1;
     os_decommit(g_arena, g_arena_size); // release pages, keep the reservation
     return len;
@@ -101,7 +101,7 @@ static int run_format(String prog, String path) {
     }
 
     String input = {src, n};
-    Node *doc_a = md_parse(input, arena_a, arena_size);
+    MdDoc *doc_a = md_parse(input, arena_a, arena_size);
     if (!doc_a) {
         eprint(prog);
         eprint(S(": parse failed\n"));
@@ -115,7 +115,7 @@ static int run_format(String prog, String path) {
     }
 
     String formatted = {(u8 *)out, wrote};
-    Node *doc_b = md_parse(formatted, arena_b, arena_size);
+    MdDoc *doc_b = md_parse(formatted, arena_b, arena_size);
     if (!doc_b || !md_ast_equal(doc_a, doc_b)) {
         eprint(prog);
         eprint(S(": format round-trip mismatch (AST changed); refusing to emit\n"));
@@ -133,7 +133,6 @@ int main(int argc, char **argv) {
     }
 
     MdHtmlMode mode = MD_HTML_FRAGMENT;
-    int tgmd = 0;
     String path = {0};
     for (int i = 1; i < argc; i += 1) {
         if (argv[i][0] == '-' && argv[i][1]) {
@@ -141,12 +140,10 @@ int main(int argc, char **argv) {
                 mode = (MdHtmlMode)((unsigned)mode & ~(unsigned)MD_HTML_FRAGMENT);
             } else if (argv[i][1] == '-' && argv[i][2] == 'c' /* --cm */) {
                 mode = (MdHtmlMode)(mode | MD_HTML_CM);
-            } else if (argv[i][1] == '-' && argv[i][2] == 't' /* --tgmd */) {
-                tgmd = 1;
             } else {
                 eprint(S("usage: "));
                 eprint(prog);
-                eprint(S(" [--full] [--cm] [--tgmd] [file] | "));
+                eprint(S(" [--full] [--cm] [file] | "));
                 eprint(prog);
                 eprint(S(" format [file]\n"));
                 return 2;
@@ -184,35 +181,11 @@ int main(int argc, char **argv) {
     }
 
     String input = {src, n};
-    isize wrote;
-    if (tgmd) {
-        isize arena_size = n * 128 + (1 << 16);
-        if (arena_size < (isize)64 * 1024 * 1024) arena_size = (isize)64 * 1024 * 1024;
-        void *arena = os_alloc(arena_size);
-        if (!arena) {
-            eprint(prog);
-            eprint(S(": out of memory\n"));
-            return 1;
-        }
-        Node *doc = md_parse(input, arena, arena_size);
-        if (!doc) {
-            eprint(prog);
-            eprint(S(": conversion failed\n"));
-            return 1;
-        }
-        wrote = md_render_tgmd(doc, out, out_cap);
-        if (wrote < 0) {
-            eprint(prog);
-            eprint(S(": conversion failed\n"));
-            return 1;
-        }
-    } else {
-        wrote = md_to_html(input, out, out_cap, mode);
-        if (wrote < 0) {
-            eprint(prog);
-            eprint(S(": conversion failed\n"));
-            return 1;
-        }
+    isize wrote = md_to_html(input, out, out_cap, mode);
+    if (wrote < 0) {
+        eprint(prog);
+        eprint(S(": conversion failed\n"));
+        return 1;
     }
 
     // No munmap before exit: process teardown reclaims the reservations, and
