@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+      - run: sudo apt-get update
+      - run: sudo apt-get install --yes clang lld
+      - run: npm ci
+      - run: npm test
+      - run: CC=clang SANITIZE=1 WERROR=1 ./build.sh test
+      - run: ./build.sh spec
+      - run: WERROR=1 ./build.sh wasm-check

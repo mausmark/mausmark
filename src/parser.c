@@ -379,12 +379,14 @@ static int str_eq_ci(String a, String b) {
 // Resolve a reference id against a definition list (case-insensitive). The list
 // is built render-side from the tree (render.c collect_refs); the parser keeps
 // no table.
+#ifndef MAUSMARK_AST_ONLY
 static LinkRef *lookup_ref(LinkRef *head, String id) {
     for (LinkRef *r = head; r; r = r->next) {
         if (str_eq_ci(r->id, id)) return r;
     }
     return NULL;
 }
+#endif
 
 // -----------------------------------------------------------------------------
 // AST-only public API.

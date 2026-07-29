@@ -13,7 +13,16 @@
 
 #include "parser.h"
 #include "parser.c"
+#ifndef MAUSMARK_AST_ONLY
 #include "render.c"
+#endif
+
+// Increment when the exported functions or packed document layout consumed by
+// JavaScript changes incompatibly.
+__attribute__((export_name("mm_abi_version")))
+int mm_abi_version(void) {
+    return 1;
+}
 
 // Parse markdown and hand JS the flat index AST, which md_parse produces
 // directly out of p_arena. There is no second arena: the node array IS the parse
@@ -39,6 +48,7 @@ int mm_parse_dom(char *in, int in_len, void *p_arena, int p_size) {
     return (int)(isize)doc; // wasm32: pointer == offset into linear memory
 }
 
+#ifndef MAUSMARK_AST_ONLY
 // Parse markdown straight to an HTML string in a caller-provided output
 // buffer (no DOM columns, no JS-side rendering) — mirrors the CLI's
 // md_to_html, but with a caller arena instead of os_alloc, since this layer
@@ -52,3 +62,4 @@ int mm_to_html(char *in, int in_len, void *p_arena, int p_size,
     if (!doc) return -1;
     return (int)md_render_html(doc, out, (isize)out_len, (MdHtmlMode)mode);
 }
+#endif

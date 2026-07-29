@@ -10,6 +10,8 @@ mausmark_debug
 mausmark_debug.dSYM/
 mausmark_test
 web/*.wasm
+dist/
+node_modules/
 
 # Fetched on first ./build.sh spec run; not a source artifact.
 test/spec-*.json

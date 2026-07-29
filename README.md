@@ -26,6 +26,62 @@ It parses Markdown into a document tree and ships a renderer for HTML.
 
 Default output is an HTML fragment; `--full` emits a complete document.
 
+## npm package
+
+The alpha npm package exposes the parser's indexed AST without imposing a
+renderer. It is ESM-only and includes TypeScript declarations.
+
+    npm install mausmark@alpha
+
+Initialize WebAssembly once, then parsing is synchronous:
+
+```ts
+import {createParser, ListFlags, NodeType} from 'mausmark'
+
+const parser = await createParser()
+const doc = parser.parse('# Hello\n\n1. one\n2. two')
+const escapeHtml = (value: string) => value
+  .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+
+function render(index: number): string {
+  const children = () => [...doc.children(index)].map(render).join('')
+  switch (doc.type(index)) {
+    case NodeType.DOC:
+    case NodeType.SPAN:
+      return children()
+    case NodeType.HEADER:
+      return `<h${doc.level(index)}>${children()}</h${doc.level(index)}>`
+    case NodeType.PARAGRAPH:
+      return `<p>${children()}</p>`
+    case NodeType.LIST: {
+      const tag = doc.flags(index) & ListFlags.ORDERED ? 'ol' : 'ul'
+      return `<${tag}>${children()}</${tag}>`
+    }
+    case NodeType.LIST_ITEM:
+      return `<li>${children()}</li>`
+    case NodeType.TEXT:
+      return escapeHtml(doc.text(index))
+    default:
+      return children()
+  }
+}
+
+const html = render(0)
+```
+
+`MausmarkDocument` is a compact, JS-owned snapshot: parsing another document
+does not invalidate it. Nodes are addressed by integer index. `children(index)`
+iterates direct content children and hides the internal URL/title/label field
+nodes; `subtreeEnd(index)` exposes the preorder boundary for lower-level walks.
+`joinedText(index)` assembles chunked code span, code block, and image content,
+and `link(index)` returns a link's raw URL, title, label, and reference style.
+Reference resolution remains renderer policy and is not performed by the core
+package.
+
+The alpha supports Node.js 22.14+ and modern browsers with WebAssembly SIMD.
+Inputs are limited to 64 MiB and parser arena growth to 512 MiB. The API and AST
+helpers may change between alpha releases.
+
 ## Decisions & divergences
 
 Mausmark aims to be mostly compatible with CommonMark. It’s leaning towards the
@@ -80,10 +136,13 @@ invocation; there is no library to install.
     ./build.sh bench [input-file]  # build + run the benchmark (default: mobydick.md)
     ./build.sh cli                 # build ./mausmark
     ./build.sh wasm                # build web/mausmark.wasm (browser demo in web/)
+    ./build.sh wasm-core           # build dist/mausmark.wasm (AST-only npm artifact)
     ./build.sh wasm-check          # SIMD vs scalar wasm + JS-DOM equivalence
+    npm test                       # build and test the npm package + its types
 
-The wasm target uses Homebrew `llvm` + `lld` (Apple clang ships no wasm
-backend); override with `WASM_CC` / `WASM_LD_DIR`.
+On macOS, the wasm targets use Homebrew `llvm` + `lld` (Apple clang ships no
+wasm backend). Elsewhere they use `clang` + `wasm-ld`; override with `WASM_CC`
+/ `WASM_LD_DIR`.
 
 Strict mode (lint + Address/UB sanitizers, warnings as errors):
 
@@ -108,7 +167,7 @@ The wasm build runs at ~0.55–0.65× native speed, on every input tested.
 
 ## Status
 
-Pre-alpha: actively developed, API not yet stable. Correctness is exercised
+Alpha: actively developed, API not yet stable. Correctness is exercised
 by a fixture test suite (`./build.sh test`), also run under Address/UB
 sanitizers (see strict mode above).
 Project page with a live browser demo: https://myshkin.eu/mausmark

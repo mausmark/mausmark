@@ -1,0 +1,54 @@
+{
+  "name": "mausmark",
+  "version": "0.1.0-alpha.0",
+  "description": "A fast, dependency-free Markdown parser compiled to WebAssembly",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/browser.d.ts",
+      "browser": "./dist/browser.js",
+      "node": "./dist/node.js",
+      "default": "./dist/browser.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "clean": "rm -rf dist",
+    "build:wasm": "./build.sh wasm-core",
+    "build:js": "tsc -p tsconfig.json",
+    "build": "npm run clean && npm run build:wasm && npm run build:js",
+    "test:package": "node --test test/npm-package.test.mjs",
+    "test:types": "tsc -p tsconfig.test.json --noEmit",
+    "test": "npm run build && npm run test:package && npm run test:types",
+    "prepack": "npm test",
+    "prepublishOnly": "node -e \"if (process.env.npm_config_tag !== 'alpha') { console.error('Refusing to publish without the alpha dist-tag. Use npm run publish:alpha.'); process.exit(1) }\"",
+    "publish:alpha": "npm publish --tag alpha --access public"
+  },
+  "engines": {
+    "node": ">=22.14"
+  },
+  "keywords": [
+    "markdown",
+    "parser",
+    "wasm",
+    "webassembly"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mauskin/mausmark.git"
+  },
+  "homepage": "https://myshkin.eu/mausmark",
+  "license": "MIT",
+  "sideEffects": false,
+  "publishConfig": {
+    "access": "public"
+  },
+  "devDependencies": {
+    "@types/node": "26.1.2",
+    "typescript": "7.0.2"
+  }
+}

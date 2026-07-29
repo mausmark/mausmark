@@ -4,11 +4,35 @@ set -e
 CC=${CC:-gcc}
 CFLAGS="-O2 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Isrc"
 
+setup_wasm_tools() {
+    if [ -z "${WASM_CC:-}" ]; then
+        if command -v brew >/dev/null 2>&1; then
+            WASM_CC=$(brew --prefix llvm)/bin/clang
+        else
+            WASM_CC=clang
+        fi
+    fi
+    if [ -z "${WASM_LD_DIR:-}" ]; then
+        if command -v brew >/dev/null 2>&1; then
+            WASM_LD_DIR=$(brew --prefix lld)/bin
+        else
+            wasm_ld=$(command -v wasm-ld || true)
+            [ -n "$wasm_ld" ] || {
+                echo "wasm-ld not found; install lld or set WASM_LD_DIR" >&2
+                exit 1
+            }
+            WASM_LD_DIR=$(dirname "$wasm_ld")
+        fi
+    fi
+}
+
 # Optional: Address + Undefined Behavior sanitizers
 [ "${SANITIZE:-0}" = "1" ] && CFLAGS="$CFLAGS -fsanitize=address,undefined -fno-omit-frame-pointer"
 
 # Optional: Treat warnings as errors
 [ "${WERROR:-0}" = "1" ] && CFLAGS="$CFLAGS -Werror"
+WASM_WARN="-Wall -Wextra"
+[ "${WERROR:-0}" = "1" ] && WASM_WARN="$WASM_WARN -Werror"
 
 # Optional: profiling build — symbols + frame pointers for sample/xctrace,
 # still -O2 so attribution matches the shipped code.
@@ -166,25 +190,37 @@ case "$cmd" in
     wasm)
         # Browser build: wasm.c is a sibling os-layer (unity TU, no mmap).
         # Apple clang ships no wasm backend; use Homebrew llvm + lld.
-        WASM_CC=${WASM_CC:-$(brew --prefix llvm)/bin/clang}
-        WASM_LD_DIR=${WASM_LD_DIR:-$(brew --prefix lld)/bin}
+        setup_wasm_tools
         # -mbulk-memory: lower struct/loop mem ops to wasm memory.copy/fill
         # instructions instead of libc memcpy/memset calls (we have no libc).
         # -msimd128: enables the wasm_simd128 scan paths (defines __wasm_simd128__);
         # the nl/special/escape bitmap builds vectorize via i8x16 swizzle+bitmask,
         # mirroring the NEON substrate. Supported by all current browsers.
-        # Exports: mm_parse_dom (via export_name) + __heap_base (end of static
-        # data, so JS knows where free linear memory starts).
+        # Exports: mm_parse_dom + mm_abi_version (via export_name) + __heap_base
+        # (end of static data, so JS knows where free linear memory starts).
         # -O2: ~1.3x the throughput of -Oz for ~13 KB more (40 KB vs 27 KB);
         # worth it over download size at this binary size. --strip-all still
         # drops the name section, so wasm frames in devtools show indices,
         # not function names.
         PATH="$WASM_LD_DIR:$PATH" "$WASM_CC" \
-            -O2 -Wall -Wextra -Isrc \
+            -O2 $WASM_WARN -Isrc \
             --target=wasm32 -nostdlib -ffreestanding -mbulk-memory -msimd128 \
             -Wl,--no-entry -Wl,--export=__heap_base -Wl,--strip-all \
             src/wasm.c -o web/mausmark.wasm
         ls -l web/mausmark.wasm
+        ;;
+    wasm-core)
+        # npm package build: SIMD AST parser only. The JS wrapper owns loading,
+        # memory layout, and copying the packed document out of wasm memory.
+        setup_wasm_tools
+        mkdir -p dist
+        PATH="$WASM_LD_DIR:$PATH" "$WASM_CC" \
+            -O2 $WASM_WARN -Isrc \
+            --target=wasm32 -nostdlib -ffreestanding -mbulk-memory -msimd128 \
+            -DMAUSMARK_AST_ONLY \
+            -Wl,--no-entry -Wl,--export=__heap_base -Wl,--strip-all \
+            src/wasm.c -o dist/mausmark.wasm
+        ls -l dist/mausmark.wasm
         ;;
     wasm-check)
         # Build the SIMD and scalar wasm variants and diff their node arrays over a
@@ -192,16 +228,15 @@ case "$cmd" in
         # the JS-built DOM against the C renderer's HTML. Correctness only --
         # throughput is `node test/bench_wasm.mjs` (which these two builds feed).
         # Requires node.
-        WASM_CC=${WASM_CC:-$(brew --prefix llvm)/bin/clang}
-        WASM_LD_DIR=${WASM_LD_DIR:-$(brew --prefix lld)/bin}
-        COMMON="-O2 -Wall -Wextra -Isrc --target=wasm32 -nostdlib -ffreestanding -mbulk-memory -Wl,--no-entry -Wl,--export=__heap_base -Wl,--strip-all"
+        setup_wasm_tools
+        COMMON="-O2 $WASM_WARN -Isrc --target=wasm32 -nostdlib -ffreestanding -mbulk-memory -Wl,--no-entry -Wl,--export=__heap_base -Wl,--strip-all"
         PATH="$WASM_LD_DIR:$PATH" "$WASM_CC" $COMMON            src/wasm.c -o web/mausmark-nosimd.wasm
         PATH="$WASM_LD_DIR:$PATH" "$WASM_CC" $COMMON -msimd128 src/wasm.c -o web/mausmark-simd.wasm
         node test/wasm_simd_check.mjs
         node test/dom_equiv.mjs
         ;;
     *)
-        echo "usage: $0 [test|bench [input-file]|bench-layout <ref-dir> <fixture>...|spec [--failures] [--section=NAME]|cli|debug|wasm|wasm-check]" >&2
+        echo "usage: $0 [test|bench [input-file]|bench-layout <ref-dir> <fixture>...|spec [--failures] [--section=NAME]|cli|debug|wasm|wasm-core|wasm-check]" >&2
         exit 2
         ;;
 esac

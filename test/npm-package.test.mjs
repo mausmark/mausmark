@@ -1,0 +1,89 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import test from 'node:test';
+import {
+  Join, ListFlags, NodeType, ReferenceStyle, createParser,
+} from '../dist/node.js';
+
+const parser = await createParser();
+
+function first(document, type) {
+  for (let index = 0; index < document.nodeCount; index += 1) {
+    if (document.type(index) === type) return index;
+  }
+  throw new Error(`missing node type ${type}`);
+}
+
+test('public constants expose the C wire values', () => {
+  assert.equal(NodeType.DOC, 0);
+  assert.equal(NodeType.LABEL, 22);
+  assert.equal(ReferenceStyle.AUTOLINK_EMAIL, 4);
+  assert.equal(Join.NL, 2);
+  assert.equal(ListFlags.ORDERED, 1);
+  assert.equal(ListFlags.LOOSE, 2);
+  assert.ok(Object.isFrozen(NodeType));
+});
+
+test('parses and traverses a Unicode document', () => {
+  const document = parser.parse('# hello\n\nGrüße, 世界');
+  assert.equal(document.type(0), NodeType.DOC);
+  assert.equal([...document.children(0)].length, 2);
+  const text = first(document, NodeType.TEXT);
+  assert.equal(document.text(text), 'hello');
+  assert.equal(document.level(first(document, NodeType.HEADER)), 1);
+  assert.ok([...document.children(0)].every(index => document.subtreeEnd(index) > index));
+  assert.ok([...Array(document.nodeCount).keys()].some(index => document.text(index).includes('世界')));
+});
+
+test('exposes current list flags', () => {
+  const document = parser.parse('1. one\n2. two');
+  const list = first(document, NodeType.LIST);
+  assert.equal(document.flags(list) & ListFlags.ORDERED, ListFlags.ORDERED);
+  assert.equal(document.flags(list) & ListFlags.LOOSE, 0);
+});
+
+test('joins code chunks and exposes raw link fields', () => {
+  const document = parser.parse('`one\ntwo` and [label](/url "title")');
+  const code = first(document, NodeType.CODE_SPAN);
+  const link = first(document, NodeType.LINK);
+  assert.equal(document.joinedText(code), 'one two');
+  assert.deepEqual(document.link(link), {
+    url: '/url', title: 'title', label: '', style: ReferenceStyle.INLINE,
+  });
+  assert.equal([...document.children(link)].some(index => document.type(index) === NodeType.URL), false);
+});
+
+test('documents retain their own source and node table across parses', () => {
+  const firstDocument = parser.parse('first document');
+  const text = first(firstDocument, NodeType.TEXT);
+  parser.parse('second document, which reuses WASM memory');
+  assert.equal(firstDocument.text(text), 'first document');
+});
+
+test('document accessors reject invalid node indexes', () => {
+  const document = parser.parse('x');
+  for (const index of [-1, document.nodeCount, 1.5]) {
+    assert.throws(() => document.type(index), /out of bounds/);
+  }
+  assert.throws(() => document.link(0), /not a link/);
+});
+
+test('published WASM is AST-only and browser loading uses the same ABI', async () => {
+  const bytes = await readFile(new URL('../dist/mausmark.wasm', import.meta.url));
+  const {instance} = await WebAssembly.instantiate(bytes, {});
+  assert.equal(typeof instance.exports.mm_parse_dom, 'function');
+  assert.equal(typeof instance.exports.mm_abi_version, 'function');
+  assert.equal(instance.exports.mm_to_html, undefined);
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(bytes, {
+    headers: {'content-type': 'application/wasm'},
+  });
+  try {
+    const {createParser: createBrowserParser} = await import('../dist/browser.js');
+    const browserParser = await createBrowserParser();
+    assert.equal(browserParser.parse('browser').text(2), 'browser');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
