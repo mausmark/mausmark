@@ -658,10 +658,16 @@ TEST(mixed_delimiters_nest) { // B5: '*' and '_' are distinct runs
     return 0;
 }
 
-// --- Intraword emphasis (house rule, diverges from CommonMark) ----------
+// --- Intraword emphasis (Markdown.pl behaviour, diverges from CommonMark) ----
 // Relaxed flanking lets '*' and '_' open/close mid-word, but an opener that
 // begins inside a word (TOKF_WORD_OPEN) may only close within that same word.
 // A leftover opener with no in-word closer stays literal (resolver backstop).
+//
+// This is not a house quirk: Markdown.pl's _DoItalicsAndBold has no flanking
+// test beyond (?=\S)/(?<=\S), so it emphasises here too and CommonMark is the
+// outlier. Verified by running Markdown.pl 1.0.1. These tests are also the guard
+// that the delimiter-pairing fixes below did not drift into the flanking model —
+// they must keep passing untouched.
 
 TEST(intraword_asterisk) { // foo*bar*baz emphasises within the word
     char output[1024];
@@ -1442,6 +1448,61 @@ TEST(escape_parens)        { return check_html("\\(x\\)", "<p>(x)</p>"); }
 TEST(escape_braces)        { return check_html("\\{x\\}", "<p>{x}</p>"); }
 TEST(escape_underscore)    { return check_html("a\\_b", "<p>a_b</p>"); }
 TEST(escape_backtick)      { return check_html("\\`x", "<p>`x</p>"); }
+
+// =============================================================================
+// Delimiter pairing: rule of 3, and reaching past a mismatched opener
+//
+// Both were cases where mausmark disagreed with Markdown.pl *and* CommonMark —
+// verified against Markdown.pl 1.0.1, which produces the CommonMark answer for
+// every input here. Neither fix touches the flanking model, so the intraword and
+// punctuation-adjacent dialect above is unchanged.
+// =============================================================================
+
+// Rule of 3: with either run able to open and close, runs whose combined length
+// divides by 3 do not pair unless both do. Without it the '**' closes the outer
+// '*' (1 + 2 == 3) instead of opening a strong.
+TEST(emph_rule_of_3_strong_inside_em) {
+    return check_html("*foo**bar**baz*",
+                      "<p><em>foo<strong>bar</strong>baz</em></p>");
+}
+
+TEST(emph_rule_of_3_parens) {
+    return check_html("*(**foo**)*", "<p><em>(<strong>foo</strong>)</em></p>");
+}
+
+TEST(emph_rule_of_3_underscore) {
+    return check_html("_(__foo__)_", "<p><em>(<strong>foo</strong>)</em></p>");
+}
+
+// A blocked pairing leaves the run as literal content, it does not strand the
+// opener: the '**' here can neither close the '*' nor find its own closer.
+TEST(emph_rule_of_3_unpaired_stays_literal) {
+    return check_html("*foo**bar*", "<p><em>foo**bar</em></p>");
+}
+
+TEST(emph_rule_of_3_closing_run_of_3) {
+    return check_html("*foo**bar***", "<p><em>foo<strong>bar</strong></em></p>");
+}
+
+// A closer reaches past an opener of a different delimiter, which is discarded:
+// once a pair matches, delimiters between them can never match. Previously the
+// '_'s paired across the '*' span.
+TEST(emph_closer_reaches_past_mismatch) {
+    return check_html("*foo _bar* baz_", "<p><em>foo _bar</em> baz_</p>");
+}
+
+TEST(emph_closer_reaches_past_strong) {
+    return check_html("*foo __bar *baz bim__ bam*",
+                      "<p><em>foo <strong>bar *baz bim</strong> bam</em></p>");
+}
+
+// Guards that the rule-of-3 test did not become over-eager: these pair normally
+// because neither run can both open and close, so the rule does not apply.
+TEST(emph_rule_of_3_not_over_eager) {
+    if (check_html("**foo**", "<p><strong>foo</strong></p>")) return 1;
+    if (check_html("*foo*", "<p><em>foo</em></p>")) return 1;
+    return check_html("***foo***", "<p><strong><em>foo</em></strong></p>");
+}
 
 // =============================================================================
 // MD_HTML_CM: CommonMark's newline convention
@@ -2374,6 +2435,16 @@ int run_all_tests(void) {
     failed += test_escape_braces();
     failed += test_escape_underscore();
     failed += test_escape_backtick();
+
+    // Delimiter pairing
+    failed += test_emph_rule_of_3_strong_inside_em();
+    failed += test_emph_rule_of_3_parens();
+    failed += test_emph_rule_of_3_underscore();
+    failed += test_emph_rule_of_3_unpaired_stays_literal();
+    failed += test_emph_rule_of_3_closing_run_of_3();
+    failed += test_emph_closer_reaches_past_mismatch();
+    failed += test_emph_closer_reaches_past_strong();
+    failed += test_emph_rule_of_3_not_over_eager();
 
     // MD_HTML_CM newline convention
     failed += test_cm_blocks_self_terminate();

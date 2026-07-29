@@ -1162,7 +1162,11 @@ static void resolve_tokens(Parser *p, Node *out, Graf g, u32 mask) {
     // graf end never found its closer (a later closer was consumed by a nested
     // pair): rewrite it into literal delimiter text with its children promoted
     // to siblings, matching CommonMark. See the unwind loop below.
-    struct { Node *node; u8 ch; int count; u32 off; } open[EMPH_MAX];
+    // `count` is the width this entry consumes (1 em / 2 strong); `runlen` is the
+    // length of the whole delimiter run it came from and `both` whether that run
+    // could open *and* close -- the two inputs the rule-of-3 pairing test needs,
+    // which is not derivable from `count` once a run of 3 has been split in two.
+    struct { Node *node; u8 ch; int count; u8 runlen; u8 both; u32 off; } open[EMPH_MAX];
     int depth = 0;
     int no_close[2] = {0, 0}; // '*' / '_': a scan proved no closer to graf end
 
@@ -1178,6 +1182,21 @@ static void resolve_tokens(Parser *p, Node *out, Graf g, u32 mask) {
     // only moves forward too — track it instead of rescanning from i+1 each time.
     isize seam = 0;
 #define FLUSH() do { if (ro >= 0 && re > ro) emit_text_run(p, D, ro, re); ro = -1; } while (0)
+    // Turn open[k] back into the literal delimiter text it was written as. The
+    // node already sits at the right preorder position and its children already
+    // follow it there, so rewriting it to a TEXT leaf and shortening skip to one
+    // is the whole splice: the former children become its following siblings,
+    // since sibling-stepping is `j = skip[j]`. One node touched, nothing shifted.
+    // Used both when a match discards the openers above it and at graf end.
+#define EMPH_TO_LITERAL(k) do { \
+        Node *em_ = open[k].node; \
+        if (em_) { \
+            em_->type = NODE_TEXT; \
+            em_->level = JOIN_NONE; \
+            node_set_text(p->e, em_, p_doc(p, (String){(u8 *)D + open[k].off, open[k].count})); \
+            em_->skip = (i32)(node_index(p->arena, em_) + 1); \
+        } \
+    } while (0)
 #define ADD(O, L) do { isize _o = (O); \
     if (ro >= 0 && _o > re && D[re] == '\\') FLUSH(); \
     if (ro < 0) ro = _o; re = _o + (L); } while (0)
@@ -1351,17 +1370,41 @@ static void resolve_tokens(Parser *p, Node *out, Graf g, u32 mask) {
         case TOK_STRONG: {
             u8 c = D[t.off];
             int count = (int)t.len;
-            int cclose = (
-                (t.flags & TOKF_CAN_CLOSE) && depth > 0 &&
-                 open[depth - 1].ch == c && open[depth - 1].count <= count
-             );
+            int both = (t.flags & TOKF_CAN_OPEN) && (t.flags & TOKF_CAN_CLOSE);
+            // Search down for the opener to pair with, rather than testing only
+            // the top of the stack. Two reasons, both of them bugs the top-only
+            // test caused (and both independent of the flanking model at the lex
+            // site, so neither disturbs the intraword/punctuation dialect):
+            //
+            //   - A closer may reach *past* an opener of a different delimiter,
+            //     which is then discarded: once a pair matches, delimiters between
+            //     them can never match. Top-only left the inner opener live, so
+            //     `*foo _bar* baz_` paired the '_'s across the '*' span instead of
+            //     leaving them literal.
+            //   - Rule of 3: when either run can both open and close, runs whose
+            //     combined length divides by 3 do not pair unless both do. This is
+            //     what stops the `**` in `*foo**bar**baz*` from closing the outer
+            //     `*` (1 + 2 == 3) instead of opening a strong. A rejected opener
+            //     is skipped, not fatal -- the search continues further down.
+            int match = -1;
+            if (t.flags & TOKF_CAN_CLOSE) {
+                for (int k = depth - 1; k >= 0; k -= 1) {
+                    if (open[k].ch != c || open[k].count > count) continue;
+                    if ((both || open[k].both) &&
+                        (open[k].runlen + count) % 3 == 0 &&
+                        !(open[k].runlen % 3 == 0 && count % 3 == 0)) continue;
+                    match = k;
+                    break;
+                }
+            }
+            int cclose = match >= 0;
             // A word-internal closer (followed by a word char) may only close an
             // opener within the same word: whitespace between the opener and
             // this run means they're in different words, so it isn't a valid
             // close (symmetric to the WORD_OPEN bound). It falls through to the
             // opener path, where its own WORD_OPEN bound applies.
             if (cclose && (t.flags & TOKF_WORD_CLOSE)) {
-                for (isize k = (isize)open[depth - 1].off; k < (isize)t.off; k += 1) {
+                for (isize k = (isize)open[match].off; k < (isize)t.off; k += 1) {
                     if (char_is_space(D[k])) {
                         cclose = 0;
                         break;
@@ -1412,6 +1455,13 @@ static void resolve_tokens(Parser *p, Node *out, Graf g, u32 mask) {
             }
             if (cclose) {
                 FLUSH();
+                // Openers above the match are now unmatchable: rewrite each into
+                // its literal delimiter text. Innermost first, the same order and
+                // the same splice as the graf-end unwind below.
+                while (depth - 1 > match) {
+                    depth -= 1;
+                    EMPH_TO_LITERAL(depth);
+                }
                 int remaining = count;
                 int was_depth = depth;
                 while (remaining > 0 && depth > 0 && open[depth - 1].ch == c && open[depth - 1].count <= remaining) {
@@ -1426,6 +1476,8 @@ static void resolve_tokens(Parser *p, Node *out, Graf g, u32 mask) {
                 i += 1;
             } else if (copen && count <= 3 && depth + 2 <= EMPH_MAX) {
                 FLUSH();
+                // Both entries of a split run carry the *run's* length, not their
+                // own width: the rule-of-3 test above is defined on runs.
                 if (count >= 2) {
                     Node *st = node_create(p->e, NODE_STRONG);
                     if (st) {
@@ -1434,6 +1486,8 @@ static void resolve_tokens(Parser *p, Node *out, Graf g, u32 mask) {
                         open[depth].node = st;
                         open[depth].ch = c;
                         open[depth].count = 2;
+                        open[depth].runlen = (u8)count;
+                        open[depth].both = (u8)both;
                         open[depth].off = t.off;
                         depth += 1;
                     }
@@ -1446,6 +1500,8 @@ static void resolve_tokens(Parser *p, Node *out, Graf g, u32 mask) {
                         open[depth].node = em;
                         open[depth].ch = c;
                         open[depth].count = 1;
+                        open[depth].runlen = (u8)count;
+                        open[depth].both = (u8)both;
                         open[depth].off = t.off;
                         depth += 1;
                     }
@@ -1468,19 +1524,9 @@ static void resolve_tokens(Parser *p, Node *out, Graf g, u32 mask) {
     // followed by that chain is the whole splice.
     while (depth > 0) {
         depth -= 1;
-        Node *em = open[depth].node;
-        if (!em) continue;
-        // Rewrite the opener in place. It already sits at the right preorder
-        // position and its children already follow it there, so turning it into
-        // the literal-delimiter TEXT leaf and shortening its skip to one is the
-        // whole operation: the former children become its following siblings by
-        // construction, since sibling-stepping is `j = skip[j]`. One node
-        // touched, nothing shifted.
-        em->type = NODE_TEXT;
-        em->level = JOIN_NONE;
-        node_set_text(p->e, em, p_doc(p, (String){(u8 *)D + open[depth].off, open[depth].count}));
-        em->skip = (i32)(node_index(p->arena, em) + 1); // now a leaf
+        EMPH_TO_LITERAL(depth);
     }
+#undef EMPH_TO_LITERAL
 #undef FLUSH
 #undef ADD
 }

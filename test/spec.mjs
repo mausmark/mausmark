@@ -35,8 +35,8 @@ const CLI = new URL('../mausmark', import.meta.url).pathname;
 // that harness was never committed and its normalization is not recoverable, so
 // these are this file's definition measured fresh. See cmark-todo.md.
 const BASELINE = {
-  'default.exact': 1,   'default.norm': 387,
-  'cm.exact':    363,   'cm.norm':     387,
+  'default.exact': 1,   'default.norm': 394,
+  'cm.exact':    370,   'cm.norm':     394,
 };
 
 const args = process.argv.slice(2);
