@@ -1450,6 +1450,67 @@ TEST(escape_underscore)    { return check_html("a\\_b", "<p>a_b</p>"); }
 TEST(escape_backtick)      { return check_html("\\`x", "<p>`x</p>"); }
 
 // =============================================================================
+// Link bracket matching
+//
+// The closing ']' is found on the token stream (link_close_match), not by a byte
+// scan for the first one. Both behaviours below were bugs by Markdown.pl *and*
+// CommonMark, which agree on every case here.
+// =============================================================================
+
+// Nested brackets: the outer ']' closes the link, so the whole text is taken.
+TEST(link_nested_brackets) {
+    return check_html("[link [foo [bar]]](/uri)",
+                      "<p><a href=\"/uri\">link [foo [bar]]</a></p>");
+}
+
+TEST(link_nested_brackets_ref) {
+    return check_html("[link [foo [bar]]][ref]\n\n[ref]: /uri",
+                      "<p><a href=\"/uri\">link [foo [bar]]</a></p>");
+}
+
+// A '[' with no ']' of its own stays literal instead of stealing the nested
+// link's closing bracket.
+TEST(link_unclosed_outer_bracket) {
+    return check_html("[link [bar](/uri)",
+                      "<p>[link <a href=\"/uri\">bar</a></p>");
+}
+
+// A code span binds tighter than a bracket, so the ']' inside one cannot close
+// a link — these are code spans, not links.
+TEST(link_code_span_wins) {
+    return check_html("[foo`](/uri)`", "<p>[foo<code>](/uri)</code></p>");
+}
+
+TEST(link_code_span_wins_ref) {
+    return check_html("[foo`][ref]`\n\n[ref]: /uri",
+                      "<p>[foo<code>][ref]</code></p>");
+}
+
+TEST(link_code_span_wins_open) {
+    return check_html("[not a `link](/foo`)",
+                      "<p>[not a <code>link](/foo</code>)</p>");
+}
+
+// An autolink or inline HTML tag is a single token, so a ']' inside one is never
+// lexed as a bracket and needs no special handling — this is the check that the
+// property holds.
+TEST(link_bracket_inside_raw_html) {
+    return check_html("[foo <bar attr=\"](baz)\">",
+                      "<p>[foo <bar attr=\"](baz)\"></p>");
+}
+
+// Guard that ordinary links still take the shortest sensible bracket. (Not
+// "[a] [b](/u)": a space between [text] and [ref] is accepted here as a full
+// reference — see ref_space_brackets — so that input tests something else.)
+TEST(link_plain_still_works) {
+    if (check_html("[a](/u)", "<p><a href=\"/u\">a</a></p>")) return 1;
+    if (check_html("see [b](/u) now", "<p>see <a href=\"/u\">b</a> now</p>")) return 1;
+    if (check_html("[a](/u) and [b](/v)",
+                   "<p><a href=\"/u\">a</a> and <a href=\"/v\">b</a></p>")) return 1;
+    return check_html("![alt](/u)", "<p><img src=\"/u\" alt=\"alt\" /></p>");
+}
+
+// =============================================================================
 // Delimiter pairing: rule of 3, and reaching past a mismatched opener
 //
 // Both were cases where mausmark disagreed with Markdown.pl *and* CommonMark —
@@ -2435,6 +2496,16 @@ int run_all_tests(void) {
     failed += test_escape_braces();
     failed += test_escape_underscore();
     failed += test_escape_backtick();
+
+    // Link bracket matching
+    failed += test_link_nested_brackets();
+    failed += test_link_nested_brackets_ref();
+    failed += test_link_unclosed_outer_bracket();
+    failed += test_link_code_span_wins();
+    failed += test_link_code_span_wins_ref();
+    failed += test_link_code_span_wins_open();
+    failed += test_link_bracket_inside_raw_html();
+    failed += test_link_plain_still_works();
 
     // Delimiter pairing
     failed += test_emph_rule_of_3_strong_inside_em();

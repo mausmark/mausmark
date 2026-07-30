@@ -827,6 +827,39 @@ static inline isize code_span_match(const Token *tk, isize n, isize i) {
     return j;
 }
 
+// Index of the TOK_LINK_CLOSE that closes the bracket opened by token `i`, or n
+// if there is none before `end_off`. Two things a plain byte scan for the first
+// ']' cannot do:
+//
+//   - Depth-count nested brackets, so `[link [foo [bar]]](/uri)` matches the
+//     outer ']' and takes the whole text, instead of stopping at the first inner
+//     one. It also means a '[' with no ']' of its own stays literal rather than
+//     stealing a nested link's: `[link [bar](/uri)`.
+//   - Skip whole code spans, because a code span binds tighter than a bracket
+//     (CommonMark). That is what makes "[foo`](/uri)`" a code span holding
+//     "](/uri)" rather than a link. Autolinks and inline HTML need no such
+//     handling: each is already a single token, so a ']' inside one is never
+//     lexed as TOK_LINK_CLOSE.
+//
+// `i` may be the TOK_BANG of an image, whose '[' is the next token: start past
+// it, or the scan would count the image's own bracket as a nested one.
+static isize link_close_match(const Token *tk, isize n, isize i, isize end_off) {
+    isize j = (tk[i].kind == (u8)TOK_BANG) ? i + 2 : i + 1;
+    int depth = 0;
+    for (; j < n && (isize)tk[j].off < end_off; j += 1) {
+        if (tk[j].kind == (u8)TOK_CODE) {
+            isize c = code_span_match(tk, n, j);
+            if (c < n) j = c; // unmatched run: leave j, the backticks are literal
+        } else if (tk[j].kind == (u8)TOK_LINK_OPEN) {
+            depth += 1;
+        } else if (tk[j].kind == (u8)TOK_LINK_CLOSE) {
+            if (depth == 0) return j;
+            depth -= 1;
+        }
+    }
+    return n;
+}
+
 // A zero-copy multi-line graf can't serve constructs that need the joined
 // byte view: a code span whose closer sits on a later line (its slice would
 // carry the next line's container prefix), a link whose "](...)" completion
@@ -1018,7 +1051,8 @@ static void set_image_alt(Parser *p, String alt) {
 
 // txt_start/txt_end (out, relative to `text`) bound the link-text bytes so the
 // caller can inline-resolve them; 0/0 for an image (alt stays literal).
-static Node *parse_link_slice(Parser *p, String text, int *consumed, int *txt_start, int *txt_end) {
+static Node *parse_link_slice(Parser *p, String text, int *consumed, int *txt_start, int *txt_end,
+                              int close_rel) {
     int i = 0;
     int is_image = 0;
     *txt_start = 0;
@@ -1028,8 +1062,12 @@ static Node *parse_link_slice(Parser *p, String text, int *consumed, int *txt_st
     }
     i += 1; // consume '['
     int text_start = i;
-    i = (int)find_any4(text.data, i, text.len, ']', ']', ']', ']');
-    if (i >= text.len || text.data[i] != ']') return NULL;
+    // The caller found the closing bracket on the token stream (link_close_match),
+    // which is the only place nesting and code-span precedence are visible; -1
+    // means there is none, so the '[' is literal.
+    if (close_rel < text_start || close_rel >= text.len) return NULL;
+    i = close_rel;
+    if (text.data[i] != ']') return NULL;
     String link_text = str_slice(text, text_start, i - text_start);
     if (!is_image) { *txt_start = text_start; *txt_end = i; } // [text_start, ']')
     i += 1; // consume ']'
@@ -1326,7 +1364,9 @@ static void resolve_tokens(Parser *p, Node *out, Graf g, u32 mask) {
             // only when the link parse then fails, and adjacent TEXT nodes are
             // concatenation-equivalent everywhere.
             FLUSH();
-            Node *link = parse_link_slice(p, sub, &consumed, &txt_s, &txt_e);
+            isize close_tok = link_close_match(tk, n, i, lend);
+            int close_rel = close_tok < n ? (int)(tk[close_tok].off - t.off) : -1;
+            Node *link = parse_link_slice(p, sub, &consumed, &txt_s, &txt_e, close_rel);
             if (link) {
                 // Link text is inline content: resolve it into the link's
                 // children (emphasis, code, inline HTML) rather than the flat
