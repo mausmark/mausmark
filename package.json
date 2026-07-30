@@ -1,6 +1,6 @@
 {
   "name": "mausmark",
-  "version": "0.1.0-alpha.0",
+  "version": "0.1.0-alpha.1",
   "description": "A fast, dependency-free Markdown parser compiled to WebAssembly",
   "type": "module",
   "exports": {
@@ -35,12 +35,9 @@
     "markdown",
     "parser",
     "wasm",
-    "webassembly"
+    "webassembly",
+    "ast"
   ],
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/mauskin/mausmark.git"
-  },
   "homepage": "https://myshkin.eu/mausmark",
   "license": "MIT",
   "sideEffects": false,

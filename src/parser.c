@@ -1199,9 +1199,12 @@ static void resolve_tokens(Parser *p, Node *out, Graf g, u32 mask) {
             em_->skip = (i32)(node_index(p->arena, em_) + 1); \
         } \
     } while (0)
-#define ADD(O, L) do { isize _o = (O); \
-    if (ro >= 0 && _o > re && D[re] == '\\') FLUSH(); \
-    if (ro < 0) ro = _o; re = _o + (L); } while (0)
+#define ADD(O, L) do { \
+        isize _o = (O); \
+        if (ro >= 0 && _o > re && D[re] == '\\') FLUSH(); \
+        if (ro < 0) ro = _o; \
+        re = _o + (L); \
+    } while (0)
 
     for (isize i = 0; i < n;) {
         Token t = tk[i];

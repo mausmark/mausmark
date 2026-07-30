@@ -21,5 +21,5 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: CC=clang SANITIZE=1 WERROR=1 ./build.sh test
-      - run: ./build.sh spec
+      - run: CC=clang WERROR=1 ./build.sh spec
       - run: WERROR=1 ./build.sh wasm-check
