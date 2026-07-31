@@ -21,6 +21,11 @@
 // Core migration and frequency noise on heterogeneous CPUs only average out
 // over long runs — single short samples are not comparable run to run.
 //
+// ops/s is whole-fixture calls per second, derived from the same sample as the
+// MB/s column (it is exactly the reciprocal of the us column, not a second
+// measurement). Unlike MB/s it carries the fixture's size, so it compares only
+// against runs on the same input.
+//
 // Build knobs (env vars for build.sh, composable):
 //   PROF=1   ./build.sh bench   # -g -fno-omit-frame-pointer, still -O2
 //   STATS=1  ./build.sh bench   # -DBENCH_STATS event counters (graf copies,
@@ -336,28 +341,30 @@ int main(int argc, char **argv) {
     // without a second number to compare against.
     #define SPREAD(lo, hi, med) ((hi) - (lo)) / (2.0 * (med)) * 100.0
 
-    printf("  source -> AST  %9.0f MB/s %8.1f us  %6.1fx memcpy  +-%.1f%%\n",
-           parse_med, mb / parse_med * 1e6, x_ast, SPREAD(parse_lo, parse_hi, parse_med));
-    printf("  source -> HTML %9.0f MB/s %8.1f us  %6.1fx memcpy  +-%.1f%%   (target <10x, %s)\n",
-           comb_med, mb / comb_med * 1e6, x_html, SPREAD(comb_lo, comb_hi, comb_med),
-           x_html < 10.0 ? "OK" : "OVER");
-    printf("  memcpy         %9.0f MB/s %8.1f us                  +-%.1f%%\n\n",
-           base_med, mb / base_med * 1e6, SPREAD(base_lo, base_hi, base_med));
+    printf("  source -> AST  %9.0f MB/s %8.1f us %8.0f ops/s  %6.1fx memcpy  +-%.1f%%\n",
+           parse_med, mb / parse_med * 1e6, parse_med / mb, x_ast,
+           SPREAD(parse_lo, parse_hi, parse_med));
+    printf("  source -> HTML %9.0f MB/s %8.1f us %8.0f ops/s  %6.1fx memcpy  +-%.1f%%   (target <10x, %s)\n",
+           comb_med, mb / comb_med * 1e6, comb_med / mb, x_html,
+           SPREAD(comb_lo, comb_hi, comb_med), x_html < 10.0 ? "OK" : "OVER");
+    printf("  memcpy         %9.0f MB/s %8.1f us %8.0f ops/s                  +-%.1f%%\n\n",
+           base_med, mb / base_med * 1e6, base_med / mb, SPREAD(base_lo, base_hi, base_med));
 
     printf("  AST\n");
-    printf("    scan         %9.0f MB/s %8.1f us  %5.0f%% of AST   +-%.1f%%\n",
-           scan_med, mb / scan_med * 1e6,
+    printf("    scan         %9.0f MB/s %8.1f us %8.0f ops/s  %5.0f%% of AST   +-%.1f%%\n",
+           scan_med, mb / scan_med * 1e6, scan_med / mb,
            (1.0 / scan_med) / (1.0 / parse_med) * 100.0, SPREAD(scan_lo, scan_hi, scan_med));
-    printf("    node memory  %9.0f KB           %lld x %lld B, %.1fx input\n\n",
+    printf("    node memory  %9.0f KB                          %lld x %lld B, %.1fx input\n\n",
            (double)(nodes * node_sz) / 1024.0, (long long)nodes, (long long)node_sz,
            (double)(nodes * node_sz) / (double)n);
 
     printf("  HTML\n");
-    printf("    render       %9.0f MB/s %8.1f us  %5.0f%% of HTML  +-%.1f%%  (from a parsed doc)\n\n",
-           rptr_med, mb / rptr_med * 1e6, render_share * 100.0, SPREAD(rptr_lo, rptr_hi, rptr_med));
+    printf("    render       %9.0f MB/s %8.1f us %8.0f ops/s  %5.0f%% of HTML  +-%.1f%%  (from a parsed doc)\n\n",
+           rptr_med, mb / rptr_med * 1e6, rptr_med / mb, render_share * 100.0,
+           SPREAD(rptr_lo, rptr_hi, rptr_med));
 
     printf("  node array\n");
-    printf("    size         %9.0f KB           %lld x %lld B, %.2f B/input-byte\n",
+    printf("    size         %9.0f KB                          %lld x %lld B, %.2f B/input-byte\n",
            (double)da_bytes / 1024.0, (long long)(doc ? doc->node_count : 0),
            (long long)sizeof(MdNode), (double)da_bytes / (double)n);
 
@@ -382,11 +389,11 @@ int main(int argc, char **argv) {
         isize head = ar->ptr - ar->base;
         isize tail = (ar->base + ar->size) - ar->end;
         printf("  arena\n");
-        printf("    head         %9lld KB           %.1fx input, nodes\n",
+        printf("    head         %9lld KB                          %.1fx input, nodes\n",
                (long long)(head / 1024), (double)head / (double)n);
-        printf("    tail         %9lld KB           %.1fx input, bitmaps/links/copies/caches\n",
+        printf("    tail         %9lld KB                          %.1fx input, bitmaps/links/copies/caches\n",
                (long long)(tail / 1024), (double)tail / (double)n);
-        printf("    used         %9lld KB           %.1fx input, after parse+render\n\n",
+        printf("    used         %9lld KB                          %.1fx input, after parse+render\n\n",
                (long long)((head + tail) / 1024), (double)(head + tail) / (double)n);
 
         isize by_type[countof(node_names)] = {0};

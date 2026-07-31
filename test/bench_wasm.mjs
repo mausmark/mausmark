@@ -1,15 +1,22 @@
 // WASM benchmark harness — the shipping path's throughput.
 //
-//   node test/bench_wasm.mjs [--scalar|--simd|--both] [file.md|dir ...]
+//   ./build.sh bench-wasm [--scalar|--simd|--both] [file.md|dir ...]
 //
-// Defaults to --both over test/cases. Pass a directory to sweep it, which is how
+// Run it through build.sh rather than node directly: this file times whatever
+// web/mausmark-{simd,nosimd}.wasm happen to be on disk, and the target rebuilds
+// them first. Invoking node by hand is fine once they are current.
+//
+// Defaults to --simd over test/cases, the variant that ships; --both adds the
+// scalar run and the simd-gain ratio. Pass a directory to sweep it, which is how
 // the df corpus gets measured:
 //
-//   node test/bench_wasm.mjs ~/projects/mausmark-corpora/df
+//   ./build.sh bench-wasm ~/projects/mausmark-corpora/df
 //
 // Reported per fixture, mirroring test/bench.c so wasm and native numbers read the
 // same way: each phase is calibrated to ~250 ms, then the median of 5 reps with the
-// min..max spread.
+// min..max spread. ops/s is whole-fixture parses per second, derived from that same
+// sample (the reciprocal of the us column), so it compares only against runs on the
+// same input.
 //
 // Two things this harness exists to get right, both of which the version before it
 // got wrong:
@@ -39,9 +46,12 @@ const WARMUP_MIN = 20;
 const WARM_SEC = 0.3;   // per module, before any timing (see warm())
 
 const argv = process.argv.slice(2);
-const want = argv.includes('--scalar') ? ['scalar']
-           : argv.includes('--simd') ? ['simd']
-           : ['scalar', 'simd'];
+// SIMD is the shipping path, so it is the default; --both adds the scalar
+// variant and the simd-gain ratio. --both must be tested first: it used to be
+// the default and worked by falling through to it.
+const want = argv.includes('--both') ? ['scalar', 'simd']
+           : argv.includes('--scalar') ? ['scalar']
+           : ['simd'];
 const paths = argv.filter(a => !a.startsWith('--'));
 
 // A directory argument expands to its .md files, so a whole corpus is one argument.
@@ -131,7 +141,8 @@ for (const [f, r] of res) {
         const t = r[k];
         if (!t) continue;
         console.log(`  parse ${k.padEnd(7)} ${t.med.toFixed(0).padStart(8)} MB/s ` +
-                    `${(r.bytes / (t.med * 1.048576)).toFixed(1).padStart(9)} us` +
+                    `${(r.bytes / (t.med * 1.048576)).toFixed(1).padStart(9)} us ` +
+                    `${(t.med * 1048576 / r.bytes).toFixed(0).padStart(8)} ops/s` +
                     `  +-${((t.hi - t.lo) / t.med * 100).toFixed(1)}%`);
     }
     if (r.scalar && r.simd) console.log(`  simd gain  ${(r.simd.med / r.scalar.med).toFixed(2)}x`);

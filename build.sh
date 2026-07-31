@@ -26,6 +26,16 @@ setup_wasm_tools() {
     fi
 }
 
+# The scalar/SIMD variant pair that wasm-check diffs and bench-wasm times. One
+# definition so the timed binaries are the ones the check validated -- flags
+# drifting between the two would benchmark a build nothing verified.
+build_wasm_variants() {
+    setup_wasm_tools
+    COMMON="-O2 $WASM_WARN -Isrc --target=wasm32 -nostdlib -ffreestanding -mbulk-memory -Wl,--no-entry -Wl,--export=__heap_base -Wl,--strip-all"
+    PATH="$WASM_LD_DIR:$PATH" "$WASM_CC" $COMMON            src/wasm.c -o web/mausmark-nosimd.wasm
+    PATH="$WASM_LD_DIR:$PATH" "$WASM_CC" $COMMON -msimd128 src/wasm.c -o web/mausmark-simd.wasm
+}
+
 # Optional: Address + Undefined Behavior sanitizers
 [ "${SANITIZE:-0}" = "1" ] && CFLAGS="$CFLAGS -fsanitize=address,undefined -fno-omit-frame-pointer"
 
@@ -74,6 +84,20 @@ case "$cmd" in
         # Benchmark harness: hosted consumer; reads a workload file and times it.
         $CC $CFLAGS -ffreestanding test/bench.c -o mausmark_bench
         ./mausmark_bench ${2:+"$2"}
+        ;;
+    bench-wasm)
+        # WASM benchmark harness: the shipping path's throughput, scalar vs SIMD.
+        # Builds the variant pair fresh, so the numbers cannot come from a stale
+        # web/*.wasm left behind by an earlier revision.
+        #
+        #   ./build.sh bench-wasm [--scalar|--simd|--both] [file.md|dir ...]
+        #
+        # Arguments pass through to the harness; it defaults to --simd over
+        # test/cases, and a directory argument expands to its .md files.
+        # Requires node.
+        shift
+        build_wasm_variants
+        node test/bench_wasm.mjs "$@"
         ;;
     bench-layout)
         # Layout-ensemble A/B: is a few-percent delta real, or one draw from the
@@ -226,17 +250,14 @@ case "$cmd" in
         # Build the SIMD and scalar wasm variants and diff their node arrays over a
         # set of inputs (the SIMD scan must classify exactly as scalar), then check
         # the JS-built DOM against the C renderer's HTML. Correctness only --
-        # throughput is `node test/bench_wasm.mjs` (which these two builds feed).
+        # throughput on the same two binaries is `./build.sh bench-wasm`.
         # Requires node.
-        setup_wasm_tools
-        COMMON="-O2 $WASM_WARN -Isrc --target=wasm32 -nostdlib -ffreestanding -mbulk-memory -Wl,--no-entry -Wl,--export=__heap_base -Wl,--strip-all"
-        PATH="$WASM_LD_DIR:$PATH" "$WASM_CC" $COMMON            src/wasm.c -o web/mausmark-nosimd.wasm
-        PATH="$WASM_LD_DIR:$PATH" "$WASM_CC" $COMMON -msimd128 src/wasm.c -o web/mausmark-simd.wasm
+        build_wasm_variants
         node test/wasm_simd_check.mjs
         node test/dom_equiv.mjs
         ;;
     *)
-        echo "usage: $0 [test|bench [input-file]|bench-layout <ref-dir> <fixture>...|spec [--failures] [--section=NAME]|cli|debug|wasm|wasm-core|wasm-check]" >&2
+        echo "usage: $0 [test|bench [input-file]|bench-wasm [--scalar|--simd|--both] [file|dir ...]|bench-layout <ref-dir> <fixture>...|spec [--failures] [--section=NAME]|cli|debug|wasm|wasm-core|wasm-check]" >&2
         exit 2
         ;;
 esac
