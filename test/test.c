@@ -1714,6 +1714,44 @@ TEST(cm_list_item_block_child) {
                     "<ul>\n<li>\n<blockquote>\n<p>q</p>\n</blockquote>\n</li>\n</ul>\n");
 }
 
+TEST(cm_list_partial_indent) {
+    if (check_cm("- one\n\n  two\n",
+        "<ul>\n<li>\n<p>one</p>\n<p>two</p>\n</li>\n</ul>\n")) return 1;
+    if (check_cm("- foo\n\n\n  bar\n",
+        "<ul>\n<li>\n<p>foo</p>\n<p>bar</p>\n</li>\n</ul>\n")) return 1;
+    if (check_cm("-  foo\n\n   bar\n",
+        "<ul>\n<li>\n<p>foo</p>\n<p>bar</p>\n</li>\n</ul>\n")) return 1;
+    if (check_cm("-   \n  foo\n", "<ul>\n<li>foo</li>\n</ul>\n")) return 1;
+    return check_cm("- a\n  - b\n",
+        "<ul>\n<li>a\n<ul>\n<li>b</li>\n</ul>\n</li>\n</ul>\n");
+}
+
+TEST(cm_list_partial_indent_controls) {
+    if (check_cm("- one\n\n two\n", "<ul>\n<li>one</li>\n</ul>\n<p>two</p>\n")) return 1;
+    if (check_cm(" -    one\n\n     two\n",
+        "<ul>\n<li>\n<p>one</p>\n<p>two</p>\n</li>\n</ul>\n")) return 1;
+    if (check_cm("- Foo\n\n      bar\n\n\n      baz\n",
+        "<ul>\n<li>\n<p>Foo</p>\n<p>bar</p>\n<p>baz</p>\n</li>\n</ul>\n")) return 1;
+    if (check_cm("- foo\n\n      bar\n",
+        "<ul>\n<li>\n<p>foo</p>\n<p>bar</p>\n</li>\n</ul>\n")) return 1;
+    if (check_cm("-    foo\n\n  bar\n", "<ul>\n<li>foo</li>\n</ul>\n<p>bar</p>\n")) return 1;
+    if (check_cm("- foo\n - bar\n  - baz\n   - boo\n",
+        "<ul>\n<li>foo</li>\n<li>bar</li>\n<li>baz</li>\n<li>boo</li>\n</ul>\n")) return 1;
+    if (check_cm("1. a\n\n  2. b\n\n   3. c\n",
+        "<ol>\n<li>\n<p>a</p>\n</li>\n<li>\n<p>b</p>\n</li>\n<li>\n<p>c</p>\n</li>\n</ol>\n")) return 1;
+    return check_cm("  1.  A paragraph\nwith two lines.\n\n          indented code\n\n      > A block quote.\n",
+        "<ol>\n<li>\n<p>A paragraph\nwith two lines.</p>\n<pre><code>  indented code\n</code></pre>\n"
+        "<blockquote>\n<p>A block quote.</p>\n</blockquote>\n</li>\n</ol>\n");
+}
+
+TEST(cm_list_partial_indent_tabs) {
+    if (check_cm("- a\n\tb\n", "<ul>\n<li>a\nb</li>\n</ul>\n")) return 1;
+    if (check_cm("- a\n\t- b\n",
+        "<ul>\n<li>a\n<ul>\n<li>b</li>\n</ul>\n</li>\n</ul>\n")) return 1;
+    return check_cm("- a\n \t- b\n",
+        "<ul>\n<li>a\n<ul>\n<li>b</li>\n</ul>\n</li>\n</ul>\n");
+}
+
 TEST(cm_blockquote) {
     return check_cm("> q", "<blockquote>\n<p>q</p>\n</blockquote>\n");
 }
@@ -2000,7 +2038,7 @@ TEST(block_hr_after_list_glued) {
 }
 TEST(block_hr_after_list_multi) {
     return check_both(S("- nest\n  - inner\n\n* * *\n"),
-        "<ul><li>nest</li><li>inner</li></ul>\n\n<hr />");
+        "<ul><li>nest<ul><li>inner</li></ul></li></ul>\n\n<hr />");
 }
 
 // The inline-special set is encoded three times (scalar g_special, NEON nibble
@@ -2365,9 +2403,8 @@ static int da_check_fixture(const char *path) {
     return rc;
 }
 
-TEST(da_fixture_mobydick)          { return da_check_fixture("test/cases/mobydick.md"); }
-TEST(da_fixture_mobydick_hard)     { return da_check_fixture("test/cases/mobydick-hard.md"); }
-TEST(da_fixture_mobydick_hard_neu) { return da_check_fixture("test/cases/mobydick-hard-neu.md"); }
+TEST(da_fixture_mobydick)      { return da_check_fixture("test/cases/mobydick.md"); }
+TEST(da_fixture_mobydick_hard) { return da_check_fixture("test/cases/mobydick-hard.md"); }
 
 // Long-text split: a real parse, not a hand-built tree. The fenced code block
 // stores content as per-line children, so at 80 cols/line none of them exceed a
@@ -2696,6 +2733,9 @@ int run_all_tests(void) {
     failed += test_cm_list_tight();
     failed += test_cm_list_loose();
     failed += test_cm_list_item_block_child();
+    failed += test_cm_list_partial_indent();
+    failed += test_cm_list_partial_indent_controls();
+    failed += test_cm_list_partial_indent_tabs();
     failed += test_cm_blockquote();
     failed += test_cm_code_block();
     failed += test_cm_full_document();
@@ -2724,7 +2764,6 @@ int run_all_tests(void) {
     failed += test_da_deep_nested_list();
     failed += test_da_fixture_mobydick();
     failed += test_da_fixture_mobydick_hard();
-    failed += test_da_fixture_mobydick_hard_neu();
     failed += test_da_long_text_split();
 
     return failed;

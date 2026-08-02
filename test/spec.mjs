@@ -27,16 +27,11 @@ const SPEC_URL = `https://spec.commonmark.org/${SPEC_VERSION}/spec.json`;
 const SPEC_PATH = new URL(`spec-${SPEC_VERSION}.json`, import.meta.url);
 const CLI = new URL('../mausmark', import.meta.url).pathname;
 
-// Recorded baseline, measured at commit d77a4f0 with this harness. A count
-// below these is a regression.
-//
-// The exact counts match the numbers cmark-todo.md recorded from the earlier
-// scratch harness (1 and 363). The norm counts do not (it reported 378/383):
-// that harness was never committed and its normalization is not recoverable, so
-// these are this file's definition measured fresh. See cmark-todo.md.
+// Recorded conformance floor. A count below these is a regression; raise the
+// relevant values whenever a conformance improvement lands.
 const BASELINE = {
-  'default.exact': 1,   'default.norm': 405,
-  'cm.exact':    381,   'cm.norm':      405,
+  'default.exact': 1,   'default.norm': 414,
+  'cm.exact':    390,   'cm.norm':      414,
 };
 
 const args = process.argv.slice(2);

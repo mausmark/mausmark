@@ -215,6 +215,17 @@ static inline isize indent_unit(const u8 *d, isize pos, isize e) {
     return 0;
 }
 
+// List-item prefix: indent_unit plus the item's guarded 1-3-space fallback,
+// sharing one scan so partial continuations do not walk their spaces twice.
+static inline isize item_indent(const u8 *d, isize pos, isize e, u8 partial) {
+    isize i = pos;
+    while (i - pos < 4 && i < e && d[i] == ' ') i += 1;
+    isize sp = i - pos;
+    if (sp == 4) return sp;
+    if (i < e && d[i] == '\t') return sp + 1;
+    return partial < 4 && sp >= partial ? sp : 0;
+}
+
 static const struct { const char *name; u8 len; } g_block_tags[] = {
     {"p", 1}, {"div", 3}, {"blockquote", 10}, {"pre", 3}, {"table", 5},
     {"dl", 2}, {"ol", 2}, {"ul", 2}, {"address", 7}, {"script", 6},
@@ -1647,6 +1658,7 @@ enum { CONT_MAX = 32 };
 typedef struct {
     u8 kind;
     u8 blank_pending;
+    u8 partial_indent; // C_ITEM: minimum 1-3-space continuation; 4 disables it
     Node *node;   // no tail cursor: children land by preorder append
 } Container;
 
@@ -1675,7 +1687,7 @@ static int match_prefix(const Container *stk, int depth, String raw, isize *off)
         isize n = (
             stk[m].kind == C_QUOTE
             ? scan_quote(raw, (int)o)
-            : indent_unit(raw.data, o, raw.len)
+            : item_indent(raw.data, o, raw.len, stk[m].partial_indent)
         );
         if (n == 0) break;
         o += n;
@@ -2169,6 +2181,23 @@ static isize list_marker(String content, int *ordered, u8 *bullet_ch, int *is_on
     return 0;
 }
 
+// Minimum short prefix that may continue this item. Four-space/tab prefixes keep
+// using indent_unit; this only admits a visible 1-3-space alignment. Marker-only
+// lines use one post-marker space rather than counting trailing whitespace.
+// lead_tab reports a tab in the line's leading run: the caller has already
+// walked those bytes, so it answers rather than the run being re-scanned here.
+static u8 list_partial_indent(String line, isize marker_start, isize marker_len, b32 lead_tab) {
+    if (lead_tab) return 4;
+    isize i = marker_start + marker_len; // >= 2: the shortest marker is "- "
+    if (line.data[i - 1] == '\t') return 4;
+    while (i < line.len && (line.data[i] == ' ' || line.data[i] == '\t')) {
+        if (line.data[i] == '\t') return 4;
+        i += 1;
+    }
+    if (i == line.len) i = marker_start + marker_len;
+    return (u8)(i < 4 ? i : 4);
+}
+
 static int block_starter(String content, isize rcs, const u8 *d, isize abs_cs, isize le) {
     if (content.len == 0 || rcs >= 4) return 0;
     u8 f = content.data[0];
@@ -2313,11 +2342,16 @@ static Node *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
         if (matched < depth) {
             Container *uc = &stk[matched];
             isize cs0 = 0;
-            while (cs0 < rest.len && (rest.data[cs0] == ' ' || rest.data[cs0] == '\t')) cs0 += 1;
+            b32 cs0_tab = 0;
+            while (cs0 < rest.len && (rest.data[cs0] == ' ' || rest.data[cs0] == '\t')) {
+                cs0_tab |= rest.data[cs0] == '\t';
+                cs0 += 1;
+            }
             String c0 = {rest.data + cs0, rest.len - cs0};
             int mo = 0, mone = 0; u8 mbc = 0;
             isize mlen = c0.len ? list_marker(c0, &mo, &mbc, &mone) : 0;
             if (uc->kind == C_ITEM && mlen && !is_hr(d, (isize)(c0.data - d), le)) {
+                u8 partial_indent = list_partial_indent(rest, cs0, mlen, cs0_tab);
                 // Sibling item: any marker continues the same list (Markdown.pl).
                 // HR guard: `* * *` / `- - -` parse as a marker + content but are
                 // thematic breaks (HR wins over bullet), not sibling items.
@@ -2335,7 +2369,7 @@ static Node *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                 Node *item = node_create(e, NODE_LIST_ITEM);
                 if (!item) { pos = adv; continue; }
                 NODE_APPEND(item);
-                stk[depth++] = (Container){C_ITEM, 0, item};
+                stk[depth++] = (Container){C_ITEM, 0, partial_indent, item};
                 rest = (String){c0.data + mlen, c0.len - mlen};
                 goto redispatch;
             }
@@ -2376,16 +2410,19 @@ static Node *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
             Node *bq = node_create(e, NODE_BLOCKQUOTE);
             if (!bq) break;
             NODE_APPEND(bq);
-            stk[depth++] = (Container){C_QUOTE, 0, bq};
+            stk[depth++] = (Container){C_QUOTE, 0, 0, bq};
             rest = (String){rest.data + q, rest.len - q};
         }
 
 
         // rest's leading whitespace, walked once: byte length (rcs, the content
-        // start for seg building) and width in COLUMNS (rcol, tab -> next
-        // multiple of 4, which is what indented code tests). Three things wanted
-        // this run -- the prefix-only-quote test, the content start, and the
-        // column count -- and each used to walk it again.
+        // start for seg building), width in COLUMNS (rcol, tab -> next multiple
+        // of 4, which is what indented code tests) and whether the run held a
+        // tab at all (rcs_tab, which a list opener's content column needs).
+        // Four things wanted this run -- the prefix-only-quote test, the content
+        // start, the column count and the tab test -- and each used to walk it
+        // again. rcol != rcs does not answer the tab test: a tab landing on a
+        // stop advances the column by one, same as a space.
         //
         // Space-only fast path (columns == bytes): the per-byte column math runs
         // only when a tab is actually present in the leading run, so the hot
@@ -2398,7 +2435,9 @@ static Node *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
         isize rcs = 0;
         while (rcs < rest.len && rest.data[rcs] == ' ') rcs += 1;
         isize rcol = rcs;
+        b32 rcs_tab = 0;
         if (rcs < rest.len && rest.data[rcs] == '\t') {
+            rcs_tab = 1;
             while (rcs < rest.len && (rest.data[rcs] == ' ' || rest.data[rcs] == '\t')) {
                 rcol += rest.data[rcs] == '\t' ? 4 - (rcol & 3) : 1;
                 rcs += 1;
@@ -2585,6 +2624,7 @@ static Node *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
             int lo = 0, lone = 0; u8 lbc = 0;
             isize lm = list_marker(content, &lo, &lbc, &lone);
             if (lm && depth + 2 <= CONT_MAX) {
+                u8 partial_indent = list_partial_indent(rest, rcs, lm, rcs_tab);
                 FLUSH_PARA();
                 Node *list = node_create(e, NODE_LIST);
                 Node *item = list ? node_create(e, NODE_LIST_ITEM) : NULL;
@@ -2592,9 +2632,9 @@ static Node *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                 list->aux = (i16)(lo ? AUX_ORDERED : 0);
                 list->level = lo ? 0 : lbc; // bullet char for the formatter
                 NODE_APPEND(list);
-                stk[depth] = (Container){C_LIST, 0, list};
+                stk[depth] = (Container){C_LIST, 0, 0, list};
                 depth += 1;
-                stk[depth++] = (Container){C_ITEM, 0, item};
+                stk[depth++] = (Container){C_ITEM, 0, partial_indent, item};
                 rest = (String){content.data + lm, content.len - lm};
                 goto redispatch;
             }
