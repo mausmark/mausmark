@@ -726,8 +726,18 @@ static void render_node(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mode, cons
             break;
 
         case NODE_CUSTOM:
-            // Custom nodes: for now, just output raw text
-            if (nd.text_len > 0) buf_write(hb, node_text(da, i, src->base, src->len));
+            // Custom nodes: for now, just output raw text. The block form (a
+            // lone '{' / '}' pair) carries its lines as chunk children like a
+            // code block; the inline form is a leaf holding its own slice. Raw
+            // in both cases, so no chunk_run -- that escapes.
+            if (nd.skip > i + 1) {
+                KIDS(da, i, j) {
+                    if (ND(da, j).level == JOIN_NL) buf_byte(hb, '\n');
+                    buf_write(hb, node_text(da, j, src->base, src->len));
+                }
+            } else if (nd.text_len > 0) {
+                buf_write(hb, node_text(da, i, src->base, src->len));
+            }
             break;
 
         case NODE_REF_DEFS:
@@ -1240,6 +1250,22 @@ static void fmt_block(const FmtCtx *f, isize i, Buf *b, String first, String con
                 if (s.len > 0 && s.data[s.len - 1] == '\n') s.len -= 1;
                 fmt_raw_wrapped(b, s, cont);
             }
+            break;
+        }
+        case NODE_CUSTOM: {
+            // Block form: the delimiter lines back, content raw between them.
+            // Each content chunk carries its own source '\n', which
+            // fmt_raw_wrapped turns into newline + cont -- so the last one
+            // leaves the cursor at a line start and '}' lands on its own line.
+            // A JOIN_NL chunk is a blank interior line: the join IS the newline.
+            buf_write(b, first);
+            buf_write(b, S("{\n"));
+            buf_write(b, cont);
+            KIDS(f->da, i, c) {
+                if (ND(f->da, c).level == JOIN_NL) { buf_byte(b, '\n'); buf_write(b, cont); }
+                fmt_raw_wrapped(b, FTEXT(f, c), cont);
+            }
+            buf_byte(b, '}');
             break;
         }
         case NODE_BLOCKQUOTE: {

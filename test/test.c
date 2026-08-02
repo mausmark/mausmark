@@ -1256,6 +1256,41 @@ TEST(custom_span_lone_close) { // '}' alone is ordinary text
     return check_html("lone } here", "<p>lone } here</p>");
 }
 
+// Block form: a lone '{' line opens, a lone '}' line closes, content raw. Same
+// shape as a fenced code block, and it shares that machinery.
+TEST(custom_block) {
+    return check_html("{\nraw *x* here\n}", "raw *x* here\n");
+}
+
+TEST(custom_block_blank_interior) { // an interior blank does not end it
+    return check_html("{\na\n\nb\n}", "a\n\nb\n");
+}
+
+TEST(custom_block_unclosed_runs_to_eof) { // same as an unclosed code fence
+    return check_html("{\neof", "eof\n");
+}
+
+TEST(custom_block_in_quote) {
+    return check_html("> {\n> q\n> }", "<blockquote>q\n</blockquote>");
+}
+
+TEST(custom_block_empty) {
+    return check_both(S("{\n}"), "");
+}
+
+TEST(custom_block_opener_must_be_bare) { // "{ x" is not an opener
+    return check_html("{ x\ny", "<p>{ x\ny</p>");
+}
+
+TEST(custom_block_close_alone_is_text) { // a '}' line with nothing open
+    return check_html("}\nalone", "<p>}\nalone</p>");
+}
+
+TEST(custom_block_not_in_open_paragraph) { // a depth-0 paragraph is blank-
+    // delimited and swallows every block starter, this one included
+    return check_html("para\n{\nx\n}", "<p>para\n{\nx\n}</p>");
+}
+
 // =============================================================================
 // Format renderer + strict AST round-trip.
 // =============================================================================
@@ -1363,6 +1398,13 @@ TEST(rt_custom_span_unclosed) { return check_roundtrip("x {unclosed"); }
 TEST(rt_custom_span_cross_line) { return check_roundtrip("a {b\nc} d"); }
 TEST(rt_custom_span_escaped)  { return check_roundtrip("a \\{b} c"); }
 TEST(rt_custom_span_in_quote) { return check_roundtrip("> a {b} c"); }
+TEST(rt_custom_block)           { return check_roundtrip("{\nraw *x*\n}"); }
+TEST(rt_custom_block_empty)     { return check_roundtrip("{\n}"); }
+TEST(rt_custom_block_blank)     { return check_roundtrip("{\na\n\nb\n}"); }
+TEST(rt_custom_block_unclosed)  { return check_roundtrip("{\neof"); }
+TEST(rt_custom_block_in_quote)  { return check_roundtrip("> {\n> q\n> }"); }
+TEST(rt_custom_block_in_list)   { return check_roundtrip("- a\n\n    {\n    x\n    }"); }
+TEST(rt_custom_block_neighbours){ return check_roundtrip("before\n\n{\nx\n}\n\nafter"); }
 
 // Reference links: definitions are kept positionally and the reference style is
 // preserved (not flattened to inline), so format round-trips.
@@ -2156,6 +2198,27 @@ static isize link_fields_end(const MdDoc *da, isize i) {
 // emitted string back through the segment map at emit time, so the link's text
 // arrives as two TEXT chunks -- one per source line -- and every chunk is a
 // verbatim document slice with no sentinel anywhere.
+TEST(da_custom_block) { // block form: content in chunk children, like a code
+    // block -- the node itself carries no slice
+    MdDoc *da;
+    if (da_check("{\nx\ny\n}", &da)) return 1;
+
+    isize cn = -1;
+    for (isize i = 0; i < da->node_count; i += 1) {
+        if (da->nodes[i].type == NODE_CUSTOM) { ASSERT(cn < 0); cn = i; }
+    }
+    ASSERT(cn >= 0);
+    ASSERT(da->nodes[cn].skip > cn + 1);
+    ASSERT(da->nodes[cn].text_len == 0);
+    isize nchunk = 0;
+    for (isize j = cn + 1; j < da->nodes[cn].skip; j = da->nodes[j].skip) {
+        ASSERT(da->nodes[j].type == NODE_TEXT);
+        nchunk += 1;
+    }
+    ASSERT(nchunk == 2);   // "x\n" and "y\n"
+    return 0;
+}
+
 TEST(da_custom_span) { // the node carries the inner span itself, as one slice
     MdDoc *da;
     const char *in = "a {b c} d";
@@ -2502,6 +2565,14 @@ int run_all_tests(void) {
     failed += test_custom_span_one_line_only_in_quote();
     failed += test_custom_span_escaped_open();
     failed += test_custom_span_lone_close();
+    failed += test_custom_block();
+    failed += test_custom_block_blank_interior();
+    failed += test_custom_block_unclosed_runs_to_eof();
+    failed += test_custom_block_in_quote();
+    failed += test_custom_block_empty();
+    failed += test_custom_block_opener_must_be_bare();
+    failed += test_custom_block_close_alone_is_text();
+    failed += test_custom_block_not_in_open_paragraph();
 
     // Format renderer + round-trip
     failed += test_fmt_bullet_padded();
@@ -2543,6 +2614,13 @@ int run_all_tests(void) {
     failed += test_rt_custom_span_cross_line();
     failed += test_rt_custom_span_escaped();
     failed += test_rt_custom_span_in_quote();
+    failed += test_rt_custom_block();
+    failed += test_rt_custom_block_empty();
+    failed += test_rt_custom_block_blank();
+    failed += test_rt_custom_block_unclosed();
+    failed += test_rt_custom_block_in_quote();
+    failed += test_rt_custom_block_in_list();
+    failed += test_rt_custom_block_neighbours();
     failed += test_rt_reference_link();
     failed += test_rt_reference_link_title();
     failed += test_rt_reference_title_quotes();
@@ -2637,6 +2715,7 @@ int run_all_tests(void) {
     failed += test_da_simple_doc();
     failed += test_da_links();
     failed += test_da_custom_span();
+    failed += test_da_custom_block();
     failed += test_da_copy_path_seam_link();
     failed += test_da_code_span_seam_is_chunked();
     failed += test_da_code_block_eof_newline_is_join();

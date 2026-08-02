@@ -2219,7 +2219,11 @@ static Node *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
     isize para_s0 = 0;
     Node *code = NULL;                      // open indented code block
     int code_blanks = 0;                    // pending interior blanks
-    Node *fence = NULL;                     // open fenced code block
+    // Open fenced block: a backtick code fence, or a custom block (a lone '{'
+    // line, closed by a lone '}' line). Both are the same shape -- opener line,
+    // raw content lines, closer line -- so they share one slot and one per-line
+    // check. fence_count is the opener's tick count, or 0 for a custom block.
+    Node *fence = NULL;
     int fence_depth = 0, fence_blanks = 0, fence_count = 0;
     void *sb = scratch->ptr;
 
@@ -2241,14 +2245,20 @@ static Node *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
         int matched = depth > 0 ? match_prefix(stk, depth, line, &off) : 0;
         String rest = {line.data + off, line.len - off};
 
-        // ---- open fenced code block: raw content until the closing fence ------
+        // ---- open fenced block: raw content until the closing fence -----------
         if (fence) {
             if (matched >= fence_depth) {
                 isize k = 0;
                 while (k < rest.len && rest.data[k] == ' ') k += 1;
                 isize i = k;
-                while (i < rest.len && rest.data[i] == '`') i += 1;
-                b32 closing = (i - k) >= fence_count;
+                b32 closing;
+                if (fence_count) {              // backtick fence: >= opener's ticks
+                    while (i < rest.len && rest.data[i] == '`') i += 1;
+                    closing = (i - k) >= fence_count;
+                } else {                        // custom block: a lone '}'
+                    closing = i < rest.len && rest.data[i] == '}';
+                    i += 1;
+                }
                 for (isize j = i; closing && j < rest.len; j += 1)
                     if (rest.data[j] != ' ' && rest.data[j] != '\t') closing = 0;
                 if (closing) { node_close(e, fence); fence = NULL; fence_blanks = 0; pos = adv; continue; }
@@ -2426,27 +2436,42 @@ static Node *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
         code = NULL;
         code_blanks = 0;
 
-        // ---- fence opener: 3+ backticks at content indent 0, none after -------
-        // (info string is discarded — current behavior)
-        if (rcs == 0 && content.data[0] == '`') {
-            isize i = 0;
-            while (i < content.len && content.data[i] == '`') i += 1;
-            if (i >= 3) {
-                b32 valid = 1;
-                for (isize j = i; j < content.len; j += 1)
-                    if (content.data[j] == '`') { valid = 0; break; }
-                if (valid) {
-                    FLUSH_PARA();
-                    fence = node_create(e, NODE_CODE_BLOCK);
-                    if (fence) {
-                        NODE_APPEND(fence);
-                        fence_depth = depth;
-                        fence_blanks = 0;
-                        fence_count = (int)i;
-                    }
-                    pos = adv;
-                    continue;
+        // ---- fenced block opener at content indent 0 --------------------------
+        // 3+ backticks with no more after (info string is discarded — current
+        // behavior), or a lone '{'. The inline `{...}` form needs its closer on
+        // the same line, so a line that is nothing but '{' can only be a block
+        // opener, and an unclosed one runs to EOF like an unclosed code fence.
+        // Both are block starters like any other, so a depth-0 paragraph still
+        // swallows them as literal text and only a container's line-by-line
+        // continuation lets them interrupt (see the blank-delimited rule below).
+        //
+        // One test, not two: a second `rcs == 0 && content.data[0] == ...` block
+        // for braces measured -3.2% AST on brace-free prose (0/10 layouts won).
+        if (rcs == 0 && (content.data[0] == '`' || content.data[0] == '{')) {
+            b32 tick = content.data[0] == '`';
+            isize count = 0;
+            b32 valid;
+            if (tick) {
+                while (count < content.len && content.data[count] == '`') count += 1;
+                valid = count >= 3;
+                for (isize j = count; valid && j < content.len; j += 1)
+                    if (content.data[j] == '`') valid = 0;
+            } else {
+                valid = 1;
+                for (isize j = 1; valid && j < content.len; j += 1)
+                    if (content.data[j] != ' ' && content.data[j] != '\t') valid = 0;
+            }
+            if (valid) {
+                FLUSH_PARA();
+                fence = node_create(e, tick ? NODE_CODE_BLOCK : NODE_CUSTOM);
+                if (fence) {
+                    NODE_APPEND(fence);
+                    fence_depth = depth;
+                    fence_blanks = 0;
+                    fence_count = tick ? (int)count : 0; // 0: closes on a lone '}'
                 }
+                pos = adv;
+                continue;
             }
         }
 
