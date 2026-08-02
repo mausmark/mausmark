@@ -1214,6 +1214,49 @@ TEST(fenced_code_blank_inside_one_block) { // interior blank stays, single block
 }
 
 // =============================================================================
+// Custom spans: `{...}`. Braces are mausmark's extension point, not CommonMark
+// text. The HTML here is the placeholder NODE_CUSTOM render (raw content, no
+// braces) -- these pin the parse, not that output shape.
+// =============================================================================
+
+TEST(custom_span) {
+    return check_html("a {b} c", "<p>a b c</p>");
+}
+
+TEST(custom_span_empty) { // still a node, just an empty slice
+    return check_html("{}", "<p></p>");
+}
+
+TEST(custom_span_first_close_wins) { // no nesting: inner '{' is content, and the
+    // trailing "c}" is left over as literal text
+    return check_html("{a{b}c}", "<p>a{bc}</p>");
+}
+
+TEST(custom_span_content_not_parsed) { // the span holds bytes, not Markdown
+    return check_html("{*x* `y`}", "<p>*x* `y`</p>");
+}
+
+TEST(custom_span_unclosed) {
+    return check_html("x {unclosed", "<p>x {unclosed</p>");
+}
+
+TEST(custom_span_one_line_only) { // one slice per node, so no crossing the seam
+    return check_html("a {b\nc} d", "<p>a {b\nc} d</p>");
+}
+
+TEST(custom_span_one_line_only_in_quote) { // same answer on the copy path
+    return check_html("> a {b\n> c} d", "<blockquote><p>a {b\nc} d</p></blockquote>");
+}
+
+TEST(custom_span_escaped_open) { // "\{" is a literal brace, opens nothing
+    return check_html("a \\{b} c", "<p>a {b} c</p>");
+}
+
+TEST(custom_span_lone_close) { // '}' alone is ordinary text
+    return check_html("lone } here", "<p>lone } here</p>");
+}
+
+// =============================================================================
 // Format renderer + strict AST round-trip.
 // =============================================================================
 
@@ -1306,6 +1349,20 @@ TEST(backslash_escapable) { return check_html("a\\*b", "<p>a*b</p>"); }
 TEST(backslash_literal)   { return check_html("a\\b c", "<p>a\\b c</p>"); }
 TEST(backslash_before_digit_literal) { return check_html("x\\1y", "<p>x\\1y</p>"); }
 TEST(rt_literal_backslash) { return check_roundtrip("a\\b and x\\1y"); }
+
+// Custom spans: fmt re-emits the braces the parser consumed, so the span comes
+// back as itself. A '{' that opened nothing goes out escaped instead, or the
+// re-parse would find a span the first parse did not.
+TEST(fmt_custom_span)         { return check_fmt("a {b} c", "a {b} c\n"); }
+TEST(fmt_custom_brace_escaped){ return check_fmt("x {unclosed", "x \\{unclosed\n"); }
+TEST(rt_custom_span)          { return check_roundtrip("a {b} c"); }
+TEST(rt_custom_span_empty)    { return check_roundtrip("{}"); }
+TEST(rt_custom_span_inner_open) { return check_roundtrip("{a{b}c}"); }
+TEST(rt_custom_span_markup)   { return check_roundtrip("{*x* `y` [z](/u)}"); }
+TEST(rt_custom_span_unclosed) { return check_roundtrip("x {unclosed"); }
+TEST(rt_custom_span_cross_line) { return check_roundtrip("a {b\nc} d"); }
+TEST(rt_custom_span_escaped)  { return check_roundtrip("a \\{b} c"); }
+TEST(rt_custom_span_in_quote) { return check_roundtrip("> a {b} c"); }
 
 // Reference links: definitions are kept positionally and the reference style is
 // preserved (not flattened to inline), so format round-trips.
@@ -2099,6 +2156,24 @@ static isize link_fields_end(const MdDoc *da, isize i) {
 // emitted string back through the segment map at emit time, so the link's text
 // arrives as two TEXT chunks -- one per source line -- and every chunk is a
 // verbatim document slice with no sentinel anywhere.
+TEST(da_custom_span) { // the node carries the inner span itself, as one slice
+    MdDoc *da;
+    const char *in = "a {b c} d";
+    if (da_check(in, &da)) return 1;
+
+    isize cn = -1;
+    for (isize i = 0; i < da->node_count; i += 1) {
+        if (da->nodes[i].type == NODE_CUSTOM) { ASSERT(cn < 0); cn = i; }
+    }
+    ASSERT(cn >= 0);
+    ASSERT(da->nodes[cn].skip == cn + 1);   // a leaf: no children to concatenate
+    // Exactly the bytes between the braces -- "a {" is 3 long, "b c" is 3.
+    ASSERT(da->nodes[cn].text_off == 3);
+    ASSERT(da->nodes[cn].text_len == 3);
+    ASSERT(str_eq(node_text(da, cn, (const u8 *)in, 9), S("b c")));
+    return 0;
+}
+
 TEST(da_copy_path_seam_link) {
     MdDoc *da;
     if (da_check("> before [a\n> b](/u) after\n", &da)) return 1;
@@ -2417,6 +2492,17 @@ int run_all_tests(void) {
     failed += test_fenced_code_indented_not_a_fence();
     failed += test_fenced_code_blank_inside_one_block();
 
+    // Custom spans
+    failed += test_custom_span();
+    failed += test_custom_span_empty();
+    failed += test_custom_span_first_close_wins();
+    failed += test_custom_span_content_not_parsed();
+    failed += test_custom_span_unclosed();
+    failed += test_custom_span_one_line_only();
+    failed += test_custom_span_one_line_only_in_quote();
+    failed += test_custom_span_escaped_open();
+    failed += test_custom_span_lone_close();
+
     // Format renderer + round-trip
     failed += test_fmt_bullet_padded();
     failed += test_fmt_bullet_star_kept();
@@ -2447,6 +2533,16 @@ int run_all_tests(void) {
     failed += test_backslash_literal();
     failed += test_backslash_before_digit_literal();
     failed += test_rt_literal_backslash();
+    failed += test_fmt_custom_span();
+    failed += test_fmt_custom_brace_escaped();
+    failed += test_rt_custom_span();
+    failed += test_rt_custom_span_empty();
+    failed += test_rt_custom_span_inner_open();
+    failed += test_rt_custom_span_markup();
+    failed += test_rt_custom_span_unclosed();
+    failed += test_rt_custom_span_cross_line();
+    failed += test_rt_custom_span_escaped();
+    failed += test_rt_custom_span_in_quote();
     failed += test_rt_reference_link();
     failed += test_rt_reference_link_title();
     failed += test_rt_reference_title_quotes();
@@ -2540,6 +2636,7 @@ int run_all_tests(void) {
     // MdDoc (index-based AST) tests
     failed += test_da_simple_doc();
     failed += test_da_links();
+    failed += test_da_custom_span();
     failed += test_da_copy_path_seam_link();
     failed += test_da_code_span_seam_is_chunked();
     failed += test_da_code_block_eof_newline_is_join();

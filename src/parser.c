@@ -41,8 +41,8 @@ typedef enum {
     TOK_HTML_INLINE,// `<tag ...>` / `</tag>` / `<!-- -->` inline span
     TOK_ANGLE_OPEN,// tag-shaped `<` not self-delimited within its line: the
                    // span may close on a later line — parser retries graf-wide
-    TOK_CURLY_OPEN, // `{` braces unused for now; we lex them as
-    TOK_CURLY_CLOSE,// `}` delimiters for planned brace extensions
+    TOK_CURLY_OPEN, // `{` a matched pair becomes NODE_CUSTOM, holding the bytes
+    TOK_CURLY_CLOSE,// `}` between them verbatim (see custom_span_at)
 
 
     TOK__COUNT
@@ -82,7 +82,7 @@ enum {
     IM_CODE  = 2,   // `    code spans
     IM_LINK  = 4,   // [ ] ! ( )  links / images
     IM_ANGLE = 8,   // <    autolink / inline HTML
-    IM_CURLY = 16,  // { }  (reserved for brace extensions)
+    IM_CURLY = 16,  // { }  custom spans
     IM_ALL   = IM_EMPH | IM_CODE | IM_LINK | IM_ANGLE | IM_CURLY,
 };
 
@@ -1186,6 +1186,54 @@ static void emit_text_run(Parser *p, const u8 *D, isize ro, isize re) {
     emit_slice(p, start, re, JOIN_NONE);
 }
 
+// A custom span `{...}` opened by token `i`. Braces are mausmark's own extension
+// point -- original Markdown reserved them -- so a matched pair becomes a CUSTOM
+// node holding the bytes between them, and nothing inside is parsed as Markdown.
+// First '}' closes and there is no nesting: an inner '{' is content.
+//
+// Returns 1 with *close_tok (the '}' token) and *inner (the span's bytes, in
+// document coordinates) set, or 0 to leave the '{' literal. The node is a leaf
+// carrying ONE slice, so a span lives on one line and an unclosed one stays
+// literal. Three ways it stays literal: the closer sits past the graf's next
+// line seam (a zero-copy slice would swallow the next line's container prefix);
+// on the copy path p_doc reports a range covering several document runs by
+// returning nothing; and a '\n' inside the span, which the first two do not
+// catch for a plain paragraph whose lines happen to be contiguous document bytes
+// -- representable there, but then the same source would mean different things
+// inside a blockquote and out of one. Over CHUNK_MAX stays literal too, since
+// node_set_text would silently truncate it.
+//
+// Out of line, like emit_slice_runs: folded into resolve_tokens' switch this
+// costs a few percent of AST throughput on brace-free prose, which is nearly all
+// input. It stops there, though -- also moving the caller's text-run flush in
+// here, so the switch case is one call, measured WORSE (mobydick-hard AST -3.6%,
+// 2/10): the flush needs `ro`/`re` by pointer, and taking the address of two
+// locals the hot loop carries in registers costs more than the case size saves.
+// `seam` is the caller's monotonic seam cursor, advanced in place.
+static int custom_span_at(Parser *p, const u8 *D, const Token *tk, isize n, isize i,
+                          isize gend, isize *seam, isize *close_tok, String *inner) {
+    isize s = *seam;
+    while (s < n && (s <= i || !(tk[s].flags & TOKF_SEAM))) s += 1;
+    *seam = s;
+    isize lend = s < n ? (isize)tk[s].off : gend;
+
+    isize j = i + 1;
+    while (j < n && (isize)tk[j].off < lend && tk[j].kind != (u8)TOK_CURLY_CLOSE) j += 1;
+    // Exiting with a token still before the cap means it is the closer.
+    if (j >= n || (isize)tk[j].off >= lend) return 0;
+
+    isize istart = (isize)tk[i].off + 1;   // the '{' token is 1 byte wide
+    isize ilen = (isize)tk[j].off - istart;
+    if (ilen > CHUNK_MAX) return 0;
+    if (find_any4(D, istart, istart + ilen, '\n', '\n', '\n', '\n') < istart + ilen) return 0;
+
+    String s_doc = p_doc(p, (String){(u8 *)D + istart, ilen});
+    if (s_doc.len != ilen) return 0;       // empty span: both 0, still a node
+    *close_tok = j;
+    *inner = s_doc;
+    return 1;
+}
+
 // Resolve a graf's token stream into inline children appended to `out`. `out` is
 // the already-created block (paragraph, header, link) the children belong to, so
 // nothing intermediate is allocated: the caller used to pass nothing and get back
@@ -1558,7 +1606,20 @@ static void resolve_tokens(Parser *p, Node *out, Graf g, u32 mask) {
             }
             break;
         }
-        default: ADD(t.off, t.len); i += 1; break; // text, ')('}{', ']', swallowed markers
+        case TOK_CURLY_OPEN: {
+            isize j = 0;
+            String inner = {0};
+            if (custom_span_at(p, D, tk, n, i, g.end, &seam, &j, &inner)) {
+                FLUSH();
+                node_set_text(p->e, node_create(p->e, NODE_CUSTOM), inner);
+                i = j + 1;
+            } else {
+                ADD(t.off, t.len);   // opened nothing: the '{' is text
+                i += 1;
+            }
+            break;
+        }
+        default: ADD(t.off, t.len); i += 1; break; // text, ')(', '}', ']', swallowed markers
         }
     }
     FLUSH();

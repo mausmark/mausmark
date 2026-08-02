@@ -810,7 +810,10 @@ static void md_escape(Buf *b, String s) {
     isize run = 0, i = 0;
     while (i < s.len) {
         u8 c = s.data[i];
-        int esc = c == '\\' || c == '*' || c == '_' || c == '`' || c == '[';
+        // '{' opens a custom span, so a literal one must go back out escaped or
+        // it would re-parse as syntax. '}' needs no escape: it is only special
+        // after an unescaped '{', and this run has none left.
+        int esc = c == '\\' || c == '*' || c == '_' || c == '`' || c == '[' || c == '{';
         if (!esc) { i++; continue; }
         if (i > run) buf_write(b, (String){s.data + run, i - run});
         buf_byte(b, '\\');
@@ -1088,6 +1091,17 @@ static void fmt_inline(const FmtCtx *f, isize i, Buf *b, String cont, int *line_
         case NODE_HTML:
             *line_start = 0;
             fmt_raw_wrapped(b, FTEXT(f, i), cont);
+            break;
+        case NODE_CUSTOM:
+            // Put back the braces the parser consumed, so the span survives the
+            // round trip. The content goes out raw: it is a verbatim source
+            // slice that re-lexes to this same node -- by construction it holds
+            // no '}' and no line seam -- and escaping would alter the bytes the
+            // node carries. No cont handling for the same reason: single line.
+            *line_start = 0;
+            buf_byte(b, '{');
+            buf_write(b, FTEXT(f, i));
+            buf_byte(b, '}');
             break;
         case NODE_SPAN:
         default:
