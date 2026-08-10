@@ -1058,6 +1058,10 @@ TEST(tab_code_block) {
     return check_html("\tcode", "<pre><code>code\n</code></pre>");
 }
 
+TEST(tab_inside_code_block_preserved) {
+    return check_html("\t38\t/* comment */", "<pre><code>38\t/* comment */\n</code></pre>");
+}
+
 TEST(hr_not_list) {
     return check_html("* * *", "<hr />");
 }
@@ -2656,6 +2660,7 @@ int run_all_tests(void) {
     failed += test_list_in_blockquote();
     failed += test_setext_in_blockquote();
     failed += test_tab_code_block();
+    failed += test_tab_inside_code_block_preserved();
     failed += test_hr_not_list();
     failed += test_indented_para_continuation();
     failed += test_emphasis_across_lines();
