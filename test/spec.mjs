@@ -6,7 +6,12 @@
 //   exact — byte-identical. This is what the official cmark runner measures.
 //   norm  — identical after stripping whitespace that hugs a tag, never inside
 //           <pre>. Measures parse correctness independently of the renderer's
-//           block-separation convention, so it reads the same in both modes.
+//           block-separation convention.
+//
+// norm used to read the same in both modes, because the only mode difference was
+// whitespace and the normalizer strips it. That stopped being true when body-text
+// " -> &quot; landed on the CM bit: &quot; is not whitespace, so the two norm
+// columns now differ by those 8 examples. Both are gated independently below.
 //
 // norm necessarily also erases whitespace *between* two inline tags, which is
 // real content ("<em>a</em> <em>b</em>"). That is inherent: the same rule that
@@ -30,8 +35,8 @@ const CLI = new URL('../mausmark', import.meta.url).pathname;
 // Recorded conformance floor. A count below these is a regression; raise the
 // relevant values whenever a conformance improvement lands.
 const BASELINE = {
-  'default.exact': 1,   'default.norm': 414,
-  'cm.exact':    390,   'cm.norm':      414,
+  'default.exact': 1,   'default.norm': 416,
+  'cm.exact':    400,   'cm.norm':      424,
 };
 
 const args = process.argv.slice(2);

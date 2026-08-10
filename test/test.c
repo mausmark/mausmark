@@ -590,7 +590,9 @@ TEST(quotes_not_escaped) {
     isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
 
-    // A double quote in body text is not escaped (only attributes escape it).
+    // A double quote in body text is not escaped in the default mode (only
+    // attributes escape it), matching Markdown.pl's _EncodeAmpsAndAngles. Under
+    // MD_HTML_CM it does escape -- see cm_quotes_escaped.
     ASSERT(str_eq(str_from_cstr(output), S("<p>say \"hi\"</p>")));
 
     return 0;
@@ -1442,6 +1444,17 @@ TEST(shortcut_ref_html) {
     return check_html("see [1]\n\n[1]: #f", "<p>see <a href=\"#f\">1</a></p>");
 }
 
+// A duplicated label resolves to its FIRST definition (CommonMark; Markdown.pl
+// overwrites %g_urls as it scans and so takes the last). The policy is the
+// renderer's -- collect_refs appends in document order and lookup_ref stops at the
+// first match. Second case: definitions in separate NODE_REF_DEFS groups.
+TEST(dup_ref_def_first_wins) {
+    if (check_html("[foo]\n\n[foo]: first\n[foo]: second",
+                   "<p><a href=\"first\">foo</a></p>")) return 1;
+    return check_html("[foo]: /url1\n\n[foo]: /url2\n\n[bar][foo]",
+                      "<p><a href=\"/url1\">bar</a></p>");
+}
+
 // Undefined references: the renderer resolves the label and, finding no
 // definition, emits the literal source text per style.
 TEST(undef_shortcut_ref_html) { return check_html("see [x] now", "<p>see [x] now</p>"); }
@@ -1778,6 +1791,35 @@ TEST(cm_full_document) {
 // existed: blank line between blocks, no trailing newline.
 TEST(cm_default_unchanged) {
     return check_html("# h\n\npara", "<h1>h</h1>\n\n<p>para</p>");
+}
+
+// Body-text " -> &quot;, the CM half of quotes_not_escaped. cmark escapes it from
+// the same table its attribute path uses; Markdown.pl (and so our default mode)
+// leaves it literal. The tell that it is an escaper artifact and not a rule: cmark
+// leaves ' alone, and no spec example contains &#39;.
+TEST(cm_quotes_escaped) {
+    if (check_cm("say \"hi\"\n", "<p>say &quot;hi&quot;</p>\n")) return 1;
+    return check_cm("it's \"x\"\n", "<p>it's &quot;x&quot;</p>\n"); // ' stays literal
+}
+
+// Code content escapes it too -- one escaper, every non-attribute context. The
+// indented-code case is spec 211's shape, which is what makes the chunk_run path
+// load-bearing rather than incidental.
+TEST(cm_quotes_escaped_in_code) {
+    if (check_cm("    [foo]: /url \"title\"\n",
+                 "<pre><code>[foo]: /url &quot;title&quot;\n</code></pre>\n")) return 1;
+    return check_cm("`a \"b\"`\n", "<p><code>a &quot;b&quot;</code></p>\n");
+}
+
+// Raw HTML is passed through verbatim in every mode: NODE_HTML never reaches
+// html_escape, so a quoted attribute inside it must survive untouched. `<a>` is
+// not a block tag here, so this is the inline path (paragraph-wrapped); the block
+// path is the second case.
+TEST(cm_quotes_raw_html_verbatim) {
+    if (check_cm("<a title=\"t\">x</a>\n", "<p><a title=\"t\">x</a></p>\n")) return 1;
+    // No trailing cr: NODE_HTML is both the block and the inline node, so it gets
+    // none under the CM bit (see item 0 in cmark-todo.md).
+    return check_cm("<div title=\"t\">x</div>\n", "<div title=\"t\">x</div>");
 }
 
 // =============================================================================
@@ -2673,6 +2715,7 @@ int run_all_tests(void) {
     failed += test_fmt_shortcut_ref();
     failed += test_fmt_collapsed_ref();
     failed += test_shortcut_ref_html();
+    failed += test_dup_ref_def_first_wins();
     failed += test_undef_shortcut_ref_html();
     failed += test_undef_full_ref_html();
     failed += test_undef_collapsed_ref_html();
@@ -2740,6 +2783,9 @@ int run_all_tests(void) {
     failed += test_cm_code_block();
     failed += test_cm_full_document();
     failed += test_cm_default_unchanged();
+    failed += test_cm_quotes_escaped();
+    failed += test_cm_quotes_escaped_in_code();
+    failed += test_cm_quotes_raw_html_verbatim();
 
     // Destination percent-encoding
     failed += test_href_safe_untouched();

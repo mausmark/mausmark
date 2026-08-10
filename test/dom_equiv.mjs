@@ -120,14 +120,16 @@ const unescape = s => {
 };
 
 // Reference definitions are preserved in the flat AST and links are left
-// unresolved, so build the label table here. render.c's collect_refs prepends,
-// making the LAST definition win; match that. Labels compare case-insensitively.
+// unresolved, so build the label table here. render.c's collect_refs appends in
+// document order, making the FIRST definition win; match that. Labels compare
+// case-insensitively.
 function refTable(d) {
   const m = new Map();
   for (let i = 0; i < d.n; i += 1) {
     if (d.type(i) !== T.REF_DEF) continue;
     const l = d.link(i);
-    m.set(l.label.toLowerCase(), { url: l.url, title: l.title });
+    const key = l.label.toLowerCase();
+    if (!m.has(key)) m.set(key, { url: l.url, title: l.title });
   }
   return m;
 }
@@ -223,6 +225,9 @@ let fail = 0;
 for (const [name, md] of [
   ...['mobydick', 'mobydick-hard'].map(name => [name, readFileSync(new URL(`../test/cases/${name}.md`, import.meta.url), 'utf8')]),
   ['unresolved-reference', 'x [missing][nope] y'],
+  // Duplicate label: refTable must pick the same definition collect_refs does
+  // (the first), or the two resolution policies have drifted apart.
+  ['duplicate-ref-def', '[foo]\n\n[foo]: /first\n[foo]: /second'],
   ['entities', '[x](/a&amp;b "t&amp;q") &amp;'],
   ['pct-encoded-url', '[a](/föö "t") ![b](/x%20y) [c](/a$b&c) [d](/u)'],
   // Content held by chunk children rather than one raw_text slice: the seam

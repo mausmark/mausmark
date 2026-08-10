@@ -89,11 +89,14 @@ static LinkData node_link(const MdDoc *da, isize i, const u8 *base, isize len, i
 // live only in the tree, as NODE_REF_DEF nodes wherever they were found; over the
 // flat array they are picked out by type in one linear scan, which finds the ones
 // nested in blockquotes and list items for free. Resolution policy lives here,
-// not in the parser: prepending in document order puts the last definition of a
-// duplicated id at the head, so lookup_ref (first match) yields
-// last-definition-wins. The parser's only contribution is has_refs.
+// not in the parser: appending keeps the list in document order, so lookup_ref
+// (first match) yields first-definition-wins, which is CommonMark's rule.
+// Appending rather than making lookup_ref walk to the last match is deliberate --
+// that scan is already the hottest thing in render on link-dense input, and
+// taking away its early exit would cost every lookup to serve duplicate ids that
+// almost never occur. The parser's only contribution is has_refs.
 static LinkRef *collect_refs(MdDoc *doc, Arena *a) {
-    LinkRef *head = NULL;
+    LinkRef *head = NULL, **tailp = &head;
     if (!doc || !a || !doc->has_refs) return NULL; // set at parse time
     for (isize i = 0; i < doc->node_count; i += 1) {
         if (doc->nodes[i].type != NODE_REF_DEF) continue;
@@ -103,8 +106,8 @@ static LinkRef *collect_refs(MdDoc *doc, Arena *a) {
         r->id    = ld.label;
         r->url   = ld.url;
         r->title = ld.title;
-        r->next = head;
-        head = r;
+        *tailp = r; // r->next is already NULL: arena_alloc_tail zeroes
+        tailp = &r->next;
     }
     return head;
 }
@@ -191,12 +194,17 @@ static isize entity_len(String s, isize i) {
 }
 
 // Escape HTML specials, flushing clean runs in one buf_write. Always escapes
-// &, <, >; quote!=0 also escapes " (body text leaves a literal " — it only
-// closes an attribute). Input slices jump candidate-to-candidate via the esc
-// bitmap (which marks all of & < > "; in text context the " hits are false
-// positives, treated as plain); other strings scan word/vector-at-a-time.
-// keep_entities leaves complete HTML entities untouched (text/attrs); code
-// contexts pass 0.
+// &, <, >; quote!=0 also escapes ". Attributes always pass 1 (a literal " would
+// close them). Text and code contexts pass MD_HTML_CM: cmark escapes " there
+// too, from one houdini table shared with its attribute path, and the spec's
+// expected output inherits that -- while Markdown.pl leaves body-text " alone.
+// The tell that it is an escaper artifact rather than a rule is that cmark does
+// NOT escape ', which needs it exactly as little and exactly as much; no spec
+// example contains &#39;. So it rides the CM bit, like item 0's newline
+// convention. Input slices jump candidate-to-candidate via the esc bitmap (which
+// marks all of & < > ", so a " costs a wasted re-entry when quote is 0); other
+// strings scan word/vector-at-a-time. keep_entities leaves complete HTML
+// entities untouched (text/attrs); code contexts pass 0.
 static void html_escape(Buf *hb, String s, const RenderSrc *src, int quote, int keep_entities) {
     // Every caller passes an ast_get_string result or a sub-slice of one, so the
     // slice is inside [base, base+len) by construction and the bitmap is usable
@@ -252,8 +260,9 @@ static void html_escape(Buf *hb, String s, const RenderSrc *src, int quote, int 
         // into the scan above (a fresh bits_next on the bitmap path). Two kinds
         // produce that, and both are counted so their real frequency is known
         // before either is optimized: a '"' in a quote==0 context (the bitmap
-        // marks '"' unconditionally, but body text does not escape it), and a '&'
-        // that begins a complete entity being kept verbatim.
+        // marks '"' unconditionally; under MD_HTML_CM text and code escape it, so
+        // this one only fires in the default mode), and a '&' that begins a
+        // complete entity being kept verbatim.
         BSTAT(esc_cand, 1);
         if (c != '&' && c != '<' && c != '>' && !(quote && c == '"')) {
             BSTAT(esc_fp_quote, c == '"');
@@ -436,7 +445,7 @@ static void render_node(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mode, cons
 static inline void render_child(const MdDoc *da, isize j, Buf *hb, MdHtmlMode mode, const RenderSrc *src) {
     MdNode nd = ND(da, j);
     if (nd.type == NODE_TEXT && nd.skip == j + 1) {
-        html_escape(hb, node_text(da, j, src->base, src->len), src, 0, 1);
+        html_escape(hb, node_text(da, j, src->base, src->len), src, mode & MD_HTML_CM, 1);
         return;
     }
     render_node(da, j, hb, mode, src);
@@ -454,12 +463,13 @@ static void render_link_children(const MdDoc *da, isize i, isize first, Buf *hb,
 // Emit a run of chunk children (a code span's content, a code block's lines),
 // inserting each chunk's join byte before it. See the JOIN_* enum in parser.c:
 // the join is how a run reproduces a byte the document does not contain, which
-// is what keeps every chunk a verbatim slice.
-static void chunk_run(const MdDoc *da, isize i, Buf *hb, const RenderSrc *src) {
+// is what keeps every chunk a verbatim slice. `cm` is the quote flag, not a
+// layout switch: code content escapes " under MD_HTML_CM like text does.
+static void chunk_run(const MdDoc *da, isize i, Buf *hb, const RenderSrc *src, int cm) {
     KIDS(da, i, j) {
         if (ND(da, j).level == JOIN_SPACE) buf_byte(hb, ' ');
         else if (ND(da, j).level == JOIN_NL) buf_byte(hb, '\n');
-        html_escape(hb, node_text(da, j, src->base, src->len), src, 0, 0);
+        html_escape(hb, node_text(da, j, src->base, src->len), src, cm, 0);
     }
 }
 
@@ -489,6 +499,10 @@ static void render_ref_literal(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mod
     buf_byte(hb, ']');
     if (ND(da, i).level == REF_FULL) {
         buf_byte(hb, '[');
+        // TODO: quote=0 even under MD_HTML_CM, so a label holding a " escapes
+        // differently from the link children just above it, which go through
+        // render_child. No spec example reaches it, and the fix has to be mirrored
+        // in dom_equiv.mjs's refLiteral, so it is left visible rather than guessed.
         html_escape(hb, ld.label, src, 0, 1);
         buf_byte(hb, ']');
     } else if (ND(da, i).level == REF_COLLAPSED) {
@@ -498,7 +512,9 @@ static void render_ref_literal(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mod
 
 // Plain text of a subtree, escaped, for <title> (tags are not allowed there).
 // Walks [i, end) in preorder: every TEXT node in the range contributes, which
-// covers a code span's chunk children as well.
+// covers a code span's chunk children as well. quote=0 unconditionally: <title>
+// is an element, not an attribute, and full-document mode is mausmark's own --
+// no spec example renders it, so the CM quote convention does not reach here.
 static void title_text(const MdDoc *da, isize i, isize end, Buf *hb, const RenderSrc *src, int *wrote) {
     for (isize j = i; j < end; j += 1) {
         if (ND(da, j).type != NODE_TEXT || ND(da, j).text_len == 0) continue;
@@ -567,7 +583,7 @@ static void render_node(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mode, cons
             break;
 
         case NODE_TEXT:
-            html_escape(hb, node_text(da, i, src->base, src->len), src, 0, 1);
+            html_escape(hb, node_text(da, i, src->base, src->len), src, cm, 1);
             break;
 
         case NODE_EMPH:
@@ -587,7 +603,7 @@ static void render_node(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mode, cons
             // One <code> over the concatenation of the chunk children (see the
             // parser). Chunking is why they cannot be separate CODE_SPAN
             // siblings: that would emit one element each.
-            chunk_run(da, i, hb, src);
+            chunk_run(da, i, hb, src, cm);
             buf_write(hb, S("</code>"));
             break;
 
@@ -654,9 +670,9 @@ static void render_node(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mode, cons
             if (cm) buf_cr(hb);
             buf_write(hb, S("<pre><code>"));
             if (nd.skip > i + 1) {
-                chunk_run(da, i, hb, src);
+                chunk_run(da, i, hb, src, cm);
             } else {
-                html_escape(hb, node_text(da, i, src->base, src->len), src, 0, 0);
+                html_escape(hb, node_text(da, i, src->base, src->len), src, cm, 0);
             }
             buf_write(hb, S("</code></pre>"));
             if (cm) buf_byte(hb, '\n');

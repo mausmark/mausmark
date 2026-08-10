@@ -142,7 +142,7 @@ typedef enum {
 // child against the document's NODE_REF_DEF nodes. Resolution policy is the
 // consumer's -- this parser deliberately ships no reference index (see the
 // lossless note above), and the bundled HTML renderer's own choice
-// (last-definition-wins, case-insensitive) is not privileged.
+// (first-definition-wins, ASCII-case-insensitive) is not privileged.
 //
 // REF_AUTOLINK_EMAIL is not a reference style and takes no label lookup: it flags
 // an email autolink (<addr@domain>) so a consumer knows to prepend "mailto:" at
