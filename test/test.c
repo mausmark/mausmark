@@ -367,7 +367,7 @@ TEST(blockquote) {
     ASSERT(len > 0);
 
     // Quoted content is parsed as blocks (wrapped in <p>); a blank line ends it.
-    ASSERT(str_eq(str_from_cstr(output), S("<blockquote><p>Hello</p></blockquote>\n\n<p>World</p>")));
+    ASSERT(str_eq(str_from_cstr(output), S("<blockquote>\n  <p>Hello</p>\n</blockquote>\n\n<p>World</p>")));
 
     return 0;
 }
@@ -380,7 +380,7 @@ TEST(blockquote_multiparagraph) {
     ASSERT(len > 0);
 
     // Lazy line join within a quoted paragraph; ">" alone separates paragraphs.
-    ASSERT(str_eq(str_from_cstr(output), S("<blockquote><p>a\nb</p><p>c</p></blockquote>")));
+    ASSERT(str_eq(str_from_cstr(output), S("<blockquote>\n  <p>a\nb</p>\n  <p>c</p>\n</blockquote>")));
 
     return 0;
 }
@@ -395,7 +395,7 @@ TEST(blockquote_with_code) {
     ASSERT(len > 0);
 
     // Quoted content parses as blocks: a paragraph then an indented code block.
-    ASSERT(str_eq(str_from_cstr(output), S("<blockquote><p>text</p><pre><code>code\n</code></pre></blockquote>")));
+    ASSERT(str_eq(str_from_cstr(output), S("<blockquote>\n  <p>text</p>\n  <pre><code>code\n</code></pre>\n</blockquote>")));
 
     return 0;
 }
@@ -407,7 +407,7 @@ TEST(list) {
     isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
 
-    ASSERT(str_eq(str_from_cstr(output), S("<ul><li>Item 1</li><li>Item 2</li></ul>")));
+    ASSERT(str_eq(str_from_cstr(output), S("<ul>\n  <li>Item 1</li>\n  <li>Item 2</li>\n</ul>")));
 
     return 0;
 }
@@ -565,7 +565,7 @@ TEST(nested_list_links) {
     ASSERT(len > 0);
 
     // List items are inline-parsed (links render); deeper indent nests a <ul>.
-    ASSERT(str_eq(str_from_cstr(output), S("<ul><li><a href=\"#a\">a</a><ul><li><a href=\"#b\">b</a></li></ul></li></ul>")));
+    ASSERT(str_eq(str_from_cstr(output), S("<ul>\n  <li><a href=\"#a\">a</a>\n    <ul>\n      <li><a href=\"#b\">b</a></li>\n    </ul>\n  </li>\n</ul>")));
 
     return 0;
 }
@@ -802,7 +802,7 @@ TEST(setext_only_after_paragraph) { // B7: '---' after a list line is an hr
     String input = S("* a\n---");
     isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(str_eq(str_from_cstr(output), S("<ul><li>a</li></ul>\n\n<hr />")));
+    ASSERT(str_eq(str_from_cstr(output), S("<ul>\n  <li>a</li>\n</ul>\n\n<hr />")));
     return 0;
 }
 
@@ -870,7 +870,7 @@ TEST(blockquote_closed_by_blank) {
     String input = S("> q\n\nafter");
     isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(str_eq(str_from_cstr(output), S("<blockquote><p>q</p></blockquote>\n\n<p>after</p>")));
+    ASSERT(str_eq(str_from_cstr(output), S("<blockquote>\n  <p>q</p>\n</blockquote>\n\n<p>after</p>")));
     return 0;
 }
 
@@ -906,7 +906,7 @@ TEST(node_dense_input) { // B11: 64KB of tiny list items
     String input = {(u8 *)g_big_in, n};
     isize len = md_to_html(input, g_big_out, sizeof(g_big_out), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(str_starts_with(str_from_cstr(g_big_out), S("<ul><li>a</li>")));
+    ASSERT(str_starts_with(str_from_cstr(g_big_out), S("<ul>\n  <li>a</li>\n")));
     return 0;
 }
 
@@ -1018,40 +1018,40 @@ static int check_html(const char *in, const char *expected) {
 }
 
 TEST(list_hanging_indent) {
-    return check_html("* a\n    b", "<ul><li>a\nb</li></ul>");
+    return check_html("* a\n    b", "<ul>\n  <li>a\nb</li>\n</ul>");
 }
 
 TEST(list_lazy_continuation) {
-    return check_html("* a\nb", "<ul><li>a\nb</li></ul>");
+    return check_html("* a\nb", "<ul>\n  <li>a\nb</li>\n</ul>");
 }
 
 TEST(list_blank_separated_one_list) {
     return check_html("* a\n\n* b",
-                      "<ul><li><p>a</p></li><li><p>b</p></li></ul>");
+                      "<ul>\n  <li>\n    <p>a</p>\n  </li>\n  <li>\n    <p>b</p>\n  </li>\n</ul>");
 }
 
 TEST(list_multi_paragraph_item) {
     return check_html("* a\n\n    b",
-                      "<ul><li><p>a</p><p>b</p></li></ul>");
+                      "<ul>\n  <li>\n    <p>a</p>\n    <p>b</p>\n  </li>\n</ul>");
 }
 
 TEST(code_in_list_item) {
     return check_html("* a\n\n        c",
-                      "<ul><li><p>a</p><pre><code>c\n</code></pre></li></ul>");
+                      "<ul>\n  <li>\n    <p>a</p>\n    <pre><code>c\n</code></pre>\n  </li>\n</ul>");
 }
 
 TEST(quote_in_list_item) {
     return check_html("* a\n    > q",
-                      "<ul><li>a<blockquote><p>q</p></blockquote></li></ul>");
+                      "<ul>\n  <li>a\n    <blockquote>\n      <p>q</p>\n    </blockquote>\n  </li>\n</ul>");
 }
 
 TEST(list_in_blockquote) {
     return check_html("> * a\n> * b",
-                      "<blockquote><ul><li>a</li><li>b</li></ul></blockquote>");
+                      "<blockquote>\n  <ul>\n    <li>a</li>\n    <li>b</li>\n  </ul>\n</blockquote>");
 }
 
 TEST(setext_in_blockquote) {
-    return check_html("> T\n> ---", "<blockquote><h2>T</h2></blockquote>");
+    return check_html("> T\n> ---", "<blockquote>\n  <h2>T</h2>\n</blockquote>");
 }
 
 TEST(tab_code_block) {
@@ -1088,7 +1088,7 @@ TEST(quote_para_leading_trim) { // '>   text' == '> text'
     String input = S(">   text\n> y");
     isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(str_eq(str_from_cstr(output), S("<blockquote><p>text\ny</p></blockquote>")));
+    ASSERT(str_eq(str_from_cstr(output), S("<blockquote>\n  <p>text\ny</p>\n</blockquote>")));
     return 0;
 }
 
@@ -1108,7 +1108,7 @@ TEST(ordered_list_ol) { // digit markers render <ol>
     String input = S("1. a\n2. b");
     isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT);
     ASSERT(len > 0);
-    ASSERT(str_eq(str_from_cstr(output), S("<ol><li>a</li><li>b</li></ol>")));
+    ASSERT(str_eq(str_from_cstr(output), S("<ol>\n  <li>a</li>\n  <li>b</li>\n</ol>")));
     return 0;
 }
 
@@ -1170,7 +1170,7 @@ TEST(inline_html_passthrough) { // inline tags pass verbatim; content still pars
 
 TEST(inline_html_lead_in_blockquote) { // #8: inline-led line still gets <p> wrap
     return check_html("> <b>Lead.</b> Then text.",
-                      "<blockquote><p><b>Lead.</b> Then text.</p></blockquote>");
+                      "<blockquote>\n  <p><b>Lead.</b> Then text.</p>\n</blockquote>");
 }
 
 TEST(angle_not_tag_escaped) { // '<' not opening a tag stays escaped literal
@@ -1247,7 +1247,7 @@ TEST(custom_span_one_line_only) { // one slice per node, so no crossing the seam
 }
 
 TEST(custom_span_one_line_only_in_quote) { // same answer on the copy path
-    return check_html("> a {b\n> c} d", "<blockquote><p>a {b\nc} d</p></blockquote>");
+    return check_html("> a {b\n> c} d", "<blockquote>\n  <p>a {b\nc} d</p>\n</blockquote>");
 }
 
 TEST(custom_span_escaped_open) { // "\{" is a literal brace, opens nothing
@@ -1273,7 +1273,7 @@ TEST(custom_block_unclosed_runs_to_eof) { // same as an unclosed code fence
 }
 
 TEST(custom_block_in_quote) {
-    return check_html("> {\n> q\n> }", "<blockquote>q\n</blockquote>");
+    return check_html("> {\n> q\n> }", "<blockquote>\nq\n</blockquote>");
 }
 
 TEST(custom_block_empty) {
@@ -1500,7 +1500,7 @@ TEST(atx_close_mismatch)   { return check_html("### T #", "<h3>T</h3>"); }
 // Blockquotes: lazy continuation (only the first line needs '>'); nesting via
 // additional '>' levels.
 TEST(bq_lazy_continuation) {
-    return check_html("> a\nb", "<blockquote><p>a\nb</p></blockquote>");
+    return check_html("> a\nb", "<blockquote>\n  <p>a\nb</p>\n</blockquote>");
 }
 // CommonMark laziness diverges from Gruber's "Back to the first level" prose:
 // the lone '>' on line 3 is consumed by the outer quote and 'c' lazily continues
@@ -1508,18 +1508,18 @@ TEST(bq_lazy_continuation) {
 // to level 1. (Decision 2026-07-05: CommonMark behavior is intended.)
 TEST(bq_nested) {
     return check_html("> a\n> > b\n> c",
-        "<blockquote><p>a</p><blockquote><p>b\nc</p></blockquote></blockquote>");
+        "<blockquote>\n  <p>a</p>\n  <blockquote>\n    <p>b\nc</p>\n  </blockquote>\n</blockquote>");
 }
 
 // Lists: '*', '+', '-' are interchangeable bullet markers; a marker may be
 // indented up to three spaces (four is a code block, see indented_list_marker_is_code).
-TEST(bullet_plus)          { return check_html("+ a\n+ b", "<ul><li>a</li><li>b</li></ul>"); }
-TEST(bullet_dash)          { return check_html("- a\n- b", "<ul><li>a</li><li>b</li></ul>"); }
-TEST(list_marker_indent_3) { return check_html("   * a", "<ul><li>a</li></ul>"); }
+TEST(bullet_plus)          { return check_html("+ a\n+ b", "<ul>\n  <li>a</li>\n  <li>b</li>\n</ul>"); }
+TEST(bullet_dash)          { return check_html("- a\n- b", "<ul>\n  <li>a</li>\n  <li>b</li>\n</ul>"); }
+TEST(list_marker_indent_3) { return check_html("   * a", "<ul>\n  <li>a</li>\n</ul>"); }
 
 // Lists: a number-period-space at line start triggers an ordered list by
 // accident; backslash-escaping the period avoids it.
-TEST(accidental_ol)        { return check_html("1986. text", "<ol><li>text</li></ol>"); }
+TEST(accidental_ol)        { return check_html("1986. text", "<ol>\n  <li>text</li>\n</ol>"); }
 TEST(escaped_ol_period)    { return check_html("1986\\. text", "<p>1986. text</p>"); }
 
 // Horizontal rules: three or more '-', '*', or '_' on a line by themselves.
@@ -2053,34 +2053,65 @@ TEST(block_setext_levels) {
 }
 TEST(block_blockquote_split) { // blank line without '>' ends the quote: two quotes
     return check_both(S("> a\n\n> b"),
-        "<blockquote><p>a</p></blockquote>\n\n<blockquote><p>b</p></blockquote>");
+        "<blockquote>\n  <p>a</p>\n</blockquote>\n\n<blockquote>\n  <p>b</p>\n</blockquote>");
 }
 TEST(block_blockquote_joined) { // interior blank line ('>'): one quote, two paras
     return check_both(S("> a\n>\n> b"),
-        "<blockquote><p>a</p><p>b</p></blockquote>");
+        "<blockquote>\n  <p>a</p>\n  <p>b</p>\n</blockquote>");
 }
 TEST(block_blockquote_nested) {
     return check_both(S("> > deep\n> back"),
-        "<blockquote><blockquote><p>deep\nback</p></blockquote></blockquote>");
+        "<blockquote>\n  <blockquote>\n    <p>deep\nback</p>\n  </blockquote>\n</blockquote>");
 }
 TEST(block_lazy_continuation) {
     return check_both(S("> quote start\nlazy continuation line"),
-        "<blockquote><p>quote start\nlazy continuation line</p></blockquote>");
+        "<blockquote>\n  <p>quote start\nlazy continuation line</p>\n</blockquote>");
+}
+
+// Default-convention indentation: a block's open tag carries its nesting indent,
+// nothing else does. Four levels here (quote 0, ul 1, li 2, ul 3, li 4) pin the
+// depth arithmetic; the whole point of indenting at the open tag is that this
+// composes without any caller tracking position.
+TEST(indent_nested_depth) {
+    return check_html("> - x\n>   - y\n",
+        "<blockquote>\n  <ul>\n    <li>x\n      <ul>\n        <li>y</li>\n      </ul>\n"
+        "    </li>\n  </ul>\n</blockquote>");
+}
+
+// The two places indentation must NOT reach, because both would change the text:
+// a code block's body is verbatim (so </code></pre> stays at column 0, wherever
+// the content's last newline left it), and a paragraph's interior newline is a
+// soft break, i.e. content.
+TEST(indent_never_inside_verbatim) {
+    if (check_html("> ```\n> code\n> ```\n",
+        "<blockquote>\n  <pre><code>code\n</code></pre>\n</blockquote>")) return 1;
+    return check_html("> a\n> b\n", "<blockquote>\n  <p>a\nb</p>\n</blockquote>");
+}
+
+// A child that emits nothing must leave no trace: no indent, and no line for the
+// closing tag to land on. A nested NODE_REF_DEFS is a real child (the parser
+// appends it to whichever container is open), so an item holding only one stays
+// <li></li> rather than gaining a break.
+TEST(indent_invisible_child) {
+    if (check_html("> [a]: /u\n>\n> t [a]\n",
+        "<blockquote>\n  <p>t <a href=\"/u\">a</a></p>\n</blockquote>")) return 1;
+    return check_html("- [a]: /u\n\n- t [a]\n",
+        "<ul>\n  <li></li>\n  <li>\n    <p>t <a href=\"/u\">a</a></p>\n  </li>\n</ul>");
 }
 // HR after a list: `* * *` / `- - -` parse as marker+content but are thematic
 // breaks — must not become a sibling item (HR wins over bullet).
 TEST(block_hr_after_list_star) {
-    return check_both(S("- a\n\n* * *\n"), "<ul><li>a</li></ul>\n\n<hr />");
+    return check_both(S("- a\n\n* * *\n"), "<ul>\n  <li>a</li>\n</ul>\n\n<hr />");
 }
 TEST(block_hr_after_list_dash) {
-    return check_both(S("- a\n\n- - -\n"), "<ul><li>a</li></ul>\n\n<hr />");
+    return check_both(S("- a\n\n- - -\n"), "<ul>\n  <li>a</li>\n</ul>\n\n<hr />");
 }
 TEST(block_hr_after_list_glued) {
-    return check_both(S("- a\n- - -\n"), "<ul><li>a</li></ul>\n\n<hr />");
+    return check_both(S("- a\n- - -\n"), "<ul>\n  <li>a</li>\n</ul>\n\n<hr />");
 }
 TEST(block_hr_after_list_multi) {
     return check_both(S("- nest\n  - inner\n\n* * *\n"),
-        "<ul><li>nest<ul><li>inner</li></ul></li></ul>\n\n<hr />");
+        "<ul>\n  <li>nest\n    <ul>\n      <li>inner</li>\n    </ul>\n  </li>\n</ul>\n\n<hr />");
 }
 
 // The inline-special set is encoded three times (scalar g_special, NEON nibble
@@ -2555,6 +2586,9 @@ int run_all_tests(void) {
     failed += test_block_blockquote_joined();
     failed += test_block_blockquote_nested();
     failed += test_block_lazy_continuation();
+    failed += test_indent_nested_depth();
+    failed += test_indent_never_inside_verbatim();
+    failed += test_indent_invisible_child();
     failed += test_block_hr_after_list_star();
     failed += test_block_hr_after_list_dash();
     failed += test_block_hr_after_list_glued();

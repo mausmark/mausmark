@@ -159,18 +159,35 @@ function refLiteral(d, i, out, emitKids) {
   else if (style === REF.COLLAPSED) out.push('[]');
 }
 
+// Mirrors render.c's blk_cr: a newline before a block's open tag unless one is
+// already there, then that block's nesting indent. `out` is a push-list, so the
+// "already there" test walks back to the last emitted character.
+const lastChar = (out) => {
+  for (let k = out.length - 1; k >= 0; k -= 1) if (out[k].length) return out[k][out[k].length - 1];
+  return ''; // empty buffer: buf_cr's `b->len > 0` guard
+};
+const blkCr = (out, depth) => {
+  const c = lastChar(out);
+  if (c !== '' && c !== '\n') out.push('\n');
+  if (depth) out.push('  '.repeat(depth));
+};
+
 // Re-emit HTML from the flat AST, mirroring render_node (fragment mode).
-function emit(d, i, out, refs) {
+// `depth` is the block nesting level; inline cases pass it through untouched.
+function emit(d, i, out, refs, depth = 0) {
   const t = d.type(i);
-  const kids = (p) => { for (let j = d.fieldsEnd(i); j < d.skip(i); j = d.skip(j)) emit(d, j, p, refs); };
+  const kids = (p, dep = depth) => {
+    for (let j = d.fieldsEnd(i); j < d.skip(i); j = d.skip(j)) emit(d, j, p, refs, dep);
+  };
   switch (t) {
     case T.DOC: { let first = 1;
       for (let j = i + 1; j < d.skip(i); j = d.skip(j)) {
         if (d.type(j) === T.REF_DEFS) continue; // non-visual
-        if (!first) out.push('\n\n'); first = 0; emit(d, j, out, refs);
+        if (!first) out.push('\n\n'); first = 0; emit(d, j, out, refs, depth);
       } return; }
-    case T.PARAGRAPH: out.push('<p>'); kids(out); out.push('</p>'); return;
-    case T.HEADER: out.push('<h'+d.level(i)+'>'); kids(out); out.push('</h'+d.level(i)+'>'); return;
+    case T.PARAGRAPH: blkCr(out, depth); out.push('<p>'); kids(out); out.push('</p>'); return;
+    case T.HEADER: blkCr(out, depth);
+      out.push('<h'+d.level(i)+'>'); kids(out); out.push('</h'+d.level(i)+'>'); return;
     case T.TEXT: out.push(esc(d.txt(i), false)); return;
     case T.EMPH: out.push('<em>'); kids(out); out.push('</em>'); return;
     case T.STRONG: out.push('<strong>'); kids(out); out.push('</strong>'); return;
@@ -187,18 +204,29 @@ function emit(d, i, out, refs) {
       out.push('<img src="'+escHref(r.url)+'" alt="'+esc(chunks(d,i),true));
       if (r.title.length) out.push('" title="'+esc(r.title,true));
       out.push('" />'); return; }
-    case T.HR: out.push('<hr />'); return;
+    case T.HR: blkCr(out, depth); out.push('<hr />'); return;
     case T.CODE_BLOCK: { const txt = d.skip(i) > i+1 ? chunks(d,i) : d.txt(i);
+      blkCr(out, depth); // open tag only: the body is verbatim
       out.push('<pre><code>'+escCode(txt)+'</code></pre>'); return; }
-    case T.BLOCKQUOTE: out.push('<blockquote>'); kids(out); out.push('</blockquote>'); return;
+    case T.BLOCKQUOTE: blkCr(out, depth);
+      out.push('<blockquote>\n'); // unconditional: HTML/CUSTOM children emit no blkCr
+      kids(out, depth + 1); blkCr(out, depth); out.push('</blockquote>'); return;
     case T.LIST: { const ol = (d.aux(i) & 1) !== 0; // bit0 ordered, bit1 loose
-      out.push(ol?'<ol>':'<ul>'); kids(out); out.push(ol?'</ol>':'</ul>'); return; }
-    case T.LIST_ITEM: { out.push('<li>');
-      if (d.aux(i) & 2) kids(out); // loose
-      else for (let j=i+1;j<d.skip(i);j=d.skip(j)) {
-        if (d.type(j)===T.PARAGRAPH) { for (let k=j+1;k<d.skip(j);k=d.skip(k)) emit(d,k,out,refs); }
-        else emit(d,j,out,refs);
+      blkCr(out, depth); out.push(ol?'<ol>':'<ul>'); out.push('\n');
+      kids(out, depth + 1); blkCr(out, depth); out.push(ol?'</ol>':'</ul>'); return; }
+    case T.LIST_ITEM: { blkCr(out, depth); out.push('<li>');
+      const loose = d.aux(i) & 2;
+      let blockChild = 0; // did a child start its own line? decides </li>
+      for (let j=i+1;j<d.skip(i);j=d.skip(j)) {
+        const kt = d.type(j);
+        if (kt===T.REF_DEFS || kt===T.REF_DEF) continue; // emits nothing
+        if (!loose && kt===T.PARAGRAPH) { // tight: no <p> tags
+          for (let k=j+1;k<d.skip(j);k=d.skip(k)) emit(d,k,out,refs,depth+1);
+          continue;
+        }
+        emit(d,j,out,refs,depth+1); blockChild = 1;
       }
+      if (blockChild) blkCr(out, depth);
       out.push('</li>'); return; }
     case T.HTML: { if (d.skip(i) > i+1) for (let j=i+1;j<d.skip(i);j=d.skip(j)) out.push(d.txt(j));
       else out.push(d.txt(i)); return; }

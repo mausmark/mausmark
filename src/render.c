@@ -419,14 +419,35 @@ static void html_escape_destination(Buf *hb, String s, const RenderSrc *src) {
     href_write_at(hb, p, src, href_first_unsafe(p.data, p.len));
 }
 
-// MD_HTML_CM's whole convention, in one helper: a newline before a block's open
-// tag unless one is already there, and a newline after its close tag. Every
-// block therefore self-terminates and no block ever doubles a separator, which
-// is what makes tight/loose <li> fall out for free -- a tight item's paragraph
-// writes no tags so its text lands right after "<li>", while a block child's
-// own leading cr turns "<li>" into "<li>\n".
+// A newline before a block's open tag unless one is already there. Both output
+// conventions are built on this: every block therefore self-terminates and no
+// block ever doubles a separator, which is what makes tight/loose <li> fall out
+// for free -- a tight item's paragraph writes no tags so its text lands right
+// after "<li>", while a block child's own leading cr turns "<li>" into "<li>\n".
 static void buf_cr(Buf *b) {
     if (b->len > 0 && b->data[b->len - 1] != '\n') buf_byte(b, '\n');
+}
+
+// A block's leading break. MD_HTML_CM wants the newline alone (one line per
+// block, no indent); the default convention adds this block's nesting indent, so
+// containers read as indented HTML. Same call in both, which is why indentation
+// belongs to a block's own opening rather than to a separator between siblings:
+// a child that emits nothing (a nested NODE_REF_DEFS, an empty NODE_CUSTOM)
+// leaves no stray indent behind, and no caller needs to track a first child.
+//
+// Depth counts BLOCKQUOTE/LIST/LIST_ITEM levels only, and only the open tag is
+// indented -- never a block's interior. A paragraph's newlines are soft-break
+// content and a code block's body is verbatim, so indenting inside either would
+// change the text. That is the bug Markdown.pl's blanket s/^/  / has, and the
+// reason it needs a <pre> fixup.
+//
+// Two spaces per level, and the loop is deliberate: skipping the buf_cr at depth 0
+// (provably a no-op, the NODE_DOC loop already ended the line) and writing the
+// indent as one sliced buf_write both measured *worse* than this on mobydick.md.
+// See the item 0 notes in cmark-todo.md before retrying.
+static void blk_cr(Buf *b, int cm, int depth) {
+    buf_cr(b);
+    if (!cm) for (int k = 0; k < depth; k += 1) buf_write(b, S("  "));
 }
 
 // -----------------------------------------------------------------------------
@@ -437,27 +458,29 @@ static void buf_cr(Buf *b) {
 // already in the coordinates the escape bitmap is indexed by.
 // -----------------------------------------------------------------------------
 
-static void render_node(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mode, const RenderSrc *src);
+// `depth` is the block nesting level, for blk_cr's indent. Inline paths carry it
+// through untouched -- an inline node never starts a line, so it never indents.
+static void render_node(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mode, const RenderSrc *src, int depth);
 
 // A leaf TEXT node is one html_escape, and it is the majority of nodes in prose
 // (6087 of 10596 on mobydick-hard) -- handle it here rather than paying
 // render_node's prologue, which spills every callee-saved register, per node.
-static inline void render_child(const MdDoc *da, isize j, Buf *hb, MdHtmlMode mode, const RenderSrc *src) {
+static inline void render_child(const MdDoc *da, isize j, Buf *hb, MdHtmlMode mode, const RenderSrc *src, int depth) {
     MdNode nd = ND(da, j);
     if (nd.type == NODE_TEXT && nd.skip == j + 1) {
         html_escape(hb, node_text(da, j, src->base, src->len), src, mode & MD_HTML_CM, 1);
         return;
     }
-    render_node(da, j, hb, mode, src);
+    render_node(da, j, hb, mode, src, depth);
 }
 
-static void render_children(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mode, const RenderSrc *src) {
-    KIDS(da, i, j) render_child(da, j, hb, mode, src);
+static void render_children(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mode, const RenderSrc *src, int depth) {
+    KIDS(da, i, j) render_child(da, j, hb, mode, src, depth);
 }
 
 // A LINK's content children: its link text. `first` is node_link's content_out.
-static void render_link_children(const MdDoc *da, isize i, isize first, Buf *hb, MdHtmlMode mode, const RenderSrc *src) {
-    KIDS_FROM(da, i, j, first) render_child(da, j, hb, mode, src);
+static void render_link_children(const MdDoc *da, isize i, isize first, Buf *hb, MdHtmlMode mode, const RenderSrc *src, int depth) {
+    KIDS_FROM(da, i, j, first) render_child(da, j, hb, mode, src, depth);
 }
 
 // Emit a run of chunk children (a code span's content, a code block's lines),
@@ -486,7 +509,7 @@ static void alt_text(const MdDoc *da, isize i, isize first, Buf *hb, const Rende
 // A reference link/image whose label has no matching definition is rendered as
 // the literal source text: the bracketed text plus the style-specific tail
 // ("[id]" for full, "[]" for collapsed, nothing for shortcut).
-static void render_ref_literal(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mode, const RenderSrc *src) {
+static void render_ref_literal(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mode, const RenderSrc *src, int depth) {
     isize content = 0;
     LinkData ld = node_link(da, i, src->base, src->len, &content);
     if (ND(da, i).type == NODE_IMAGE) {
@@ -494,7 +517,7 @@ static void render_ref_literal(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mod
         alt_text(da, i, content, hb, src, 0);
     } else {
         buf_byte(hb, '[');
-        render_link_children(da, i, content, hb, mode, src);
+        render_link_children(da, i, content, hb, mode, src, depth);
     }
     buf_byte(hb, ']');
     if (ND(da, i).level == REF_FULL) {
@@ -523,7 +546,7 @@ static void title_text(const MdDoc *da, isize i, isize end, Buf *hb, const Rende
     }
 }
 
-static void render_node(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mode, const RenderSrc *src) {
+static void render_node(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mode, const RenderSrc *src, int depth) {
     int cm = mode & MD_HTML_CM;
     MdNode nd = ND(da, i);
 
@@ -549,7 +572,7 @@ static void render_node(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mode, cons
                 if (ND(da, j).type == NODE_REF_DEFS) continue;
                 if (!first && !cm) buf_write(hb, S("\n\n"));
                 first = 0;
-                render_node(da, j, hb, mode, src);
+                render_node(da, j, hb, mode, src, depth);
             }
             if (!(mode & MD_HTML_FRAGMENT)) {
                 if (!cm) buf_byte(hb, '\n');
@@ -560,20 +583,20 @@ static void render_node(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mode, cons
         }
 
         case NODE_PARAGRAPH:
-            if (cm) buf_cr(hb);
+            blk_cr(hb, cm, depth);
             buf_write(hb, S("<p>"));
-            render_children(da, i, hb, mode, src);
+            render_children(da, i, hb, mode, src, depth);
             buf_write(hb, S("</p>"));
             if (cm) buf_byte(hb, '\n');
             break;
 
         case NODE_HEADER:
-            if (cm) buf_cr(hb);
+            blk_cr(hb, cm, depth);
             buf_byte(hb, '<');
             buf_byte(hb, 'h');
             buf_byte(hb, (u8)('0' + nd.level));
             buf_byte(hb, '>');
-            render_children(da, i, hb, mode, src);
+            render_children(da, i, hb, mode, src, depth);
             buf_byte(hb, '<');
             buf_byte(hb, '/');
             buf_byte(hb, 'h');
@@ -588,13 +611,13 @@ static void render_node(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mode, cons
 
         case NODE_EMPH:
             buf_write(hb, S("<em>"));
-            render_children(da, i, hb, mode, src);
+            render_children(da, i, hb, mode, src, depth);
             buf_write(hb, S("</em>"));
             break;
 
         case NODE_STRONG:
             buf_write(hb, S("<strong>"));
-            render_children(da, i, hb, mode, src);
+            render_children(da, i, hb, mode, src, depth);
             buf_write(hb, S("</strong>"));
             break;
 
@@ -617,7 +640,7 @@ static void render_node(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mode, cons
                 // Reference link: resolve the label now. No definition => literal.
                 LinkRef *r = src ? lookup_ref(src->refs, ld.label) : NULL;
                 if (!r) {
-                    render_ref_literal(da, i, hb, mode, src);
+                    render_ref_literal(da, i, hb, mode, src, depth);
                     break;
                 }
                 ld.url = r->url;
@@ -633,7 +656,7 @@ static void render_node(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mode, cons
                 buf_byte(hb, '"');
             }
             buf_byte(hb, '>');
-            render_link_children(da, i, content, hb, mode, src);
+            render_link_children(da, i, content, hb, mode, src, depth);
             buf_write(hb, S("</a>"));
             break;
         }
@@ -643,7 +666,7 @@ static void render_node(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mode, cons
             LinkData ld = node_link(da, i, src->base, src->len, &content);
             if (nd.level != REF_INLINE) {
                 LinkRef *r = src ? lookup_ref(src->refs, ld.label) : NULL;
-                if (!r) { render_ref_literal(da, i, hb, mode, src); break; }
+                if (!r) { render_ref_literal(da, i, hb, mode, src, depth); break; }
                 ld.url = r->url;
                 ld.title = r->title;
             }
@@ -660,14 +683,16 @@ static void render_node(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mode, cons
         }
 
         case NODE_HR:
-            if (cm) buf_cr(hb);
+            blk_cr(hb, cm, depth);
             buf_write(hb, S("<hr />"));
             if (cm) buf_byte(hb, '\n');
             break;
 
         case NODE_CODE_BLOCK:
             // Content is either chunk children (parser) or the node's own slice.
-            if (cm) buf_cr(hb);
+            // Only the open tag is indented: the body is verbatim, so </code></pre>
+            // lands wherever the content's last newline left it (column 0).
+            blk_cr(hb, cm, depth);
             buf_write(hb, S("<pre><code>"));
             if (nd.skip > i + 1) {
                 chunk_run(da, i, hb, src, cm);
@@ -679,45 +704,60 @@ static void render_node(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mode, cons
             break;
 
         case NODE_BLOCKQUOTE:
-            if (cm) buf_cr(hb);
-            buf_write(hb, cm ? S("<blockquote>\n") : S("<blockquote>"));
-            render_children(da, i, hb, mode, src);
-            if (cm) buf_cr(hb);
+            // The newline after the open tag is unconditional, not left to the
+            // first child's blk_cr: NODE_HTML and NODE_CUSTOM emit no leading
+            // break (they are block/inline-ambiguous, see NODE_HTML), so a
+            // container whose first child is one would otherwise glue it to the
+            // tag. A child that does blk_cr finds the newline already there and
+            // contributes only its indent.
+            blk_cr(hb, cm, depth);
+            buf_write(hb, S("<blockquote>\n"));
+            render_children(da, i, hb, mode, src, depth + 1);
+            blk_cr(hb, cm, depth);
             buf_write(hb, S("</blockquote>"));
             if (cm) buf_byte(hb, '\n');
             break;
 
         case NODE_LIST:
             // MdDoc packs list flags bit0=ordered, bit1=loose (parser.h).
-            if (cm) buf_cr(hb);
+            blk_cr(hb, cm, depth);
             buf_write(hb, (nd.aux & 1) ? S("<ol>") : S("<ul>"));
-            if (cm) buf_byte(hb, '\n');
-            render_children(da, i, hb, mode, src);
-            if (cm) buf_cr(hb);
+            buf_byte(hb, '\n'); // unconditional, same reason as NODE_BLOCKQUOTE
+            render_children(da, i, hb, mode, src, depth + 1);
+            blk_cr(hb, cm, depth);
             buf_write(hb, (nd.aux & 1) ? S("</ol>") : S("</ul>"));
             if (cm) buf_byte(hb, '\n');
             break;
 
-        case NODE_LIST_ITEM:
-            if (cm) buf_cr(hb);
+        case NODE_LIST_ITEM: {
+            blk_cr(hb, cm, depth);
             buf_write(hb, S("<li>"));
-            if (nd.aux & 2) { // loose
-                render_children(da, i, hb, mode, src);
-            } else {
-                // Tight item: paragraph content renders without <p> tags.
-                KIDS(da, i, j) {
-                    if (ND(da, j).type == NODE_PARAGRAPH) {
-                        render_children(da, j, hb, mode, src);
-                    } else {
-                        render_node(da, j, hb, mode, src);
-                    }
+            int loose = nd.aux & 2;
+            int block_child = 0; // did a child start its own line? decides </li>
+            KIDS(da, i, j) {
+                u8 kt = ND(da, j).type;
+                if (kt == NODE_REF_DEFS || kt == NODE_REF_DEF) continue; // emits nothing
+                if (!loose && kt == NODE_PARAGRAPH) {
+                    // Tight item: paragraph content renders without <p> tags.
+                    render_children(da, j, hb, mode, src, depth + 1);
+                    continue;
                 }
+                render_node(da, j, hb, mode, src, depth + 1);
+                block_child = 1;
             }
-            // No cr before </li>: a block child already left a '\n', a tight
-            // item's inline content must not gain one.
+            // </li> goes on its own aligned line only when a block child put us on
+            // one, and only in the default convention: there a block writes a
+            // *leading* break, so nothing has ended the line yet. Under
+            // MD_HTML_CM a block child already wrote its own trailing '\n', and the
+            // two nodes that do not -- NODE_HTML and NODE_CUSTOM, which get no cr at
+            // all because block and inline are indistinguishable there -- must keep
+            // not getting one: a cr here costs `- <div>` (spec 175) its exact match.
+            // Either way a tight item's inline content must not gain a newline.
+            if (block_child && !cm) blk_cr(hb, cm, depth);
             buf_write(hb, S("</li>"));
             if (cm) buf_byte(hb, '\n');
             break;
+        }
 
         case NODE_HTML:
             // Either one raw input slice (top level) or per-line chunk children
@@ -738,7 +778,7 @@ static void render_node(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mode, cons
             break;
 
         case NODE_SPAN:
-            render_children(da, i, hb, mode, src);
+            render_children(da, i, hb, mode, src, depth);
             break;
 
         case NODE_CUSTOM:
@@ -798,7 +838,7 @@ isize md_render_html(MdDoc *doc, char *output, isize output_len, MdHtmlMode mode
     }
 
     RenderSrc src = {doc->base, doc->len, doc->esc_bits, doc->refs};
-    render_node(doc, 0, &hb, mode, &src);
+    render_node(doc, 0, &hb, mode, &src, 0);
     return hb.overflow ? -1 : hb.len;
 }
 
