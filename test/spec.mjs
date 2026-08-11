@@ -35,8 +35,8 @@ const CLI = new URL('../mausmark', import.meta.url).pathname;
 // Recorded conformance floor. A count below these is a regression; raise the
 // relevant values whenever a conformance improvement lands.
 const BASELINE = {
-  'default.exact': 1,   'default.norm': 416,
-  'cm.exact':    400,   'cm.norm':      424,
+  'default.exact': 1,   'default.norm': 423,
+  'cm.exact':    407,   'cm.norm':      431,
 };
 
 const args = process.argv.slice(2);

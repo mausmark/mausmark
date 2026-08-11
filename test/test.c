@@ -1054,6 +1054,58 @@ TEST(setext_in_blockquote) {
     return check_html("> T\n> ---", "<blockquote>\n  <h2>T</h2>\n</blockquote>");
 }
 
+// An underline is any number of '='/'-', including one: original Markdown's
+// _DoHeaders is `=+`/`-+` while its ATX rule is `\#{1,6}`, so the underline was
+// left unbounded deliberately. cmark and Markdown.pl both give <h1> for "Foo\n=".
+TEST(setext_underline_single_char) {
+    if (check_html("Foo\n=", "<h1>Foo</h1>")) return 1;
+    return check_html("Foo\n-", "<h2>Foo</h2>");
+}
+
+// 0-3 columns of indent is an underline, 4 is not (both dialects keep it a
+// paragraph). Columns, not bytes -- the tab case is the one the CommonMark suite
+// cannot catch, since both of its examples use four literal spaces.
+TEST(setext_underline_indent_cap) {
+    if (check_html("Foo\n   ---", "<h2>Foo</h2>")) return 1;       // 3 cols: still an underline
+    if (check_html("Foo\n    ---", "<p>Foo\n---</p>")) return 1;   // 4 spaces
+    return check_html("Foo\n\t---", "<p>Foo\n---</p>");            // 4 cols from one tab
+}
+
+// A dropped '>' ends the paragraph only for a line that cannot be prose. cmark and
+// Markdown.pl agree on '***' and '___'; for '---' only cmark is sane (.pl's
+// _DoHeaders runs first and emits "<h2>&gt; Foo</h2>", marker included).
+TEST(quote_breakout_hr_and_fence) {
+    const char *q = "<blockquote>\n  <p>Foo</p>\n</blockquote>\n\n<hr />";
+    if (check_html("> Foo\n---", q)) return 1;
+    if (check_html("> Foo\n***", q)) return 1;
+    if (check_html("> Foo\n___", q)) return 1;
+    return check_html("> a\n```\nc\n```",
+        "<blockquote>\n  <p>a</p>\n</blockquote>\n\n<pre><code>c\n</code></pre>");
+}
+
+// The other half of the rule, and the more fragile half: these must NOT break out.
+// Each is a shape mausmark already got right, so they guard against over-reach.
+TEST(quote_breakout_excludes) {
+    // '===' is a lazy continuation in cmark; only .pl breaks out, via the same
+    // marker-leaking bug. An underline arm here would import it.
+    if (check_html("> Foo\n===", "<blockquote>\n  <p>Foo\n===</p>\n</blockquote>")) return 1;
+    // A list marker could be prose. This is Markdown.pl's answer byte for byte
+    // (its _DoLists needs a blank line before a list), and keeping it is the point.
+    if (check_html("> a\n- b", "<blockquote>\n  <p>a\n- b</p>\n</blockquote>")) return 1;
+    // ATX: open. cmark ejects the heading, .pl keeps it inside the quote, mausmark
+    // does neither -- see cmark-todo.md. Pinned so the divergence stays visible.
+    if (check_html("> a\n# h", "<blockquote>\n  <p>a\n# h</p>\n</blockquote>")) return 1;
+    // '~~~' is not a fence here (documented divergence), so it is prose.
+    return check_html("> a\n~~~\nc\n~~~",
+        "<blockquote>\n  <p>a\n~~~\nc\n~~~</p>\n</blockquote>");
+}
+
+// The C_ITEM path keeps the full block_starter set -- an under-indented item is
+// stricter than a dropped '>'. If this moves, quote_breakout leaked across.
+TEST(item_breakout_unchanged) {
+    return check_html("- Foo\n---", "<ul>\n  <li>Foo</li>\n</ul>\n\n<hr />");
+}
+
 TEST(tab_code_block) {
     return check_html("\tcode", "<pre><code>code\n</code></pre>");
 }
@@ -2619,6 +2671,11 @@ int run_all_tests(void) {
     failed += test_space_after_opener_literal();
     failed += test_indented_list_marker_is_code();
     failed += test_setext_only_after_paragraph();
+    failed += test_setext_underline_single_char();
+    failed += test_setext_underline_indent_cap();
+    failed += test_quote_breakout_hr_and_fence();
+    failed += test_quote_breakout_excludes();
+    failed += test_item_breakout_unchanged();
     failed += test_link_def_false_positive();
     failed += test_inline_link_title();
     failed += test_link_trailing_text();

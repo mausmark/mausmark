@@ -521,10 +521,16 @@ static int is_blank(String s) {
     return 1;
 }
 
-// Setext underline: a line of >= 3 identical '='/'-' and nothing else.
+// Setext underline: a line of one or more identical '='/'-' and nothing else.
 // 1 for h1, 2 for h2, 0 otherwise.
+//
+// Any length, including a single character. Original Markdown's _DoHeaders is
+// `\n=+[ \t]*\n+` / `\n-+[ \t]*\n+` -- one or more -- and its ATX rule right below
+// is `\#{1,6}`, so the underline was left unbounded on purpose. An earlier `>= 3`
+// here came from the documentation's examples (`=============`), not its prose or
+// its code; same mistake as the 4-space list-nesting figure. Do not re-derive 3.
 static int setext_underline(String line) {
-    if (line.len < 3) return 0;
+    if (line.len < 1) return 0;
     u8 c = line.data[0];
     if (c != '=' && c != '-') return 0;
     for (int i = 1; i < line.len; i += 1) {
@@ -2198,6 +2204,40 @@ static u8 list_partial_indent(String line, isize marker_start, isize marker_len,
     return (u8)(i < 4 ? i : 4);
 }
 
+// A fence opener: 3+ backticks with no further backtick after the run (the info
+// string may not contain one). Shared by block_starter and quote_breakout.
+static int fence_opener(String content, isize rcs) {
+    if (content.len == 0 || content.data[0] != '`' || rcs != 0) return 0;
+    isize i = 0;
+    while (i < content.len && content.data[i] == '`') i += 1;
+    if (i < 3) return 0;
+    isize j = i;
+    while (j < content.len && content.data[j] != '`') j += 1;
+    return j >= content.len;
+}
+
+// Lines that end a lazily-continued paragraph whose blockquote prefix is gone.
+// Deliberately narrower than block_starter: only a line that CANNOT be prose. A
+// thematic break and a fence opener qualify -- cmark and Markdown.pl agree on
+// `> a\n***`, and mausmark alone leaks the marker into the paragraph as text.
+//
+// Excluded on purpose, each verified three ways (cmark / Markdown.pl / mausmark):
+//   - list markers: `> a\n- b` keeps the literal `- b`, which is what .pl does
+//     (its _DoLists needs a blank line before a list, so the stripped `a\n- b` is
+//     one paragraph). Matching .pl here is the point.
+//   - ATX: `> a\n# h` stays literal. cmark ejects the heading, .pl keeps it inside
+//     the quote, mausmark does neither -- open, recorded in cmark-todo.md.
+//   - setext underlines: `> Foo\n===` is a lazy continuation in cmark and mausmark
+//     already agrees. Only .pl breaks out, via _DoHeaders running before
+//     _DoBlockQuotes, which underlines the raw `> Foo` line -- marker included.
+//     Adding an arm here would import that bug.
+static int quote_breakout(String content, isize rcs, const u8 *d, isize abs_cs, isize le) {
+    if (content.len == 0 || rcs >= 4) return 0;
+    u8 f = content.data[0];
+    if ((f == '-' || f == '*' || f == '_') && is_hr(d, abs_cs, le)) return 1;
+    return fence_opener(content, rcs);
+}
+
 static int block_starter(String content, isize rcs, const u8 *d, isize abs_cs, isize le) {
     if (content.len == 0 || rcs >= 4) return 0;
     u8 f = content.data[0];
@@ -2205,16 +2245,7 @@ static int block_starter(String content, isize rcs, const u8 *d, isize abs_cs, i
     if ((f == '-' || f == '*' || f == '_') && is_hr(d, abs_cs, le)) return 1; // TOK_HR
     { int lvl; isize hs, he; if (f == '#' && atx(content, &lvl, &hs, &he)) return 1; } // TOK_ATX
     { int o, one; u8 bc; if (list_marker(content, &o, &bc, &one)) return 1; } // BULLET/ORDERED
-    if (f == '`' && rcs == 0) {                          // TOK_FENCE: 3+ ticks, none after
-        isize i = 0;
-        while (i < content.len && content.data[i] == '`') i += 1;
-        if (i >= 3) {
-            isize j = i;
-            while (j < content.len && content.data[j] != '`') j += 1;
-            if (j >= content.len) return 1;
-        }
-    }
-    return 0;
+    return fence_opener(content, rcs);                   // TOK_FENCE
 }
 
 static int list_interrupts(String content) {
@@ -2373,8 +2404,15 @@ static Node *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                 rest = (String){c0.data + mlen, c0.len - mlen};
                 goto redispatch;
             }
-            if (para && (uc->kind == C_QUOTE ||
-                         !block_starter(c0, cs0, d, (isize)(c0.data - d), le))) {
+            // Does this prefix-less line end the open paragraph? A dropped
+            // blockquote marker is more forgiving than a dropped item indent: only
+            // a line that cannot be prose breaks out (quote_breakout), where an
+            // under-indented item takes the full block_starter set.
+            isize c0_abs = (isize)(c0.data - d);
+            int ends_para = uc->kind == C_QUOTE
+                ? quote_breakout(c0, cs0, d, c0_abs, le)
+                : block_starter(c0, cs0, d, c0_abs, le);
+            if (para && !ends_para) {
                 // Lazy continuation into the open paragraph.
                 isize s0 = (isize)(c0.data - d);
                 pseg[np++] = (Seg){(u32)s0, (u32)(le - s0)};
@@ -2652,11 +2690,18 @@ static Node *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
             int m2 = depth > 0 ? match_prefix(stk, depth, l2, &off2) : 0;
             if (m2 == depth) {
                 String r2 = {l2.data + off2, l2.len - off2};
-                isize c2 = 0;
-                while (c2 < r2.len && (r2.data[c2] == ' ' || r2.data[c2] == '\t')) c2 += 1;
+                // An underline may be indented 0-3 columns; at 4 it is indented
+                // code / paragraph text, not an underline (cmark and Markdown.pl
+                // agree that `Foo\n    ---` stays a paragraph). Columns, not bytes:
+                // one tab also reaches 4. Same arithmetic as the indented-code path.
+                isize c2 = 0, col2 = 0;
+                while (c2 < r2.len && (r2.data[c2] == ' ' || r2.data[c2] == '\t')) {
+                    col2 += r2.data[c2] == '\t' ? 4 - (col2 & 3) : 1;
+                    c2 += 1;
+                }
                 String u2 = {r2.data + c2, r2.len - c2};
                 while (u2.len > 0 && (u2.data[u2.len - 1] == ' ' || u2.data[u2.len - 1] == '\t')) u2.len -= 1;
-                int lvl = setext_underline(u2);
+                int lvl = col2 >= 4 ? 0 : setext_underline(u2);
                 if (lvl > 0) {
                     FLUSH_PARA();
                     Node *h = node_create(e, NODE_HEADER);
