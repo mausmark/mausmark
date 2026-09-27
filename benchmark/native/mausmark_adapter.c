@@ -1,0 +1,603 @@
+#include "adapters.h"
+
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "../../../src/base.h"
+#include "../../../src/parser.h"
+#include "../../../src/parser.c"
+#include "../../../src/render.c"
+#include "../../../src/os.h"
+#include "../../../src/os.c"
+
+typedef struct {
+  unsigned char *data;
+  size_t len;
+  size_t cap;
+} Bytes;
+
+static void *maus_arena;
+static isize maus_arena_size;
+
+static double monotonic_seconds(void) {
+  struct timespec time;
+  clock_gettime(CLOCK_MONOTONIC, &time);
+  return (double)time.tv_sec + (double)time.tv_nsec * 1e-9;
+}
+
+static int bytes_reserve(Bytes *bytes, size_t extra) {
+  if (extra > SIZE_MAX - bytes->len) return 0;
+  size_t need = bytes->len + extra;
+  if (need <= bytes->cap) return 1;
+  size_t cap = bytes->cap ? bytes->cap : 64;
+  while (cap < need) {
+    if (cap > SIZE_MAX / 2) { cap = need; break; }
+    cap *= 2;
+  }
+  unsigned char *data = realloc(bytes->data, cap);
+  if (!data) return 0;
+  bytes->data = data;
+  bytes->cap = cap;
+  return 1;
+}
+
+static int bytes_write(Bytes *bytes, const void *data, size_t len) {
+  if (!bytes_reserve(bytes, len)) return 0;
+  if (len) memcpy(bytes->data + bytes->len, data, len);
+  bytes->len += len;
+  return 1;
+}
+
+static int bytes_byte(Bytes *bytes, unsigned char byte) { return bytes_write(bytes, &byte, 1); }
+
+static String maus_text(MdDoc *doc, isize index) {
+  MdNode node = doc->nodes[index];
+  return ast_get_string(doc->base, doc->len, (StrSlice){node.text_off, node.text_len});
+}
+
+static int ast_valid_node(MdDoc *doc, isize index, isize parent_end, uint64_t *checksum) {
+  if (index < 0 || index >= doc->node_count) return 0;
+  MdNode node = doc->nodes[index];
+  if (node.type > NODE_TYPE_MAX || node.skip <= index || node.skip > parent_end) return 0;
+  if (node.text_len && ((isize)node.text_off > doc->len || (isize)node.text_len > doc->len - (isize)node.text_off)) return 0;
+  if (checksum) *checksum = *checksum * UINT64_C(1099511628211) ^ (uint64_t)node.type;
+  for (isize child = index + 1; child < node.skip; child = doc->nodes[child].skip) {
+    if (!ast_valid_node(doc, child, node.skip, checksum)) return 0;
+  }
+  return 1;
+}
+
+static int ast_valid(MdDoc *doc, uint64_t *checksum) {
+  if (!doc || doc->node_count <= 0 || doc->nodes[0].type != NODE_DOC || doc->nodes[0].skip != doc->node_count) return 0;
+  if (checksum) *checksum = (uint64_t)doc->node_count;
+  return ast_valid_node(doc, 0, doc->node_count, checksum);
+}
+
+static int semantic_text_write(String input, unsigned char *output, size_t *written) {
+  size_t write = 0;
+  for (isize at = 0; at < input.len;) {
+    isize special = find_any4(input.data, at, input.len, '&', '\\', 0, 0);
+    if (special > at) {
+      size_t run = (size_t)(special - at);
+      memcpy(output + write, input.data + at, run);
+      write += run;
+      at = special;
+    }
+    if (at == input.len) break;
+    if (!input.data[at]) return 0;
+    if (input.data[at] == '&') {
+      String replacement = {0};
+      u8 numeric[4];
+      isize consumed = cm_entity_decode(input, at, &replacement, numeric);
+      if (consumed) {
+        memcpy(output + write, replacement.data, (size_t)replacement.len);
+        write += (size_t)replacement.len;
+        at += consumed;
+        continue;
+      }
+    } else if (at + 1 < input.len && cm_is_escapee(input.data[at + 1])) {
+      output[write++] = input.data[at + 1];
+      at += 2;
+      continue;
+    }
+    output[write++] = input.data[at++];
+  }
+  *written = write;
+  return 1;
+}
+
+static LinkData link_fields(MdDoc *doc, isize index, isize *content) {
+  return node_link(doc, index, doc->base, doc->len, content);
+}
+
+int adapter_mausmark_prepare(size_t largest_input) {
+  if (largest_input > (size_t)(INTPTR_MAX / 128 - 65536)) return 0;
+  isize need = (isize)largest_input * 128 + 65536;
+  if (need < 64 * 1024 * 1024) need = 64 * 1024 * 1024;
+  if (maus_arena_size >= need) return 1;
+  if (maus_arena) os_free(maus_arena, maus_arena_size);
+  maus_arena = os_alloc(need);
+  maus_arena_size = maus_arena ? need : 0;
+  return maus_arena != NULL;
+}
+
+void adapter_mausmark_release(void) {
+  if (maus_arena) os_free(maus_arena, maus_arena_size);
+  maus_arena = NULL;
+  maus_arena_size = 0;
+}
+
+void adapter_mausmark_decommit(void) {
+  os_decommit(maus_arena, maus_arena_size);
+}
+
+// =============================================================================
+// Stream producer: packed AST straight to stream.h records. It reuses the
+// semantic layer the parser's answer needs -- semantic_text_write (entity
+// decoding and escape stripping), the JOIN_* chunk join, lookup_ref_cm --
+// because that work is Mausmark's, not a representation choice.
+//
+// All three gaps this header used to list are closed: an ordered list's start
+// number and ')' delimiter, a fenced block's info string, and an empty title
+// versus an absent one. The packed AST carries each of them now, so an
+// `identical` miss against cmark is a parse difference and nothing else.
+// =============================================================================
+
+typedef struct {
+  Stream *stream;
+  MdDoc *doc;
+  LinkRef *refs;
+  // Scratch for the two fields that cannot be written in place: a link's url
+  // and title go into one record together, and a multi-chunk literal has to be
+  // joined first. Reused for the whole document, so only the first of each
+  // allocates -- cmark and pulldown hand these fields over as pointers into
+  // storage they already own, and a per-link malloc here would be this
+  // adapter's artifact rather than the parser's cost.
+  Bytes url, title, info, literal, logical;
+  int failed;
+} StreamConvert;
+
+static int maus_stream_clean_into(StreamConvert *convert, Bytes *out, String input,
+                                  const unsigned char *prefix, size_t prefix_len) {
+  out->len = 0;
+  if (input.len < 0) return convert->failed = 1, 0;
+  if (!bytes_reserve(out, prefix_len + (size_t)input.len)) return convert->failed = 1, 0;
+  if (prefix_len) memcpy(out->data, prefix, prefix_len);
+  size_t written = 0;
+  if (input.len && !semantic_text_write(input, out->data + prefix_len, &written)) return convert->failed = 1, 0;
+  out->len = prefix_len + written;
+  return 1;
+}
+
+// Text content, written straight into the trailing text record: the semantic
+// pass never lengthens its input, so reserving the source length is enough, and
+// a run split across chunks and seams still lands as one record the way cmark
+// coalesces. Staging it in a buffer first would copy every text byte twice on a
+// path where almost none of them change -- across the curl corpus, 172 bytes in
+// 2.4 MB are the ones this pass rewrites.
+static int maus_stream_clean(StreamConvert *convert, const unsigned char *data, size_t len) {
+  if (!len) return 1;
+  unsigned char *tail = stream_text_reserve(convert->stream, len);
+  if (!tail) return convert->failed = 1, 0;
+  size_t written = 0;
+  if (!semantic_text_write((String){(u8 *)data, (isize)len}, tail, &written)) return convert->failed = 1, 0;
+  if (!stream_text_commit(convert->stream, written)) return convert->failed = 1, 0;
+  return 1;
+}
+
+// A code span / code block / raw HTML literal: the JOIN_* join with no semantic
+// cleanup, since those bytes are verbatim.
+// `first` is where the content children start: node_link's content_out, so a
+// fenced block's leading NODE_LABEL info string is not joined into its body.
+static int maus_stream_logical(StreamConvert *convert, isize parent, isize first, Bytes *out) {
+  MdDoc *doc = convert->doc;
+  MdNode parent_node = doc->nodes[parent];
+  out->len = 0;
+  if (parent_node.skip == parent + 1) {
+    String text = maus_text(doc, parent);
+    return bytes_write(out, text.data, (size_t)text.len) ? 1 : (convert->failed = 1, 0);
+  }
+  for (isize child = first; child < parent_node.skip; child = doc->nodes[child].skip) {
+    MdNode node = doc->nodes[child];
+    if (node.type != NODE_TEXT) return convert->failed = 1, 0;
+    if (node.level == JOIN_SPACE && !bytes_byte(out, ' ')) return convert->failed = 1, 0;
+    if (node.level == JOIN_NL && !bytes_byte(out, '\n')) return convert->failed = 1, 0;
+    String text = maus_text(doc, child);
+    if (!bytes_write(out, text.data, (size_t)text.len)) return convert->failed = 1, 0;
+  }
+  return 1;
+}
+
+// Inside a list item, inline content needs the paragraph cmark keeps even in a
+// tight list; mausmark, like MD4C, signals tightness by omitting it.
+static int maus_stream_is_block(u8 type) {
+  switch (type) {
+  case NODE_PARAGRAPH: case NODE_HEADER: case NODE_BLOCKQUOTE:
+  case NODE_LIST: case NODE_LIST_ITEM: case NODE_HR:
+  case NODE_CODE_BLOCK: case NODE_HTML_BLOCK: case NODE_CUSTOM:
+  case NODE_REF_DEFS: case NODE_REF_DEF:
+    return 1;
+  default:
+    return 0;
+  }
+}
+
+static int maus_stream_walk(StreamConvert *convert, isize first, isize end, int block_context);
+static int maus_stream_one(StreamConvert *convert, isize index, int block_context);
+
+// One text run, start to finish, in one function per tree shape. No helper
+// calls, no lookahead helpers, nothing shared between the two shapes: written
+// flat on purpose, so a throughput difference between them is the shape and not
+// the layering. The only calls left are the stream record primitives every
+// implementation in this harness writes through, memcpy, and the two scan
+// routines from the parser (find_any4, cm_entity_decode).
+//
+// What a text run has to become, either way: one TEXT record per source line,
+// a SOFTBREAK record between them, entities decoded, and the whitespace that
+// hugged a newline dropped. `consume_nl` carries in a hard break's newline,
+// already spelled as a LINEBREAK record by the caller.
+//
+// Backslash escapes are deliberately NOT handled here: the parser resolved them
+// already, by starting a new chunk at the escaped character, so a '\\' still
+// present in a text chunk is a literal backslash the author wrote as `\\`.
+
+// Per-line tree: each chunk is one source line and the break between them is
+// structure. No '\n' search, and no line state -- the record shape the stream
+// wants is the shape the tree already has.
+static int maus_stream_text_run(StreamConvert *convert, isize *at, isize end, int *consume_nl) {
+  MdDoc *doc = convert->doc;
+  Stream *stream = convert->stream;
+  const unsigned char *base = doc->base;
+  isize i = *at;
+  while (i < end) {
+    MdNode node = doc->nodes[i];
+    if (node.skip != i + 1) break;
+    if (node.type != NODE_TEXT) break;
+
+    if (node.level == JOIN_NL) {
+      // A hard break already carries its newline as a LINEBREAK record, so the
+      // break the parser left after it is not a second one.
+      if (*consume_nl) *consume_nl = 0;
+      else if (!stream_leaf(stream, STREAM_SOFTBREAK)) return convert->failed = 1, 0;
+    }
+
+    // Bounds-checked the same way maus_text is: a slice that runs past the
+    // document (STR_SLICE_UNREPRESENTABLE) reads as empty, not as garbage.
+    if ((isize)node.text_off + node.text_len > doc->len) { i = node.skip; continue; }
+    const unsigned char *data = base + node.text_off;
+    size_t len = node.text_len;
+    // Whitespace hugging a soft break is not content. Trimmed on the source
+    // slice before writing, which costs a peek at the next node: the record is
+    // committed by the time the break itself is reached, so there is nothing
+    // left to rewind. That peek is inherent to carrying the break as structure.
+    if (node.skip < end) {
+      MdNode after = doc->nodes[node.skip];
+      if (after.skip == node.skip + 1
+          && after.type == NODE_TEXT && after.level == JOIN_NL)
+        while (len && data[len - 1] >= '\t' && data[len - 1] <= ' ') len -= 1;
+    }
+
+    if (len) {
+      String whole = {(u8 *)data, (isize)len};
+      unsigned char *out = stream_text_reserve(stream, len);
+      if (!out) return convert->failed = 1, 0;
+      size_t written = 0, a = 0;
+      while (a < len) {
+        isize hit = find_any4(data, (isize)a, (isize)len, '&', '&', '&', '&');
+        size_t run = (size_t)hit - a;
+        if (run) { memcpy(out + written, data + a, run); written += run; a += run; }
+        if (a >= len) break;
+        String replacement = {0};
+        u8 numeric[4];
+        isize used = cm_entity_decode(whole, (isize)a, &replacement, numeric);
+        if (used) {
+          memcpy(out + written, replacement.data, (size_t)replacement.len);
+          written += (size_t)replacement.len;
+          a += (size_t)used;
+          continue;
+        }
+        out[written++] = data[a++];
+      }
+      if (!stream_text_commit(stream, written)) return convert->failed = 1, 0;
+    }
+    i = node.skip;
+  }
+  *at = i;
+  return 1;
+}
+
+static int maus_stream_literal_ref(StreamConvert *convert, isize index, LinkData fields, isize content) {
+  MdNode node = convert->doc->nodes[index];
+  int image = node.type == NODE_IMAGE;
+  if (!stream_text_append(convert->stream, (const unsigned char *)(image ? "![" : "["), image ? 2 : 1)) {
+    return convert->failed = 1, 0;
+  }
+  if (!maus_stream_walk(convert, content, node.skip, 0)) return 0;
+  if (!stream_text_append(convert->stream, (const unsigned char *)"]", 1)) return convert->failed = 1, 0;
+  if (node.level == REF_FULL) {
+    if (!stream_text_append(convert->stream, (const unsigned char *)"[", 1) ||
+        !maus_stream_clean(convert, fields.label.data, (size_t)fields.label.len) ||
+        !stream_text_append(convert->stream, (const unsigned char *)"]", 1)) return convert->failed = 1, 0;
+  } else if (node.level == REF_COLLAPSED) {
+    if (!stream_text_append(convert->stream, (const unsigned char *)"[]", 2)) return convert->failed = 1, 0;
+  }
+  return 1;
+}
+
+static int maus_stream_link(StreamConvert *convert, isize index) {
+  MdNode source = convert->doc->nodes[index];
+  isize content = 0;
+  LinkData fields = link_fields(convert->doc, index, &content);
+  if (ref_needs_lookup(source.level)) {
+    LinkRef *reference = lookup_ref_cm(convert->refs, fields.label);
+    if (!reference) return maus_stream_literal_ref(convert, index, fields, content);
+    fields.url = reference->url;
+    fields.title = reference->title;
+  }
+  Bytes *url = &convert->url, *title = &convert->title;
+  int ok = source.level == REF_AUTOLINK_EMAIL
+               ? maus_stream_clean_into(convert, url, fields.url, (const unsigned char *)"mailto:", 7)
+               : maus_stream_clean_into(convert, url, fields.url, NULL, 0);
+  // Presence, not length. node_link leaves `title.data` NULL when the node is
+  // absent and pointing into the document when it is there but zero-length, so
+  // `[a](b "")` reports HAS_TITLE with no bytes and `[a](b)` reports neither --
+  // the distinction the packed AST used not to carry.
+  int has_title = fields.title.data != NULL;
+  if (ok) ok = maus_stream_clean_into(convert, title, fields.title, NULL, 0);
+  if (ok) {
+    unsigned flags = STREAM_LINK_HAS_URL | (has_title ? STREAM_LINK_HAS_TITLE : 0u);
+    static const unsigned char empty[] = "";
+    ok = stream_link(convert->stream, source.type == NODE_IMAGE ? STREAM_IMAGE : STREAM_LINK, flags,
+                     url->data ? url->data : empty, url->len, title->data ? title->data : empty, title->len);
+  }
+  if (!ok) return convert->failed = 1, 0;
+  if (!maus_stream_walk(convert, content, source.skip, 0)) return 0;
+  return stream_close(convert->stream) ? 1 : (convert->failed = 1, 0);
+}
+
+static int maus_stream_leaf_literal(StreamConvert *convert, isize index, StreamKind kind) {
+  static const unsigned char empty[] = "";
+  MdNode node = convert->doc->nodes[index];
+  // A fenced block's info string is a leading NODE_LABEL child. node_link reads
+  // it and reports where the body starts, the same way link fields work.
+  isize content = index + 1;
+  const unsigned char *info_data = empty;
+  size_t info_len = 0;
+  if (kind == STREAM_CODE_BLOCK) {
+    LinkData fields = link_fields(convert->doc, index, &content);
+    // An info string is stored raw, like a link's url and title, so it takes the
+    // same semantic pass -- `c &amp; x` is the info `c & x`.
+    if (fields.label.len > 0) {
+      if (!maus_stream_clean_into(convert, &convert->info, fields.label, NULL, 0)) return 0;
+      info_data = convert->info.data;
+      info_len = convert->info.len;
+    }
+  }
+  // cmark's HTML_BLOCK literal carries its terminating newline; mausmark's slice
+  // stops at the line's end, because a node is lines and that newline is the
+  // renderer's to emit. Neither is wrong -- it is a representation difference --
+  // so the adapter supplies it, which is exactly what an adapter is for.
+  int add_nl = kind == STREAM_HTML_BLOCK;
+  if (node.skip == content && !add_nl) {
+    // One chunk, or none: the bytes are contiguous in the document already.
+    String text = node.skip == index + 1 ? maus_text(convert->doc, index) : (String){0};
+    const unsigned char *data = text.len > 0 ? text.data : empty;
+    size_t len = text.len > 0 ? (size_t)text.len : 0;
+    int ok = kind == STREAM_CODE_BLOCK
+                 ? stream_code_block(convert->stream, info_data, info_len, data, len)
+                 : stream_text(convert->stream, kind, data, len);
+    return ok ? 1 : (convert->failed = 1, 0);
+  }
+  Bytes *literal = &convert->literal;
+  int ok = maus_stream_logical(convert, index, content, literal);
+  if (ok && add_nl && (literal->len == 0 || literal->data[literal->len - 1] != '\n')) {
+    ok = bytes_byte(literal, '\n');
+  }
+  const unsigned char *data = literal->data ? literal->data : empty;
+  if (ok) {
+    ok = kind == STREAM_CODE_BLOCK
+             ? stream_code_block(convert->stream, info_data, info_len, data, literal->len)
+             : stream_text(convert->stream, kind, data, literal->len);
+  }
+  return ok ? 1 : (convert->failed = 1, 0);
+}
+
+// A list item's children, wrapping each inline run in a paragraph.
+static int maus_stream_item(StreamConvert *convert, isize first, isize end) {
+  int consume_nl = 0, paragraph = 0;
+  for (isize index = first; index < end;) {
+    MdNode source = convert->doc->nodes[index];
+    int block = maus_stream_is_block(source.type);
+    if (block && paragraph) {
+      paragraph = 0;
+      if (!stream_close(convert->stream)) return convert->failed = 1, 0;
+    } else if (!block && !paragraph) {
+      paragraph = 1;
+      if (!stream_open(convert->stream, STREAM_PARAGRAPH)) return convert->failed = 1, 0;
+    }
+    if (source.type == NODE_TEXT) {
+      if (!maus_stream_text_run(convert, &index, end, &consume_nl)) return 0;
+      continue;
+    }
+    if (source.type == NODE_LINE_BREAK) {
+      stream_text_trim_trailing_space(convert->stream);
+      if (!stream_leaf(convert->stream, STREAM_LINEBREAK)) return convert->failed = 1, 0;
+      consume_nl = 1;
+    } else if (!maus_stream_one(convert, index, 1)) {
+      return 0;
+    }
+    index = source.skip;
+  }
+  if (paragraph && !stream_close(convert->stream)) return convert->failed = 1, 0;
+  return 1;
+}
+
+static int maus_stream_one(StreamConvert *convert, isize index, int block_context) {
+  MdNode source = convert->doc->nodes[index];
+  int children_block = 0;
+  switch (source.type) {
+  case NODE_PARAGRAPH:
+    if (!stream_open(convert->stream, STREAM_PARAGRAPH)) return convert->failed = 1, 0;
+    break;
+  case NODE_HEADER:
+    if (!stream_heading(convert->stream, source.level)) return convert->failed = 1, 0;
+    break;
+  case NODE_BLOCKQUOTE:
+    if (!stream_open(convert->stream, STREAM_BLOCK_QUOTE)) return convert->failed = 1, 0;
+    children_block = 1;
+    break;
+  case NODE_LIST: {
+    int ordered = (source.aux & AUX_ORDERED) != 0;
+    unsigned flags = ordered ? STREAM_LIST_ORDERED : 0u;
+    if (!(source.aux & AUX_LOOSE)) flags |= STREAM_LIST_TIGHT;
+    // Both were "not retained by the packed AST" until the start number moved
+    // onto NODE_LIST's own text field and the delimiter onto its level. The
+    // digits are a document slice, so parsing them is the consumer's job --
+    // which is the point of storing a slice.
+    unsigned start = ordered ? 1u : 0u;
+    if (ordered) {
+      String digits = maus_text(convert->doc, index);
+      if (digits.len > 0) {
+        start = 0;
+        for (isize k = 0; k < digits.len; k += 1) start = start * 10u + (unsigned)(digits.data[k] - '0');
+      }
+      if ((u8)source.level == ')') flags |= STREAM_LIST_PAREN;
+    }
+    if (!stream_list(convert->stream, flags, start)) return convert->failed = 1, 0;
+    children_block = 1;
+    break;
+  }
+  case NODE_LIST_ITEM:
+    if (!stream_open(convert->stream, STREAM_ITEM)) return convert->failed = 1, 0;
+    if (!maus_stream_item(convert, index + 1, source.skip)) return 0;
+    return stream_close(convert->stream) ? 1 : (convert->failed = 1, 0);
+  case NODE_HR:
+    return stream_leaf(convert->stream, STREAM_THEMATIC_BREAK) ? 1 : (convert->failed = 1, 0);
+  case NODE_EMPH:
+    if (!stream_open(convert->stream, STREAM_EMPH)) return convert->failed = 1, 0;
+    break;
+  case NODE_STRONG:
+    if (!stream_open(convert->stream, STREAM_STRONG)) return convert->failed = 1, 0;
+    break;
+  case NODE_CODE_SPAN: return maus_stream_leaf_literal(convert, index, STREAM_CODE);
+  case NODE_CODE_BLOCK: return maus_stream_leaf_literal(convert, index, STREAM_CODE_BLOCK);
+  case NODE_LINK:
+  case NODE_IMAGE: return maus_stream_link(convert, index);
+  // The node kind decides this now. It used to be `block_context`, which is
+  // parentage: right for a direct child of the document, wrong for a block
+  // inside a container.
+  case NODE_HTML_BLOCK: return maus_stream_leaf_literal(convert, index, STREAM_HTML_BLOCK);
+  case NODE_HTML_SPAN: return maus_stream_leaf_literal(convert, index, STREAM_HTML_INLINE);
+  // mausmark's `{...}` extension has no record of its own; cmark renders a
+  // custom node's literal raw, which is what a raw-HTML record does here. It
+  // has both a block and an inline form and no type distinction, so it keeps
+  // using parentage.
+  case NODE_CUSTOM:
+    return maus_stream_leaf_literal(convert, index, block_context ? STREAM_HTML_BLOCK : STREAM_HTML_INLINE);
+  case NODE_LINE_BREAK:
+    return stream_leaf(convert->stream, STREAM_LINEBREAK) ? 1 : (convert->failed = 1, 0);
+  case NODE_SPAN: return maus_stream_walk(convert, index + 1, source.skip, block_context);
+  case NODE_REF_DEFS:
+  case NODE_REF_DEF: return 1;
+  default: convert->failed = 1; return 0;
+  }
+  if (!maus_stream_walk(convert, index + 1, source.skip, children_block)) return 0;
+  return stream_close(convert->stream) ? 1 : (convert->failed = 1, 0);
+}
+
+static int maus_stream_walk(StreamConvert *convert, isize first, isize end, int block_context) {
+  int consume_nl = 0;
+  for (isize index = first; index < end;) {
+    MdNode source = convert->doc->nodes[index];
+    if (source.type == NODE_TEXT) {
+      if (!maus_stream_text_run(convert, &index, end, &consume_nl)) return 0;
+      continue;
+    }
+    if (source.type == NODE_LINE_BREAK) {
+      stream_text_trim_trailing_space(convert->stream);
+      if (!stream_leaf(convert->stream, STREAM_LINEBREAK)) return convert->failed = 1, 0;
+      consume_nl = 1;
+    } else if (!maus_stream_one(convert, index, block_context)) {
+      return 0;
+    }
+    index = source.skip;
+  }
+  return 1;
+}
+
+static StreamResult mausmark_stream_build(const unsigned char *source, size_t len, StreamPhases *phases) {
+  StreamResult result = {0};
+  if (!maus_arena || len > (size_t)INTPTR_MAX || !stream_init(&result.stream, len)) {
+    result.error = 1;
+    return result;
+  }
+  double parse_start = phases ? monotonic_seconds() : 0;
+  // CommonMark: this adapter is compared against cmark, so it must read the
+  // same language. Parsing curl's fences as prose would measure a different
+  // document and inflate the record count.
+  MdDoc *doc = md_parse((String){(u8 *)source, (isize)len}, maus_arena, maus_arena_size,
+                        MD_DIALECT_COMMONMARK);
+  if (phases) {
+    phases->native_seconds += monotonic_seconds() - parse_start;
+    phases->native_capacity_bytes = (size_t)maus_arena_size;
+  }
+  if (!doc || doc->arena->oom) {
+    result.error = 1;
+    return result;
+  }
+  if (phases) {
+    phases->native_records += (uint64_t)doc->node_count;
+    uint64_t checksum = 0;
+    if (!ast_valid(doc, &checksum)) {
+      result.error = 1;
+      return result;
+    }
+    phases->native_checksum ^= checksum + UINT64_C(0x9e3779b97f4a7c15) +
+                               (phases->native_checksum << 6) + (phases->native_checksum >> 2);
+    Arena *arena = doc->arena;
+    phases->native_payload_bytes += (size_t)(arena->ptr - arena->base) +
+                                    (size_t)((arena->base + arena->size) - arena->end);
+  }
+  double convert_start = phases ? monotonic_seconds() : 0;
+  StreamConvert convert = {.stream = &result.stream, .doc = doc, .refs = collect_refs(doc, doc->arena)};
+  if (!stream_open(&result.stream, STREAM_DOCUMENT) ||
+      !maus_stream_walk(&convert, 1, doc->nodes[0].skip, 1) || !stream_close(&result.stream) || convert.failed) {
+    result.error = 1;
+  }
+  if (phases) phases->conversion_seconds += monotonic_seconds() - convert_start;
+  free(convert.url.data);
+  free(convert.title.data);
+  free(convert.info.data);
+  free(convert.literal.data);
+  free(convert.logical.data);
+  return result;
+}
+
+StreamResult stream_from_mausmark(const unsigned char *source, size_t len) {
+  return mausmark_stream_build(source, len, NULL);
+}
+
+StreamResult stream_from_mausmark_diagnostic(const unsigned char *source, size_t len, StreamPhases *phases) {
+  return mausmark_stream_build(source, len, phases);
+}
+
+NativeResult adapter_mausmark_native(const unsigned char *source, size_t len) {
+  NativeResult result = {0};
+  if (!maus_arena || len > (size_t)INTPTR_MAX) { result.error = 1; return result; }
+  double started = monotonic_seconds();
+  MdDoc *doc = md_parse((String){(u8 *)source, (isize)len}, maus_arena, maus_arena_size,
+                        MD_DIALECT_COMMONMARK);
+  result.seconds = monotonic_seconds() - started;
+  if (!ast_valid(doc, NULL)) { result.error = 1; return result; }
+  result.checksum = UINT64_C(1469598103934665603);
+  result.records = (uint64_t)doc->node_count;
+  for (isize i = 0; i < doc->node_count; i++) {
+    const unsigned char *bytes = (const unsigned char *)&doc->nodes[i];
+    for (size_t j = 0; j < sizeof(MdNode); j++) result.checksum = result.checksum * UINT64_C(1099511628211) ^ bytes[j];
+  }
+  Arena *arena = doc->arena;
+  result.payload_bytes = (size_t)(arena->ptr - arena->base) + (size_t)((arena->base + arena->size) - arena->end);
+  return result;
+}

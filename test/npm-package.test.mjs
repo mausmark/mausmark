@@ -17,7 +17,10 @@ function first(document, type) {
 test('public constants expose the C wire values', () => {
   assert.equal(NodeType.DOC, 0);
   assert.equal(NodeType.LABEL, 22);
+  assert.equal(NodeType.HTML_BLOCK, 23);
+  assert.equal(NodeType.TEXT_RAW, 24);
   assert.equal(ReferenceStyle.AUTOLINK_EMAIL, 4);
+  assert.equal(ReferenceStyle.AUTOLINK_URI, 5);
   assert.equal(Join.NL, 2);
   assert.equal(ListFlags.ORDERED, 1);
   assert.equal(ListFlags.LOOSE, 2);
@@ -51,6 +54,27 @@ test('joins code chunks and exposes raw link fields', () => {
     url: '/url', title: 'title', label: '', style: ReferenceStyle.INLINE,
   });
   assert.equal([...document.children(link)].some(index => document.type(index) === NodeType.URL), false);
+});
+
+test('multi-line reference fields retain their logical text and source chunks', () => {
+  const document = parser.parse('[Foo\n  bar]: /url "a\nb"\n\n[Foo bar]', 1); // CommonMark dialect
+  const def = first(document, NodeType.REF_DEF);
+  assert.deepEqual(document.link(def), {
+    url: '/url', title: 'a\nb', label: 'Foo\n  bar', style: ReferenceStyle.INLINE,
+  });
+  const label = first(document, NodeType.LABEL);
+  assert.equal(document.text(label), '');
+  assert.equal(document.joinedText(label), 'Foo\n  bar');
+  assert.equal([...document.children(label)].length, 2);
+});
+
+test('escaped CommonMark ampersands keep source-backed text provenance', () => {
+  const document = parser.parse('\\&ouml; &ouml;', 1);
+  const raw = first(document, NodeType.TEXT_RAW);
+  assert.equal(document.text(raw), '&');
+  assert.equal(document.offset(raw), 1);
+  assert.equal(document.joinedText(1), '&ouml; &ouml;');
+  assert.throws(() => first(parser.parse('\\&ouml;'), NodeType.TEXT_RAW), /missing node type/);
 });
 
 test('documents retain their own source and node table across parses', () => {

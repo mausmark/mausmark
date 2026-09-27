@@ -2,14 +2,21 @@
 export const NodeType = Object.freeze({
   DOC: 0, PARAGRAPH: 1, HEADER: 2, BLOCKQUOTE: 3, LIST: 4, LIST_ITEM: 5,
   CODE_BLOCK: 6, HR: 7, TEXT: 8, EMPH: 9, STRONG: 10, CODE_SPAN: 11,
-  LINK: 12, IMAGE: 13, HTML: 14, LINE_BREAK: 15, SPAN: 16, CUSTOM: 17,
+  LINK: 12, IMAGE: 13, HTML_SPAN: 14, LINE_BREAK: 15, SPAN: 16, CUSTOM: 17,
   REF_DEFS: 18, REF_DEF: 19, URL: 20, TITLE: 21, LABEL: 22,
+  // Appended, not inserted: these are the C wire values, so a new kind goes on
+  // the end even though this one is a block. See NodeType in src/parser.h.
+  HTML_BLOCK: 23,
+  TEXT_RAW: 24, // escaped '&' in CommonMark: do not entity-decode with adjacent text
 } as const);
+
+/** Highest NodeType value, for bounds-checking a node's kind. */
+export const NODE_TYPE_MAX = NodeType.TEXT_RAW;
 export type NodeType = (typeof NodeType)[keyof typeof NodeType];
 
 /** Raw reference syntax carried by LINK and IMAGE node levels. */
 export const ReferenceStyle = Object.freeze({
-  INLINE: 0, FULL: 1, COLLAPSED: 2, SHORTCUT: 3, AUTOLINK_EMAIL: 4,
+  INLINE: 0, FULL: 1, COLLAPSED: 2, SHORTCUT: 3, AUTOLINK_EMAIL: 4, AUTOLINK_URI: 5,
 } as const);
 export type ReferenceStyle = (typeof ReferenceStyle)[keyof typeof ReferenceStyle];
 
@@ -38,7 +45,7 @@ const decoder = new TextDecoder();
 interface MausmarkWasm {
   readonly memory: WebAssembly.Memory;
   readonly heapBase: number;
-  readonly parseDom: (input: number, inputLength: number, arena: number, arenaSize: number) => number;
+  readonly parseDom: (input: number, inputLength: number, arena: number, arenaSize: number, dialect: number) => number;
 }
 
 function align(value: number): number {
@@ -172,9 +179,9 @@ class PackedDocument implements MausmarkDocument {
     let label = '';
     const end = this.subtreeEnd(index);
     for (let child = index + 1; child < end && isField(this.type(child)); child = this.subtreeEnd(child)) {
-      if (this.type(child) === NodeType.URL) url = this.text(child);
-      else if (this.type(child) === NodeType.TITLE) title = this.text(child);
-      else label = this.text(child);
+      if (this.type(child) === NodeType.URL) url = this.joinedText(child);
+      else if (this.type(child) === NodeType.TITLE) title = this.joinedText(child);
+      else label = this.joinedText(child);
     }
     return { url, title, label, style: this.level(index) as ReferenceStyle };
   }
@@ -199,7 +206,7 @@ class PackedDocument implements MausmarkDocument {
     for (let index = 0; index < this.nodeCount; index += 1) {
       const type = this.type(index);
       const end = this.subtreeEnd(index);
-      if (type < NodeType.DOC || type > NodeType.LABEL || end <= index || end > this.nodeCount) {
+      if (type < NodeType.DOC || type > NODE_TYPE_MAX || end <= index || end > this.nodeCount) {
         throw new Error(`mausmark: malformed AST node ${index}`);
       }
       const offset = this.offset(index);
@@ -211,9 +218,18 @@ class PackedDocument implements MausmarkDocument {
   }
 }
 
+/**
+ * Which of the two input languages the source is written in. They are peers:
+ * MARKDOWN is original Markdown (4-space indented code, no fences), COMMONMARK
+ * is CommonMark 0.31.2 (fenced code, info strings). mausmark's own `{...}`
+ * custom spans and blocks exist in both.
+ */
+export const Dialect = { MARKDOWN: 0, COMMONMARK: 1 } as const;
+export type Dialect = (typeof Dialect)[keyof typeof Dialect];
+
 /** A synchronously usable parser after its WASM module has initialized. */
 export interface MausmarkParser {
-  parse(markdown: string): MausmarkDocument;
+  parse(markdown: string, dialect?: Dialect): MausmarkDocument;
 }
 
 class WasmParser implements MausmarkParser {
@@ -223,7 +239,7 @@ class WasmParser implements MausmarkParser {
     this.#wasm = wasm;
   }
 
-  parse(markdown: string): MausmarkDocument {
+  parse(markdown: string, dialect: Dialect = Dialect.MARKDOWN): MausmarkDocument {
     if (typeof markdown !== 'string') throw new TypeError('mausmark: markdown must be a string');
     const source = new TextEncoder().encode(markdown);
     if (source.byteLength > MAX_INPUT_BYTES) {
@@ -238,7 +254,7 @@ class WasmParser implements MausmarkParser {
       const required = checkedAdd(arenaPointer, arenaSize, 'input and arena exceed the WASM address limit');
       this.ensureMemory(required);
       new Uint8Array(this.#wasm.memory.buffer, inputPointer, source.byteLength).set(source);
-      const headerPointer = this.#wasm.parseDom(inputPointer, source.byteLength, arenaPointer, arenaSize);
+      const headerPointer = this.#wasm.parseDom(inputPointer, source.byteLength, arenaPointer, arenaSize, dialect);
       if (headerPointer >= 0) return this.copyDocument(source, headerPointer);
       if (arenaSize >= MAX_ARENA_BYTES) {
         throw new RangeError(`mausmark: parsing requires more than the ${MAX_ARENA_BYTES / 1024 / 1024} MiB arena limit`);
@@ -287,7 +303,7 @@ export function parserFromInstance(instance: WebAssembly.Instance): MausmarkPars
   if (typeof heapBase.value !== 'number' || !Number.isInteger(heapBase.value) || heapBase.value < 0) {
     throw new Error('mausmark: WASM __heap_base is invalid');
   }
-  if (abiVersion() !== 1) throw new Error('mausmark: unsupported WASM ABI version');
+  if (abiVersion() !== 3) throw new Error('mausmark: unsupported WASM ABI version');
   return new WasmParser({
     memory,
     heapBase: heapBase.value,

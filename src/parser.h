@@ -11,11 +11,31 @@ typedef enum {
     MD_HTML_FULL = 0,      // minimal valid HTML5 document (doctype, charset,
                            // <title> from the first header)
     MD_HTML_FRAGMENT = 1,  // Just the parsed content
-    MD_HTML_CM = 2         // OR with either: CommonMark's newline convention
-                           // (every block self-terminates with '\n', no blank
-                           // line between blocks) instead of the default
-                           // Markdown.pl blank-line separation.
+    MD_HTML_CM = 2         // OR with either: CommonMark HTML serialization
+                           // (block newlines, text/entity normalization and
+                           // reference matching) instead of the default
+                           // Markdown.pl-compatible conventions.
 } MdHtmlMode;
+
+// =============================================================================
+// Input Dialect
+// =============================================================================
+
+// Two peer dialects, not a base plus a conformance mode. Each is parsed at full
+// speed and judged against its own reference: MARKDOWN against Markdown.pl
+// 1.0.2b7, COMMONMARK against the CommonMark 0.31.2 spec suite. A falling
+// CommonMark score for the Markdown dialect can be the correct outcome.
+//
+// mausmark's own `{...}` custom spans and blocks exist only in MARKDOWN; they
+// use the extension point original Markdown reserved. CommonMark treats the
+// braces as ordinary text.
+//
+// An enum rather than a bit field: GFM will be a third value on the CommonMark
+// side, not an independent axis.
+typedef enum {
+    MD_DIALECT_MARKDOWN = 0,  // original Markdown: 4-space indented code only
+    MD_DIALECT_COMMONMARK,    // CommonMark 0.31.2: fenced code, info strings
+} MdDialect;
 
 // =============================================================================
 // Document (opaque handle; layout below)
@@ -31,16 +51,18 @@ typedef struct MdDoc MdDoc;
 // input: the markdown string (not null-terminated)
 // output: pre-allocated output buffer
 // output_len: size of output buffer
-// mode: MD_HTML_FULL or MD_HTML_FRAGMENT
+// mode: MD_HTML_FULL or MD_HTML_FRAGMENT, optionally | MD_HTML_CM
+// dialect: which input language `input` is written in
 // Returns: number of bytes written to output, or -1 on error / truncation.
-isize md_to_html(String input, char *output, isize output_len, MdHtmlMode mode);
+isize md_to_html(String input, char *output, isize output_len, MdHtmlMode mode, MdDialect dialect);
 
 // Parse markdown to the flat AST.
 // input: the markdown string. The document keeps no copy of these bytes and
 //        every text field is an offset into them, so `input` must outlive it.
 // arena_buf/arena_size: all memory the parse and any later render will use.
+// dialect: which of the two input languages `input` is written in.
 // Returns: the document, or NULL on error.
-MdDoc *md_parse(String input, void *arena_buf, isize arena_size);
+MdDoc *md_parse(String input, void *arena_buf, isize arena_size, MdDialect dialect);
 
 // Render to a caller buffer. Each returns the number of bytes written, or -1 if
 // the output did not fit (output_len too small). Output is NOT NUL-terminated —
@@ -49,8 +71,18 @@ isize md_render_html(MdDoc *doc, char *output, isize output_len, MdHtmlMode mode
 
 // Render to canonical Markdown (the `format` command): blocks separated by a
 // blank line, marker blocks padded so content starts at column 4, continuation
-// lines indented 4 spaces. Re-parsing the output yields an identical AST.
-isize md_render_fmt(MdDoc *doc, char *output, isize output_len);
+// lines indented 4 spaces.
+//
+// The output is always the MARKDOWN dialect, whichever dialect the input was.
+// `source` says which that was, and therefore what this can promise:
+//
+//   MD_DIALECT_MARKDOWN   -- lossless. Re-parsing the output as MARKDOWN yields
+//                            an identical AST, which md_ast_equal asserts.
+//   MD_DIALECT_COMMONMARK -- conversion, and lossy where Markdown has no way to
+//                            say it: a fenced block becomes 4-space indented
+//                            code and its info string is dropped. Re-parsing
+//                            will NOT give an identical AST, by construction.
+isize md_render_fmt(MdDoc *doc, char *output, isize output_len, MdDialect source);
 
 // Strict structural+content equality of two documents (round-trip verification).
 int md_ast_equal(MdDoc *a, MdDoc *b);
@@ -95,13 +127,12 @@ typedef struct {
 // not contain -- a code span's hard-wrap space, a code block's blank interior
 // line or missing final newline -- is carried by the join code in MdNode.level
 // (JOIN_* in parser.c) over chunks that each stay verbatim; content that spans a
-// seam becomes several chunks. An atomic field (a link url/title/label) that has
-// no single document range is emitted empty instead, so a multi-line
-// reference-def label simply fails its lookup and the link renders as its
-// literal source text. Measured over the CommonMark 0.31.2 suite and the repo
-// fixtures: zero sentinels. (Now that these fields are child nodes they *could*
-// carry a seam-crossing value as several chunks, which would close that gap --
-// the README TODO. The empty-on-seam outcome is kept deliberately for now.)
+// seam becomes several chunks. A reference-definition url/title/label that
+// spans logical lines uses the same shape: its NODE_URL / NODE_TITLE / NODE_LABEL
+// field has NODE_TEXT children whose JOIN_NL codes retain semantic newlines
+// without including intervening list or quote prefixes. Single-slice fields
+// remain leaves. An absent field has no node; a deliberately empty title is a
+// zero-length NODE_TITLE leaf, so `[a](b "")` differs from `[a](b)`.
 //
 // It remains as the defensive answer for a string that points somewhere other
 // than the document, which the conversion cannot express as an offset.
@@ -122,7 +153,7 @@ typedef enum {
     NODE_CODE_SPAN,
     NODE_LINK,
     NODE_IMAGE,
-    NODE_HTML,
+    NODE_HTML_SPAN, // raw HTML inside a paragraph's inline run: `a <b>c</b> d`
     NODE_LINE_BREAK,
     NODE_SPAN,   // inline container: renders children with no wrapping tag
     NODE_CUSTOM,
@@ -135,7 +166,28 @@ typedef enum {
     NODE_URL,
     NODE_TITLE,
     NODE_LABEL,    // reference id, for reference-style links and definitions
+
+    // Raw HTML occupying whole lines, its extent decided by the block pass and
+    // its content never inline-parsed. Distinct from NODE_HTML_SPAN because the
+    // two render differently -- a block takes no <p> wrap and its own newline
+    // convention -- and because a consumer cannot recover the difference: it
+    // used to be inferred from parentage, which works for a direct child of the
+    // document and fails inside a container.
+    //
+    // Out of block-group order, at the end, on purpose. These values are a
+    // tested wire contract (test/npm-package.test.mjs pins LABEL == 22, and
+    // js/core.ts, web/index.html and test/dom_equiv.mjs each carry a copy of the
+    // table), so a new kind is appended rather than inserted. Read the groups
+    // from the comments, not from the numbering.
+    NODE_HTML_BLOCK,
+    // CommonMark's escaped '&' is literal text, not an entity introducer.
+    // Kept separate from TEXT so renderers cannot merge it with the following
+    // source bytes and decode e.g. `\&ouml;` as an entity (#14).
+    NODE_TEXT_RAW,
 } NodeType;
+
+// Highest NodeType value for consumers validating a node's type.
+#define NODE_TYPE_MAX NODE_TEXT_RAW
 
 // Reference style of a LINK/IMAGE, in the node's `level`. Anything other than
 // REF_INLINE means the destination is not on the node: resolve `level`'s label
@@ -144,11 +196,25 @@ typedef enum {
 // lossless note above), and the bundled HTML renderer's own choice
 // (first-definition-wins, ASCII-case-insensitive) is not privileged.
 //
-// REF_AUTOLINK_EMAIL is not a reference style and takes no label lookup: it flags
-// an email autolink (<addr@domain>) so a consumer knows to prepend "mailto:" at
-// output time, while every "!= REF_INLINE" reference-resolution gate still skips
-// it.
-enum { REF_INLINE = 0, REF_FULL = 1, REF_COLLAPSED = 2, REF_SHORTCUT = 3, REF_AUTOLINK_EMAIL = 4 };
+// The two REF_AUTOLINK_* values are not reference styles and take no label
+// lookup. They record how the source *spelled* the link, which `<url>` and
+// `[url](url)` otherwise lose -- the AST is meant to represent the input closely
+// enough to re-render it, and a formatter that rewrote one spelling into the
+// other would not be doing that. EMAIL additionally tells a consumer to prepend
+// "mailto:" at output time, since the url slice is the bare address.
+enum {
+    REF_INLINE = 0, REF_FULL = 1, REF_COLLAPSED = 2, REF_SHORTCUT = 3,
+    REF_AUTOLINK_EMAIL = 4,   // <addr@domain>
+    REF_AUTOLINK_URI = 5,     // <scheme:...>
+};
+
+// Does this link's destination have to be resolved by matching its label child
+// against the document's NODE_REF_DEFs? A plain `level != REF_INLINE` test was
+// right when REF_AUTOLINK_EMAIL was the only exception and silently wrong the
+// moment a second spelling was added, so the question gets a name.
+static inline int ref_needs_lookup(int level) {
+    return level != REF_INLINE && level != REF_AUTOLINK_EMAIL && level != REF_AUTOLINK_URI;
+}
 
 // Join code, in a NODE_TEXT chunk's otherwise-unused `level`: what a consumer
 // must emit *before* this chunk when concatenating a run of sibling chunks (a
@@ -160,11 +226,60 @@ enum { REF_INLINE = 0, REF_FULL = 1, REF_COLLAPSED = 2, REF_SHORTCUT = 3, REF_AU
 // final newline — are expressed by the join rather than by copying bytes into the
 // arena and pointing at those. JOIN_NL chunks are typically zero-length: the join
 // *is* the content.
+//
+// A soft line break is JOIN_NL on the chunk after it, so a consumer reads the
+// line structure off the tree instead of rescanning each slice for '\n'. That is
+// the shape's reason to exist: the node array carries it with no side table.
+//
+// TODO (direction, not a task): a chunk is still not purely content. The
+// whitespace a source line carries before its break is inside the slice, and
+// every CommonMark consumer has to strip it — this renderer does, in
+// render_child_range. The end state is that all Markdown meaning lives in the
+// tree and a chunk's bytes are content and nothing else, which means the parser
+// trims that whitespace off the slice. What blocks it today is that the default
+// (Markdown.pl) dialect *keeps* those bytes in its output, so trimming at parse
+// time changes what a correct renderer emits. Untangling that is a dialect
+// question, not a representation one, and it is the last thing standing between
+// this tree and "content is content".
 enum { JOIN_NONE = 0, JOIN_SPACE = 1, JOIN_NL = 2 };
+
+// NODE_TEXT `aux` bit: no line end inside this leaf carries whitespace before
+// it, so CommonMark's soft-break strip has nothing to remove anywhere in the run
+// this chunk belongs to.
+//
+// This is not a line-finding aid -- the tree gives line ends as JOIN_NL, and no
+// consumer needs to scan for them. It answers a different question: may these
+// chunks be *merged* back into one slice? A soft break's '\n' really is the
+// document byte between two chunks, so a run is source-contiguous across it and
+// could be escaped in one call; the only thing that forbids it is the strip,
+// which has to happen per line. With nothing to strip the '\n' is an ordinary
+// byte and the whole run escapes at once -- 34% fewer html_escape calls over the
+// same output bytes on the curl corpus, where every one of 82,738 line ends is
+// clean.
+//
+// Absent (0) means "unknown, go and look", which is what an untaught path leaves
+// behind: the consumer then escapes line by line, which is correct and is what
+// it did before this bit existed.
+enum { TEXT_NO_WS_NL = 1 };
 
 // LIST / LIST_ITEM `aux` bits. Looseness is denormalized onto every item, so an
 // item can be rendered without consulting its list.
 enum { AUX_ORDERED = 1, AUX_LOOSE = 2 };
+
+// A NODE_LIST also carries, in fields that would otherwise be unused on it:
+//
+//   level     the marker character -- a bullet list's '-', '*' or '+', or an
+//             ordered list's '.' or ')'. CommonMark distinguishes the two
+//             ordered delimiters; original Markdown has only '.'.
+//   text      the start number, as the digit slice of the opening marker, or
+//             empty. A slice and not a parsed integer, because every text field
+//             in this array is an offset into the document and because `003`
+//             versus `3` versus `0` is the consumer's call. Present only for an
+//             ordered list parsed as CommonMark: original Markdown gives the
+//             number no meaning at all (Gruber: "the actual numbers you use to
+//             mark the list have no effect on the HTML output"), so the Markdown
+//             dialect leaves it empty rather than recording something a
+//             consumer might act on.
 
 // Consecutive same-type sibling chunks concatenate back to one logical run, and
 // a consumer should treat them that way rather than as distinct content. They

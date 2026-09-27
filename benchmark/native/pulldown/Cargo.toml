@@ -1,0 +1,15 @@
+[package]
+name = "mausmark-pulldown-benchmark"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+pulldown-cmark = { version = "=0.13.4", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

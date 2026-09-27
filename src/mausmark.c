@@ -19,7 +19,7 @@ static void eprint(String s) { os_write(OS_STDERR, s); }
 // repeated caller therefore pays at most one mmap. Callers wanting a
 // fixed/no-syscall buffer can use md_parse + md_render_html with their own
 // arena directly. Not reentrant (single reservation); the CLI is single-threaded.
-isize md_to_html(String input, char *output, isize output_len, MdHtmlMode mode) {
+isize md_to_html(String input, char *output, isize output_len, MdHtmlMode mode, MdDialect dialect) {
     static void *g_arena;
     static isize g_arena_size;
     // Worst case is node-dense input (one ~3-node line per few bytes), well
@@ -35,7 +35,7 @@ isize md_to_html(String input, char *output, isize output_len, MdHtmlMode mode) 
     }
     if (!g_arena) return -1;
 
-    MdDoc *doc = md_parse(input, g_arena, g_arena_size);
+    MdDoc *doc = md_parse(input, g_arena, g_arena_size, dialect);
     isize len = doc ? md_render_html(doc, output, output_len, mode) : -1;
     os_decommit(g_arena, g_arena_size); // release pages, keep the reservation
     return len;
@@ -70,7 +70,12 @@ static isize read_all(File f, u8 **out) {
 // `format` subcommand: parse, re-emit as canonical Markdown, then re-parse the
 // output and require an identical AST. A mismatch is treated as a bug — nothing
 // is written and the process exits non-zero.
-static int run_format(String prog, String path) {
+//
+// The round trip is only asserted for a Markdown source, because it is only
+// lossless there. Converting CommonMark to Markdown drops what Markdown cannot
+// say -- a fenced block becomes indented code and its info string is gone -- so
+// a differing AST is the expected outcome, not a bug. See md_render_fmt.
+static int run_format(String prog, String path, MdDialect dialect) {
     File f = path.len ? os_open_read(path) : OS_STDIN;
     if (!file_valid(f)) {
         eprint(prog);
@@ -101,13 +106,13 @@ static int run_format(String prog, String path) {
     }
 
     String input = {src, n};
-    MdDoc *doc_a = md_parse(input, arena_a, arena_size);
+    MdDoc *doc_a = md_parse(input, arena_a, arena_size, dialect);
     if (!doc_a) {
         eprint(prog);
         eprint(S(": parse failed\n"));
         return 1;
     }
-    isize wrote = md_render_fmt(doc_a, out, out_cap);
+    isize wrote = md_render_fmt(doc_a, out, out_cap, dialect);
     if (wrote < 0) {
         eprint(prog);
         eprint(S(": output too large\n"));
@@ -115,43 +120,70 @@ static int run_format(String prog, String path) {
     }
 
     String formatted = {(u8 *)out, wrote};
-    MdDoc *doc_b = md_parse(formatted, arena_b, arena_size);
-    if (!doc_b || !md_ast_equal(doc_a, doc_b)) {
-        eprint(prog);
-        eprint(S(": format round-trip mismatch (AST changed); refusing to emit\n"));
-        return 1;
+    if (dialect == MD_DIALECT_MARKDOWN) {
+        MdDoc *doc_b = md_parse(formatted, arena_b, arena_size, MD_DIALECT_MARKDOWN);
+        if (!doc_b || !md_ast_equal(doc_a, doc_b)) {
+            eprint(prog);
+            eprint(S(": format round-trip mismatch (AST changed); refusing to emit\n"));
+            return 1;
+        }
     }
 
     os_write(OS_STDOUT, formatted);
     return 0; // reservations reclaimed at process exit; no mid-run munmap
 }
 
-int main(int argc, char **argv) {
-    String prog = str_from_cstr(argv[0]);
-    if (argc >= 2 && str_eq(str_from_cstr(argv[1]), S("format"))) {
-        return run_format(prog, argc >= 3 ? str_from_cstr(argv[2]) : (String){0});
-    }
-
-    MdHtmlMode mode = MD_HTML_FRAGMENT;
-    String path = {0};
+// Input dialect and output convention are separate axes: --cm-parse says what
+// the source language is, --cm-render says which HTML serialization to write.
+// --cm sets both, which is what anyone comparing against cmark wants; the split
+// flags exist for deliberate mixing (reading CommonMark, writing Markdown.pl
+// conventions, or the reverse).
+static int parse_flags(String prog, int argc, char **argv, MdHtmlMode *mode, MdDialect *dialect,
+                       String *path) {
     for (int i = 1; i < argc; i += 1) {
-        if (argv[i][0] == '-' && argv[i][1]) {
-            if (argv[i][1] == '-' && argv[i][2] == 'f' /* --full */) {
-                mode = (MdHtmlMode)((unsigned)mode & ~(unsigned)MD_HTML_FRAGMENT);
-            } else if (argv[i][1] == '-' && argv[i][2] == 'c' /* --cm */) {
-                mode = (MdHtmlMode)(mode | MD_HTML_CM);
+        // Whole-string compare: matching one byte of the flag name accepted any
+        // `--f…`/`--c…`, so a typo silently selected a mode instead of failing.
+        // A bare "-" is not a flag and stays a (nonexistent) path, as before.
+        String a = str_from_cstr(argv[i]);
+        if (a.len > 1 && a.data[0] == '-') {
+            if (str_eq(a, S("--full"))) {
+                *mode = (MdHtmlMode)((unsigned)*mode & ~(unsigned)MD_HTML_FRAGMENT);
+            } else if (str_eq(a, S("--cm"))) {
+                *mode = (MdHtmlMode)(*mode | MD_HTML_CM);
+                *dialect = MD_DIALECT_COMMONMARK;
+            } else if (str_eq(a, S("--cm-parse"))) {
+                *dialect = MD_DIALECT_COMMONMARK;
+            } else if (str_eq(a, S("--cm-render"))) {
+                *mode = (MdHtmlMode)(*mode | MD_HTML_CM);
             } else {
                 eprint(S("usage: "));
                 eprint(prog);
-                eprint(S(" [--full] [--cm] [file] | "));
+                eprint(S(" [--full] [--cm|--cm-parse|--cm-render] [file] | "));
                 eprint(prog);
-                eprint(S(" format [file]\n"));
+                eprint(S(" format [--cm-parse] [file]\n"));
                 return 2;
             }
         } else {
-            path = str_from_cstr(argv[i]);
+            *path = a;
         }
     }
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    String prog = str_from_cstr(argv[0]);
+    MdHtmlMode mode = MD_HTML_FRAGMENT;
+    MdDialect dialect = MD_DIALECT_MARKDOWN;
+    String path = {0};
+
+    if (argc >= 2 && str_eq(str_from_cstr(argv[1]), S("format"))) {
+        int bad = parse_flags(prog, argc - 1, argv + 1, &mode, &dialect, &path);
+        if (bad) return bad;
+        return run_format(prog, path, dialect);
+    }
+
+    int bad = parse_flags(prog, argc, argv, &mode, &dialect, &path);
+    if (bad) return bad;
 
     File f = path.len ? os_open_read(path) : OS_STDIN;
     if (!file_valid(f)) {
@@ -181,7 +213,7 @@ int main(int argc, char **argv) {
     }
 
     String input = {src, n};
-    isize wrote = md_to_html(input, out, out_cap, mode);
+    isize wrote = md_to_html(input, out, out_cap, mode, dialect);
     if (wrote < 0) {
         eprint(prog);
         eprint(S(": conversion failed\n"));

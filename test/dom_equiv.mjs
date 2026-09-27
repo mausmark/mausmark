@@ -13,13 +13,13 @@ const enc = new TextEncoder(), dec = new TextDecoder();
 const align = n => (n + 15) & ~15;
 
 const T = { DOC:0,PARAGRAPH:1,HEADER:2,BLOCKQUOTE:3,LIST:4,LIST_ITEM:5,CODE_BLOCK:6,
-  HR:7,TEXT:8,EMPH:9,STRONG:10,CODE_SPAN:11,LINK:12,IMAGE:13,HTML:14,LINE_BREAK:15,SPAN:16,CUSTOM:17,
-  REF_DEFS:18,REF_DEF:19,URL:20,TITLE:21,LABEL:22 };
+  HR:7,TEXT:8,EMPH:9,STRONG:10,CODE_SPAN:11,LINK:12,IMAGE:13,HTML_SPAN:14,LINE_BREAK:15,SPAN:16,CUSTOM:17,
+  REF_DEFS:18,REF_DEF:19,URL:20,TITLE:21,LABEL:22,HTML_BLOCK:23,TEXT_RAW:24 };
 // A link's parts are the leading children of its LINK / IMAGE / REF_DEF node, so
 // every walk that wants content children starts past them (fieldsEnd).
 const isField = t => t === T.URL || t === T.TITLE || t === T.LABEL;
 // Node.level on a LINK/IMAGE is its reference style (REF_* in parser.c).
-const REF = { INLINE:0, FULL:1, COLLAPSED:2, SHORTCUT:3, AUTOLINK_EMAIL:4 };
+const REF = { INLINE:0, FULL:1, COLLAPSED:2, SHORTCUT:3, AUTOLINK_EMAIL:4, AUTOLINK_URI:5 };
 
 function layout(inLen) {
   const inPtr = align(heapBase);
@@ -35,11 +35,11 @@ function layout(inLen) {
 // read each field with a strided typed-array view rather than unpacking into
 // columns.
 //   0 u8 type | 1 u8 level | 2 i16 aux | 4 i32 skip | 8 u32 text_off | 12 u16 text_len
-function dom(md) {
+function dom(md, dialect = 0) {
   const bytes = enc.encode(md), inLen = bytes.length;
   const L = layout(inLen);
   new Uint8Array(ex.memory.buffer, L.inPtr, inLen).set(bytes);
-  const h = ex.mm_parse_dom(L.inPtr, inLen, L.pPtr, L.pSize);
+  const h = ex.mm_parse_dom(L.inPtr, inLen, L.pPtr, L.pSize, dialect);
   if (h < 0) return null;
   const buf = ex.memory.buffer;
   const hdr = new Int32Array(buf, h, 2);
@@ -56,6 +56,15 @@ function dom(md) {
     off:  i => u32[i * 4 + 2], len:  i => u16[i * 8 + 6],
   };
   d.txt = i => sl(L.inPtr + d.off(i), d.len(i));
+  d.fieldText = i => {
+    if (d.skip(i) === i + 1) return d.txt(i);
+    let text = '';
+    for (let j = i + 1; j < d.skip(i); j = d.skip(j)) {
+      text += d.level(j) === 2 ? '\n' : d.level(j) === 1 ? ' ' : '';
+      text += d.txt(j);
+    }
+    return text;
+  };
   // One past the leading link-field children: where content children begin.
   // Mirrors render.c's link_fields_end.
   d.fieldsEnd = i => { let j = i + 1; while (j < d.skip(i) && isField(d.type(j))) j = d.skip(j); return j; };
@@ -65,9 +74,9 @@ function dom(md) {
     const r = { url: '', title: '', label: '' };
     for (let j = i + 1; j < d.skip(i); j = d.skip(j)) {
       const t = d.type(j);
-      if (t === T.URL) r.url = d.txt(j);
-      else if (t === T.TITLE) r.title = d.txt(j);
-      else if (t === T.LABEL) r.label = d.txt(j);
+      if (t === T.URL) r.url = d.fieldText(j);
+      else if (t === T.TITLE) r.title = d.fieldText(j);
+      else if (t === T.LABEL) r.label = d.fieldText(j);
       else break;
     }
     return r;
@@ -106,6 +115,18 @@ const chunks = (d, i) => {
   for (let j = d.fieldsEnd(i); j < d.skip(i); j = d.skip(j)) t += JOIN[d.level(j)] + d.txt(j);
   return t;
 };
+// Keep escaped '&' out of the ordinary entity-preserving run, including alt
+// attributes: the C renderer must encode it instead of decoding its suffix.
+const altChunks = (d, i) => {
+  let out = '', run = '';
+  for (let j = d.fieldsEnd(i); j < d.skip(i); j = d.skip(j)) {
+    if (d.type(j) === T.TEXT_RAW) {
+      out += esc(run, true) + escCode(d.txt(j));
+      run = '';
+    } else run += JOIN[d.level(j)] + d.txt(j);
+  }
+  return out + esc(run, true);
+};
 
 // Backslash unescaping for a link destination/title, mirroring render.c's
 // destination_unescape: the flat AST stores the raw source slice.
@@ -140,7 +161,9 @@ function resolve(d, i, refs) {
   const style = d.level(i), l = d.link(i);
   let url = l.url, title = l.title;
   if (style === REF.AUTOLINK_EMAIL) return { url: 'mailto:' + url, title };
-  if (style !== REF.INLINE) {
+  // Both autolink spellings carry their own url; only a reference style needs
+  // the label lookup (mirrors ref_needs_lookup in parser.h).
+  if (style !== REF.INLINE && style !== REF.AUTOLINK_URI) {
     const r = refs.get(l.label.toLowerCase());
     if (!r) return null;
     url = r.url; title = r.title;
@@ -188,7 +211,11 @@ function emit(d, i, out, refs, depth = 0) {
     case T.PARAGRAPH: blkCr(out, depth); out.push('<p>'); kids(out); out.push('</p>'); return;
     case T.HEADER: blkCr(out, depth);
       out.push('<h'+d.level(i)+'>'); kids(out); out.push('</h'+d.level(i)+'>'); return;
-    case T.TEXT: out.push(esc(d.txt(i), false)); return;
+    // The join is content the document does not hold: a soft line break is
+    // JOIN_NL on the chunk that follows it, so the newline comes from the tree
+    // rather than from a '\n' inside the slice.
+    case T.TEXT: out.push(JOIN[d.level(i)] + esc(d.txt(i), false)); return;
+    case T.TEXT_RAW: out.push(escCode(d.txt(i))); return;
     case T.EMPH: out.push('<em>'); kids(out); out.push('</em>'); return;
     case T.STRONG: out.push('<strong>'); kids(out); out.push('</strong>'); return;
     case T.CODE_SPAN: out.push('<code>'+escCode(chunks(d,i))+'</code>'); return;
@@ -201,7 +228,7 @@ function emit(d, i, out, refs, depth = 0) {
     case T.IMAGE: {
       const r = resolve(d, i, refs);
       if (!r) { refLiteral(d, i, out, () => kids(out)); return; }
-      out.push('<img src="'+escHref(r.url)+'" alt="'+esc(chunks(d,i),true));
+      out.push('<img src="'+escHref(r.url)+'" alt="'+altChunks(d,i));
       if (r.title.length) out.push('" title="'+esc(r.title,true));
       out.push('" />'); return; }
     case T.HR: blkCr(out, depth); out.push('<hr />'); return;
@@ -228,7 +255,7 @@ function emit(d, i, out, refs, depth = 0) {
       }
       if (blockChild) blkCr(out, depth);
       out.push('</li>'); return; }
-    case T.HTML: { if (d.skip(i) > i+1) for (let j=i+1;j<d.skip(i);j=d.skip(j)) out.push(d.txt(j));
+    case T.HTML_SPAN: case T.HTML_BLOCK: { if (d.skip(i) > i+1) for (let j=i+1;j<d.skip(i);j=d.skip(j)) out.push(d.txt(j));
       else out.push(d.txt(i)); return; }
     case T.LINE_BREAK: out.push('<br />'); return;
     case T.SPAN: kids(out); return;
@@ -237,7 +264,7 @@ function emit(d, i, out, refs, depth = 0) {
   }
 }
 
-function mmConvert(md) {
+function mmConvert(md, mode = 1, dialect = 0) {
   const bytes = enc.encode(md), inLen = bytes.length;
   const inPtr = align(heapBase);
   const outCap = inLen * 8 + 65536, outPtr = align(inPtr + inLen);
@@ -245,7 +272,7 @@ function mmConvert(md) {
   const needed = aPtr + aSize, have = ex.memory.buffer.byteLength;
   if (needed > have) ex.memory.grow(Math.ceil((needed - have) / 65536));
   new Uint8Array(ex.memory.buffer, inPtr, inLen).set(bytes);
-  const n = ex.mm_to_html(inPtr, inLen, aPtr, aSize, outPtr, outCap, 1);
+  const n = ex.mm_to_html(inPtr, inLen, aPtr, aSize, outPtr, outCap, mode, dialect);
   return n < 0 ? null : dec.decode(new Uint8Array(ex.memory.buffer, outPtr, n));
 }
 
@@ -276,6 +303,57 @@ for (const [name, md] of [
     console.log(`${name}: FAIL at byte ${k}`);
     console.log('  want: …' + JSON.stringify(want.slice(Math.max(0,k-30), k+40)));
     console.log('  got : …' + JSON.stringify(got.slice(Math.max(0,k-30), k+40)));
+  }
+}
+
+for (const [name, md, want] of [
+  ['cm-entities', '&copy; &#35;', '<p>© #</p>\n'],
+  ['cm-link-fields', '[x](/f&ouml; "t&ouml;")', '<p><a href="/f%C3%B6" title="tö">x</a></p>\n'],
+  ['cm-reference-fold', '[SS]: /u\n\n[ẞ]', '<p><a href="/u">ẞ</a></p>\n'],
+  ['cm-whitespace', 'foo  \nbar', '<p>foo<br />\nbar</p>\n'],
+  ['cm-block-html', '<div>x</div>', '<div>x</div>\n'],
+]) {
+  const got = mmConvert(md, 3);
+  if (got === want) console.log(`${name}: PASS`);
+  else {
+    fail++;
+    console.log(`${name}: FAIL`);
+    console.log('  want: ' + JSON.stringify(want));
+    console.log('  got : ' + JSON.stringify(got));
+  }
+}
+for (const [name, md, want] of [
+  ['cm-escaped-entity', '\\&ouml;', '<p>&amp;ouml;</p>\n'],
+  ['cm-escaped-entity-alt', '![\\&ouml;](/u)', '<p><img src="/u" alt="&amp;ouml;" /></p>\n'],
+]) {
+  const d = dom(md, 1);
+  const out = []; emit(d, 0, out, refTable(d));
+  const actual = mmConvert(md, 3, 1);
+  const raw = [...Array(d.n).keys()].filter(i => d.type(i) === T.TEXT_RAW);
+  if (actual === want && out.join('') + '\n' === want && raw.length === 1 && d.txt(raw[0]) === '&')
+    console.log(`${name}: PASS`);
+  else { fail++; console.log(`${name}: FAIL`, { actual, emitted: out.join(''), raw }); }
+}
+{
+  // A block inside a container is one HTML_BLOCK node whose children are
+  // source-backed lines with the container prefix removed (not inline HTML).
+  const d = dom('>   <div>\n> foo\n> </div>\n', 1);
+  const ok = d && d.type(1) === T.BLOCKQUOTE && d.type(2) === T.HTML_BLOCK &&
+    d.skip(2) === 6 && d.txt(3) === '  <div>\n' &&
+    d.txt(4) === 'foo\n' && d.txt(5) === '</div>';
+  if (ok) console.log('cm-container-html-slices: PASS');
+  else { fail++; console.log('cm-container-html-slices: FAIL'); }
+}
+{
+  const d = dom('> [Foo\n>  bar]: /url "a\n> b"\n>\n> [Foo bar]\n', 1);
+  let def = -1;
+  for (let i = 0; i < d.n; i += 1) if (d.type(i) === T.REF_DEF) { def = i; break; }
+  const got = def >= 0 && d.link(def);
+  if (got && got.label === 'Foo\n bar' && got.url === '/url' && got.title === 'a\nb') {
+    console.log('cm-chunked-ref-fields: PASS');
+  } else {
+    fail++;
+    console.log('cm-chunked-ref-fields: FAIL', got);
   }
 }
 process.exit(fail ? 1 : 0);

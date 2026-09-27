@@ -56,12 +56,12 @@ const align = n => (n + 15) & ~15;
 const T = {
   DOC: 0, PARAGRAPH: 1, HEADER: 2, BLOCKQUOTE: 3, LIST: 4, LIST_ITEM: 5,
   CODE_BLOCK: 6, HR: 7, TEXT: 8, EMPH: 9, STRONG: 10, CODE_SPAN: 11,
-  LINK: 12, IMAGE: 13, HTML: 14, LINE_BREAK: 15, SPAN: 16, CUSTOM: 17,
+  LINK: 12, IMAGE: 13, HTML_SPAN: 14, LINE_BREAK: 15, SPAN: 16, CUSTOM: 17,
   REF_DEFS: 18, REF_DEF: 19,
-  URL: 20, TITLE: 21, LABEL: 22,
+  URL: 20, TITLE: 21, LABEL: 22, HTML_BLOCK: 23, TEXT_RAW: 24,
 };
 // A LINK/IMAGE's `level` is its reference style (REF_* in parser.c).
-const REF = { INLINE: 0, FULL: 1, COLLAPSED: 2, SHORTCUT: 3, AUTOLINK_EMAIL: 4 };
+const REF = { INLINE: 0, FULL: 1, COLLAPSED: 2, SHORTCUT: 3, AUTOLINK_EMAIL: 4, AUTOLINK_URI: 5 };
 // A link's parts are the leading children of its LINK / IMAGE / REF_DEF node, so
 // every walk that wants content children starts past them (d.fieldsEnd).
 const isField = t => t === T.URL || t === T.TITLE || t === T.LABEL;
@@ -107,6 +107,15 @@ function parse(md) {
     len:  i => u16[i * 8 + 6],
   };
   d.txt = i => slice(inPtr + d.off(i), d.len(i));
+  d.fieldText = i => {
+    if (d.skip(i) === i + 1) return d.txt(i);
+    let text = '';
+    for (let j = i + 1; j < d.skip(i); j = d.skip(j)) {
+      text += d.level(j) === 2 ? '\n' : d.level(j) === 1 ? ' ' : '';
+      text += d.txt(j);
+    }
+    return text;
+  };
   // One past the leading link-field children: where content children begin.
   // Mirrors render.c's link_fields_end.
   d.fieldsEnd = i => { let j = i + 1; while (j < d.skip(i) && isField(d.type(j))) j = d.skip(j); return j; };
@@ -116,9 +125,9 @@ function parse(md) {
     const r = { url: '', title: '', label: '' };
     for (let j = i + 1; j < d.skip(i); j = d.skip(j)) {
       const t = d.type(j);
-      if (t === T.URL) r.url = d.txt(j);
-      else if (t === T.TITLE) r.title = d.txt(j);
-      else if (t === T.LABEL) r.label = d.txt(j);
+      if (t === T.URL) r.url = d.fieldText(j);
+      else if (t === T.TITLE) r.title = d.fieldText(j);
+      else if (t === T.LABEL) r.label = d.fieldText(j);
       else break;
     }
     return r;
@@ -158,7 +167,9 @@ function resolveLink(d, i) {
   const style = d.level(i), l = d.link(i);
   let url = l.url, title = l.title;
   if (style === REF.AUTOLINK_EMAIL) return { url: 'mailto:' + url, title };
-  if (style !== REF.INLINE) {
+  // Both autolink spellings carry their own url; only a reference style needs
+  // the label lookup (mirrors ref_needs_lookup in parser.h).
+  if (style !== REF.INLINE && style !== REF.AUTOLINK_URI) {
     const r = d.refs.get(l.label.toLowerCase());
     if (!r) return null;
     url = r.url; title = r.title;
@@ -188,6 +199,19 @@ function chunkText(d, i) {
   return t;
 }
 
+// Entity decoding must stop at an escaped ampersand even when its suffix is a
+// separate text chunk (e.g. ![\&ouml;](/u)). DOM text/attributes escape it later.
+function semanticChunks(d, i) {
+  let out = '', run = '';
+  for (let j = d.fieldsEnd(i); j < d.skip(i); j = d.skip(j)) {
+    if (d.type(j) === T.TEXT_RAW) {
+      out += semanticText(run) + d.txt(j);
+      run = '';
+    } else run += JOIN[d.level(j)] + d.txt(j);
+  }
+  return out + semanticText(run);
+}
+
 // Void elements: an open tag never takes children.
 const VOID = new Set(['area','base','br','col','embed','hr','img','input','link','meta','param','source','track','wbr']);
 
@@ -200,7 +224,7 @@ function children(d, i, parent) {
   const stack = [parent];
   for (let j = d.fieldsEnd(i); j < d.skip(i); j = d.skip(j)) {
     const top = stack[stack.length - 1];
-    if (d.type(j) === T.HTML && d.skip(j) === j + 1) {
+    if ((d.type(j) === T.HTML_SPAN || d.type(j) === T.HTML_BLOCK) && d.skip(j) === j + 1) {
       const raw = d.txt(j);
       let m;
       if ((m = /^<\/([a-zA-Z][a-zA-Z0-9-]*)\s*>$/.exec(raw))) {
@@ -234,7 +258,12 @@ function build(d, i, parent) {
       children(d, i, parent);
       return;
     case T.TEXT:
-      parent.appendChild(document.createTextNode(semanticText(d.txt(i))));
+      // A soft line break is JOIN_NL on the chunk that follows it, so the
+      // newline comes from the tree rather than from a '\n' inside the slice.
+      parent.appendChild(document.createTextNode(JOIN[d.level(i)] + semanticText(d.txt(i))));
+      return;
+    case T.TEXT_RAW:
+      parent.appendChild(document.createTextNode(d.txt(i)));
       return;
     case T.CODE_SPAN: {
       // Content is the concatenation of chunk children (same shape as
@@ -266,10 +295,10 @@ function build(d, i, parent) {
     }
     case T.IMAGE: {
       // alt is the concatenation of the chunk children, like CODE_SPAN above.
-      const alt = chunkText(d, i);
+      const alt = semanticChunks(d, i);
       const r = resolveLink(d, i);
       if (!r) {
-        let lit = '![' + semanticText(alt) + ']';
+        let lit = '![' + alt + ']';
         const style = d.level(i);
         if (style === REF.FULL) lit += '[' + semanticText(d.link(i).label) + ']';
         else if (style === REF.COLLAPSED) lit += '[]';
@@ -279,7 +308,7 @@ function build(d, i, parent) {
       const img = document.createElement('img');
       img.dataset.nodeIndex = i;
       img.setAttribute('src', semanticText(r.url));
-      img.setAttribute('alt', semanticText(alt));
+      img.setAttribute('alt', alt);
       if (r.title.length) img.setAttribute('title', semanticText(r.title));
       parent.appendChild(img);
       return;
@@ -293,7 +322,8 @@ function build(d, i, parent) {
       parent.appendChild(pre);
       return;
     }
-    case T.HTML: {
+    case T.HTML_SPAN:
+    case T.HTML_BLOCK: {
       const raw = d.skip(i) > i + 1 ? chunkText(d, i) : d.txt(i);
       const tpl = document.createElement('template');
       tpl.innerHTML = raw;

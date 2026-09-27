@@ -4,7 +4,9 @@
 // Output is two levels. First the pipelines a caller actually runs, which are
 // the same two the README's Performance table reports: source -> AST
 // (md_parse) and source -> HTML (md_parse + md_render_html), each against a
-// memory-copy baseline. Target: source -> HTML within 10x of memcpy.
+// memory-copy baseline. This single-buffer copy is a hot-cache floor, not a
+// target for constructing and retaining an AST. For real file boundaries use
+// bench-ast-batch, which copies each document to its own destination.
 // Then, nested under those, the parts each decomposes into.
 //
 // source -> AST is md_parse, which produces MdDoc: the flat node array the
@@ -215,7 +217,26 @@ static void pcsamp_report(void) {
     } while (0)
 
 int main(int argc, char **argv) {
-    const char *path = argc > 1 ? argv[1] : "test/cases/mobydick.md";
+    // `--cm` times the CommonMark dialect instead of Markdown. The two are peers
+    // and each is meant to run at full speed, so the difference between these two
+    // runs on one fixture is the measurement that says whether that holds -- not
+    // a conformance number, a throughput one. Everything else about the run is
+    // identical, including the HTML mode: the output convention is a separate
+    // axis and mixing it in would attribute renderer work to the parse dialect.
+    //
+    // `--cm-html` is that separate axis: the CommonMark output convention, which
+    // is a different amount of renderer work (entity decoding, and the soft-break
+    // whitespace strip in html_escape_text). It composes with `--cm` rather than
+    // implying it, so either can be timed without the other.
+    MdDialect dialect = MD_DIALECT_MARKDOWN;
+    MdHtmlMode hmode = MD_HTML_FRAGMENT;
+    const char *path = NULL;
+    for (int i = 1; i < argc; i += 1) {
+        if (!strcmp(argv[i], "--cm")) dialect = MD_DIALECT_COMMONMARK;
+        else if (!strcmp(argv[i], "--cm-html")) hmode = MD_HTML_FRAGMENT | MD_HTML_CM;
+        else path = argv[i];
+    }
+    if (!path) path = "test/cases/mobydick.md";
     int use_stdin = strcmp(path, "-") == 0;
 
     char *src = NULL;
@@ -237,9 +258,9 @@ int main(int argc, char **argv) {
     if (!arena || !out || !cp) { fprintf(stderr, "bench: out of memory\n"); return 1; }
 
     // Correctness gate: one parse must succeed before timing anything.
-    MdDoc *doc = md_parse(input, arena, arena_size);
+    MdDoc *doc = md_parse(input, arena, arena_size, dialect);
     if (!doc) { fprintf(stderr, "bench: parse failed (arena too small for %ld bytes)\n", n); return 1; }
-    md_render_html(doc, out, out_cap, MD_HTML_FRAGMENT);
+    md_render_html(doc, out, out_cap, hmode);
 
     // Profiling mode: a tight per-phase loop for an external sampler (samply/
     // sample/xctrace). MAUSMARK_PROF=[phase][:count] with phase one of
@@ -261,12 +282,12 @@ int main(int argc, char **argv) {
             case 's': PROF_LOOP({ Arena *la = arena_init(arena, arena_size);
                                   NlStop ns = scan_nl_stop(input, la);
                                   g_sink += ns.nl ? (u32)ns.nl[0] : 0u; }); break;
-            case 'r': PROF_LOOP({ md_render_html(doc, out, out_cap, MD_HTML_FRAGMENT);
+            case 'r': PROF_LOOP({ md_render_html(doc, out, out_cap, hmode);
                                   g_sink += (u32)(u8)out[0]; }); break;
-            case 'c': PROF_LOOP({ MdDoc *d = md_parse(input, arena, arena_size);
-                                  md_render_html(d, out, out_cap, MD_HTML_FRAGMENT);
+            case 'c': PROF_LOOP({ MdDoc *d = md_parse(input, arena, arena_size, dialect);
+                                  md_render_html(d, out, out_cap, hmode);
                                   g_sink += (u32)(u8)out[0]; }); break;
-            default:  PROF_LOOP({ MdDoc *d = md_parse(input, arena, arena_size);
+            default:  PROF_LOOP({ MdDoc *d = md_parse(input, arena, arena_size, dialect);
                                   g_sink += d ? 1u : 0u; }); break;
             }
 #undef PROF_LOOP
@@ -296,18 +317,18 @@ int main(int argc, char **argv) {
 
     // Parse only (re-inits the arena each call).
     TIME_PHASE(parse_med, parse_lo, parse_hi,
-               { MdDoc *d = md_parse(input, arena, arena_size); g_sink += d ? 1u : 0u; });
+               { MdDoc *d = md_parse(input, arena, arena_size, dialect); g_sink += d ? 1u : 0u; });
 
     // Render only, pointer tree. Parse once and keep doc valid in the arena.
-    doc = md_parse(input, arena, arena_size);
+    doc = md_parse(input, arena, arena_size, dialect);
     TIME_PHASE(rptr_med, rptr_lo, rptr_hi,
-               { md_render_html(doc, out, out_cap, MD_HTML_FRAGMENT); g_sink += (u32)(u8)out[0]; });
+               { md_render_html(doc, out, out_cap, hmode); g_sink += (u32)(u8)out[0]; });
 
 
     // Combined parse+render (reparses the arena; doc/f are stale after this).
     TIME_PHASE(comb_med, comb_lo, comb_hi,
-               { MdDoc *d = md_parse(input, arena, arena_size);
-                 md_render_html(d, out, out_cap, MD_HTML_FRAGMENT);
+               { MdDoc *d = md_parse(input, arena, arena_size, dialect);
+                 md_render_html(d, out, out_cap, hmode);
                  g_sink += (u32)(u8)out[0]; });
 
     // Baseline: libc memcpy of the same input (cache-resident). The asm barrier
@@ -344,9 +365,9 @@ int main(int argc, char **argv) {
     printf("  source -> AST  %9.0f MB/s %8.1f us %8.0f ops/s  %6.1fx memcpy  +-%.1f%%\n",
            parse_med, mb / parse_med * 1e6, parse_med / mb, x_ast,
            SPREAD(parse_lo, parse_hi, parse_med));
-    printf("  source -> HTML %9.0f MB/s %8.1f us %8.0f ops/s  %6.1fx memcpy  +-%.1f%%   (target <10x, %s)\n",
-           comb_med, mb / comb_med * 1e6, comb_med / mb, x_html,
-           SPREAD(comb_lo, comb_hi, comb_med), x_html < 10.0 ? "OK" : "OVER");
+    printf("  source -> HTML %9.0f MB/s %8.1f us %8.0f ops/s  %6.1fx memcpy  +-%.1f%%\n",
+            comb_med, mb / comb_med * 1e6, comb_med / mb, x_html,
+            SPREAD(comb_lo, comb_hi, comb_med));
     printf("  memcpy         %9.0f MB/s %8.1f us %8.0f ops/s                  +-%.1f%%\n\n",
            base_med, mb / base_med * 1e6, base_med / mb, SPREAD(base_lo, base_hi, base_med));
 
@@ -376,8 +397,8 @@ int main(int argc, char **argv) {
 #ifdef BENCH_STATS
         mem_zero(&g_bstat, sizeof g_bstat);
 #endif
-        MdDoc *d1 = md_parse(input, arena, arena_size);
-        md_render_html(d1, out, out_cap, MD_HTML_FRAGMENT);
+        MdDoc *d1 = md_parse(input, arena, arena_size, dialect);
+        md_render_html(d1, out, out_cap, hmode);
 
         // Arena header sits at the aligned start of the malloc'd buffer. The
         // main arena is double-ended: the head is the node array and nothing
@@ -409,6 +430,10 @@ int main(int argc, char **argv) {
                (unsigned long long)g_bstat.graf_multi, (unsigned long long)g_bstat.graf_copy_bytes);
         printf("    tokens out      %8llu (%.3f per input byte; the array reserves ~2)\n",
                (unsigned long long)g_bstat.graf_toks_out, (double)g_bstat.graf_toks_out / (double)n);
+        printf("    plain leaves    %8llu (%llu B, %.1f%% of input)\n",
+                (unsigned long long)g_bstat.graf_plain,
+                (unsigned long long)g_bstat.graf_plain_bytes,
+                100.0 * (double)g_bstat.graf_plain_bytes / (double)n);
         printf("    stop-map hop    %8llu tries, %llu hits (%.0f%%), %llu lines swallowed (%.1f per hit)\n",
                (unsigned long long)g_bstat.hop_tries, (unsigned long long)g_bstat.hop_hits,
                g_bstat.hop_tries ? 100.0 * (double)g_bstat.hop_hits / (double)g_bstat.hop_tries : 0.0,

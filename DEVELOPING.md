@@ -21,6 +21,7 @@ Default output is an HTML fragment; `--full` emits a complete document.
 ```sh
 ./build.sh test
 ./build.sh spec
+./build.sh golden [--update]
 ./build.sh bench [input-file]
 ./build.sh cli
 ./build.sh wasm
@@ -31,6 +32,83 @@ npm test
 
 `wasm` builds the browser demo artifact at `web/mausmark.wasm`.
 `wasm-core` builds the AST-only npm artifact at `dist/mausmark.wasm`.
+
+The full gate is what CI runs, and all five steps matter:
+
+```sh
+npm test && CC=clang SANITIZE=1 WERROR=1 ./build.sh test \
+  && CC=clang WERROR=1 ./build.sh spec && CC=clang WERROR=1 ./build.sh golden \
+  && WERROR=1 ./build.sh wasm-check
+```
+
+`WERROR=1` on the **wasm** target is not redundant: `isize` is 32 bits on wasm32,
+so `(isize)tok.off + tok.len` re-promotes the sum to unsigned and trips
+`-Wsign-compare` there while staying clean on LP64. Cast both operands. Running
+the bare `./build.sh wasm-check` will not catch it.
+
+Two oracles, one per dialect: `cmark` for `--cm`, **Markdown.pl 1.0.2b7** for the
+default. Markdown.pl is deliberately not vendored -- fetch
+`daringfireball.net/projects/downloads/Markdown_1.0.2b7.tbz` into a scratch
+directory when you need it. Known broken output, such as #533's nested anchors,
+is an explicit exception. Prefer the implementation over its documentation:
+mausmark's wrong `>= 3` setext underline and its wrong 4-space list nesting both
+came from reading the docs' examples instead of the regexes.
+
+When comparing against `cmark` by hand, always pass `--unsafe`. Its CLI defaults
+to safe mode and replaces raw HTML with `<!-- raw HTML omitted -->`, so plain
+`cmark` silently agrees with almost any output on HTML-bearing input: a corpus
+diff over 22,308 files read 305 differing without it and 32 with it.
+
+`spec` gates CommonMark pass *counts*; `golden` gates per-example *output*. The
+two catch different things. A change that fixes three spec examples and breaks
+three keeps the counts, and a deliberate divergence fails the suite already, so
+altering one moves no gated number — `golden` records mausmark's own output for
+all 652 examples plus the dialect shapes in `test/golden.mjs` and fails on any
+byte that moves. It asserts nothing about CommonMark: a diff is a question, so
+bless it with `--update` and commit, or revert. Run `spec` once first to fetch
+the shared fixture.
+
+## CommonMark scope and known exceptions
+
+`--cm` targets CommonMark 0.31.2 with both its parse dialect and HTML output
+mode. The current exact and normalized result is **649/652**;
+`./build.sh spec --failures` is authoritative. The only failing examples are
+**#523, #569 and #571**, all involving reference-link definedness during inline
+parsing:
+
+- `*foo [bar* baz]` (#523): an undefined shortcut must leave the brackets as
+  text so emphasis can cross them. Defining `[bar* baz]: /url` later changes
+  the required AST: the link wins and the emphasis opener stays literal.
+- `[foo][bar][baz]` (#569/#571): when `bar` is undefined but `baz` is defined,
+  CommonMark leaves `[foo]` literal and links `bar` using `baz`. Defining `foo`
+  as well does not make the undefined `[foo][bar]` form a link.
+
+These are intentionally deferred, not part of the current merge scope. The
+parser emits a paragraph's inline children when it ends, before later definitions
+are known; the flat preorder node array cannot splice different children in
+afterward. The renderer currently resolves raw reference labels, and syntax-only
+bracket precedence can therefore differ from cmark beyond these three suite
+examples (notably an outer defined reference containing an undefined explicit
+inner candidate). Keep the Markdown dialect unchanged. If real use warrants
+full compliance later, evaluate an exact block-aware definition pass followed
+by a CommonMark reparse on ambiguous documents; a regex over `[label]:` is not
+sound inside code blocks or containers. That change would also make definition
+availability affect AST structure, so revisit the documented consumer-owned
+reference-resolution contract before doing it.
+
+An escaped `&` in CommonMark text is `NODE_TEXT_RAW` (spec #14), a source-backed
+single-byte leaf that interrupts ordinary TEXT coalescing. It prevents
+`\&ouml;` from becoming an entity while leaving the default dialect unchanged.
+The older `NODE_TEXT.aux`/renderer-branch approach cost 3.6% of prose render
+in a paired measurement and was discarded. The new type is appended to the
+wire enum; C, JS, demo and WASM ABI version must move together. Avoid adding a
+per-text-node renderer branch to handle it.
+
+The parser marks Markdown syntax and the extent of embedded HTML; it does not
+validate, decode or repair HTML. Do not conflate parser recognition with HTML
+string rendering. For small performance differences, use `bench-layout` against
+the pre-change tree with the same alignment flags and treat fewer than 8 of 10
+winning pairs as unproven; check AST and render throughput separately.
 
 On macOS, the wasm targets use Homebrew `llvm` and `lld`. Elsewhere they use
 `clang` and `wasm-ld`; override with `WASM_CC` and `WASM_LD_DIR`.
@@ -52,17 +130,105 @@ memory comes from a caller-provided arena.
 
 ## Performance
 
-Measured on an M3 Pro over cache-resident inputs, sanitizer-free, median of five
-runs:
+Measured on an M3 Pro, cache-resident, sanitizer-free, `clang -O2`, 2026-09-23.
+Absolute figures are the median across ten differently aligned builds (five
+~250-ms repetitions per phase per build). Changes compare `ac10019` against
+`c04b8f1`, before the plain-inline and simple-link-label fast paths: each build
+is paired with the same code alignment, and the delta is the median of those
+ten pairs, not a ratio of the rounded absolute figures. The Moby-Dick rows use
+`test/bench.c`:
 
-| Input | To AST | To HTML | vs memcpy |
-|---|---:|---:|---:|
-| `mobydick.md` (1.2 MB, prose) | 5.2 GB/s | 3.5 GB/s (~0.33 ms) | ~22x |
-| `mobydick-hard.md` (1.2 MB, wrapped) | 4.2 GB/s | 2.6 GB/s (~0.44 ms) | ~30x |
-| 10 real articles, mean 6.8 KB | 2.3 GB/s | 1.6 GB/s (~4.2 us) | ~51x |
+| Input | To AST | To HTML | AST change (wins) | HTML change (wins) |
+|---|---:|---:|---:|---:|
+| `mobydick.md` (1.2 MB, prose) | 4.85 GiB/s (~0.233 ms) | 3.06 GiB/s (~0.37 ms) | +5.39% (10/10) | +2.92% (10/10) |
+| `mobydick-hard.md` (1.2 MB, wrapped) | 3.62 GiB/s (~0.312 ms) | 2.31 GiB/s (~0.49 ms) | +4.27% (9/10) | +2.81% (8/10) |
+
+Other real input shapes, each file parsed separately with
+`test/bench_ast_batch.c` (the pinned curl/tldr corpora below):
+
+| Input | AST time | HTML time | AST change (wins) | HTML change (wins) |
+|---|---:|---:|---:|---:|
+| curl (910 files, median 1.7 KB) | 4.35 µs/doc | 6.24 µs/doc | +1.86% (9/10) | +1.45% (10/10) |
+| tldr (5,519 files, median 0.5 KB) | 1.15 µs/doc | 1.63 µs/doc | +3.19% (9/10) | +1.87% (9/10) |
+
+Render-only timings are flat: the HTML changes come from parsing. The earlier
+2026-09-21 table was a snapshot of an older revision, not a before measurement
+for these two fast paths. In particular, wrapped Moby-Dick already ran around
+3.44 GiB/s to AST at `c04b8f1`; its move from the old table's 2.9 GiB/s cannot
+be attributed to the two changes measured here.
+
+On CommonMark input, the same paired AST batch comparison finds curl +2.56%
+(10/10 layouts) and tldr +3.07% (9/10 layouts). HTML figures above use the
+default Markdown input and output conventions.
 
 Run `./build.sh bench <file>` to reproduce native measurements. The wasm build
 runs at roughly 0.55-0.65x native speed on the tested inputs.
 
-The document uses 16 bytes per node. Moby-Dick's 8,346 nodes occupy about 130
-KB, roughly 0.1x its source size.
+For a source-to-AST or source-to-HTML comparison at real document boundaries, run
+`./build.sh bench-ast-batch --list=.benchmark-cache/corpora/curl/files.txt` or
+`--list=.benchmark-cache/corpora/tldr/files.txt` after `./benchmark/bench.sh setup`.
+You can also pass separate file paths as arguments. `--html` selects parse +
+render. The timed loops reuse their allocations and visit every file separately:
+one builds the requested output, the other copies each file into its own
+validated destination. The reported memcpy ratio is a hot-cache copy floor with
+the same call sizes, not an AST construction target.
+`--cm` selects CommonMark; `--hash` prints an AST-field checksum for comparison
+between builds without timing. `STATS=1 ./build.sh bench-ast-batch --stats ...`
+counts nonempty link labels and those emitted directly; the counting build is
+not suitable for timing.
+
+The spread between the two megabyte fixtures is the point of having both:
+`mobydick-hard.md` is the same book soft-wrapped, so it carries 2.9x the line
+ends (19,343 against 6,581) and 2.5x the nodes, and costs ~1.3x the AST time
+per byte. Inline text is one chunk per source line, so what the wrapped fixture
+measures is how the cost tracks line count rather than byte count.
+
+> `mobydick-hard.md` changed on 2026-09-21: 2,296 line ends carried a single
+> trailing space, left by whatever wrapped the file, and none of them was a hard
+> break. The curl and tldr corpora have 0.00% such line ends, so the fixture was
+> measuring an artifact, and one that fell off a cliff: a hard-break gate keyed on *any*
+> trailing whitespace scans a whole paragraph for one stray space. The spaces
+> are stripped and the case moved into `test/test.c`
+> (`single_trailing_space_is_not_a_break`, `hard_break_among_single_space_lines`).
+> Numbers for this fixture from before that date are not comparable.
+
+The table is the **Markdown** dialect. `./build.sh bench --cm <file>` times the
+CommonMark one, which is meant to be a peer rather than a slower conformance
+mode. Measured 2026-09-21 as five interleaved pairs per fixture (one binary, so
+code layout is not a variable):
+
+| Input | CommonMark, to AST | to HTML |
+|---|---:|---:|
+| `mobydick-hard.md` | −2.2% (1/5 to CM) | ±0.0% (1/5 to CM) |
+
+So: a couple of percent of parse cost on this fixture.
+
+The depth-0 paragraph swallow loop is the mechanism that used to separate them,
+and it is still the thing that differs: `STATS=1 ./build.sh bench --cm` counts
+`mobydick-hard.md` sending **2,668** lines through the per-line loop (10,231
+more are hopped). Do not read the counter as a cost without measuring one.
+
+The document uses 16 bytes per node. Moby-Dick's 8,389 nodes occupy about 131
+KB, roughly 0.1x its source size. Node count tracks source *lines*, not just
+constructs: inline text is one chunk per line, so the soft-wrapped
+`mobydick-hard.md` holds 21,268 nodes (332 KB, 0.3x input) for the same book.
+
+A caution the two fixtures above are there to enforce: a whole-paragraph scan
+gated on a per-line bitmap costs the paragraph, not the line. The bitmaps
+`scan_nl_stop` builds are cheap to *query* and that makes them tempting as
+gates, but a gate that is a superset of the thing it guards will open on the
+first false positive in a range and pay for all of it. `range_has_hard_break` is
+the shape that works: query the wide bitmap, then settle the question precisely
+on the few positions it flagged, rather than widening the gate or building a
+second bitmap for every document to carry.
+
+## Future work
+
+-   Consider opt-in Unicode unordered-list markers `•` (bullet) and `·` (middle
+    dot) in a future dialect or extension. Gruber mentioned `•` as plausible
+    with modern UTF-8 in his [2017 note on unordered lists](https://daringfireball.net/2017/07/unordered_lists_in_markdown);
+    he did not add it to Markdown's published syntax, and `·` is a separate
+    project idea.
+    Design their UTF-8 recognition, indentation/continuation, and formatter
+    round-trip together; neither the Markdown nor CommonMark dialect accepts
+    them as list markers today.

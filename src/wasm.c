@@ -21,7 +21,7 @@
 // JavaScript changes incompatibly.
 __attribute__((export_name("mm_abi_version")))
 int mm_abi_version(void) {
-    return 1;
+    return 3; // 3: TEXT_RAW joins the packed node-kind vocabulary
 }
 
 // Parse markdown and hand JS the flat index AST, which md_parse produces
@@ -41,9 +41,9 @@ int mm_abi_version(void) {
 // link's url/title/label are the leading children of its node (NODE_URL /
 // NODE_TITLE / NODE_LABEL), so the node array alone carries the whole document.
 __attribute__((export_name("mm_parse_dom")))
-int mm_parse_dom(char *in, int in_len, void *p_arena, int p_size) {
+int mm_parse_dom(char *in, int in_len, void *p_arena, int p_size, int dialect) {
     String input = {(u8 *)in, (isize)in_len};
-    MdDoc *doc = md_parse(input, p_arena, (isize)p_size);
+    MdDoc *doc = md_parse(input, p_arena, (isize)p_size, (MdDialect)dialect);
     if (!doc) return -1;
     return (int)(isize)doc; // wasm32: pointer == offset into linear memory
 }
@@ -56,9 +56,9 @@ int mm_parse_dom(char *in, int in_len, void *p_arena, int p_size) {
 // buffer too small.
 __attribute__((export_name("mm_to_html")))
 int mm_to_html(char *in, int in_len, void *p_arena, int p_size,
-               char *out, int out_len, int mode) {
+               char *out, int out_len, int mode, int dialect) {
     String input = {(u8 *)in, (isize)in_len};
-    MdDoc *doc = md_parse(input, p_arena, (isize)p_size);
+    MdDoc *doc = md_parse(input, p_arena, (isize)p_size, (MdDialect)dialect);
     if (!doc) return -1;
     return (int)md_render_html(doc, out, (isize)out_len, (MdHtmlMode)mode);
 }

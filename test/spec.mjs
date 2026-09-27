@@ -8,10 +8,9 @@
 //           <pre>. Measures parse correctness independently of the renderer's
 //           block-separation convention.
 //
-// norm used to read the same in both modes, because the only mode difference was
-// whitespace and the normalizer strips it. That stopped being true when body-text
-// " -> &quot; landed on the CM bit: &quot; is not whitespace, so the two norm
-// columns now differ by those 8 examples. Both are gated independently below.
+// norm differs between modes because MD_HTML_CM also selects CommonMark text,
+// entity, link-field and reference-label serialization. Both are gated
+// independently below.
 //
 // norm necessarily also erases whitespace *between* two inline tags, which is
 // real content ("<em>a</em> <em>b</em>"). That is inherent: the same rule that
@@ -19,9 +18,14 @@
 // number for this reason; norm exists to separate parse gaps from renderer
 // convention when triaging.
 //
+// The per-section table and --failures are therefore keyed on exact, with norm
+// shown beside it. A `n` suffix on a failure number means it passes normalized:
+// a renderer-side difference rather than a parse gap. Reporting sections by norm
+// misattributes that spread to the sections that have one.
+//
 // The suite is a gate, not a report: the counts below are the recorded baseline
 // and the process exits non-zero if any of them regresses. Raise them when a
-// conformance item lands. See cmark-todo.md for the per-item breakdown.
+// conformance item lands. See DEVELOPING.md for the remaining exceptions.
 //
 // Run: ./build.sh spec  [--failures] [--section=NAME]
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
@@ -34,9 +38,18 @@ const CLI = new URL('../mausmark', import.meta.url).pathname;
 
 // Recorded conformance floor. A count below these is a regression; raise the
 // relevant values whenever a conformance improvement lands.
+// The three rows answer to different references, so they do not move together
+// and only `cm` is a conformance score. `markdown` and `render` are both the
+// Markdown dialect, whose reference is Markdown.pl 1.0.2b7 and whose guard is
+// ./build.sh golden -- a falling count there can be the correct outcome, and
+// lowering one is a deliberate act: state why.
+//
+// `render` and `cm` share CommonMark HTML serialization, so their gap isolates
+// parse behavior. The CommonMark floor is 649/652; #523/#569/#571 remain open.
 const BASELINE = {
-  'default.exact': 1,   'default.norm': 423,
-  'cm.exact':    407,   'cm.norm':      431,
+  'markdown.exact':  1, 'markdown.norm': 411,
+  'render.exact':  433, 'render.norm':   440,
+  'cm.exact':      649, 'cm.norm':       649,
 };
 
 const args = process.argv.slice(2);
@@ -86,9 +99,14 @@ function norm(s) {
 // -----------------------------------------------------------------------------
 // Runner: one CLI process per example per mode, a bounded number in flight.
 // -----------------------------------------------------------------------------
+// The three combos MODES names, as CLI flags. Parse dialect and render
+// convention are separate axes, so `render` is the middle one: Markdown parse,
+// CommonMark HTML out.
+const FLAGS = { markdown: [], render: ['--cm-render'], cm: ['--cm'] };
+
 function run(mode, markdown) {
   return new Promise(resolve => {
-    const child = execFile(CLI, mode === 'cm' ? ['--cm'] : [], { encoding: 'buffer', maxBuffer: 1 << 24 },
+    const child = execFile(CLI, FLAGS[mode], { encoding: 'buffer', maxBuffer: 1 << 24 },
       (err, stdout) => resolve({ out: stdout.toString(), crashed: !!(err && err.signal) }));
     child.stdin.end(markdown);
   });
@@ -108,18 +126,29 @@ if (!existsSync(CLI)) {
   process.exit(1);
 }
 
-const MODES = ['default', 'cm'];
-const stats = {};       // mode -> {exact, norm, crashes, failures:[]}
+// Three of the four parse x render combos. The fourth (CommonMark parse,
+// Markdown render) is not gated: nothing targets it, and its numbers would answer
+// to neither reference.
+//
+// `render` exists to keep one specific confusion impossible. It is the Markdown
+// dialect with CommonMark's HTML serialization -- what `cm` meant before the
+// parse dialect existed -- so a gain in `cm` that does NOT appear in `render` is
+// parse work, and one that appears in both is the renderer. Without it a change
+// to the output convention reads as conformance.
+const MODES = ['markdown', 'render', 'cm'];
+// failExact and failNorm are tracked separately: exact is the headline number, so
+// a report built from norm failures misattributes the spread between them (6
+// examples at the 443/449 baseline, all in HTML blocks and Code spans).
+const stats = {};       // mode -> {exact, norm, crashes, failExact:[], failNorm:[]}
 for (const mode of MODES) {
   const got = await pool(examples, 16, e => run(mode, e.markdown));
-  const s = { exact: 0, norm: 0, crashes: 0, failures: [] };
+  const s = { exact: 0, norm: 0, crashes: 0, failExact: [], failNorm: [] };
   examples.forEach((e, i) => {
     if (got[i].crashed) s.crashes += 1;
     const exact = got[i].out === e.html;
     const normOk = exact || norm(got[i].out) === norm(e.html);
-    if (exact) s.exact += 1;
-    if (normOk) s.norm += 1;
-    else s.failures.push(e);
+    if (exact) s.exact += 1; else s.failExact.push(e);
+    if (normOk) s.norm += 1; else s.failNorm.push(e);
   });
   stats[mode] = s;
 }
@@ -133,39 +162,52 @@ const pad = (n, w) => String(n).padStart(w);
 
 process.stdout.write(`CommonMark ${SPEC_VERSION} — ${total} examples`);
 process.stdout.write(sectionFilter ? ` in "${sectionFilter}"\n\n` : '\n\n');
-process.stdout.write('    MD_HTML_FRAGMENT (default)      MD_HTML_FRAGMENT | MD_HTML_CM\n');
-for (const k of ['exact', 'norm']) {
-  const d = stats.default[k], c = stats.cm[k];
-  process.stdout.write(`    ${k.padEnd(6)}: ${pad(d, 3)} / ${total}  (${pad(pct(d), 5)})`);
-  process.stdout.write(`      ${k.padEnd(6)}: ${pad(c, 3)} / ${total}  (${pad(pct(c), 5)})\n`);
+const LABEL = {
+  markdown: 'Markdown parse, .pl HTML',
+  render:   'Markdown parse, CM HTML',
+  cm:       'CommonMark parse, CM HTML',
+};
+process.stdout.write(`    ${'combo'.padEnd(27)}${'exact'.padStart(13)}${'norm'.padStart(13)}  crashes\n`);
+for (const mode of MODES) {
+  const s = stats[mode];
+  process.stdout.write(`    ${LABEL[mode].padEnd(27)}`);
+  process.stdout.write(`${pad(`${s.exact} (${pct(s.exact)})`, 13)}${pad(`${s.norm} (${pct(s.norm)})`, 13)}`);
+  process.stdout.write(`${pad(s.crashes, 9)}\n`);
 }
-process.stdout.write(`    crashes: ${stats.default.crashes}`);
-process.stdout.write(`                       crashes: ${stats.cm.crashes}\n\n`);
+process.stdout.write('\n');
 
-// Per-section normalized pass counts under the CM bit (the mode the remaining
-// cmark-todo items target), worst first — the same ordering cmark-todo uses.
+// Per-section pass counts under the CM bit, worst exact first. Both columns
+// are shown; `fail` is the exact count. Norm alone hides the renderer
+// spread in exactly the sections that have one.
 const bySection = new Map();
 for (const e of examples) {
-  const r = bySection.get(e.section) ?? { total: 0, fail: 0 };
+  const r = bySection.get(e.section) ?? { total: 0, failExact: 0, failNorm: 0 };
   r.total += 1;
   bySection.set(e.section, r);
 }
-for (const e of stats.cm.failures) bySection.get(e.section).fail += 1;
-const rows = [...bySection].map(([name, r]) => ({ name, ...r, pass: r.total - r.fail }))
-  .sort((a, b) => (a.pass / a.total) - (b.pass / b.total));
+for (const e of stats.cm.failExact) bySection.get(e.section).failExact += 1;
+for (const e of stats.cm.failNorm) bySection.get(e.section).failNorm += 1;
+const rows = [...bySection]
+  .map(([name, r]) => ({ name, ...r, exact: r.total - r.failExact, norm: r.total - r.failNorm }))
+  .sort((a, b) => (a.exact / a.total) - (b.exact / b.total));
 
 const NAMEW = Math.max(...rows.map(r => r.name.length));
-process.stdout.write(`    ${'section'.padEnd(NAMEW)} total  pass  fail   pass%\n`);
+process.stdout.write(`    ${'section'.padEnd(NAMEW)} total exact  norm  fail  exact%\n`);
 for (const r of rows) {
-  process.stdout.write(`    ${r.name.padEnd(NAMEW)}${pad(r.total, 6)}${pad(r.pass, 6)}${pad(r.fail, 6)}${pad((r.pass / r.total * 100).toFixed(1) + '%', 8)}\n`);
+  process.stdout.write(`    ${r.name.padEnd(NAMEW)}${pad(r.total, 6)}${pad(r.exact, 6)}${pad(r.norm, 6)}${pad(r.failExact, 6)}${pad((r.exact / r.total * 100).toFixed(1) + '%', 8)}\n`);
 }
 
 if (showFailures) {
-  process.stdout.write('\n    normalized failures under MD_HTML_CM, by section\n');
+  // Exact failures, since that is what the work items are measured against. A
+  // number marked `n` fails exact but passes normalized: a renderer-side
+  // difference, not a parse gap.
+  process.stdout.write('\n    exact failures under MD_HTML_CM, by section (n = passes normalized)\n');
+  const normOk = new Set(examples.map(e => e.example));
+  for (const e of stats.cm.failNorm) normOk.delete(e.example);
   const grouped = new Map();
-  for (const e of stats.cm.failures) {
+  for (const e of stats.cm.failExact) {
     if (!grouped.has(e.section)) grouped.set(e.section, []);
-    grouped.get(e.section).push(e.example);
+    grouped.get(e.section).push(normOk.has(e.example) ? `${e.example}n` : String(e.example));
   }
   for (const [section, nums] of grouped) {
     process.stdout.write(`    ${section}\n`);

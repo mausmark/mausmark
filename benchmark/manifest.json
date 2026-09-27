@@ -1,0 +1,162 @@
+{
+  "schema": 1,
+  "dependencies": {
+    "cmark": {
+      "version": "0.31.2",
+      "commit": "eec0eeba6d31189fd828314576494566d539b1e3",
+      "url": "https://codeload.github.com/commonmark/cmark/tar.gz/eec0eeba6d31189fd828314576494566d539b1e3",
+      "sha256": "8aa5b3f8f4ceea72ff11e9383f06097026e5201756c9297f90d41423b0c7fea6",
+      "root": "cmark-eec0eeba6d31189fd828314576494566d539b1e3",
+      "license": "BSD-2-Clause",
+      "licenseUrl": "https://spdx.org/licenses/BSD-2-Clause.html",
+      "files": {
+        "src/node.h": "420f19cc8779d976fb7b4478a38281f3db437df0434c3c20a02e7e6463fb6afb",
+        "src/chunk.h": "0e1cddb27e76357efbe7b6df4e5d9b413f03895067ea3f56bb3e48ffba44af29",
+        "src/buffer.h": "c77966c4c44ea8c8a408a06427334880de23015705ac41b7a40814c61f3933f0",
+        "src/cmark_ctype.h": "334a90d4be425c9a4c0974a395ba46b5160ebcd861524661aa063e24cdab0d92",
+        "src/cmark.h": "9fb5823207fa7dfd66953dd5c3b82e73ef47df697f706abe0c482ef255f9581f",
+        "src/cmark.c": "339c5a4d83eece335d54e2a4d7096394c8206392638e9fae681fac6766f989e0"
+      }
+    },
+    "md4c": {
+      "version": "release-0.5.3",
+      "commit": "472c417005c2c71b8617de4f7b8d6b30411d78f4",
+      "url": "https://codeload.github.com/mity/md4c/tar.gz/472c417005c2c71b8617de4f7b8d6b30411d78f4",
+      "sha256": "ecbd85292465df929839897e314d809b5c8b267e20c4e5e24d51a1602d16d99a",
+      "root": "md4c-472c417005c2c71b8617de4f7b8d6b30411d78f4",
+      "license": "MIT",
+      "licenseUrl": "https://spdx.org/licenses/MIT.html",
+      "files": {
+        "src/md4c.h": "4efd19bf7ec270691d5b4189f496886e421768a814b5e817eb945aa85e859f18",
+        "src/md4c.c": "f12907817a17ae7d0f6c8d18770df839f187cad5649dd36a475dba0675c5c1f8"
+      }
+    },
+    "pulldown-cmark": {
+      "version": "0.13.4",
+      "commit": "38e4d08f14ec4bd9783270e9623db7681ebed968",
+      "url": "https://static.crates.io/crates/pulldown-cmark/pulldown-cmark-0.13.4.crate",
+      "sha256": "e9f068eba8e7071c5f9511831b44f32c740d5adf574e990f946ddb53db2f314e",
+      "root": "pulldown-cmark-0.13.4",
+      "license": "MIT",
+      "licenseUrl": "https://spdx.org/licenses/MIT.html"
+    }
+  },
+  "corpora": {
+    "curl": {
+      "version": "curl-8_22_0",
+      "commit": "01346829096c61b372692f6dc43ffa778c6caccd",
+      "url": "https://codeload.github.com/curl/curl/tar.gz/01346829096c61b372692f6dc43ffa778c6caccd",
+      "sha256": "64cd4fdf196bce8bc381f4ae6f8d0e4e4c4f3b93b73b69deb8d78dab24f2d9ff",
+      "root": "curl-01346829096c61b372692f6dc43ffa778c6caccd",
+      "license": "curl",
+      "licenseUrl": "https://curl.se/docs/copyright.html",
+      "selection": "docs/**/*.md",
+      "fileCount": 910,
+      "bytes": 2423984,
+      "buckets": {
+        "small": 801,
+        "medium": 103,
+        "large": 6
+      },
+      "manifestSha256": "29aa75398978d3ab2999cbd73c9b6594f62ce41ae719509c266566575e220777"
+    },
+    "tldr": {
+      "version": "v2.3",
+      "commit": "3b17800dbd75c5e19287e2f955c5886c446d2ec3",
+      "url": "https://codeload.github.com/tldr-pages/tldr/tar.gz/3b17800dbd75c5e19287e2f955c5886c446d2ec3",
+      "sha256": "0c07de934b530d60dc2d00da442087445176a991ae2b419a4940cd805b8834f0",
+      "root": "tldr-3b17800dbd75c5e19287e2f955c5886c446d2ec3",
+      "license": "CC-BY-4.0",
+      "licenseUrl": "https://creativecommons.org/licenses/by/4.0/",
+      "selection": "pages/**/*.md",
+      "fileCount": 5519,
+      "bytes": 3101216,
+      "buckets": {
+        "small": 5519,
+        "medium": 0,
+        "large": 0
+      },
+      "manifestSha256": "13117b4f23c681875f024faa3491c87c18f75498063e2f4afb10bf3dc62a2b42"
+    },
+    "progit": {
+      "optional": true,
+      "commit": "61833a527c6ac0c44cc40793c034b81599c25efc",
+      "url": "https://codeload.github.com/progit/progit/tar.gz/61833a527c6ac0c44cc40793c034b81599c25efc",
+      "sha256": "ad10a6d4ddba4f73bb2c244398679f7927bccdeac5652c82c8335c9d51cca0a9",
+      "root": "progit-61833a527c6ac0c44cc40793c034b81599c25efc",
+      "license": "CC-BY-NC-SA-3.0",
+      "licenseUrl": "https://creativecommons.org/licenses/by-nc-sa/3.0/",
+      "fileCount": 180,
+      "sourceBytes": 11064832,
+      "bytes": 11064833,
+      "manifestSha256": "858bbc796ff783908f61771ed6df6811ead5499631372c725b4a4bafba001beb",
+      "concatenatedSha256": "8dc1cbfdefa64a971da544cad03b510a507673faa0b12792fcad95057fd12635",
+      "englishFileCount": 9,
+      "englishBytes": 501617,
+      "englishManifestSha256": "515bd68d8c9823deedbcc583d30e543baa5a5f93b35e7fc94f62599423aa4cf8"
+    },
+    "commonmark": {
+      "version": "0.31.2",
+      "commit": "9103e341a973013013bb1a80e13567007c5cef6f",
+      "url": "https://spec.commonmark.org/0.31.2/spec.json",
+      "sha256": "d431b29d97b6f73e69d547109cf5081578fac931e72afe95639ebe766c1b2a20",
+      "bytes": 140487,
+      "examples": 652,
+      "license": "CC-BY-SA-4.0",
+      "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0/"
+    }
+  },
+  "rustCrates": {
+    "bitflags-2.11.1": {
+      "url": "https://static.crates.io/crates/bitflags/bitflags-2.11.1.crate",
+      "sha256": "c4512299f36f043ab09a583e57bceb5a5aab7a73db1805848e8fef3c9e8c78b3",
+      "root": "bitflags-2.11.1"
+    },
+    "memchr-2.8.0": {
+      "url": "https://static.crates.io/crates/memchr/memchr-2.8.0.crate",
+      "sha256": "f8ca58f447f06ed17d5fc4043ce1b10dd205e060fb3ce5b979b8ed8e59ff3f79",
+      "root": "memchr-2.8.0"
+    },
+    "unicase-2.9.0": {
+      "url": "https://static.crates.io/crates/unicase/unicase-2.9.0.crate",
+      "sha256": "dbc4bc3a9f746d862c45cb89d705aa10f187bb96c76001afab07a0d35ce60142",
+      "root": "unicase-2.9.0"
+    }
+  },
+  "knownGaps": {
+    "mausmark": [],
+    "md4c": [
+      "CommonMark 0.31.2 adapter rendering differs on three specification examples"
+    ],
+    "pulldown-cmark": [
+      "public events omit a list's ')' vs '.' delimiter"
+    ]
+  },
+  "build": {
+    "cFlags": [
+      "-O3",
+      "-DNDEBUG",
+      "-flto",
+      "-ffreestanding",
+      "-march=native"
+    ],
+    "rustFlags": [
+      "-C",
+      "opt-level=3",
+      "-C",
+      "lto=fat",
+      "-C",
+      "codegen-units=1",
+      "-C",
+      "target-cpu=native"
+    ],
+    "cmarkOptions": "CMARK_OPT_DEFAULT",
+    "renderOptions": "CMARK_OPT_UNSAFE",
+    "layoutSensitivityPercent": 8.5,
+    "commonTreeAllocatorPolicy": "shared retained 4 MiB slabs; allocations and frees tracked logically; slabs reset when no common-tree allocations remain live",
+    "mausmarkConversionAllocationPolicy": "one-pass node-count-derived contiguous node and string reservation hints with safe allocator fallback",
+    "mausmarkArenaPolicy": "reuse between documents and timed iterations; one sample-end decommit outside the headline",
+    "sampleTargetMs": 250,
+    "samples": 5
+  }
+}

@@ -82,8 +82,16 @@ case "$cmd" in
         ;;
     bench)
         # Benchmark harness: hosted consumer; reads a workload file and times it.
+        # Every remaining argument is forwarded, so `bench --cm <file>` works in
+        # either order -- the harness takes the dialect flag and the path apart.
+        shift
         $CC $CFLAGS -ffreestanding test/bench.c -o mausmark_bench
-        ./mausmark_bench ${2:+"$2"}
+        ./mausmark_bench "$@"
+        ;;
+    bench-ast-batch)
+        shift
+        $CC $CFLAGS -ffreestanding test/bench_ast_batch.c -o mausmark_bench_ast_batch
+        ./mausmark_bench_ast_batch "$@"
         ;;
     bench-wasm)
         # WASM benchmark harness: the shipping path's throughput, scalar vs SIMD.
@@ -112,15 +120,27 @@ case "$cmd" in
         # pairs the working tree won. Treat under 8/10 as unproven — the median
         # alone is not a result.
         #
-        #   ./build.sh bench-layout <ref-dir> <fixture> [fixture...]
+        #   ./build.sh bench-layout <ref-dir> [--cm|--cm-html] <fixture> [fixture...]
         #
         # <ref-dir> is a source tree at the revision to compare against (a git
         # worktree), not a binary: the sign test needs both sides built with the
         # same flags, which a prebuilt reference cannot provide.
+        #
+        # Harness flags are forwarded to every invocation on both sides, so an
+        # ensemble can be run on the CommonMark output path -- which is a
+        # different amount of renderer work, and the only path some changes
+        # touch at all.
         shift
         ref_dir=$1
         [ -d "$ref_dir/src" ] || { echo "bench-layout: <ref-dir> must be a source tree (got '$ref_dir')" >&2; exit 2; }
         shift
+        bflags=""
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --*) bflags="$bflags $1"; shift ;;
+                *) break ;;
+            esac
+        done
         [ $# -gt 0 ] || { echo "bench-layout: need at least one fixture" >&2; exit 2; }
         out_dir=$(pwd)
 
@@ -146,7 +166,8 @@ case "$cmd" in
             for f in "$@"; do
                 for w in cur ref; do
                     [ "$w" = cur ] && b=./mausmark_bench_layout || b=./mausmark_bench_layout_ref
-                    "$b" "$f" | awk -v i="$i" -v f="$f" -v w="$w" '
+                    # $bflags must word-split, so it is deliberately unquoted.
+                    "$b" $bflags "$f" | awk -v i="$i" -v f="$f" -v w="$w" '
                         /source -> AST/  { print i"\t"f"\t"w"\tAST\t"$4 }
                         /source -> HTML/ { print i"\t"f"\t"w"\tHTML\t"$4 }
                         /^ *render /     { print i"\t"f"\t"w"\trender\t"$2 }'
@@ -211,6 +232,16 @@ case "$cmd" in
         shift
         node test/spec.mjs "$@"
         ;;
+    golden)
+        # Dialect regression guard: records mausmark's own output per spec example
+        # per mode and compares byte for byte, which is what the spec baseline's
+        # pass *counts* cannot see. Reuses the spec fixture, so run `spec` once
+        # first to fetch it. --update re-records (bless a deliberate change).
+        $CC $CFLAGS -ffreestanding src/mausmark.c -o mausmark
+        check_nolibc mausmark
+        shift
+        node test/golden.mjs "$@"
+        ;;
     wasm)
         # Browser build: wasm.c is a sibling os-layer (unity TU, no mmap).
         # Apple clang ships no wasm backend; use Homebrew llvm + lld.
@@ -257,7 +288,7 @@ case "$cmd" in
         node test/dom_equiv.mjs
         ;;
     *)
-        echo "usage: $0 [test|bench [input-file]|bench-wasm [--scalar|--simd|--both] [file|dir ...]|bench-layout <ref-dir> <fixture>...|spec [--failures] [--section=NAME]|cli|debug|wasm|wasm-core|wasm-check]" >&2
+        echo "usage: $0 [test|bench [--cm] [input-file]|bench-wasm [--scalar|--simd|--both] [file|dir ...]|bench-layout <ref-dir> <fixture>...|spec [--failures] [--section=NAME]|golden [--update]|cli|debug|wasm|wasm-core|wasm-check]" >&2
         exit 2
         ;;
 esac

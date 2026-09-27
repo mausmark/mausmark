@@ -43,7 +43,14 @@ typedef enum {
                    // span may close on a later line — parser retries graf-wide
     TOK_CURLY_OPEN, // `{` a matched pair becomes NODE_CUSTOM, holding the bytes
     TOK_CURLY_CLOSE,// `}` between them verbatim (see custom_span_at)
+    TOK_BREAK,      // a bare `\` at a line ending: CommonMark's second hard-break
+                    // spelling. A token rather than a byte scan in emit_text_run
+                    // because only the tokenizer knows the escape structure --
+                    // `foo\\\` has three backslashes, the pair collapses, and the
+                    // third is the break, which parity over a text run whose
+                    // start is itself mid-escape cannot see
 
+    TOK_RAW_AMP,    // escaped '&' in CommonMark text: not an entity introducer
 
     TOK__COUNT
 } TokenKind;
@@ -59,8 +66,16 @@ enum {
 
     TOKF_SEAM = 8,          // parser-synthesized: a zero-copy graf’s line seam
     TOKF_WORD_OPEN = 16,    // opener preceded by a word char (intraword start)
-    TOKF_WORD_CLOSE = 32
-}; // closer followed by a word char (intraword end)
+    TOKF_WORD_CLOSE = 32,   // closer followed by a word char (intraword end)
+
+    // A backtick run that a backslash escaped. It may CLOSE a code span but not
+    // open one, which is the asymmetry both references describe: Markdown's way
+    // to put a literal backtick in a span is to double the delimiter, never to
+    // escape it, so once a span is open the escape has no meaning and the
+    // backslash is content. `\`not code`` stays literal (the escape applies)
+    // while ``foo\`bar`` closes at the escaped tick, content "foo\".
+    TOKF_ESCAPED = 64
+};
 
 // Token: 16 bytes, power-of-two stride.
 typedef struct {
@@ -86,24 +101,92 @@ enum {
     IM_ALL   = IM_EMPH | IM_CODE | IM_LINK | IM_ANGLE | IM_CURLY,
 };
 
-// Escapee set (original Markdown):
-// \ ` * _ { } [ ] ( ) # + - . !
-// Backslash followed by any of these: skip backslash, include char in text token.
-static inline b32 is_escapee(u8 c) {
-    switch (c) {
-        case '\\': case '`': case '*': case '_': case '{': case '}':
-        case '[': case ']': case '(': case ')': case '#': case '+':
-        case '-': case '.': case '!':
-            return 1;
-        default:
-            return 0;
-    }
-}
+// Escapee sets, one per dialect. Backslash followed by a member: skip the
+// backslash, include the character in the text token.
+//
+// A table rather than a switch because this is the one dialect difference that
+// sits in the byte loop -- `d->escapee[c]` costs the same load either way, while
+// a mode test here would be a branch per backslash. The two are selected by the
+// Dialect table below.
+//
+// Original Markdown's set, which is what Markdown.pl escapes:
+//     \ ` * _ { } [ ] ( ) # + - . !
+static const u8 g_escapee_md[256] = {
+    ['\\'] = 1, ['`'] = 1, ['*'] = 1, ['_'] = 1, ['{'] = 1, ['}'] = 1,
+    ['['] = 1, [']'] = 1, ['('] = 1, [')'] = 1, ['#'] = 1, ['+'] = 1,
+    ['-'] = 1, ['.'] = 1, ['!'] = 1,
+};
+
+// CommonMark escapes every ASCII punctuation character. The difference from the
+// set above is 17 more: " $ % & ' , / : ; < = > ? @ ^ | ~
+static const u8 g_escapee_cm[256] = {
+    ['!'] = 1, ['"'] = 1, ['#'] = 1, ['$'] = 1, ['%'] = 1, ['&'] = 1, ['\''] = 1,
+    ['('] = 1, [')'] = 1, ['*'] = 1, ['+'] = 1, [','] = 1, ['-'] = 1, ['.'] = 1,
+    ['/'] = 1, [':'] = 1, [';'] = 1, ['<'] = 1, ['='] = 1, ['>'] = 1, ['?'] = 1,
+    ['@'] = 1, ['['] = 1, ['\\'] = 1, [']'] = 1, ['^'] = 1, ['_'] = 1, ['`'] = 1,
+    ['{'] = 1, ['|'] = 1, ['}'] = 1, ['~'] = 1,
+};
+
+// The Markdown set by name, for the string renderer: md_render_html's default
+// convention is Markdown.pl's, and it has cm_is_escapee for the other. Output
+// convention is a separate axis from input dialect, so the renderer picks by
+// MdHtmlMode rather than by the parse dialect.
+static inline b32 is_escapee(u8 c) { return g_escapee_md[c] != 0; }
 
 // ASCII punctuation — flanking neighbour class.
 static inline b32 is_ascii_punct(u8 c) {
     return (c >= '!' && c <= '/') || (c >= ':' && c <= '@') ||
            (c >= '[' && c <= '`') || (c >= '{' && c <= '~');
+}
+
+// Definitions live after the parser so the large, cold Unicode range predicate
+// does not displace the block/inline hot path in the unity build.
+static inline b32 cm_flank_space(u32 uc);
+static inline b32 cm_flank_punct(u32 uc);
+
+// Parser-only UTF-8 step for emphasis neighbors. The renderer keeps its own
+// byte-preserving decoder for reference labels; malformed input here is a
+// replacement character, never a spurious Latin-1 punctuation mark.
+static int cm_flank_utf8_next(String s, isize pos, u32 *cp) {
+    if (pos >= s.len) return 0;
+    u8 a = s.data[pos];
+    if (a < 0x80) { *cp = a; return 1; }
+    int n = (a >= 0xC2 && a <= 0xDF) ? 2
+          : (a >= 0xE0 && a <= 0xEF) ? 3
+          : (a >= 0xF0 && a <= 0xF4) ? 4 : 0;
+    if (!n || pos + n > s.len) return 0;
+    for (int i = 1; i < n; i += 1) {
+        if ((s.data[pos + i] & 0xC0) != 0x80) return 0;
+    }
+    if (n == 2) {
+        *cp = ((u32)(a & 0x1F) << 6) | (u32)(s.data[pos + 1] & 0x3F);
+    } else if (n == 3) {
+        *cp = ((u32)(a & 0x0F) << 12) | ((u32)(s.data[pos + 1] & 0x3F) << 6)
+            | (u32)(s.data[pos + 2] & 0x3F);
+        if (*cp < 0x800 || (*cp >= 0xD800 && *cp < 0xE000)) return 0;
+    } else {
+        *cp = ((u32)(a & 0x07) << 18) | ((u32)(s.data[pos + 1] & 0x3F) << 12)
+            | ((u32)(s.data[pos + 2] & 0x3F) << 6) | (u32)(s.data[pos + 3] & 0x3F);
+        if (*cp < 0x10000 || *cp >= 0x110000) return 0;
+    }
+    return n;
+}
+
+// Only reached for a non-ASCII neighbor of a CommonMark emphasis run. Invalid
+// UTF-8 is treated as U+FFFD (neither whitespace nor punctuation), rather than
+// interpreting the malformed lead byte as a Latin-1 punctuation character.
+static u32 cm_flank_after(String s, isize pos) {
+    u32 cp;
+    int used = cm_flank_utf8_next(s, pos, &cp);
+    return used > 1 ? cp : 0xFFFD;
+}
+
+static u32 cm_flank_before(String s, isize end) {
+    isize start = end - 1;
+    while (start > 0 && end - start < 4 && (s.data[start] & 0xC0) == 0x80) start -= 1;
+    u32 cp;
+    int used = cm_flank_utf8_next((String){s.data, end}, start, &cp);
+    return used == end - start && used > 1 ? cp : 0xFFFD;
 }
 
 // Word char for the intraword emphasis rule: an ASCII byte that is neither
@@ -137,11 +220,249 @@ static inline b32 is_special(u8 c) {
 // but scan_angle here (and the link-def parsing further down) want it too.
 static isize find_any4(const u8 *d, isize i, isize e, u8 c0, u8 c1, u8 c2, u8 c3);
 
-// A '<'-initiated span that is self-delimited within the line (ends before le):
-// an autolink (<scheme:...> / <addr@domain>) or inline HTML (<tag ...>, </tag>,
-// <tag/>, <!-- ... -->). Returns the byte length of the span (covering '<'..'>'),
-// 0 if none. *kind = TOK_AUTOLINK or TOK_HTML_INLINE on success.
-static isize scan_angle(const u8 *d, isize i, isize le, u8 *kind) {
+// -----------------------------------------------------------------------------
+// The CommonMark 0.31.2 `<...>` grammar (spec 6.5 Autolinks, 6.6 Raw HTML).
+//
+// This is a delimiter rule, not HTML validation. The grammar is what tells the
+// parser where a raw-HTML span *ends* and whether one starts at all, exactly as
+// the flanking rules decide whether a `*` run opens emphasis. Nothing inside an
+// accepted span is inspected, decoded or repaired -- mausmark is still not
+// HTML-aware, and a rejected span is
+// left as the literal text the author wrote.
+//
+// The Markdown dialect keeps scan_angle_loose below, which accepts any
+// `<`..`>` whose first byte after the angle is a letter. That is a deliberate
+// split, not an oversight: original Markdown has no tag grammar of its own.
+//
+// Byte classes, spelled as predicates rather than one combined table -- this is
+// reached only on a '<', so legibility wins over a load.
+// -----------------------------------------------------------------------------
+static inline b32 cm_tag_char(u8 c) { return char_is_alnum(c) || c == '-'; }
+static inline b32 cm_attr_start(u8 c) { return char_is_alpha(c) || c == '_' || c == ':'; }
+static inline b32 cm_attr_char(u8 c) {
+    return char_is_alnum(c) || c == '_' || c == '.' || c == ':' || c == '-';
+}
+static inline b32 cm_scheme_char(u8 c) {
+    return char_is_alnum(c) || c == '+' || c == '.' || c == '-';
+}
+
+// An email autolink's local part: alnum plus  - . ! # $ % & ' * + / = ? ^ _ ` { | } ~
+static inline b32 cm_local_char(u8 c) {
+    static const u8 ok[256] = {
+        ['-'] = 1, ['.'] = 1, ['!'] = 1, ['#'] = 1, ['$'] = 1, ['%'] = 1, ['&'] = 1,
+        ['\''] = 1, ['*'] = 1, ['+'] = 1, ['/'] = 1, ['='] = 1, ['?'] = 1, ['^'] = 1,
+        ['_'] = 1, ['`'] = 1, ['{'] = 1, ['|'] = 1, ['}'] = 1, ['~'] = 1,
+    };
+    return char_is_alnum(c) || ok[c];
+}
+
+// Tag whitespace. A newline is included because a tag may span a soft-wrap seam;
+// CommonMark also forbids a blank line inside one, which needs no check here --
+// scan_angle is only ever handed a range inside a single paragraph.
+static inline b32 cm_tag_ws(u8 c) { return c == ' ' || c == '\t' || c == '\n'; }
+
+// A domain: dot-separated labels of 1-63 alnum bytes, '-' allowed only in the
+// interior of a label.
+static b32 cm_domain_ok(const u8 *s, isize n) {
+    for (isize k = 0;;) {
+        isize a = k;
+        if (k >= n || !char_is_alnum(s[k])) return 0;
+        k += 1;
+        while (k < n && (char_is_alnum(s[k]) || s[k] == '-')) k += 1;
+        if (s[k - 1] == '-' || k - a > 63) return 0;
+        if (k == n) return 1;
+        if (s[k] != '.') return 0;
+        k += 1;
+    }
+}
+
+// Returns the span length, 0 if the grammar rejects it, or -1 if the scan hit
+// `le` mid-construct. The caller distinguishes those two: only -1 is worth a
+// graf-wide retry, and that retry costs the whole paragraph its zero-copy path
+// (graf_zero_copy_ok), so a definite reject must not ask for one.
+static isize scan_angle_cm(const u8 *d, isize i, isize le, u8 *kind) {
+    // --- Autolinks. Both forms end at the first '>' with no space or '<' before
+    // it, so one bounded scan finds the candidate for either.
+    {
+        isize j = find_any4(d, i + 1, le, '>', '<', ' ', '\t');
+        if (j < le && d[j] == '>' && j > i + 1) {
+            const u8 *s = d + i + 1;
+            isize n = j - (i + 1);
+            // URI: a 2-32 byte scheme, ':', then anything but an ASCII control
+            // (space and '<' are already excluded by the scan above).
+            if (char_is_alpha(s[0])) {
+                isize k = 1;
+                while (k < n && k < 32 && cm_scheme_char(s[k])) k += 1;
+                if (k >= 2 && k < n && s[k] == ':') {
+                    isize c = k + 1;
+                    while (c < n && s[c] >= 0x20 && s[c] != 0x7F) c += 1;
+                    if (c == n) {
+                        *kind = (u8)TOK_AUTOLINK;
+                        return j + 1 - i;
+                    }
+                }
+            }
+            // Email: local@domain.
+            isize at = 0;
+            while (at < n && cm_local_char(s[at])) at += 1;
+            if (at > 0 && at < n && s[at] == '@' && cm_domain_ok(s + at + 1, n - at - 1)) {
+                *kind = (u8)TOK_AUTOLINK;
+                return j + 1 - i;
+            }
+        }
+    }
+
+    // --- Raw HTML. Comment, processing instruction, CDATA, declaration, tag.
+    if (i + 1 < le && d[i + 1] == '!') {
+        if (i + 3 < le && d[i + 2] == '-' && d[i + 3] == '-') {
+            // `<!-->` and `<!--->` are complete comments; otherwise `<!--`..`-->`
+            // with no further condition on the interior (0.31.2 dropped them).
+            isize e = i + 4;
+            if (e >= le) return -1;
+            if (d[e] == '>') {
+                *kind = (u8)TOK_HTML_INLINE;
+                return e + 1 - i;
+            }
+            if (d[e] == '-' && e + 1 < le && d[e + 1] == '>') {
+                *kind = (u8)TOK_HTML_INLINE;
+                return e + 2 - i;
+            }
+            while (e + 2 < le) {
+                e = find_any4(d, e, le - 2, '-', '-', '-', '-');
+                if (e >= le - 2) break;
+                if (d[e + 1] == '-' && d[e + 2] == '>') {
+                    *kind = (u8)TOK_HTML_INLINE;
+                    return e + 3 - i;
+                }
+                e += 1;
+            }
+            return -1;
+        }
+        if (i + 8 < le && d[i + 2] == '[' && d[i + 3] == 'C' && d[i + 4] == 'D' &&
+            d[i + 5] == 'A' && d[i + 6] == 'T' && d[i + 7] == 'A' && d[i + 8] == '[') {
+            isize e = i + 9;
+            while (e + 2 < le) {
+                e = find_any4(d, e, le - 2, ']', ']', ']', ']');
+                if (e >= le - 2) break;
+                if (d[e + 1] == ']' && d[e + 2] == '>') {
+                    *kind = (u8)TOK_HTML_INLINE;
+                    return e + 3 - i;
+                }
+                e += 1;
+            }
+            return -1;
+        }
+        // Declaration: `<!`, an ASCII letter, then anything up to the first '>'.
+        if (i + 2 >= le) return -1;
+        if (!char_is_alpha(d[i + 2])) return 0;
+        isize e = find_any4(d, i + 3, le, '>', '>', '>', '>');
+        if (e >= le) return -1;
+        *kind = (u8)TOK_HTML_INLINE;
+        return e + 1 - i;
+    }
+    if (i + 1 < le && d[i + 1] == '?') {
+        isize e = i + 2;
+        while (e + 1 < le) {
+            e = find_any4(d, e, le - 1, '?', '?', '?', '?');
+            if (e >= le - 1) break;
+            if (d[e + 1] == '>') {
+                *kind = (u8)TOK_HTML_INLINE;
+                return e + 2 - i;
+            }
+            e += 1;
+        }
+        return -1;
+    }
+
+    isize t = i + 1;
+    b32 closing = 0;
+    if (t < le && d[t] == '/') {
+        closing = 1;
+        t += 1;
+    }
+    if (t >= le) return -1;
+    if (!char_is_alpha(d[t])) return 0;
+    t += 1;
+    while (t < le && cm_tag_char(d[t])) t += 1;
+    if (closing) {
+        while (t < le && cm_tag_ws(d[t])) t += 1;
+        if (t >= le) return -1;
+        if (d[t] != '>') return 0;
+        *kind = (u8)TOK_HTML_INLINE;
+        return t + 1 - i;
+    }
+    // Open tag: attributes, then optional whitespace, an optional '/', and '>'.
+    // Each attribute needs leading whitespace, which is what rejects the shapes
+    // that dominate a docs corpus -- `<curl/curl.h>`, `<string.h>`, `<opt=val>`.
+    for (;;) {
+        isize ws = t;
+        while (t < le && cm_tag_ws(d[t])) t += 1;
+        if (t >= le) return -1;
+        if (d[t] == '>') {
+            *kind = (u8)TOK_HTML_INLINE;
+            return t + 1 - i;
+        }
+        if (d[t] == '/') {
+            if (t + 1 >= le) return -1;
+            if (d[t + 1] != '>') return 0;
+            *kind = (u8)TOK_HTML_INLINE;
+            return t + 2 - i;
+        }
+        if (t == ws || !cm_attr_start(d[t])) return 0;
+        t += 1;
+        while (t < le && cm_attr_char(d[t])) t += 1;
+        isize before_eq = t;
+        while (t < le && cm_tag_ws(d[t])) t += 1;
+        if (t < le && d[t] != '=') {
+            t = before_eq;   // no value: the whitespace belongs to the next attribute
+            continue;
+        }
+        if (t >= le) return -1;
+        t += 1;
+        while (t < le && cm_tag_ws(d[t])) t += 1;
+        if (t >= le) return -1;
+        u8 q = d[t];
+        if (q == '"' || q == '\'') {
+            isize e = find_any4(d, t + 1, le, q, q, q, q);
+            if (e >= le) return -1;
+            t = e + 1;
+        } else {
+            isize v = t;
+            while (t < le && !cm_tag_ws(d[t]) && d[t] != '"' && d[t] != '\'' &&
+                   d[t] != '=' && d[t] != '<' && d[t] != '>' && d[t] != '`') t += 1;
+            if (t == v) return 0;   // an unquoted value may not be empty
+        }
+    }
+}
+
+// A '<'-initiated span that is self-delimited within [i, le): an autolink
+// (<scheme:...> / <addr@domain>) or inline HTML (<tag ...>, </tag>, <tag/>,
+// <!-- ... -->). Returns the byte length of the span (covering '<'..'>'), 0 if
+// none, or -1 in the CommonMark dialect for a scan truncated at `le`.
+// *kind = TOK_AUTOLINK or TOK_HTML_INLINE on success.
+static isize scan_angle(const u8 *d, isize i, isize le, u8 *kind, u8 cm) {
+    if (cm) return scan_angle_cm(d, i, le, kind);
+
+    // Comments, closing tags, and opening names followed by a tag delimiter
+    // cannot be a supported URI/email autolink. Parse those first and carry the
+    // name-end cursor into the HTML tail rather than scanning the name twice.
+    if (i + 3 < le && d[i + 1] == '!' && d[i + 2] == '-' && d[i + 3] == '-')
+        goto html_comment;
+    isize t = i + 1;
+    if (t < le && d[t] == '/') {
+        t += 1;
+        if (t < le && char_is_alpha(d[t])) {
+            t += 1;
+            while (t < le && char_is_alnum(d[t])) t += 1;
+            goto html_tag_tail;
+        }
+    } else if (t < le && char_is_alpha(d[t])) {
+        t += 1;
+        while (t < le && char_is_alnum(d[t])) t += 1;
+        if (t >= le || d[t] == '>' || d[t] == '/' || d[t] == ' ' || d[t] == '\t')
+            goto html_tag_tail;
+    }
+
     // Autolink first: no whitespace or '<' inside, ends at '>'.
     {
         isize j = find_any4(d, i + 1, le, '>', '<', ' ', '\t');
@@ -163,26 +484,15 @@ static isize scan_angle(const u8 *d, isize i, isize le, u8 *kind) {
         }
     }
 
-    // Inline HTML: comment, or a tag whose name begins with a letter.
-    if (i + 3 < le && d[i + 1] == '!' && d[i + 2] == '-' && d[i + 3] == '-') {
-        isize e = i + 4;
-        isize bound = le - 2; // e must stay < bound for d[e+1], d[e+2] to be in range
-        while (e < bound) {
-            e = find_any4(d, e, bound, '-', '-', '-', '-');
-            if (e >= bound || (d[e + 1] == '-' && d[e + 2] == '>')) break;
-            e += 1;
-        }
-        if (e + 2 < le) {
-            *kind = (u8)TOK_HTML_INLINE;
-            return e + 3 - i;
-        }
-        return 0;
-    }
-    isize t = i + 1;
+    // Ambiguous input was not an autolink; retry as Markdown's loose HTML.
+    t = i + 1;
     if (t < le && d[t] == '/') t += 1;
-    if (t < le && char_is_alpha(d[t])) {
-        t += 1;
-        while (t < le && char_is_alnum(d[t])) t += 1;
+    if (t >= le || !char_is_alpha(d[t])) return 0;
+    t += 1;
+    while (t < le && char_is_alnum(d[t])) t += 1;
+
+html_tag_tail:
+    {
         isize e = t;
         for (;;) {
             e = find_any4(d, e, le, '>', '<', '"', '\'');
@@ -197,8 +507,24 @@ static isize scan_angle(const u8 *d, isize i, isize le, u8 *kind) {
             *kind = (u8)TOK_HTML_INLINE;
             return e + 1 - i;
         }
+        return 0;
     }
-    return 0;
+
+html_comment:
+    {
+        isize e = i + 4;
+        isize bound = le - 2; // e must stay < bound for d[e+1], d[e+2] to be in range
+        while (e < bound) {
+            e = find_any4(d, e, bound, '-', '-', '-', '-');
+            if (e >= bound || (d[e + 1] == '-' && d[e + 2] == '>')) break;
+            e += 1;
+        }
+        if (e + 2 < le) {
+            *kind = (u8)TOK_HTML_INLINE;
+            return e + 3 - i;
+        }
+        return 0;
+    }
 }
 
 // One indent unit at d[pos..]: 4 spaces, or 0-3 spaces followed by a tab
@@ -226,13 +552,62 @@ static inline isize item_indent(const u8 *d, isize pos, isize e, u8 partial) {
     return partial < 4 && sp >= partial ? sp : 0;
 }
 
-static const struct { const char *name; u8 len; } g_block_tags[] = {
+typedef struct { const char *name; u8 len; } TagName;
+
+// The Markdown dialect's block-tag whitelist. Its rule is mausmark's own: a
+// block opened by one of these seeks the matching close tag, spanning blank
+// lines, and only falls back to the first blank line when none turns up. Kept
+// verbatim (decided 2026-09-11) -- the CommonMark type table below replaces it
+// only under the flag.
+static const TagName g_block_tags[] = {
     {"p", 1}, {"div", 3}, {"blockquote", 10}, {"pre", 3}, {"table", 5},
     {"dl", 2}, {"ol", 2}, {"ul", 2}, {"address", 7}, {"script", 6},
     {"noscript", 8}, {"form", 4}, {"fieldset", 8}, {"iframe", 6}, {"math", 4},
     {"ins", 3}, {"del", 3}, {"h1", 2}, {"h2", 2}, {"h3", 2}, {"h4", 2},
     {"h5", 2}, {"h6", 2}, {"hr", 2},
 };
+
+// CommonMark type 1: the four raw-text elements. Their block ends at a line
+// holding ANY of the four close tags, not the one that opened it (verified
+// against cmark: `<pre>` ... `</style>` terminates), and blank lines inside are
+// content.
+static const TagName g_cm_rawtext_tags[] = {
+    {"pre", 3}, {"script", 6}, {"style", 5}, {"textarea", 8},
+};
+
+// CommonMark type 6: the spec's fixed list of 62 names, which ends at the first
+// blank line and ignores close tags entirely. Enumerated from cmark rather than
+// transcribed from the spec text -- the two lists mausmark had were wrong in
+// both directions, carrying `pre`/`script` (type 1) and `del`/`ins`/`math`/
+// `noscript` (type 7 only) while missing 44 real names, `<details>` and `<tr>`
+// among them.
+static const TagName g_cm_block_tags[] = {
+    {"address", 7}, {"article", 7}, {"aside", 5}, {"base", 4}, {"basefont", 8},
+    {"blockquote", 10}, {"body", 4}, {"caption", 7}, {"center", 6}, {"col", 3},
+    {"colgroup", 8}, {"dd", 2}, {"details", 7}, {"dialog", 6}, {"dir", 3},
+    {"div", 3}, {"dl", 2}, {"dt", 2}, {"fieldset", 8}, {"figcaption", 10},
+    {"figure", 6}, {"footer", 6}, {"form", 4}, {"frame", 5}, {"frameset", 8},
+    {"h1", 2}, {"h2", 2}, {"h3", 2}, {"h4", 2}, {"h5", 2}, {"h6", 2},
+    {"head", 4}, {"header", 6}, {"hr", 2}, {"html", 4}, {"iframe", 6},
+    {"legend", 6}, {"li", 2}, {"link", 4}, {"main", 4}, {"menu", 4},
+    {"menuitem", 8}, {"nav", 3}, {"noframes", 8}, {"ol", 2}, {"optgroup", 8},
+    {"option", 6}, {"p", 1}, {"param", 5}, {"search", 6}, {"section", 7},
+    {"summary", 7}, {"table", 5}, {"tbody", 5}, {"td", 2}, {"tfoot", 5},
+    {"th", 2}, {"thead", 5}, {"title", 5}, {"tr", 2}, {"track", 5}, {"ul", 2},
+};
+
+// Case-insensitive membership. Length is compared first, which prunes almost
+// every candidate before a byte is read -- the reason 62 entries cost no more
+// here than 24 did.
+static b32 tag_in(const TagName *tags, isize count, String name) {
+    for (isize t = 0; t < count; t += 1) {
+        if ((isize)tags[t].len != name.len) continue;
+        isize j = 0;
+        while (j < name.len && ascii_lower(name.data[j]) == (u8)tags[t].name[j]) j += 1;
+        if (j == name.len) return 1;
+    }
+    return 0;
+}
 
 static b32 is_html_block_start(const u8 *d, isize s, isize e) {
     if (s + 1 >= e || d[s] != '<') return 0;
@@ -253,13 +628,62 @@ static b32 is_html_block_start(const u8 *d, isize s, isize e) {
     return 0;
 }
 
-
 // ----------------------------------------------------------------------------
 // AST types, node constructors, inline resolver, container helpers (parser.c).
 // ----------------------------------------------------------------------------
 // -----------------------------------------------------------------------------
 // AST types — the stable contract shared with render.c and the tests.
 // -----------------------------------------------------------------------------
+
+// The two input dialects, as data rather than as branches on MdDialect. One of
+// these is selected once in md_parse and carried by pointer; every site that
+// differs reads a field off it, so adding GFM later adds a table, not a
+// condition. Keep new parse-level dialect choices in this table.
+typedef struct {
+    const u8 *escapee;    // 256-byte table, 1 = escapable after a backslash
+    u32 inline_mask;      // IM_* the tokenizer may emit at top level
+    u8 flanking_cm;       // 0 = Markdown.pl's model, 1 = CommonMark left/right-flanking
+    u8 fence_tilde;       // '~~~' opens a fenced block (CommonMark only)
+    u8 fence_backtick;    // '```' opens one. Markdown has no fenced code at all
+    u8 fence_indentable;  // 0-3 spaces may precede the opener, beyond any
+                          // container prefix. Markdown requires column 0.
+    u8 custom_block;      // a lone '{' opens a raw `{...}` block
+    u8 angle_cm;          // `<...>` follows CommonMark's tag/autolink grammar
+                          // (scan_angle_cm) rather than Markdown's loose rule
+    u8 para_interrupt_cm; // a block start on the next line ends an open depth-0
+                          // paragraph (para_interrupts_cm). Markdown's paragraph
+                          // is blank-delimited and swallows it as literal text
+    u8 html_block_cm;     // CommonMark's 7 block types (html_block_type_cm)
+                          // rather than Markdown's close-tag-seeking whitelist
+    u8 list_cm;           // `)` as an ordered delimiter, a 9-digit cap, and a
+                          // retained start number -- all CommonMark additions
+    u8 indent_cm;         // logical-column container prefixes and tab consumption
+    u8 image_alt_inline;  // an image's alt is inline content resolved into
+                          // children, not a literal slice of the label
+    u8 atx_close_cm;      // an ATX closing '#' run must be preceded by
+                          // whitespace; Markdown.pl strips any trailing run
+    u8 emph_runs_cm;      // delimiter runs of any length, partially consumable,
+                          // paired two at a time from the inner ends
+    u8 code_span_all_sp;  // a code span of nothing but spaces keeps them all:
+                          // the strip rule's own exception
+    u8 break_backslash;   // a backslash at a line ending is a hard break, the
+                          // second spelling alongside two trailing spaces.
+                          // Markdown.pl has no such rule, so the default keeps
+                          // the backslash literal
+    u8 link_cm;           // inline destination/reference-label grammar and
+                           // bracket deactivation follow CommonMark
+    u8 escape_amp_raw;    // escaped '&' stays distinct from entity-decodable text
+} Dialect;
+
+// Original Markdown: 4-space indented code is the only code block there is, and
+// `{...}` is mausmark's own extension -- the braces original Markdown reserved.
+//
+// CommonMark has no `{...}` construct, so a parse that consumed one would not be
+// parsing CommonMark: the braces are ordinary text there. Dropping IM_CURLY from
+// the mask is what switches it off, and the tokenizer's existing mask test does
+// the work -- no new branch in the byte loop.
+static const Dialect g_dialect_md = {g_escapee_md, IM_ALL, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+static const Dialect g_dialect_cm = {g_escapee_cm, IM_ALL & ~(u32)IM_CURLY, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
 
 // Link reference definitions ([id]: url "title").
 typedef struct LinkRef {
@@ -355,23 +779,33 @@ static Node *node_create_join(Emit *e, String text, u8 join) {
 #define NODE_APPEND(expr) ((void)(expr))
 
 // Emit one of a link's parts as a child of the currently-open LINK / IMAGE /
-// REF_DEF. Empty is not emitted at all, so the absence of a NODE_TITLE child and
-// an empty title are the same thing -- which is what the renderers already test
-// for. These must be emitted before any content child (link text, image alt), so
-// that a walk skipping the leading field run finds all of them; see
+// REF_DEF. These must be emitted before any content child (link text, image
+// alt), so that a walk skipping the leading field run finds all of them; see
 // link_fields_end in render.c.
-static void emit_link_field(Emit *e, NodeType type, String s) {
-    if (!s.data || s.len <= 0) return;
+//
+// `keep_empty` decides whether a present-but-zero-length field gets a node. The
+// caller's `String` already carries the distinction -- a NULL `data` is "the
+// source had none", a non-NULL `data` with `len == 0` is "the source had an
+// empty one" -- because str_slice returns a pointer into the document even for a
+// zero length. The node's existence is then the whole signal, which is what
+// makes this representable at all.
+static void emit_link_field(Emit *e, NodeType type, String s, int keep_empty) {
+    if (!s.data || (s.len <= 0 && !keep_empty)) return;
     Node *n = node_create(e, type);
     node_set_text(e, n, s);
 }
 
 // A link's parts, in the fixed order NODE_URL, NODE_TITLE, NODE_LABEL. Callers
-// pass an empty String for whichever the source did not have.
+// pass (String){0} for whichever the source did not have.
+//
+// The title keeps its empty form and the other two do not, because the title is
+// the only one where empty and absent render differently: `[a](b "")` is
+// title="" and `[a](b)` has no attribute at all. An empty url renders href=""
+// either way, and an empty label cannot match a definition either way.
 static void emit_link_fields(Emit *e, String url, String title, String label) {
-    emit_link_field(e, NODE_URL, url);
-    emit_link_field(e, NODE_TITLE, title);
-    emit_link_field(e, NODE_LABEL, label);
+    emit_link_field(e, NODE_URL, url, 0);
+    emit_link_field(e, NODE_TITLE, title, 1);
+    emit_link_field(e, NODE_LABEL, label, 0);
 }
 
 // Slice of a node's text, for the few places that read it back.
@@ -503,6 +937,7 @@ typedef struct {
     Emit *e;              // node/link output
     Arena *arena;
     Arena *scratch;
+    const Dialect *dl;    // input dialect: escape set, flanking model
     int allow_break;  // emit hard breaks in text runs (see emit_text_run)
     // Byte-store mapping. `gd` is the graf's store, which is either the document
     // itself (zero-copy, the common case) or the joined multi-line copy
@@ -514,6 +949,13 @@ typedef struct {
     const u8 *gd;         // the graf's byte store (== doc when segs is NULL)
     const Seg *segs;      // segments the copy was joined from; NULL if zero-copy
     isize nseg;
+    // Document newline bitmap, for finding line ends in a text run without
+    // walking its bytes. Indexes `doc`, so it is usable only on the zero-copy
+    // path -- see next_line_end.
+    const u64 *nl;
+    int multiline;        // this leaf spans more than one source line
+    int ws_at_nl;         // some line end in this leaf has whitespace before it
+    int no_inner_link;    // resolving link text: images form, links do not
 } Parser;
 
 static int is_blank(String s) {
@@ -539,6 +981,12 @@ static int setext_underline(String line) {
     return c == '=' ? 1 : 2;
 }
 
+static int setext_underline_cm(String line) {
+    while (line.len > 0 && (line.data[line.len - 1] == ' ' || line.data[line.len - 1] == '\t'))
+        line.len -= 1;
+    return setext_underline(line);
+}
+
 // A line that is nothing but a closed quoted/paren title (any leading ws):
 // the optional continuation line of a link definition.
 static int parse_title_line(String line, String *title) {
@@ -561,15 +1009,18 @@ static int parse_title_line(String line, String *title) {
 // Scan a destination without normalizing it: AST/formatter users need the raw
 // source spelling. Parentheses nest in bare destinations; a backslash protects
 // Markdown punctuation (including a closing delimiter).
-static int scan_destination(String s, int i, int require_close, String *url, String *title, int *end) {
+static int scan_destination(String s, int i, int require_close, String *url, String *title, int *end,
+                            const Dialect *dl) {
     *title = (String){0};
     if (i >= s.len) return 0;
+    int inline_cm = require_close && dl->link_cm;
     if (s.data[i] == '<') {
         int start = ++i;
         for (;;) {
-            i = (int)find_any4(s.data, i, s.len, '>', '\\', '>', '\\');
+            i = (int)find_any4(s.data, i, s.len, '>', '\\', inline_cm ? '\n' : '>', '\\');
             if (i >= s.len || s.data[i] == '>') break;
-            i += (i + 1 < s.len && is_escapee(s.data[i + 1])) ? 2 : 1; // '\' escape, else literal
+            if (inline_cm && s.data[i] == '\n') return 0;
+            i += (i + 1 < s.len && dl->escapee[s.data[i + 1]]) ? 2 : 1; // '\' escape, else literal
         }
         if (i >= s.len) return 0;
         *url = str_slice(s, start, i - start);
@@ -577,18 +1028,22 @@ static int scan_destination(String s, int i, int require_close, String *url, Str
     } else {
         int start = i, depth = 0;
         // Fast path: a destination with no '(' or '\' before the first
-        // terminator {space, tab, ')'} has no nesting or escapes, so the SIMD
-        // terminator scan lands exactly where the byte loop below would. Only
+        // terminator {space, tab, ')', CM inline newline} has no nesting or
+        // escapes, so the SIMD terminator scan lands where the byte loop would. Only
         // fall to the scalar walk when a complex byte actually precedes the
         // terminator (nested parens, escaped delimiter, space inside parens).
-        isize term = find_any4(s.data, i, s.len, ' ', '\t', ')', ')');
+        isize term = find_any4(s.data, i, s.len, ' ', '\t', ')', inline_cm ? '\n' : ')');
         isize cplx = find_any4(s.data, i, term, '\\', '(', '\\', '(');
         if (cplx >= term) {
             i = (int)term;
         } else {
             for (i = start; i < s.len; i += 1) {
                 u8 c = s.data[i];
-                if (c == '\\' && i + 1 < s.len && is_escapee(s.data[i + 1])) { i += 1; continue; }
+                if (c == '\\' && i + 1 < s.len && dl->escapee[s.data[i + 1]]) { i += 1; continue; }
+                if (inline_cm && c == '\n') {
+                    if (depth != 0) return 0;
+                    break;
+                }
                 if (c == '(') { depth += 1; continue; }
                 if (c == ')') {
                     if (depth == 0) break;
@@ -602,8 +1057,12 @@ static int scan_destination(String s, int i, int require_close, String *url, Str
         if ((i == start && !(require_close && i < s.len && s.data[i] == ')')) || depth != 0) return 0;
         *url = str_slice(s, start, i - start);
     }
-    while (i < s.len && (s.data[i] == ' ' || s.data[i] == '\t')) i += 1;
+    int after_url = i;
+    while (i < s.len && (s.data[i] == ' ' || s.data[i] == '\t' || (inline_cm && s.data[i] == '\n'))) i += 1;
     if (i < s.len && s.data[i] != ')') {
+        // A reference definition requires a separator before its title.
+        // Inline links have a different grammar; Markdown.pl keeps its own.
+        if (dl->link_cm && !require_close && i == after_url) return 0;
         u8 q = s.data[i];
         if (q != '"' && q != '\'' && q != '(') return 0;
         u8 close = q == '(' ? ')' : q;
@@ -611,22 +1070,35 @@ static int scan_destination(String s, int i, int require_close, String *url, Str
         for (;;) {
             i = (int)find_any4(s.data, i, s.len, close, '\\', close, '\\');
             if (i >= s.len || s.data[i] == close) break;
-            i += (i + 1 < s.len && is_escapee(s.data[i + 1])) ? 2 : 1; // '\' escape, else literal
+            i += (i + 1 < s.len && dl->escapee[s.data[i + 1]]) ? 2 : 1; // '\' escape, else literal
         }
         if (i >= s.len) return 0;
         *title = str_slice(s, start, i - start);
         i += 1;
-        while (i < s.len && (s.data[i] == ' ' || s.data[i] == '\t')) i += 1;
+        while (i < s.len && (s.data[i] == ' ' || s.data[i] == '\t' || (inline_cm && s.data[i] == '\n'))) i += 1;
     }
     if (require_close && (i >= s.len || s.data[i] != ')')) return 0;
     *end = i;
     return 1;
 }
 
+// The CommonMark reference label cannot contain an unescaped '['. Its closing
+// ']' may be escaped, so unlike the Markdown.pl scan it is not always the first
+// ']' byte. Shared by reference uses and definitions to keep their grammar equal.
+static int ref_label_end(String s, int i, const Dialect *dl) {
+    if (!dl->link_cm) return (int)find_any4(s.data, i, s.len, ']', ']', ']', ']');
+    for (; i < s.len; i += 1) {
+        if (s.data[i] == '\\' && i + 1 < s.len && dl->escapee[s.data[i + 1]]) { i += 1; continue; }
+        if (s.data[i] == '[') return (int)s.len;
+        if (s.data[i] == ']') return i;
+    }
+    return (int)s.len;
+}
+
 // Parse "[id]: url \"title\"" (id up to 3 spaces indent). Returns 1 on match.
 // The title may instead sit alone on `next`; *used_next reports that.
 static int parse_link_def(String line, String next, String *id, String *url,
-                          String *title, int *used_next) {
+                          String *title, int *used_next, const Dialect *dl) {
     *used_next = 0;
     int i = 0;
     while (i < line.len && line.data[i] == ' ') i += 1;
@@ -634,16 +1106,22 @@ static int parse_link_def(String line, String next, String *id, String *url,
     if (i >= line.len || line.data[i] != '[') return 0;
     i += 1;
     int id_start = i;
-    i = (int)find_any4(line.data, i, line.len, ']', ']', ']', ']');
+    i = ref_label_end(line, i, dl);
     if (i >= line.len) return 0;
     *id = str_slice(line, id_start, i - id_start);
+    if (dl->link_cm) {
+        int nonspace = 0;
+        for (int k = id_start; k < i; k += 1)
+            if (line.data[k] != ' ' && line.data[k] != '\t') { nonspace = 1; break; }
+        if (!nonspace) return 0;
+    }
     i += 1; // ]
     if (i >= line.len || line.data[i] != ':') return 0;
     i += 1; // :
     while (i < line.len && (line.data[i] == ' ' || line.data[i] == '\t')) i += 1;
 
     int end = 0;
-    if (!scan_destination(line, i, 0, url, title, &end)) return 0;
+    if (!scan_destination(line, i, 0, url, title, &end, dl)) return 0;
     i = end;
     if (i >= line.len) {
         // Bare url: the title may follow alone on the next line.
@@ -651,6 +1129,126 @@ static int parse_link_def(String line, String next, String *id, String *url,
         return 1;
     }
     return i == line.len;
+}
+
+typedef struct {
+    String id, url, title;
+    isize end; // first byte of the next unconsumed line
+} CmRefDef;
+
+typedef struct { isize start, end; int present; } CmRefField;
+typedef struct {
+    CmRefField id, url, title;
+    isize end;
+} CmRefLocated;
+
+// A CM definition may put its destination on the next line and may wrap a
+// label or title. Probe without emitting anything: on failure the block parser
+// must be able to reprocess every line as ordinary content. This raw-slice path
+// is for prefix-free source; prefixed containers need per-line source chunks.
+static int scan_ref_def_cm(String doc, isize start, CmRefDef *out, const Dialect *dl) {
+    isize n = doc.len, i = start, lead = 0;
+    while (i < n && doc.data[i] == ' ' && lead < 4) { i += 1; lead += 1; }
+    if (lead > 3 || i >= n || doc.data[i++] != '[') return 0;
+    isize label = i, count = 0;
+    int nonspace = 0;
+    for (; i < n && count <= 999; i += 1, count += 1) {
+        u8 c = doc.data[i];
+        if (c == '\\' && i + 1 < n && dl->escapee[doc.data[i + 1]]) {
+            i += 1; count += 1; nonspace = 1; continue;
+        }
+        if (c == '[') return 0;
+        if (c == ']') break;
+        if (c == '\n') {
+            isize j = i + 1;
+            while (j < n && (doc.data[j] == ' ' || doc.data[j] == '\t')) j += 1;
+            if (j >= n || doc.data[j] == '\n') return 0;
+            // A block opener cannot be the next logical label line. In a
+            // container view, matched prefixes have already been stripped;
+            // an unmatched quote marker must not be swallowed as label text.
+            if (doc.data[j] == '>') return 0;
+        } else if (c != ' ' && c != '\t') nonspace = 1;
+    }
+    if (i >= n || count > 999 || !nonspace || i + 1 >= n || doc.data[i + 1] != ':') return 0;
+    String id = {(u8 *)doc.data + label, i - label};
+    i += 2;
+    while (i < n && (doc.data[i] == ' ' || doc.data[i] == '\t')) i += 1;
+    if (i < n && doc.data[i] == '\n') {
+        i += 1;
+        while (i < n && (doc.data[i] == ' ' || doc.data[i] == '\t')) i += 1;
+    }
+    if (i >= n || doc.data[i] == '\n') return 0;
+    isize ds = i, de = 0;
+    if (doc.data[i] == '<') {
+        ds = ++i;
+        for (; i < n && doc.data[i] != '\n'; i += 1) {
+            if (doc.data[i] == '\\' && i + 1 < n && dl->escapee[doc.data[i + 1]]) { i += 1; continue; }
+            if (doc.data[i] == '>') break;
+        }
+        if (i >= n || doc.data[i] != '>') return 0;
+        de = i;
+        i += 1;
+    } else {
+        int depth = 0;
+        for (; i < n; i += 1) {
+            u8 c = doc.data[i];
+            if (c == '\\' && i + 1 < n && dl->escapee[doc.data[i + 1]]) { i += 1; continue; }
+            if (c == '(') { depth += 1; continue; }
+            if (c == ')') { if (depth == 0) break; depth -= 1; continue; }
+            if ((c == ' ' || c == '\t' || c == '\n') && depth == 0) break;
+            if (c == '\n') return 0;
+        }
+        if (depth || ds == i) return 0;
+        de = i;
+    }
+    String url = {(u8 *)doc.data + ds, de - ds};
+    int had_space = 0;
+    while (i < n && (doc.data[i] == ' ' || doc.data[i] == '\t')) { i += 1; had_space = 1; }
+    String title = {0};
+    isize bare_end = i < n && doc.data[i] == '\n' ? i + 1 : n;
+    int title_on_next = 0;
+    if (i < n && doc.data[i] != '\n') {
+        if (!had_space) return 0;
+    } else if (i < n && doc.data[i] == '\n') {
+        isize next = i + 1;
+        while (next < n && (doc.data[next] == ' ' || doc.data[next] == '\t')) next += 1;
+        if (next < n && (doc.data[next] == '"' || doc.data[next] == '\'' || doc.data[next] == '(')) {
+            i = next;
+            title_on_next = 1;
+        }
+    }
+    if (i < n && (doc.data[i] == '"' || doc.data[i] == '\'' || doc.data[i] == '(')) {
+        u8 close = doc.data[i] == '(' ? ')' : doc.data[i];
+        isize ts = ++i;
+        for (; i < n; i += 1) {
+            if (doc.data[i] == '\\' && i + 1 < n && dl->escapee[doc.data[i + 1]]) { i += 1; continue; }
+            if (doc.data[i] == close) break;
+            if (doc.data[i] == '\n') {
+                isize j = i + 1;
+                while (j < n && (doc.data[j] == ' ' || doc.data[j] == '\t')) j += 1;
+                if (j >= n || doc.data[j] == '\n') {
+                    if (title_on_next) goto title_not_part_of_definition;
+                    return 0;
+                }
+            }
+        }
+        if (i >= n) {
+            if (title_on_next) goto title_not_part_of_definition;
+            return 0;
+        }
+        title = (String){(u8 *)doc.data + ts, i - ts};
+        i += 1;
+        while (i < n && (doc.data[i] == ' ' || doc.data[i] == '\t')) i += 1;
+    }
+    if (i < n && doc.data[i] != '\n') {
+        if (title_on_next) goto title_not_part_of_definition;
+        return 0;
+    }
+    *out = (CmRefDef){id, url, title, i < n ? i + 1 : n};
+    return 1;
+title_not_part_of_definition:
+    *out = (CmRefDef){id, url, {0}, bare_end};
+    return 1;
 }
 
 // -----------------------------------------------------------------------------
@@ -673,6 +1271,17 @@ static int close_tag_at(String line, int i, String name) {
     return k == name.len && j < line.len && line.data[j] == '>';
 }
 
+// Type 1's end condition: ANY of the four raw-text close tags, wherever it sits
+// on the line -- not the one that opened the block.
+static int line_has_rawtext_close(String line) {
+    for (isize t = 0; t < countof(g_cm_rawtext_tags); t += 1) {
+        String nm = {(u8 *)g_cm_rawtext_tags[t].name, g_cm_rawtext_tags[t].len};
+        for (int i = 0; i + 2 + (int)nm.len < (int)line.len + 1; i += 1)
+            if (close_tag_at(line, i, nm)) return 1;
+    }
+    return 0;
+}
+
 static int line_has_close_tag(String line, String name, int anywhere) {
     if (!anywhere) {
         int i = 0;
@@ -692,10 +1301,12 @@ static int line_has_close_tag(String line, String name, int anywhere) {
 // extra content. Capping here rather than during the flat conversion is what
 // keeps that conversion 1:1, and a 1:1 conversion is what lets skip survive it
 // unchanged -- inserting a node would shift every index after it.
-// The whole of an ordinary text node, in one store.
-static inline void emit_one(Emit *e, String s, u8 type, u8 join) {
+// The whole of an ordinary text node, in one store. Returns it so the emitter
+// can stamp a fact about the slice (see text_aux); NULL when the arena is
+// exhausted, and every other caller ignores the return.
+static inline Node *emit_one(Emit *e, String s, u8 type, u8 join) {
     Node *n = arena_alloc_nozero(e->a, sizeof(Node));
-    if (!n) return;
+    if (!n) return NULL;
     u32 off = 0; u16 len = 0;
     if (s.data && s.len > 0) {
         off = (u32)(s.data - e->doc);
@@ -704,6 +1315,7 @@ static inline void emit_one(Emit *e, String s, u8 type, u8 join) {
     e->n += 1;
     *n = (MdNode){.type = type, .level = join, .skip = (i32)e->n,
                   .text_off = off, .text_len = len};
+    return n;
 }
 
 static void emit_capped(Emit *e, String s, u8 type, u8 join) {
@@ -720,10 +1332,97 @@ static void emit_capped(Emit *e, String s, u8 type, u8 join) {
     } while (off < s.len);
 }
 
-static Node *parse_html_block(Emit *e, String input, const u64 *nl, isize start, isize *pos_out) {
+// CommonMark HTML block types 2-5 all end at a literal string rather than at a
+// blank line, which is what separates them from the tag-whitelist type: a
+// licence comment with a blank paragraph inside it is one block, not two.
+//
+//   type 2  <!--        ends at  -->
+//   type 3  <?          ends at  ?>
+//   type 4  <! + letter ends at  >
+//   type 5  <![CDATA[   ends at  ]]>
+//
+// Returns the ender for the line, or an empty String if this is not one of them.
+// Type 1 (<pre / <script / <style / <textarea) has the same shape but is left to
+// the fuller HTML-block work, since it also needs the whitelist type separated
+// from the close-tag scan.
+static String html_block_ender(String first) {
+    if (first.len < 2 || first.data[0] != '<') return (String){0};
+    if (first.data[1] == '?') return S("?>");
+    if (first.data[1] != '!') return (String){0};
+    if (first.len >= 4 && first.data[2] == '-' && first.data[3] == '-') return S("-->");
+    if (first.len >= 9) {
+        static const char cdata[] = "![CDATA[";
+        isize j = 0;
+        while (j < 8 && first.data[1 + j] == (u8)cdata[j]) j += 1;
+        if (j == 8) return S("]]>");
+    }
+    if (first.len >= 3 && char_is_alpha(first.data[2])) return S(">");
+    return (String){0};
+}
+
+// Which CommonMark HTML block type `first` opens, or 0 for none. The number is
+// carried rather than collapsed to an ender because the three groups terminate
+// three different ways: type 1 on any raw-text close tag, types 2-5 on a
+// literal string, types 6 and 7 on a blank line.
+//
+// `in_paragraph` suppresses type 7, the one start condition of the seven that
+// cannot interrupt an open paragraph. Everything else about type 7 is the same
+// as type 6, including its ender.
+static int html_block_type_cm(String first, int in_paragraph) {
+    if (first.len < 2 || first.data[0] != '<') return 0;
+    // Types 2-5 are exactly the `<!` / `<?` openers html_block_ender matches,
+    // so it is the classifier for them as well as the source of their ender.
+    if (first.data[1] == '!' || first.data[1] == '?') return html_block_ender(first).len ? 2 : 0;
+
+    isize i = 1;
+    b32 closing = first.data[i] == '/';
+    if (closing) i += 1;
+    if (i >= first.len || !char_is_alpha(first.data[i])) return 0;
+    isize s = i;
+    i += 1;
+    while (i < first.len && (char_is_alnum(first.data[i]) || first.data[i] == '-')) i += 1;
+    String name = str_slice(first, s, i - s);
+
+    // What may follow a type 1 or 6 tag name: whitespace, '>', '/>', or the end
+    // of the line. `<pretend>` and `<div"x>` are therefore neither.
+    b32 delim = i >= first.len || first.data[i] == ' ' || first.data[i] == '\t' ||
+                first.data[i] == '>' ||
+                (first.data[i] == '/' && i + 1 < first.len && first.data[i + 1] == '>');
+    if (delim) {
+        if (!closing && tag_in(g_cm_rawtext_tags, countof(g_cm_rawtext_tags), name)) return 1;
+        if (tag_in(g_cm_block_tags, countof(g_cm_block_tags), name)) return 6;
+    }
+
+    if (in_paragraph) return 0;
+    // Type 7: one complete open or closing tag and nothing but whitespace after
+    // it. scan_angle_cm already is that grammar, so this is a reuse rather than
+    // a second parser -- and a type-1 name cannot reach here, because with a
+    // delimiter it returned 1 above and without one the tag does not parse.
+    u8 kind = 0;
+    isize alen = scan_angle_cm(first.data, 0, first.len, &kind);
+    if (alen <= 0 || kind != (u8)TOK_HTML_INLINE) return 0;
+    for (isize j = alen; j < first.len; j += 1)
+        if (first.data[j] != ' ' && first.data[j] != '\t') return 0;
+    return 7;
+}
+
+// Does `line` contain `ender`? The block ends at the end of whichever line does.
+static int line_has_ender(String line, String ender) {
+    for (isize i = 0; i + ender.len <= line.len; i += 1) {
+        isize j = 0;
+        while (j < ender.len && line.data[i + j] == ender.data[j]) j += 1;
+        if (j == ender.len) return 1;
+    }
+    return 0;
+}
+
+// `type` is the CommonMark block type html_block_type_cm returned (1-7), or 0
+// for the Markdown dialect's own close-tag-seeking rule.
+static Node *parse_html_block(Emit *e, String input, const u64 *nl, isize start, isize *pos_out,
+                               int type, NodeType node_type) {
     const u8 *d = input.data;
     isize n = input.len;
-    Node *html = node_create(e, NODE_HTML);
+    Node *html = node_create(e, node_type);
     if (!html) { *pos_out = start; return NULL; }
     isize first_end = bits_next(nl, start, n);
     String first = {(u8 *)d + start, first_end - start};
@@ -737,6 +1436,71 @@ static Node *parse_html_block(Emit *e, String input, const u64 *nl, isize start,
         name = str_slice(first, s, i - s);
         has_close = !str_eq_ci(name, S("hr"));
     }
+
+    // Types 1, 6 and 7 each scan lines to a condition of their own; they share
+    // one loop because the only difference is when to stop and whether a blank
+    // line is content. Types 2-5 fall through to the literal-ender loop below,
+    // which they already had.
+    if (type == 1 || type == 6 || type == 7) {
+        isize pos = start;
+        isize end = start;
+        while (pos < n) {
+            isize line_start = pos;
+            isize le = bits_next(nl, pos, n);
+            String line = {(u8 *)d + pos, le - pos};
+            pos = le < n ? le + 1 : n;
+            if (is_blank(line)) {
+                // Types 6 and 7 end here, and the blank line belongs to
+                // whatever comes next, so rewind past it.
+                if (type != 1) { pos = line_start; break; }
+                // A raw-text block owns this line, including its newline. At
+                // EOF, dropping it changes `<pre>\n\n` into `<pre>\n`.
+                end = le < n ? le + 1 : le;
+                continue;   // type 1: a blank line is raw-text content
+            }
+            end = line_start + line.len;
+            if (type == 1 && line_has_rawtext_close(line)) break;
+        }
+        String body = str_slice(input, start, end - start);
+        if (body.len > CHUNK_MAX) {
+            emit_capped(e, body, (u8)NODE_TEXT, (u8)JOIN_NONE);
+            node_close(e, html);
+        } else {
+            node_set_text(e, html, body);
+        }
+        *pos_out = pos;
+        return html;
+    }
+
+    // Types 2-5: scan for the literal ender, blank lines included. Checked
+    // before the named-tag path because `<!` never has a tag name.
+    String ender = html_block_ender(first);
+    if (ender.len) {
+        isize pos = start;
+        isize end = start;
+        while (pos < n) {
+            isize le = bits_next(nl, pos, n);
+            String line = {(u8 *)d + pos, le - pos};
+            // The slice stops at the line's end, not past its newline: a node is
+            // lines, and the newline that separates this block from the next is
+            // the renderer's to emit (blk_cr). Interior newlines are content and
+            // stay, which is what render.c relies on for block-level HTML.
+            end = pos + line.len;
+            if (type && is_blank(line) && le < n) end += 1;
+            pos = le < n ? le + 1 : n;
+            if (line_has_ender(line, ender)) break;
+        }
+        String body = str_slice(input, start, end - start);
+        if (body.len > CHUNK_MAX) {
+            emit_capped(e, body, (u8)NODE_TEXT, (u8)JOIN_NONE);
+            node_close(e, html);
+        } else {
+            node_set_text(e, html, body);
+        }
+        *pos_out = pos;
+        return html;
+    }
+
     isize pos = start;
     isize end = start;
     int found = 0;
@@ -771,7 +1535,7 @@ static Node *parse_html_block(Emit *e, String input, const u64 *nl, isize start,
         pos = blank_pos;
     }
     // An HTML block longer than one flat-AST node can address becomes chunk
-    // children; the renderers already read NODE_HTML either way (own slice, or
+    // children; the renderers already read NODE_HTML_BLOCK either way (own slice, or
     // the concatenation of its children).
     String body = str_slice(input, start, end - start);
     if (body.len > CHUNK_MAX) {
@@ -787,10 +1551,9 @@ static Node *parse_html_block(Emit *e, String input, const u64 *nl, isize start,
 // -----------------------------------------------------------------------------
 // Graf accumulation and assembly. A paragraph collects its lines as token
 // ranges + byte ranges; at flush the graf is assembled for the token-driven
-// inline resolver: single-line grafs stay zero-copy over the input, multi-line
-// grafs are copied into the arena joined with '\n' with continuation leading
-// whitespace stripped (the token equivalent of production's graf join +
-// normalize_graf) and the tokens rebased onto the copy.
+// inline resolver. Source-contiguous top-level continuation lines are one
+// segment and stay zero-copy. Container prefixes make disjoint segments; only
+// constructs that need a joined byte view copy those into the arena.
 // -----------------------------------------------------------------------------
 
 
@@ -854,9 +1617,12 @@ static inline isize code_span_match(const Token *tk, isize n, isize i) {
 //     stealing a nested link's: `[link [bar](/uri)`.
 //   - Skip whole code spans, because a code span binds tighter than a bracket
 //     (CommonMark). That is what makes "[foo`](/uri)`" a code span holding
-//     "](/uri)" rather than a link. Autolinks and inline HTML need no such
-//     handling: each is already a single token, so a ']' inside one is never
-//     lexed as TOK_LINK_CLOSE.
+//     "](/uri)" rather than a link.
+//   - Skip an autolink's or inline tag's whole range. This used to need no
+//     handling -- each span was one token, so a ']' inside one was never lexed --
+//     but a tag body holding a backtick is now lexed through, so a code span can
+//     claim those bytes (#343, #345). A ']' in such a body would otherwise close
+//     the bracket: `[a <b c="`">](/uri) `z`` is a link in CommonMark.
 //
 // `i` may be the TOK_BANG of an image, whose '[' is the next token: start past
 // it, or the scan would count the image's own bracket as a nested one.
@@ -867,6 +1633,9 @@ static isize link_close_match(const Token *tk, isize n, isize i, isize end_off) 
         if (tk[j].kind == (u8)TOK_CODE) {
             isize c = code_span_match(tk, n, j);
             if (c < n) j = c; // unmatched run: leave j, the backticks are literal
+        } else if (tk[j].kind == (u8)TOK_AUTOLINK || tk[j].kind == (u8)TOK_HTML_INLINE) {
+            isize endo = (isize)tk[j].off + tk[j].len;
+            while (j + 1 < n && (isize)tk[j + 1].off + (isize)tk[j + 1].len <= endo) j += 1;
         } else if (tk[j].kind == (u8)TOK_LINK_OPEN) {
             depth += 1;
         } else if (tk[j].kind == (u8)TOK_LINK_CLOSE) {
@@ -875,6 +1644,72 @@ static isize link_close_match(const Token *tk, isize n, isize i, isize end_off) 
         }
     }
     return n;
+}
+
+// Check the explicit [label] suffix of a reference candidate without allocating
+// nodes. Keep the same gap and label grammar as parse_link_slice.
+static int has_ref_suffix(const u8 *D, isize after, isize end, const Dialect *dl) {
+    if (!dl->link_cm) while (after < end && D[after] == ' ') after += 1;
+    if (after >= end || D[after] != '[') return 0;
+    String label = {(u8 *)D + after + 1, end - after - 1};
+    int close = ref_label_end(label, 0, dl);
+    return close < label.len && label.data[close] == ']';
+}
+
+// A formed inner inline link deactivates the outer '[' under CommonMark. Probe
+// only the outer text, without creating nodes. Skip code and angle spans just
+// as link_close_match does so their brackets stay inert.
+static int has_inner_inline_link(const u8 *D, const Token *tk, isize n,
+                                 isize open, isize outer_close, const Dialect *dl) {
+    isize end = (isize)tk[outer_close].off;
+    for (isize j = open + 1; j < outer_close; j += 1) {
+        if (tk[j].kind == (u8)TOK_CODE) {
+            isize c = code_span_match(tk, n, j);
+            if (c < n) j = c;
+        } else if (tk[j].kind == (u8)TOK_AUTOLINK || tk[j].kind == (u8)TOK_HTML_INLINE) {
+            isize endo = (isize)tk[j].off + tk[j].len;
+            while (j + 1 < outer_close && (isize)tk[j + 1].off + (isize)tk[j + 1].len <= endo) j += 1;
+        } else if (tk[j].kind == (u8)TOK_LINK_OPEN) {
+            // ![ opens an image, not a link. Its label can still hold an
+            // actual inline link, which the remaining scan must examine.
+            if (j > open && tk[j - 1].kind == (u8)TOK_BANG &&
+                tk[j - 1].off + 1 == tk[j].off) continue;
+            isize close = link_close_match(tk, n, j, end);
+            if (close >= outer_close) continue;
+            isize after = (isize)tk[close].off + 1;
+            if (after >= end || D[after] != '(') continue;
+            String body = {(u8 *)D + after + 1, end - after - 1};
+            String url, title;
+            int used = 0;
+            if (scan_destination(body, 0, 1, &url, &title, &used, dl)) return 1;
+        }
+    }
+    return 0;
+}
+
+// Within an outer *reference* link, prefer an explicit inner [text][label]
+// candidate even before its definition is known. An outer inline URL wins over
+// references in its text; images do not deactivate links. This is syntax-only:
+// resolution of either label still belongs to the renderer.
+static int has_inner_explicit_ref(const u8 *D, const Token *tk, isize n,
+                                  isize open, isize outer_close, const Dialect *dl) {
+    isize end = (isize)tk[outer_close].off;
+    for (isize j = open + 1; j < outer_close; j += 1) {
+        if (tk[j].kind == (u8)TOK_CODE) {
+            isize c = code_span_match(tk, n, j);
+            if (c < n) j = c;
+        } else if (tk[j].kind == (u8)TOK_AUTOLINK || tk[j].kind == (u8)TOK_HTML_INLINE) {
+            isize endo = (isize)tk[j].off + tk[j].len;
+            while (j + 1 < outer_close && (isize)tk[j + 1].off + (isize)tk[j + 1].len <= endo) j += 1;
+        } else if (tk[j].kind == (u8)TOK_LINK_OPEN) {
+            if (j > open && tk[j - 1].kind == (u8)TOK_BANG &&
+                tk[j - 1].off + 1 == tk[j].off) continue;
+            isize close = link_close_match(tk, n, j, end);
+            if (close < outer_close &&
+                has_ref_suffix(D, (isize)tk[close].off + 1, end, dl)) return 1;
+        }
+    }
+    return 0;
 }
 
 // A zero-copy multi-line graf can't serve constructs that need the joined
@@ -888,8 +1723,20 @@ static int graf_zero_copy_ok(const u8 *d, isize dlen, const Token *tk, isize n) 
     for (isize i = 0; i < n;) {
         Token t = tk[i];
         if (t.kind == (u8)TOK_ANGLE_OPEN) return 0;
+        if (t.kind == (u8)TOK_AUTOLINK || t.kind == (u8)TOK_HTML_INLINE) {
+            // Hop the span's body for the same reason the resolver does: a
+            // backtick lexed inside it could otherwise pair within this line and
+            // hide a real opener whose closer is across a seam, which would
+            // wrongly clear this graf for the zero-copy path.
+            isize endo = (isize)t.off + t.len;
+            i += 1;
+            while (i < n && (isize)tk[i].off + (isize)tk[i].len <= endo) i += 1;
+            continue;
+        }
         if (t.kind == (u8)TOK_CODE) {
-            isize j = code_span_match(tk, n, i);
+            // An escaped tick cannot open (TOKF_ESCAPED), so it opens no span
+            // here either -- it is only ever a candidate closer.
+            isize j = (t.flags & TOKF_ESCAPED) ? n : code_span_match(tk, n, i);
             if (j < n) {
                 for (isize s = i + 1; s < j; s += 1) if (tk[s].flags & TOKF_SEAM) return 0;
                 i = j + 1;
@@ -935,7 +1782,8 @@ static int graf_zero_copy_ok(const u8 *d, isize dlen, const Token *tk, isize n) 
 
 // Forward decl: the resolver re-tokenizes link text (defined below).
 static isize scan_inline(String input, isize off, isize len, const u64 *sp,
-                         Token *t, isize count, int at_line_start, u32 mask);
+                         Token *t, isize count, int at_line_start, u32 mask,
+                         const Dialect *dl, int seg_has_next);
 
 // -----------------------------------------------------------------------------
 // Token-driven inline resolver: consumes the graf's tokens with a delimiter
@@ -1012,6 +1860,11 @@ static void one_run_cb(void *ctx_, u32 off, u32 len) {
 
 static String p_doc(const Parser *p, String s) {
     if (!p->segs || !s.data) return s;
+    // A zero-length field visits no runs, so it cannot go through the map --
+    // but it must stay non-NULL, because that is what tells emit_link_fields
+    // the source had an empty title rather than none. Any in-document offset
+    // will do: the slice has no bytes to point at.
+    if (s.len == 0) return (String){(u8 *)p->doc, 0};
     OneRun r = {0, 0, 0};
     seg_visit_runs(p->segs, p->nseg, s.data - p->gd, s.data - p->gd + s.len, one_run_cb, &r);
     if (r.n != 1) return (String){0};
@@ -1022,10 +1875,24 @@ static String p_doc(const Parser *p, String s) {
 // a verbatim document slice. On the copy path a range spanning a seam becomes
 // several chunks; `join` applies to the first only, since the split is just how
 // the range is spelled, not extra content.
+// Whether this leaf's chunks may be merged back into one slice by a consumer
+// that would otherwise have to strip per line (see TEXT_NO_WS_NL). Answered once
+// per leaf in resolve_segs and stamped where a chunk is born, because a run
+// becomes several nodes the caller never gets pointers to.
+static inline i16 text_aux(const Parser *p, u8 type) {
+    return (type == (u8)NODE_TEXT && !p->ws_at_nl) ? (i16)TEXT_NO_WS_NL : 0;
+}
+
 typedef struct { Parser *p; u8 type; u8 join; } ChunkCtx;
 static void emit_chunk_cb(void *ctx_, u32 off, u32 len) {
     ChunkCtx *e = ctx_;
-    emit_capped(e->p->e, (String){(u8 *)e->p->doc + off, len}, e->type, e->join);
+    String s = {(u8 *)e->p->doc + off, len};
+    if (len <= CHUNK_MAX) { // a source line; the cap split is for nothing else
+        Node *n = emit_one(e->p->e, s, e->type, e->join);
+        if (n) n->aux = text_aux(e->p, e->type);
+    } else {
+        emit_capped(e->p->e, s, e->type, e->join);
+    }
     e->join = JOIN_NONE;
 }
 
@@ -1044,8 +1911,12 @@ static inline void emit_slice_as(Parser *p, isize ro, isize re, u8 type, u8 join
     if (re <= ro) return;
     if (!p->segs) { // zero-copy: graf coordinates are already document offsets
         String s = {(u8 *)p->gd + ro, re - ro};
-        if (s.len <= CHUNK_MAX) emit_one(p->e, s, type, join);
-        else emit_capped(p->e, s, type, join);
+        if (s.len <= CHUNK_MAX) {
+            Node *n = emit_one(p->e, s, type, join);
+            if (n) n->aux = text_aux(p, type);
+            return;
+        }
+        emit_capped(p->e, s, type, join); // over 64 KB: split, and no fact
         return;
     }
     emit_slice_runs(p, ro, re, type, join);
@@ -1067,7 +1938,11 @@ static void set_image_alt(Parser *p, String alt) {
 }
 
 // txt_start/txt_end (out, relative to `text`) bound the link-text bytes so the
-// caller can inline-resolve them; 0/0 for an image (alt stays literal).
+// caller can inline-resolve them; 0/0 for an image whose alt stays literal.
+// Under image_alt_inline an image reports its label the same way a link does,
+// so the caller resolves the alt into children and set_image_alt is skipped --
+// CommonMark's alt is the plain-text rendering of the label, which the renderer
+// then derives by walking those children for their text leaves.
 static Node *parse_link_slice(Parser *p, String text, int *consumed, int *txt_start, int *txt_end,
                               int close_rel) {
     int i = 0;
@@ -1086,16 +1961,18 @@ static Node *parse_link_slice(Parser *p, String text, int *consumed, int *txt_st
     i = close_rel;
     if (text.data[i] != ']') return NULL;
     String link_text = str_slice(text, text_start, i - text_start);
-    if (!is_image) { *txt_start = text_start; *txt_end = i; } // [text_start, ']')
+    int alt_inline = is_image && p->dl->image_alt_inline;
+    if (!is_image || alt_inline) { *txt_start = text_start; *txt_end = i; } // [text_start, ']')
     i += 1; // consume ']'
 
     int after = i;
-    while (after < text.len && text.data[after] == ' ') after += 1;
+    if (!p->dl->link_cm)
+        while (after < text.len && text.data[after] == ' ') after += 1;
 
     if (after < text.len && text.data[after] == '[') {
         int j = after + 1;
         int id_start = j;
-        j = (int)find_any4(text.data, j, text.len, ']', ']', ']', ']');
+        j = ref_label_end(text, j, p->dl);
         if (j < text.len && text.data[j] == ']') {
             String ref_id = str_slice(text, id_start, j - id_start);
             int collapsed = ref_id.len == 0;
@@ -1109,7 +1986,7 @@ static Node *parse_link_slice(Parser *p, String text, int *consumed, int *txt_st
                 // The field children go first, before any of that content.
                 link->level = collapsed ? REF_COLLAPSED : REF_FULL;
                 emit_link_fields(p->e, (String){0}, (String){0}, p_doc(p, ref_id));
-                if (is_image) set_image_alt(p, link_text);
+                if (is_image && !alt_inline) set_image_alt(p, link_text);
                 *consumed = j + 1;
                 return link;
             }
@@ -1119,27 +1996,45 @@ static Node *parse_link_slice(Parser *p, String text, int *consumed, int *txt_st
 
     if (i < text.len && text.data[i] == '(') {
         int k = i + 1;
+        if (p->dl->link_cm)
+            while (k < text.len && (text.data[k] == ' ' || text.data[k] == '\t' || text.data[k] == '\n')) k += 1;
         String url, title;
-        if (scan_destination(text, k, 1, &url, &title, &k)) {
+        if (scan_destination(text, k, 1, &url, &title, &k, p->dl)) {
             Node *link = node_create(p->e, is_image ? NODE_IMAGE : NODE_LINK);
             if (link) {
                 // See the note in the reference branch above: field children
                 // first, then the content children the caller resolves.
                 emit_link_fields(p->e, p_doc(p, url), p_doc(p, title), (String){0});
-                if (is_image) set_image_alt(p, link_text);
+                if (is_image && !alt_inline) set_image_alt(p, link_text);
                 *consumed = k + 1;
                 return link;
             }
         }
-        return NULL; // "[text](..." without a closing ')': '[' is literal
+        if (!p->dl->link_cm) return NULL; // Markdown keeps the failed inline form literal
+        // CommonMark retries the bracket as a shortcut reference, consuming
+        // only [text] and leaving the failed parenthesis as following text.
     }
 
-    // Shortcut reference "[text]": always emitted; the renderer resolves it.
+    // A shortcut's label cannot contain an unescaped bracket. In [[foo]] the
+    // outer brackets therefore stay literal and the inner [foo] gets its own
+    // chance to resolve. Markdown.pl 1.0.2b7 also rejects escaped brackets in
+    // shortcuts; CommonMark permits them in labels.
+    if (!is_image && find_any4(link_text.data, 0, link_text.len, '[', ']', '[', ']') < link_text.len) {
+        if (!p->dl->link_cm) return NULL;
+        for (isize k = 0; k < link_text.len; k += 1) {
+            u8 c = link_text.data[k];
+            if (c == '\\' && k + 1 < link_text.len &&
+                p->dl->escapee[link_text.data[k + 1]]) { k += 1; continue; }
+            if (c == '[' || c == ']') return NULL;
+        }
+    }
+
+    // Shortcut reference "[text]": the renderer resolves it.
     Node *link = node_create(p->e, is_image ? NODE_IMAGE : NODE_LINK);
     if (link) {
         link->level = REF_SHORTCUT;
         emit_link_fields(p->e, (String){0}, (String){0}, p_doc(p, link_text));
-        if (is_image) set_image_alt(p, link_text); // see the note above
+        if (is_image && !alt_inline) set_image_alt(p, link_text); // see the note above
         *consumed = i;
         return link;
     }
@@ -1163,7 +2058,9 @@ static Node *angle_node(Parser *p, const u8 *D, u32 off, u32 len) {
     // renderers) add the prefix themselves when they see REF_AUTOLINK_EMAIL, so
     // output is unchanged.
     String doc_inside = p_doc(p, inside);
-    if (is_email) link->level = REF_AUTOLINK_EMAIL;
+    // Which spelling the source used, so the formatter can put it back. Both
+    // values also mean "the url is on this node", not "look up a label".
+    link->level = is_email ? REF_AUTOLINK_EMAIL : REF_AUTOLINK_URI;
     // The url child precedes the text child: field children lead.
     emit_link_fields(p->e, doc_inside, (String){0}, (String){0});
     Node *tn = node_create_text(p->e, doc_inside);
@@ -1173,6 +2070,113 @@ static Node *angle_node(Parser *p, const u8 *D, u32 off, u32 len) {
 }
 
 
+// Next '\n' at or after `s`, or `e`. The zero-copy path answers from the
+// document's newline bitmap, which scan_nl_stop already built and the block pass
+// is already hopping -- a ctz per line instead of a walk over the line's bytes.
+// The copy path cannot: `D` is then the joined arena buffer and `s`/`e` are its
+// coordinates, which `nl` does not index. That path already pays a memcpy and a
+// second scan_inline, so a byte scan there is in the noise.
+static inline isize next_line_end(const Parser *p, const u8 *D, isize s, isize e) {
+    if (p->segs || !p->nl) return find_any4(D, s, e, '\n', '\n', '\n', '\n');
+    return bits_next(p->nl, s, e);
+}
+
+// One text range, as one chunk per source line. The '\n' leaves the slice and
+// becomes structure -- a JOIN_NL on the chunk that follows it -- so a consumer
+// that has to act on soft line breaks reads them off the tree instead of
+// rescanning the bytes, and the node array carries the line structure on its own
+// with no side table to index.
+//
+// An empty piece is not a no-op here, because emit_slice drops an empty range and
+// would take the join with it. A run ending exactly at a newline is routine -- it
+// is what the seam flush in resolve_tokens produces at every prefix-stripped line
+// boundary -- so the join gets a zero-length chunk of its own, the same shape a
+// code span's blank interior line takes.
+static void emit_text_lines(Parser *p, const u8 *D, isize ro, isize re) {
+    // A leaf on one source line has nothing to cut, and resolve_segs already
+    // established that for the whole leaf. Answering it here would re-scan the
+    // run for every construct boundary it contains.
+    if (!p->multiline) { (void)D; emit_slice(p, ro, re, JOIN_NONE); return; }
+    // Batched emit. The node count is exact once the line ends are known -- one
+    // per cut, plus the first piece when it is not empty -- so the whole run
+    // comes from one arena reservation and one pass of plain stores instead of
+    // an emit_slice call, with its store dispatch and bounds check, per line.
+    //
+    // Restricted to the zero-copy path, where a piece is a document slice, and
+    // to runs no longer than CHUNK_MAX, which is what guarantees no piece needs
+    // splitting. Anything else falls through to the general loop.
+    if (!p->segs && p->nl && re - ro <= CHUNK_MAX) {
+        // The line ends come from the newline bitmap because nothing else holds
+        // them. The leaf's Seg array looks like the right source -- it is the
+        // leaf's own structure, already in document coordinates -- but a Seg is a
+        // contiguous *span*, not a line: the stop-map hop (see parse_doc) extends
+        // one seg over a whole run of continuation lines on purpose, so a plain
+        // two-line paragraph arrives here as nseg == 1. Cutting on segs was tried
+        // and produces one node for the whole run, dropping every soft break
+        // inside a span.
+        //
+        // bits_next before bits_count, not after: a run with no line end at all
+        // is the whole of a one-line-per-paragraph document, and counting first
+        // would charge it a popcount over the run to learn there was nothing to
+        // do.
+        //
+        // Collecting the ends into a stack buffer during one forward walk, to
+        // drop bits_count's second sweep, has now been measured twice and is
+        // flat both times. A PC-sample profile of the parse phase on the curl
+        // corpus says why: the sweep is 45 samples, and the walk that replaces
+        // it grows from 27 to 54 to find the same ends one at a time. The three
+        // queries together are ~100 samples against ~20 for the node stores, so
+        // the queries are where this loop's cost is -- but not in the sweep
+        // specifically, and not in a way that collecting removes.
+        isize first = bits_next(p->nl, ro, re);
+        if (first >= re) { emit_slice(p, ro, re, JOIN_NONE); return; }
+        {
+            Emit *e = p->e;
+            isize cuts = bits_count(p->nl, ro, re);
+            isize count = cuts + (first > ro ? 1 : 0);
+            Node *out = arena_alloc_nozero(e->a, count * (isize)sizeof(Node));
+            if (out) {
+                isize at = 0, start = ro, i = first;
+                i32 index = (i32)e->n;
+                u8 join = JOIN_NONE;
+                // This is the path every soft-wrapped paragraph takes, so the
+                // fact has to be stamped here too and not only in emit_one.
+                i16 fact = text_aux(p, (u8)NODE_TEXT);
+                for (;;) {
+                    if (i > start || join != JOIN_NONE) {
+                        // Same offset arithmetic as emit_one: a piece is a slice
+                        // of the graf store, which the zero-copy path makes the
+                        // document itself.
+                        out[at++] = (MdNode){.type = (u8)NODE_TEXT, .level = join,
+                                             .aux = fact, .skip = ++index,
+                                             .text_off = (u32)((p->gd + start) - e->doc),
+                                             .text_len = (u16)(i > start ? i - start : 0)};
+                    }
+                    if (i >= re) break;
+                    join = JOIN_NL;
+                    start = i + 1;
+                    i = bits_next(p->nl, start, re);
+                }
+                e->n += at;
+                return;
+            }
+        }
+    }
+    // The general loop: the copy path, and any run past CHUNK_MAX.
+    isize start = ro;
+    u8 join = JOIN_NONE;
+    for (;;) {
+        isize i = next_line_end(p, D, start, re);
+        if (i >= re) break;
+        if (i > start) emit_slice(p, start, i, join);
+        else if (join != JOIN_NONE) NODE_APPEND(node_create_join(p->e, (String){0}, join));
+        join = JOIN_NL;
+        start = i + 1;
+    }
+    if (re > start) emit_slice(p, start, re, join);
+    else if (join != JOIN_NONE) NODE_APPEND(node_create_join(p->e, (String){0}, join));
+}
+
 // Markdown.pl's _DoHardBreaks (" {2,}\n" -> one retained space, <br />, then the
 // rest starting at the '\n'), applied as a text run is emitted rather than as a
 // post-pass over the finished paragraph. Emitting it here keeps node output
@@ -1181,6 +2185,12 @@ static Node *angle_node(Parser *p, const u8 *D, u32 off, u32 len) {
 // Gated by Parser.allow_break, which resolve_segs sets only when the paragraph's
 // source range actually holds a "  \n", so the byte scan below never runs for an
 // ordinary line.
+//
+// The tail deliberately still begins at the '\n': emit_text_lines then cuts it
+// like any other line end, so the break byte reaches the consumer as structure
+// without a second special case here. The
+// backslash spelling in scan_inline leaves its '\n' the same way, and so needs no
+// handling of its own either.
 static void emit_text_run(Parser *p, const u8 *D, isize ro, isize re) {
     isize start = ro;
     if (p->allow_break) {
@@ -1192,7 +2202,7 @@ static void emit_text_run(Parser *p, const u8 *D, isize ro, isize re) {
             // Emit the head *before* allocating the break: nodes are appended
             // in preorder, so allocating br first would place it at a lower
             // index than the text it follows.
-            emit_slice(p, start, i - sp + 1, JOIN_NONE);
+            emit_text_lines(p, D, start, i - sp + 1);
             Node *br = node_create(p->e, NODE_LINE_BREAK);
             if (!br) break;
             NODE_APPEND(br);
@@ -1200,7 +2210,7 @@ static void emit_text_run(Parser *p, const u8 *D, isize ro, isize re) {
             i = start;  // the loop's step resumes at start + 1
         }
     }
-    emit_slice(p, start, re, JOIN_NONE);
+    emit_text_lines(p, D, start, re);
 }
 
 // A custom span `{...}` opened by token `i`. Braces are mausmark's own extension
@@ -1273,6 +2283,16 @@ static void resolve_tokens(Parser *p, Node *out, Graf g, u32 mask) {
     // which is not derivable from `count` once a run of 3 has been split in two.
     struct { Node *node; u8 ch; int count; u8 runlen; u8 both; u32 off; } open[EMPH_MAX];
     int depth = 0;
+    // Under emph_runs_cm an opener run pushes one entry per delimiter (count ==
+    // 1) instead of the Markdown split into a STRONG of 2 and an EMPH of 1,
+    // which is what makes a run partially consumable and lets a leftover
+    // delimiter keep its own offset.
+    //
+    // Read where it is used rather than hoisted to the top: every use is inside
+    // the TOK_EMPH/TOK_STRONG case, and holding it live across the whole token
+    // loop measured worse on prose -- 1/10 layouts, -1.3% AST on mobydick.md --
+    // which is what a register lost in this function costs.
+#define EMPH_RUNS (p->dl->emph_runs_cm)
     int no_close[2] = {0, 0}; // '*' / '_': a scan proved no closer to graf end
 
     // Pending text run [ro, re). lex tokens do NOT tile the graf: a gap is
@@ -1302,11 +2322,38 @@ static void resolve_tokens(Parser *p, Node *out, Graf g, u32 mask) {
             em_->skip = (i32)(node_index(p->arena, em_) + 1); \
         } \
     } while (0)
+    // The same splice with nothing left behind. A pair of delimiters wants one
+    // STRONG, but emph_runs_cm gave each delimiter its own placeholder node, so
+    // the outer of the pair is emptied while the inner becomes the STRONG. An
+    // empty TEXT leaf writes no bytes; it is the price of placing a run's
+    // unconsumed delimiters (EMPH_TO_LITERAL above) at their own offsets.
+#define EMPH_TO_NOTHING(k) do { \
+        Node *em_ = open[k].node; \
+        if (em_) { \
+            em_->type = NODE_TEXT; \
+            em_->level = JOIN_NONE; \
+            node_set_text(p->e, em_, (String){0}); \
+            em_->skip = (i32)(node_index(p->arena, em_) + 1); \
+        } \
+    } while (0)
 #define ADD(O, L) do { \
         isize _o = (O); \
         if (ro >= 0 && _o > re && D[re] == '\\') FLUSH(); \
         if (ro < 0) ro = _o; \
         re = _o + (L); \
+    } while (0)
+    // Advance past token `i` and every token the bytes [tk[i].off, ENDOFF) cover.
+    // An angle span's body is lexed now (see the '<' arm of scan_inline), so when
+    // the span wins those bytes its interior tokens must not also be resolved. A
+    // token that starts inside and ends past the span contributes only its tail.
+#define SKIP_COVERED(ENDOFF) do { \
+        u32 _e = (u32)(ENDOFF); \
+        i += 1; \
+        while (i < n && tk[i].off + tk[i].len <= _e) i += 1; \
+        if (i < n && tk[i].off < _e) { \
+            ADD(_e, tk[i].off + tk[i].len - _e); \
+            i += 1; \
+        } \
     } while (0)
 
     for (isize i = 0; i < n;) {
@@ -1316,8 +2363,25 @@ static void resolve_tokens(Parser *p, Node *out, Graf g, u32 mask) {
         // or stripped indent, not content — close the run at the seam.
         if ((t.flags & TOKF_AT_LINE_START) && ro >= 0 && (isize)t.off > re) FLUSH();
         switch (t.kind) {
+        case TOK_RAW_AMP: {
+            FLUSH();
+            Node *raw = node_create(p->e, NODE_TEXT_RAW);
+            node_set_text(p->e, raw, p_doc(p, (String){(u8 *)D + t.off, 1}));
+            i += 1;
+            break;
+        }
+        case TOK_BREAK: {
+            // The backslash itself is not content: flush the run before it, emit
+            // the break, and let the following '\n' start the next run the way
+            // emit_text_run's two-space path leaves it.
+            FLUSH();
+            Node *br = node_create(p->e, NODE_LINE_BREAK);
+            if (br) NODE_APPEND(br);
+            i += 1;
+            break;
+        }
         case TOK_CODE: {
-            isize j = code_span_match(tk, n, i);
+            isize j = (t.flags & TOKF_ESCAPED) ? n : code_span_match(tk, n, i);
             if (j < n) {
                 FLUSH();
                 isize cs = (isize)(t.off + t.len);
@@ -1336,6 +2400,16 @@ static void resolve_tokens(Parser *p, Node *out, Graf g, u32 mask) {
                 int sp0 = span.len >= 2 && (span.data[0] == ' ' || span.data[0] == '\n');
                 int sp1 = span.len >= 2 && (span.data[span.len - 1] == ' ' ||
                                             span.data[span.len - 1] == '\n');
+                // ...and, in CommonMark, not when the content is nothing but
+                // spaces -- the rule's own exception: `` `  ` `` is two spaces
+                // of content, not one stripped from each end leaving nothing
+                // (#334). Markdown.pl's _DoCodeSpans trims both ends
+                // unconditionally, so the default dialect is right to empty it.
+                if (sp0 && sp1 && p->dl->code_span_all_sp) {
+                    isize q = 0;
+                    while (q < span.len && (span.data[q] == ' ' || span.data[q] == '\n')) q += 1;
+                    if (q >= span.len) sp0 = sp1 = 0;
+                }
                 if (sp0 && sp1) span = str_slice(span, 1, span.len - 2);
                 Node *cspan = node_create(p->e, NODE_CODE_SPAN);
                 if (cspan) {
@@ -1371,13 +2445,13 @@ static void resolve_tokens(Parser *p, Node *out, Graf g, u32 mask) {
         case TOK_AUTOLINK: {
             FLUSH();
             NODE_APPEND(angle_node(p, D, t.off, t.len));
-            i += 1;
+            SKIP_COVERED(t.off + t.len);
             break;
         }
         case TOK_HTML_INLINE: {
             FLUSH();
-            emit_slice_as(p, t.off, t.off + t.len, (u8)NODE_HTML, JOIN_NONE);
-            i += 1;
+            emit_slice_as(p, t.off, t.off + t.len, (u8)NODE_HTML_SPAN, JOIN_NONE);
+            SKIP_COVERED(t.off + t.len);
             break;
         }
         case TOK_ANGLE_OPEN: {
@@ -1385,23 +2459,17 @@ static void resolve_tokens(Parser *p, Node *out, Graf g, u32 mask) {
             // the whole graf (the joined lines), where a multi-line tag or
             // autolink can complete — same view production's graf re-lex had.
             u8 akind = 0;
-            isize alen = scan_angle(D, t.off, g.end, &akind);
-            if (alen) {
+            isize alen = scan_angle(D, t.off, g.end, &akind, p->dl->angle_cm);
+            if (alen > 0) {
                 FLUSH();
                 // Inline HTML is split-eligible (sibling chunks); an autolink is
                 // a single node built by angle_node.
                 if (akind == (u8)TOK_HTML_INLINE) {
-                    emit_slice_as(p, t.off, t.off + alen, (u8)NODE_HTML, JOIN_NONE);
+                    emit_slice_as(p, t.off, t.off + alen, (u8)NODE_HTML_SPAN, JOIN_NONE);
                 } else {
                     NODE_APPEND(angle_node(p, D, t.off, (u32)alen));
                 }
-                u32 endoff = t.off + (u32)alen;
-                i += 1;
-                while (i < n && tk[i].off + tk[i].len <= endoff) i += 1;
-                if (i < n && tk[i].off < endoff) {
-                    ADD(endoff, tk[i].off + tk[i].len - endoff);
-                    i += 1;
-                }
+                SKIP_COVERED(t.off + (u32)alen);
             } else {
                 ADD(t.off, t.len);
                 i += 1;
@@ -1410,6 +2478,11 @@ static void resolve_tokens(Parser *p, Node *out, Graf g, u32 mask) {
         }
         case TOK_BANG:
         case TOK_LINK_OPEN: {
+            if (p->no_inner_link && t.kind == (u8)TOK_LINK_OPEN) {
+                ADD(t.off, 1);
+                i += 1;
+                break;
+            }
             // In a zero-copy graf the link must resolve within its line (the
             // pre-scan guaranteed completion); cap the slice at the next seam
             // so the byte scan cannot walk into the next line's prefix.
@@ -1430,6 +2503,21 @@ static void resolve_tokens(Parser *p, Node *out, Graf g, u32 mask) {
             // concatenation-equivalent everywhere.
             FLUSH();
             isize close_tok = link_close_match(tk, n, i, lend);
+            if (t.kind == (u8)TOK_LINK_OPEN && close_tok < n) {
+                int inner_inline = p->dl->link_cm &&
+                    has_inner_inline_link(D, tk, n, i, close_tok, p->dl);
+                // A plain text label is just OPEN, TEXT, CLOSE: it cannot
+                // contain an inner [text][label], so avoid the suffix probe on
+                // the common path (especially for default-dialect links).
+                int inner_ref = !inner_inline && close_tok > i + 2 &&
+                    has_ref_suffix(D, (isize)tk[close_tok].off + 1, lend, p->dl) &&
+                    has_inner_explicit_ref(D, tk, n, i, close_tok, p->dl);
+                if (inner_inline || inner_ref) {
+                    ADD(t.off, 1);
+                    i += 1;
+                    break;
+                }
+            }
             int close_rel = close_tok < n ? (int)(tk[close_tok].off - t.off) : -1;
             Node *link = parse_link_slice(p, sub, &consumed, &txt_s, &txt_e, close_rel);
             if (link) {
@@ -1443,21 +2531,57 @@ static void resolve_tokens(Parser *p, Node *out, Graf g, u32 mask) {
                 if (txt_e > txt_s) {
                     isize a_off = (isize)(t.off + (u32)txt_s);
                     isize b_off = (isize)(t.off + (u32)txt_e);
-                    u32 child_mask = mask & ~(u32)IM_LINK;
-                    // The link-text token array is transient: it feeds this one
-                    // resolve and dies. Bracket it with a scratch mark/restore so
-                    // a paragraph packed with links reuses one region instead of
-                    // piling a per-link array on top of the leaf's token array.
-                    Arena *sc = p->scratch;
-                    u8 *save = sc->ptr;
-                    Token *lt = arena_alloc_nozero(sc, (2 * (b_off - a_off) + 2) * (isize)sizeof(Token));
-                    if (lt) {
-                        String vv = {(u8 *)D, g.dlen};
-                        isize lc = scan_inline(vv, a_off, b_off - a_off, g.sp, lt, 0, 0, child_mask);
-                        Graf gt = {D, b_off, lt, lc, g.dlen, g.sp};
-                        resolve_tokens(p, link, gt, child_mask);
+                    BSTAT(link_labels, 1);
+                    // The outer scan already tokenized the label. If exactly
+                    // one TEXT token covers it, the nested scan with IM_LINK
+                    // cleared would produce the same text, with no escapes or
+                    // constructs to resolve. An image has an extra '[' token
+                    // after '!'. The exact offset test also rejects an escape
+                    // whose backslash the outer tokenizer omitted from TEXT.
+                    isize label_tok = i + (t.kind == (u8)TOK_BANG ? 2 : 1);
+                    if (close_tok == label_tok + 1 &&
+                        tk[label_tok].kind == (u8)TOK_TEXT &&
+                        (isize)tk[label_tok].off == a_off &&
+                        (isize)tk[label_tok].len == b_off - a_off) {
+                        // Use the same emitter as the nested resolver: it still
+                        // cuts soft wraps and maps copied graf seams to source.
+                        BSTAT(link_plain, 1);
+                        BSTAT(link_plain_bytes, b_off - a_off);
+                        emit_text_run(p, D, a_off, b_off);
+                    } else {
+                        // A link's text may contain images but cannot contain
+                        // links. Keep the cheap bracket-free mask unless a ![
+                        // occurs; in that case re-lex brackets and suppress only
+                        // link formation in the nested resolver. An image's CM
+                        // alt may itself contain links, so it restores that rule.
+                        u32 child_mask = mask;
+                        int nested_no_link = link->type == (u8)NODE_LINK;
+                        if (nested_no_link) {
+                            isize bang = find_any4(D, a_off, b_off, '!', '!', '!', '!');
+                            int has_image = 0;
+                            while (bang < b_off) {
+                                if (bang + 1 < b_off && D[bang + 1] == '[') { has_image = 1; break; }
+                                bang = find_any4(D, bang + 1, b_off, '!', '!', '!', '!');
+                            }
+                            if (!has_image) child_mask &= ~(u32)IM_LINK;
+                        } else if (!p->dl->image_alt_inline) {
+                            child_mask &= ~(u32)IM_LINK;
+                        }
+                        // Nested tokens live only until this label is resolved.
+                        Arena *sc = p->scratch;
+                        u8 *save = sc->ptr;
+                        Token *lt = arena_alloc_nozero(sc, (2 * (b_off - a_off) + 2) * (isize)sizeof(Token));
+                        if (lt) {
+                            String vv = {(u8 *)D, g.dlen};
+                            isize lc = scan_inline(vv, a_off, b_off - a_off, g.sp, lt, 0, 0, child_mask, p->dl, 0);
+                            Graf gt = {D, b_off, lt, lc, g.dlen, g.sp};
+                            int saved_no_link = p->no_inner_link;
+                            p->no_inner_link = nested_no_link;
+                            resolve_tokens(p, link, gt, child_mask);
+                            p->no_inner_link = saved_no_link;
+                        }
+                        sc->ptr = save;
                     }
-                    sc->ptr = save;
                 }
                 node_close(p->e, link); // close: link text resolved
                 NODE_APPEND(link);
@@ -1499,6 +2623,11 @@ static void resolve_tokens(Parser *p, Node *out, Graf g, u32 mask) {
             int match = -1;
             if (t.flags & TOKF_CAN_CLOSE) {
                 for (int k = depth - 1; k >= 0; k -= 1) {
+                    // The width test is Markdown's: a 2-wide STRONG entry cannot
+                    // be closed by a single delimiter there. It needs no dialect
+                    // test -- under emph_runs_cm every entry is one delimiter
+                    // wide and every closer at least one, so it is already
+                    // vacuous, and the loop stays exactly what it was.
                     if (open[k].ch != c || open[k].count > count) continue;
                     if ((both || open[k].both) &&
                         (open[k].runlen + count) % 3 == 0 &&
@@ -1574,17 +2703,67 @@ static void resolve_tokens(Parser *p, Node *out, Graf g, u32 mask) {
                 }
                 int remaining = count;
                 int was_depth = depth;
-                while (remaining > 0 && depth > 0 && open[depth - 1].ch == c && open[depth - 1].count <= remaining) {
-                    remaining -= open[depth - 1].count;
-                    depth -= 1;
-                }
-                while (was_depth > depth) { // close: matched closer
-                    was_depth -= 1;
-                    node_close(p->e, open[was_depth].node);
+                if (EMPH_RUNS) {
+                    // CommonMark takes two delimiters at a time, but only from
+                    // *one* opener run: `min(2, closer_left, opener_run_left)`,
+                    // then it searches again, possibly landing on a different
+                    // run. Pairing across two runs is what would turn
+                    // `*foo *bar**` into a strong (#409) and invert `**foo
+                    // *bar***` (#431). Two stack entries belong to the same run
+                    // when their offsets are adjacent -- each delimiter was
+                    // pushed with its own.
+                    //
+                    // A pair retypes the inner placeholder to STRONG and marks
+                    // the outer to be emptied; a lone delimiter keeps its
+                    // placeholder as the EMPH it was created as.
+                    while (remaining > 0 && depth > 0 && open[depth - 1].ch == c) {
+                        int run = 1;
+                        while (depth - run - 1 >= 0 && open[depth - run - 1].ch == c &&
+                               open[depth - run].off == open[depth - run - 1].off + 1) run += 1;
+                        if (remaining >= 2 && run >= 2) {
+                            Node *inner = open[depth - 1].node;
+                            if (inner) inner->type = (u8)NODE_STRONG;
+                            // count == 0 marks the pair's outer entry for the
+                            // close loop below. Marking in the entry rather than
+                            // collecting indices keeps resolve_tokens' stack
+                            // frame the size it was -- this is the hottest
+                            // function in the parser. A consumed entry never
+                            // reaches EMPH_TO_LITERAL, so its count is free.
+                            open[depth - 2].count = 0;
+                            remaining -= 2;
+                            depth -= 2;
+                        } else {
+                            remaining -= 1;
+                            depth -= 1;
+                        }
+                    }
+                    // Each arm unwinds its own: the emptying test below belongs
+                    // to this one alone, and a shared loop carrying it measured
+                    // against the default dialect for no reason -- the entries
+                    // there are 1 or 2 wide and never 0.
+                    //
+                    // After the close, not before: node_close sets a node's skip
+                    // to span its children, which would undo the leaf splice and
+                    // leave an empty TEXT node swallowing the content it was
+                    // meant to release.
+                    while (was_depth > depth) { // close: matched closer
+                        was_depth -= 1;
+                        node_close(p->e, open[was_depth].node);
+                        if (open[was_depth].count == 0) EMPH_TO_NOTHING(was_depth);
+                    }
+                } else {
+                    while (remaining > 0 && depth > 0 && open[depth - 1].ch == c && open[depth - 1].count <= remaining) {
+                        remaining -= open[depth - 1].count;
+                        depth -= 1;
+                    }
+                    while (was_depth > depth) { // close: matched closer
+                        was_depth -= 1;
+                        node_close(p->e, open[was_depth].node);
+                    }
                 }
                 if (remaining > 0) ADD(t.off + (u32)(count - remaining), remaining);
                 i += 1;
-            } else if (copen && count <= 3 && depth + 2 <= EMPH_MAX) {
+            } else if (copen && !EMPH_RUNS && count <= 3 && depth + 2 <= EMPH_MAX) {
                 FLUSH();
                 // Both entries of a split run carry the *run's* length, not their
                 // own width: the rule-of-3 test above is defined on runs.
@@ -1615,6 +2794,37 @@ static void resolve_tokens(Parser *p, Node *out, Graf g, u32 mask) {
                         open[depth].off = t.off;
                         depth += 1;
                     }
+                }
+                i += 1;
+            } else if (copen && EMPH_RUNS && depth < EMPH_MAX) {
+                // Second, not first: the Markdown branch above is the hot one,
+                // and reaching this test at all means that branch declined --
+                // in the default dialect only for a run longer than 3.
+                FLUSH();
+                // One placeholder node per delimiter, outermost first, all EMPH
+                // until a closer decides otherwise. Two properties come out of
+                // this: the run can be consumed a piece at a time, and a piece
+                // that is never consumed becomes literal text at its *own*
+                // offset (EMPH_TO_LITERAL), which is what puts the leftover '*'
+                // of `**foo*` before the emphasis rather than inside it.
+                int room = EMPH_MAX - depth;
+                int push = count <= room ? count : room;
+                // A run past the stack's depth keeps its leading delimiters as
+                // text: consumption works from the inner end, so those are the
+                // ones that would have gone literal anyway.
+                if (push < count) ADD(t.off, count - push);
+                for (int q = count - push; q < count; q += 1) {
+                    Node *em = node_create(p->e, NODE_EMPH);
+                    if (!em) break;
+                    em->level = c;
+                    NODE_APPEND(em);
+                    open[depth].node = em;
+                    open[depth].ch = c;
+                    open[depth].count = 1;
+                    open[depth].runlen = (u8)count;
+                    open[depth].both = (u8)both;
+                    open[depth].off = t.off + (u32)q;
+                    depth += 1;
                 }
                 i += 1;
             } else {
@@ -1665,8 +2875,105 @@ typedef struct {
     u8 kind;
     u8 blank_pending;
     u8 partial_indent; // C_ITEM: minimum 1-3-space continuation; 4 disables it
+    u8 indent;         // C_ITEM, CM only: exact logical continuation indentation
+    u8 empty_blank_break; // CM empty item: unindented blank forbids continuation
     Node *node;   // no tail cursor: children land by preorder append
 } Container;
+
+// A raw byte offset plus its visual column. A partial tab keeps off on the tab
+// while its remaining virtual spaces are consumed, just like cmark's cursor.
+typedef struct { isize off; isize column; u8 partial_tab; } IndentCursor;
+
+static __attribute__((noinline)) void cm_cursor_bytes(
+        IndentCursor *c, const u8 *d, isize e, isize n) {
+    while (n-- > 0 && c->off < e) {
+        if (c->partial_tab) { c->column += c->partial_tab; c->partial_tab = 0; c->off += 1; continue; }
+        c->column += d[c->off] == '\t' ? 4 - (c->column & 3) : 1;
+        c->off += 1;
+    }
+}
+
+// Consume exactly n logical whitespace columns. A tab may be left at off.
+static __attribute__((noinline)) int cm_cursor_columns(
+        IndentCursor *c, const u8 *d, isize e, isize n) {
+    while (n > 0) {
+        if (c->partial_tab) {
+            isize take = n < c->partial_tab ? n : c->partial_tab;
+            c->column += take; c->partial_tab = (u8)(c->partial_tab - take); n -= take;
+            if (!c->partial_tab) c->off += 1;
+        } else {
+            if (c->off >= e || (d[c->off] != ' ' && d[c->off] != '\t')) return 0;
+            if (d[c->off] == ' ') {
+                isize take = 1;
+                while (take < n && c->off + take < e && d[c->off + take] == ' ') take += 1;
+                c->off += take; c->column += take; n -= take;
+            } else {
+                isize width = 4 - (c->column & 3);
+                if (n < width) { c->column += n; c->partial_tab = (u8)(width - n); return 1; }
+                c->off += 1; c->column += width; n -= width;
+            }
+        }
+    }
+    return 1;
+}
+
+static __attribute__((noinline)) void cm_cursor_indent(
+        IndentCursor *c, const u8 *d, isize e) {
+    if (c->partial_tab) {
+        c->column += c->partial_tab;
+        c->partial_tab = 0;
+        c->off += 1;
+    }
+    for (;;) {
+        isize s = c->off;
+        while (c->off < e && d[c->off] == ' ') c->off += 1;
+        c->column += c->off - s;
+        if (c->off >= e || d[c->off] != '\t') break;
+        c->column += 4 - (c->column & 3);
+        c->off += 1;
+    }
+}
+
+static __attribute__((noinline)) int scan_quote_cm_tab(
+        IndentCursor *c, const u8 *d, isize e) {
+    IndentCursor q = *c;
+    for (int indent = 0; indent <= 3; indent += 1) {
+        if (!q.partial_tab && q.off < e && d[q.off] == '>') goto marker;
+        if (indent == 3 || !cm_cursor_columns(&q, d, e, 1)) return 0;
+    }
+    return 0;
+
+marker:
+    q.off += 1;
+    q.column += 1;
+    if (q.off < e && (d[q.off] == ' ' || d[q.off] == '\t'))
+        (void)cm_cursor_columns(&q, d, e, 1);
+    *c = q;
+    return 1;
+}
+
+static inline int scan_quote_cm(IndentCursor *c, const u8 *d, isize e) {
+    if (c->partial_tab) return scan_quote_cm_tab(c, d, e);
+    IndentCursor q = *c;
+    isize s = q.off;
+    while (q.off < e && q.off - s < 4 && d[q.off] == ' ') q.off += 1;
+    isize spaces = q.off - s;
+    if (q.off < e && d[q.off] == '\t') return scan_quote_cm_tab(c, d, e);
+    if (spaces > 3 || q.off >= e || d[q.off] != '>') return 0;
+    q.column += spaces + 1;
+    q.off += 1;
+    if (q.off < e && d[q.off] == ' ') {
+        q.off += 1;
+        q.column += 1;
+    } else if (q.off < e && d[q.off] == '\t') {
+        isize width = 4 - (q.column & 3);
+        q.column += 1;
+        if (width == 1) q.off += 1;
+        else q.partial_tab = (u8)(width - 1);
+    }
+    *c = q;
+    return 1;
+}
 
 static int scan_quote(String s, int off) {
     int i = off;
@@ -1681,6 +2988,16 @@ static int scan_quote(String s, int off) {
     // (Markdown.pl strips /^[ ]*>[ ]?/); further spaces are content.
     if (i < s.len && s.data[i] == ' ') i += 1;
     return i - off;
+}
+
+// Blockquote levels among stk[0, k). A blank line closes a blockquote but not a
+// list item, so "did this line drop a quote marker" is the test that decides
+// whether a raw block spanning blanks survives it: a fence under a list item
+// keeps its interior blanks, the same fence under a lost `>` closes (#128).
+static int quote_count(const Container *stk, int k) {
+    int q = 0;
+    for (int i = 0; i < k; i += 1) q += stk[i].kind == C_QUOTE;
+    return q;
 }
 
 // Match the open containers' line prefixes against a raw line; returns how many
@@ -1702,6 +3019,145 @@ static int match_prefix(const Container *stk, int depth, String raw, isize *off)
     return m;
 }
 
+static __attribute__((noinline)) int match_prefix_cm(
+        const Container *stk, int depth, String raw, IndentCursor *cur) {
+    int m = 0;
+    for (; m < depth; m += 1) {
+        if (stk[m].kind == C_LIST) continue;
+        if (stk[m].kind == C_QUOTE) {
+            if (!scan_quote_cm(cur, raw.data, raw.len)) break;
+        } else {
+            IndentCursor item = *cur;
+            if (!cm_cursor_columns(&item, raw.data, raw.len, stk[m].indent)) break;
+            *cur = item;
+        }
+    }
+    return m;
+}
+
+typedef struct {
+    isize view, off, len, next;
+} CmRefLine;
+
+static isize cm_ref_source_offset(const CmRefLine *lines, isize count, isize at) {
+    for (isize k = 0; k < count; k += 1) {
+        if (at <= lines[k].view + lines[k].len)
+            return lines[k].off + at - lines[k].view;
+    }
+    return count ? lines[count - 1].next : 0;
+}
+
+static CmRefField cm_ref_locate(const CmRefLine *lines, isize count,
+                                const u8 *view, String field) {
+    if (!field.data) return (CmRefField){0};
+    isize s = (isize)(field.data - view);
+    return (CmRefField){cm_ref_source_offset(lines, count, s),
+                        cm_ref_source_offset(lines, count, s + field.len), 1};
+}
+
+// Reconstruct just a plausible definition's logical lines, stripping matched
+// container prefixes. A prefix-less continuation is kept: CM can consume a
+// definition's destination lazily across the edge of a quote or list item.
+// The view and line map are scratch-only; map the three fields back to source
+// offsets before FLUSH_PARA reuses that scratch region.
+static int scan_ref_def_contained(String doc, isize start, isize first_off, const u64 *nl,
+                                  const Container *stk, int depth, Arena *scratch,
+                                  const Dialect *dl, CmRefLocated *result) {
+    isize n = doc.len, q = start, count = 0;
+    while (q < n) {
+        isize le = bits_next(nl, q, n);
+        String line = {(u8 *)doc.data + q, le - q};
+        IndentCursor cur = {0};
+        int matched = match_prefix_cm(stk, depth, line, &cur);
+        isize off = q == start ? first_off : matched == depth ? cur.off : 0;
+        if (is_blank((String){line.data + off, line.len - off})) break;
+        count += 1;
+        q = le < n ? le + 1 : n;
+    }
+    if (!count) return 0;
+    u8 *mark = scratch->ptr;
+    int old_oom = scratch->oom;
+    u8 *view = arena_alloc_nozero(scratch, q - start);
+    CmRefLine *lines = arena_alloc_nozero(scratch, count * (isize)sizeof(CmRefLine));
+    if (!view || !lines) {
+        // A valid definition must not silently turn into literal prose just
+        // because the transient mapping did not fit. md_parse reports OOM.
+        scratch->ptr = mark;
+        scratch->oom = 1;
+        return 0;
+    }
+    isize p = start, v = 0, breakout = -1;
+    for (isize k = 0; k < count; k += 1) {
+        isize le = bits_next(nl, p, n);
+        String line = {(u8 *)doc.data + p, le - p};
+        IndentCursor cur = {0};
+        int matched = match_prefix_cm(stk, depth, line, &cur);
+        isize off = p == start ? first_off : matched == depth ? cur.off : 0;
+        if (p != start && matched < depth && breakout < 0) {
+            isize lead = 0;
+            while (lead < line.len && lead < 4 && line.data[lead] == ' ') lead += 1;
+            if (lead < line.len && (line.data[lead] == '>' || line.data[lead] == '#' ||
+                                    line.data[lead] == '-' || line.data[lead] == '*' ||
+                                    line.data[lead] == '+')) breakout = v;
+        }
+        isize len = line.len - off;
+        lines[k] = (CmRefLine){v, p + off, len, le < n ? le + 1 : n};
+        mem_copy(view + v, line.data + off, len);
+        v += len;
+        if (le < n) view[v++] = '\n';
+        p = le < n ? le + 1 : n;
+    }
+    CmRefDef ref;
+    int ok = scan_ref_def_cm((String){view, v}, 0, &ref, dl);
+    if (ok && breakout >= 0 && ref.end > breakout) ok = 0;
+    if (ok) {
+        result->id = cm_ref_locate(lines, count, view, ref.id);
+        result->url = cm_ref_locate(lines, count, view, ref.url);
+        result->title = cm_ref_locate(lines, count, view, ref.title);
+        // The next parse iteration needs the *physical* line start, before its
+        // list/quote prefix. Field offsets above instead need content starts.
+        for (isize k = 0; k < count; k += 1) {
+            if (ref.end <= lines[k].view + lines[k].len + 1) {
+                result->end = lines[k].next;
+                break;
+            }
+        }
+    }
+    scratch->ptr = mark;
+    scratch->oom = old_oom;
+    return ok;
+}
+
+static void emit_ref_field_located(Emit *e, NodeType type, CmRefField field,
+                                   String doc, const u64 *nl,
+                                   const Container *stk, int depth) {
+    if (!field.present || (field.start == field.end && type != NODE_TITLE)) return;
+    if (field.start == field.end ||
+        bits_next(nl, field.start, doc.len) >= field.end) {
+        emit_link_field(e, type,
+            (String){(u8 *)doc.data + field.start, field.end - field.start},
+            type == NODE_TITLE);
+        return;
+    }
+    Node *parent = node_create(e, type);
+    if (!parent) return;
+    isize p = field.start;
+    u8 join = JOIN_NONE;
+    for (;;) {
+        isize le = bits_next(nl, p, doc.len);
+        isize hi = le < field.end ? le : field.end;
+        emit_capped(e, (String){(u8 *)doc.data + p, hi - p}, NODE_TEXT, join);
+        if (le >= field.end) break;
+        p = le + 1;
+        String line = {(u8 *)doc.data + p, bits_next(nl, p, doc.len) - p};
+        IndentCursor cur = {0};
+        if (match_prefix_cm(stk, depth, line, &cur) == depth) p += cur.off;
+        join = JOIN_NL;
+        if (p > field.end) break;
+    }
+    node_close(e, parent);
+}
+
 
 static void cont_pop(Emit *e, Container *stk, int *depth) {
     Arena *a = e->a;
@@ -1718,6 +3174,33 @@ static void cont_pop(Emit *e, Container *stk, int *depth) {
             base[it].aux = (i16)((base[it].aux & ~AUX_LOOSE) | loose);
         }
     }
+}
+
+// A blank is not assigned to a list until the next nonblank line says which
+// item's content (or sibling) survives it. The deepest eligible list wins:
+// trailing blanks in a nested list then loosen the outer list when content
+// resumes there, without making the nested list loose.
+static void list_resolve_blank(Emit *e, Container *stk, int depth, int matched, int sibling) {
+    int owner = -1;
+    for (int k = depth - 1; k >= 0; k -= 1) {
+        if (stk[k].kind != C_LIST || !stk[k].blank_pending) continue;
+        if (owner < 0 && (matched > k + 1 || (matched == k + 1 && sibling))) owner = k;
+    }
+    for (int k = 0; k < depth; k += 1)
+        if (stk[k].kind == C_LIST) stk[k].blank_pending = 0;
+    // A marker-only item may have an indented blank before its first block.
+    // Reference definitions are invisible too: a blank after the only def in
+    // an item still separates no rendered blocks.
+    int visible = 0;
+    if (owner >= 0) {
+        const Node *nodes = (const Node *)e->a->base;
+        for (isize i = node_index(e->a, stk[owner + 1].node) + 1;
+             i < node_total(e); i = nodes[i].skip) {
+            if (nodes[i].type != NODE_REF_DEFS) { visible = 1; break; }
+        }
+    }
+    if (owner >= 0 && (sibling || visible))
+        stk[owner].node->aux |= AUX_LOOSE;
 }
 
 // ----------------------------------------------------------------------------
@@ -1754,7 +3237,15 @@ static b32 is_hr(const u8 *d, isize cs, isize le) {
     return cnt >= 3;
 }
 
-typedef struct { u64 *nl; u64 *stop; u64 *sp; u64 *brk; isize words; } NlStop;
+typedef struct { u64 *nl; u64 *stop; u64 *sp; u64 *wsnl; isize words; } NlStop;
+
+// ' ' and 0x09..0x0D as one shift rather than a compare chain. This is the set
+// CommonMark strips before a soft break and the set a Markdown.pl hard break is
+// spelled from, and it is tested once per newline in the scan below, so the
+// chain's extra compares showed up as scan throughput on line-dense input.
+#define WS_SET ((1ULL << '\t') | (1ULL << '\n') | (1ULL << '\v') | (1ULL << '\f') \
+                | (1ULL << '\r') | (1ULL << ' '))
+static inline b32 is_line_ws(u8 c) { return c < 64 && ((WS_SET >> c) & 1); }
 
 // Two per-newline bits for a 64-byte block, both derived from the same ctz walk
 // over nlw because each wants the bytes around a newline and the block is in L1
@@ -1763,24 +3254,45 @@ typedef struct { u64 *nl; u64 *stop; u64 *sp; u64 *brk; isize words; } NlStop;
 //   stop — the next byte does NOT begin a lowercase letter, so a run of such
 //          lines is provably paragraph continuation and the graf fast-path hops
 //          over it.
-//   brk  — the newline is preceded by two spaces, i.e. a Markdown.pl hard break.
-//          Sparse to the point of absent in most documents, which is the point:
-//          resolve_segs then answers "does this paragraph contain one?" with a
-//          single bits_next over a near-empty bitmap instead of walking every
-//          newline in the range and loading two bytes at each.
+//   wsnl — the newline is preceded by whitespace. Two questions hang off this
+//          one bit, and neither wants it narrower:
+//
+//          A Markdown.pl hard break is "  \n", so every hard break is here --
+//          as are line ends with one trailing space, which are not breaks. The
+//          bit is therefore a gate and not an answer: see range_has_hard_break,
+//          which settles the difference without a second bitmap. Gating
+//          emit_text_run's byte scan on this bit alone was measured at 47% of
+//          parse on hard-wrapped prose, because a false positive costs a whole
+//          paragraph's scan rather than one line's -- one stray trailing space
+//          in a 50-line paragraph opens the gate for all of it.
+//
+//          CommonMark's soft-break strip removes exactly this whitespace, so a
+//          leaf with none of these bits needs no per-line processing at all on
+//          the CM output path: with nothing to strip, a '\n' is an ordinary byte
+//          the escaper copies through. That is what TEXT_NO_WS_NL records.
+//
+//          Near-empty in real documents (0% of line ends in seven of the ten df
+//          corpus files, 1-3% in the rest), which is what makes both gates
+//          cheap: one bits_next over the range instead of walking its newlines
+//          and loading the byte before each.
+//
+//          CommonMark's other hard-break spelling, a backslash at the line
+//          ending, is deliberately NOT here. Its parity depends on the escape
+//          structure, which only the tokenizer knows -- see the '\\' arm of
+//          scan_inline -- so it needs neither this bit nor a scan.
 //
 // Pure scalar; shared by the NEON and wasm classify loops so they cannot diverge.
-static inline u64 stop_bits(const u8 *d, isize j, isize n, u64 nlw, u64 *brkw) {
-    u64 sw = 0, bw = 0, m = nlw;
+static inline u64 stop_bits(const u8 *d, isize j, isize n, u64 nlw, u64 *wsw) {
+    u64 sw = 0, ww = 0, m = nlw;
     while (m) {
         isize b = __builtin_ctzll(m);
         m &= m - 1;
         isize i = j + b;
         u8 c = (i + 1 < n) ? (u8)(d[i + 1] | 0x20) : 0;
         if (!(c >= 'a' && c <= 'z')) sw |= 1ULL << b;
-        if (i >= 2 && d[i - 1] == ' ' && d[i - 2] == ' ') bw |= 1ULL << b;
+        if (i >= 1 && is_line_ws(d[i - 1])) ww |= 1ULL << b;
     }
-    *brkw = bw;
+    *wsw = ww;
     return sw;
 }
 
@@ -1792,21 +3304,21 @@ static NlStop scan_nl_stop(String input, Arena *a) {
     r.nl = arena_alloc_tail_nozero(a, words * (isize)sizeof(u64));
     r.stop = arena_alloc_tail_nozero(a, words * (isize)sizeof(u64));
     r.sp = arena_alloc_tail_nozero(a, words * (isize)sizeof(u64));
-    r.brk = arena_alloc_tail_nozero(a, words * (isize)sizeof(u64));
-    if (!r.nl || !r.stop || !r.sp || !r.brk) { r.nl = NULL; return r; }
+    r.wsnl = arena_alloc_tail_nozero(a, words * (isize)sizeof(u64));
+    if (!r.nl || !r.stop || !r.sp || !r.wsnl) { r.nl = NULL; return r; }
     r.words = words;
     const u8 *d = input.data;
 #if defined(__aarch64__)
     r.nl[words - 1] = 0;
     r.stop[words - 1] = 0;
     r.sp[words - 1] = 0;
-    r.brk[words - 1] = 0;
+    r.wsnl[words - 1] = 0;
 #else
     for (isize w = 0; w < words; w += 1) {
         r.nl[w] = 0;
         r.stop[w] = 0;
         r.sp[w] = 0;
-        r.brk[w] = 0;
+        r.wsnl[w] = 0;
     }
 #endif
     isize j = 0;
@@ -1830,7 +3342,7 @@ static NlStop scan_nl_stop(String input, Arena *a) {
         uint8x16_t l3 = vqtbl1q_u8(lo_lut, vandq_u8(a3, nib)), h3 = vqtbl1q_u8(hi_lut, vshrq_n_u8(a3, 4));
         r.sp[j >> 6] = bits64(vtstq_u8(l0, h0), vtstq_u8(l1, h1),
                                   vtstq_u8(l2, h2), vtstq_u8(l3, h3));
-        r.stop[j >> 6] = stop_bits(d, j, n, nlw, &r.brk[j >> 6]);
+        r.stop[j >> 6] = stop_bits(d, j, n, nlw, &r.wsnl[j >> 6]);
     }
 #elif defined(__wasm_simd128__)
     v128_t nlc = wasm_i8x16_splat('\n');
@@ -1850,7 +3362,7 @@ static NlStop scan_nl_stop(String input, Arena *a) {
         r.sp[j >> 6] = wasm_bits64(
             wasm_i8x16_ne(wasm_v128_and(l0, h0), zero), wasm_i8x16_ne(wasm_v128_and(l1, h1), zero),
             wasm_i8x16_ne(wasm_v128_and(l2, h2), zero), wasm_i8x16_ne(wasm_v128_and(l3, h3), zero));
-        r.stop[j >> 6] = stop_bits(d, j, n, nlw, &r.brk[j >> 6]);
+        r.stop[j >> 6] = stop_bits(d, j, n, nlw, &r.wsnl[j >> 6]);
     }
 #endif
     for (; j < n; j += 1) {
@@ -1860,7 +3372,7 @@ static NlStop scan_nl_stop(String input, Arena *a) {
         r.nl[j >> 6] |= 1ULL << (j & 63);
         u8 c = (j + 1 < n) ? (u8)(d[j + 1] | 0x20) : 0;
         if (!(c >= 'a' && c <= 'z')) r.stop[j >> 6] |= 1ULL << (j & 63);
-        if (j >= 2 && d[j - 1] == ' ' && d[j - 2] == ' ') r.brk[j >> 6] |= 1ULL << (j & 63);
+        if (j >= 1 && is_line_ws(d[j - 1])) r.wsnl[j >> 6] |= 1ULL << (j & 63);
     }
     return r;
 }
@@ -1945,11 +3457,13 @@ static isize find_any4(const u8 *d, isize i, isize e, u8 c0, u8 c1, u8 c2, u8 c3
 // flanking (prev/next byte) is computed against the whole input, not the segment.
 
 static isize scan_inline(String input, isize off, isize len, const u64 *sp,
-                           Token *t, isize count, int at_line_start, u32 mask) {
+                           Token *t, isize count, int at_line_start, u32 mask,
+                           const Dialect *dl, int seg_has_next) {
     const u8 *d = input.data;
     isize n = input.len;
     isize hi = off + len;
     isize text_start = off, inert_until = off;
+    isize escaped_tick = -1;   // offset of a backtick a backslash escaped
     isize line_end = -1;   // cached '\n'/hi boundary for the '<' autolink scan
     int first = at_line_start;
 #define NLR_PUSH(TK) do { Token _t = (TK); \
@@ -1961,10 +3475,46 @@ static isize scan_inline(String input, isize off, isize len, const u64 *sp,
         u8 ch = d[p];
         switch (ch) {
         case '\\':
-            if (p + 1 < hi && is_escapee(d[p + 1])) {
+            if (p + 1 < hi && dl->escapee[d[p + 1]]) {
                 NLR_FLUSH();
+                // Unlike other escaped punctuation, '&' must retain its
+                // provenance: a renderer must not decode the following bytes
+                // together with it as a named or numeric entity (#14).
+                b32 raw_amp = dl->escape_amp_raw && d[p + 1] == '&';
+                if (raw_amp)
+                    NLR_PUSH(((Token){(u32)(p + 1), 1, (u8)TOK_RAW_AMP, 0, {0}}));
                 text_start = p + 1;
-                inert_until = p + 2;
+                // A backtick still has to reach the '`' arm: it may be closing a
+                // code span, whose content is taken from the raw bytes between
+                // the delimiters, so the backslash belongs to that content. Left
+                // inert it would never become a token and the span could not
+                // close. Every other escapee is inert as before.
+                if (d[p + 1] == '`') escaped_tick = p + 1;
+                else {
+                    inert_until = p + 2;
+                    if (raw_amp) text_start = p + 2;
+                }
+            } else if (dl->break_backslash &&
+                       ((p + 1 < hi && d[p + 1] == '\n') ||
+                        (p + 1 == hi && seg_has_next))) {
+                // A bare backslash at a line ending is a hard break. Reaching
+                // this arm at all is the parity test: a backslash consumed as an
+                // escape's introducer never gets here (inert_until skips its
+                // target), so `foo\\\` arrives with only the third one live.
+                // '\n' is in no escapee table, which is why the branch above
+                // declines it rather than treating the newline as escaped.
+                //
+                // Two spellings of "at a line ending" because a graf is scanned
+                // once per *segment*: contiguous prefix-free lines share one, so
+                // the '\n' is an interior byte, but a line whose indent or
+                // container prefix was stripped starts a new segment and its
+                // predecessor's '\n' sits at hi, carried by the seam token
+                // resolve_segs pushes. seg_has_next is what separates that from
+                // the paragraph's own end, where a trailing backslash is literal
+                // (#644).
+                NLR_FLUSH();
+                NLR_PUSH(((Token){(u32)p, 1, (u8)TOK_BREAK, 0, {0}}));
+                text_start = p + 1;   // the tail begins at the '\n' itself
             }
             break;
         case '`': {
@@ -1972,7 +3522,8 @@ static isize scan_inline(String input, isize off, isize len, const u64 *sp,
             isize j = p + 1;
             while (j < hi && d[j] == '`') j += 1;
             NLR_FLUSH();
-            NLR_PUSH(((Token){(u32)p, (u32)(j - p), (u8)TOK_CODE, 0, {0}}));
+            u8 fl = (p == escaped_tick) ? (u8)TOKF_ESCAPED : 0;
+            NLR_PUSH(((Token){(u32)p, (u32)(j - p), (u8)TOK_CODE, fl, {0}}));
             text_start = j;
             break;
         }
@@ -1982,10 +3533,42 @@ static isize scan_inline(String input, isize off, isize len, const u64 *sp,
             while (j < hi && d[j] == ch) j += 1;
             u8 prev = p > 0 ? d[p - 1] : 0;   // absolute: sees the real predecessor
             u8 next = j < n ? d[j] : 0;        // (dead prefix / seam '\n'), as the
-            b32 can_open = next != 0 && !char_is_space(next);   // original lex did
-            b32 can_close = prev != 0 && !char_is_space(prev);
-            b32 word_open = can_open && is_word_char(prev);
-            b32 word_close = can_close && is_word_char(next);
+            b32 can_open, can_close, word_open, word_close;
+            if (!dl->flanking_cm) {
+                can_open = next != 0 && !char_is_space(next);   // original lex did
+                can_close = prev != 0 && !char_is_space(prev);
+                word_open = can_open && is_word_char(prev);
+                word_close = can_close && is_word_char(next);
+            } else {
+                // CommonMark's left/right-flanking rules. Start and end of the
+                // run's line count as whitespace, which prev/next == 0 gives.
+                //
+                // left-flanking:  not followed by whitespace, and either not
+                //   followed by punctuation, or preceded by whitespace or
+                //   punctuation. right-flanking is the mirror.
+                u32 before = prev < 0x80 ? prev : cm_flank_before(input, p);
+                u32 after = next < 0x80 ? next : cm_flank_after(input, j);
+                b32 nsp = after == 0 || cm_flank_space(after);
+                b32 psp = before == 0 || cm_flank_space(before);
+                b32 npu = !nsp && cm_flank_punct(after);
+                b32 ppu = !psp && cm_flank_punct(before);
+                b32 left = !nsp && (!npu || psp || ppu);
+                b32 right = !psp && (!ppu || nsp || npu);
+                if (ch == '_') {
+                    // '_' additionally may not open or close intraword, which is
+                    // the rule that keeps snake_case identifiers intact.
+                    can_open = left && (!right || ppu);
+                    can_close = right && (!left || npu);
+                } else {
+                    can_open = left;
+                    can_close = right;
+                }
+                // TOKF_WORD_* drives the Markdown-only intraword scoping bound
+                // in resolve_tokens. CommonMark has no such rule -- flanking
+                // already decided everything -- so leaving these clear makes
+                // both guards there no-ops and the resolver needs no change.
+                word_open = word_close = 0;
+            }
             if (can_open || can_close) {
                 NLR_FLUSH();
                 u8 fl = (u8)((can_open ? TOKF_CAN_OPEN : 0) | (can_close ? TOKF_CAN_CLOSE : 0)
@@ -2014,12 +3597,30 @@ static isize scan_inline(String input, isize off, isize len, const u64 *sp,
             }
             isize le = line_end;
             u8 akind = 0;
-            isize alen = scan_angle(d, p, le, &akind);
-            if (alen) {
+            isize alen = scan_angle(d, p, le, &akind, dl->angle_cm);
+            // TOK_ANGLE_OPEN asks resolve_tokens for a graf-wide retry, and that
+            // costs the whole paragraph its zero-copy path. In CommonMark the
+            // grammar says whether more input could possibly help (-1); in
+            // Markdown there is no grammar, so any tag-shaped '<' retries.
+            if (alen > 0) {
                 NLR_FLUSH();
                 NLR_PUSH(((Token){(u32)p, (u32)alen, akind, 0, {0}}));
-                text_start = p + alen;
-            } else if (p + 1 < hi && d[p + 1] != ' ' && d[p + 1] != '\t' && d[p + 1] != '\n') {
+                // A code span binds tighter than a tag or an autolink, so a
+                // backtick inside the body must still be lexed -- otherwise an
+                // open span cannot find its closer there (#343, #345). Resuming
+                // at p+1 lets the body's specials become real tokens; the
+                // resolver then decides which construct wins those bytes, and
+                // skips the ones an angle token covers when it wins. Whether the
+                // span is open is future information (an opener that never
+                // closes must give the tag back), which is exactly why the
+                // tokenizer refuses to decide.
+                text_start = ((mask & IM_CODE) &&
+                              find_any4(d, p + 1, p + alen, '`', '`', '`', '`') < p + alen)
+                                 ? p + 1 : p + alen;
+            } else if (dl->angle_cm
+                           ? alen < 0
+                           : (p + 1 < hi && d[p + 1] != ' ' && d[p + 1] != '\t' &&
+                              d[p + 1] != '\n')) {
                 NLR_FLUSH();
                 NLR_PUSH(((Token){(u32)p, 1, (u8)TOK_ANGLE_OPEN, 0, {0}}));
                 text_start = p + 1;
@@ -2050,10 +3651,56 @@ static isize scan_inline(String input, isize off, isize len, const u64 *sp,
     return count;
 }
 
+// Does this range hold a Markdown.pl hard break, "  \n"? wsnl is a superset --
+// it fires on any trailing whitespace -- so this separates a real break from a
+// line that merely ends in one space. It walks the whitespace line ends rather
+// than the bytes, and only when there are any: test/cases/mobydick-hard.md has
+// 2,296 of them against 1.2 MB of text and not one real break, so this answers
+// "no" in 2,296 byte-pair loads where gating on wsnl alone scanned the document.
+static inline int range_has_hard_break(const u8 *d, const u64 *wsnl, isize lo, isize hi) {
+    if (!wsnl) return 1;   // no bitmap: cannot rule it out, let the scan decide
+    for (isize i = bits_next(wsnl, lo, hi); i < hi; i = bits_next(wsnl, i + 1, hi))
+        if (i >= 2 && d[i - 1] == ' ' && d[i - 2] == ' ') return 1;
+    return 0;
+}
+
 static void resolve_segs(Emit *e, Node *node, String input, const Seg *segs, isize s0, isize nseg,
                              int allow_break, Arena *a, Arena *scratch,
-                             const u64 *doc_sp, const u64 *brk) {
+                             const u64 *doc_sp, const u64 *nl, const u64 *wsnl,
+                             const Dialect *dl) {
     if (nseg <= 0) return;
+    // A source-contiguous leaf with no inline-special byte cannot form an
+    // inline construct. The document scan has already classified every byte;
+    // use that fact before reserving a token array and walking it twice. A
+    // single Seg may contain several soft-wrapped lines (the paragraph hop
+    // extends it), so use the normal text emitter to preserve JOIN_NL and hard
+    // breaks. Disjoint segments still need the tokenizer's seam handling.
+    if (nseg == 1 && doc_sp) {
+        Seg sg = segs[s0];
+        isize lo = sg.off, hi = lo + sg.len;
+        if (bits_next(doc_sp, lo, hi) == hi) {
+            BSTAT(graf_plain, 1);
+            BSTAT(graf_plain_bytes, hi - lo);
+            while (lo < hi && (input.data[lo] == ' ' || input.data[lo] == '\t')) lo += 1;
+            while (hi > lo && (input.data[hi - 1] == ' ' || input.data[hi - 1] == '\t')) hi -= 1;
+            if (lo < hi) {
+                int ws_at_nl = !wsnl || bits_next(wsnl, lo, hi) < hi;
+                Parser pp = {0};
+                pp.e = e;
+                pp.gd = input.data;
+                pp.doc = input.data;
+                pp.arena = a;
+                pp.nl = nl;
+                pp.multiline = nl && bits_next(nl, lo, hi) < hi;
+                pp.ws_at_nl = ws_at_nl;
+                pp.allow_break = allow_break && ws_at_nl &&
+                                 range_has_hard_break(input.data, wsnl, lo, hi);
+                emit_text_run(&pp, input.data, lo, hi);
+            }
+            BSTAT(graf_single, 1);
+            return;
+        }
+    }
     isize sum = 0;
     for (isize s = 0; s < nseg; s += 1) sum += segs[s0 + s].len;
     Arena *sa = scratch ? scratch : a;
@@ -2068,7 +3715,8 @@ static void resolve_segs(Emit *e, Node *node, String input, const Seg *segs, isi
             isize nlpos = pr->off + pr->len; // the '\n' that ended the prior line
             t[count++] = (Token){(u32)nlpos, 1, (u8)TOK_TEXT, (u8)TOKF_SEAM, {0}};
         }
-        count = scan_inline(input, sg->off, sg->len, doc_sp, t, count, s > 0, IM_ALL);
+        count = scan_inline(input, sg->off, sg->len, doc_sp, t, count, s > 0, dl->inline_mask, dl,
+                            s + 1 < nseg);
     }
     Graf g = {input.data, 0, t, count, input.len, doc_sp};
 
@@ -2096,7 +3744,7 @@ static void resolve_segs(Emit *e, Node *node, String input, const Seg *segs, isi
             }
             leaf_sp(buf, bn, lsp);
             String cb = {buf, bn};
-            isize c2 = scan_inline(cb, 0, bn, lsp, t, 0, 0, IM_ALL);
+            isize c2 = scan_inline(cb, 0, bn, lsp, t, 0, 0, dl->inline_mask, dl, 0);
             g = (Graf){buf, 0, t, c2, bn, lsp};
             copied = 1;
             BSTAT(graf_multi, 1);
@@ -2105,24 +3753,37 @@ static void resolve_segs(Emit *e, Node *node, String input, const Seg *segs, isi
     }
     BSTAT(graf_zc, nseg > 1 && !copied);
 
-    // Hard-break gate: emit_text_run's per-byte scan only pays off when the
-    // paragraph's source range actually holds a "  \n", so establish that up
-    // front off the hard-break bitmap scan_nl_stop built (see stop_bits). One
-    // query answers it, because the bitmap already encodes the two-space test
-    // per newline -- walking the range's newlines here and loading d[q-1]/d[q-2]
-    // at each cost 10% of parse on hard-wrapped prose, where paragraphs are many
-    // short lines and the answer is almost always "no".
+    // Does any line end in this leaf carry whitespace? One query off the bitmap
+    // scan_nl_stop built (see stop_bits), answering two questions at once.
     //
-    // A '\n' at hi (the range's own terminator) is excluded, so a break on the
-    // paragraph's last line does not count -- same bound as when this ran as a
-    // post-pass. The copy path preserves each seg's trailing spaces and puts a
-    // real '\n' at the seam, so a break present in the copy is always present in
-    // the document range too: no missed hit.
-    int hard_break = 0;
-    if (allow_break && brk) {
-        isize lo = segs[s0].off, hi = segs[s0 + nseg - 1].off + segs[s0 + nseg - 1].len;
-        hard_break = bits_next(brk, lo, hi) < hi;
-    }
+    // It gates emit_text_run's per-byte hard-break scan, which only pays off
+    // when the range holds a "  \n" -- walking the range's newlines here and
+    // loading the bytes before each cost 10% of parse on hard-wrapped prose,
+    // where paragraphs are many short lines and the answer is almost always
+    // "no". The bit is a superset of "  \n", so the gate lets through a
+    // paragraph whose only trailing whitespace is a single space; that scan
+    // counts the spaces itself and emits nothing, which is why the bitmap does
+    // not need the narrower test.
+    //
+    // And it settles the CommonMark soft-break strip for every text node in the
+    // leaf: no whitespace before a line end means nothing to strip, so no
+    // per-line processing at all downstream (TEXT_NO_WS_NL).
+    //
+    // A '\n' at hi (the range's own terminator) is excluded, so whitespace on
+    // the paragraph's last line does not count -- same bound as when the break
+    // scan ran as a post-pass. The copy path preserves each seg's trailing
+    // spaces and puts a real '\n' at the seam, so whitespace present in the copy
+    // is always present in the document range too: no missed hit.
+    isize lo = segs[s0].off, hi = segs[s0 + nseg - 1].off + segs[s0 + nseg - 1].len;
+    int ws_at_nl = !wsnl || bits_next(wsnl, lo, hi) < hi;
+    int hard_break = allow_break && ws_at_nl && range_has_hard_break(input.data, wsnl, lo, hi);
+    // Does this leaf hold a line end at all? Asked once here off the same bitmap,
+    // rather than once per text run inside it: a run is flushed at every
+    // construct boundary, so a link-dense paragraph has many, and on a document
+    // of one-line paragraphs every one of those scans would find nothing. A
+    // single-line graf's own newline sits at hi, outside the range, so this is
+    // false exactly when no chunk can need splitting.
+    int multiline = nl && bits_next(nl, lo, hi) < hi;
 
     graf_trim(&g);
     Parser pp = {0};
@@ -2130,16 +3791,20 @@ static void resolve_segs(Emit *e, Node *node, String input, const Seg *segs, isi
     pp.arena = a;
     pp.scratch = sa;
     pp.allow_break = hard_break;
+    pp.dl = dl;
     pp.doc = input.data;
     pp.gd = g.D;
     // Only the copy path needs translation; zero-copy grafs slice the document
     // already, and a NULL segs makes p_doc/emit_slice the identity.
     pp.segs = copied ? segs + s0 : NULL;
     pp.nseg = copied ? nseg : 0;
-    resolve_tokens(&pp, node, g, IM_ALL);
+    pp.nl = nl;
+    pp.multiline = multiline;
+    pp.ws_at_nl = ws_at_nl;
+    resolve_tokens(&pp, node, g, dl->inline_mask);
 }
 
-static int atx(String rest, int *level, isize *hs, isize *he) {
+static int atx(String rest, int *level, isize *hs, isize *he, const Dialect *dl) {
     isize i = 0;
     while (i < rest.len && i < 3 && rest.data[i] == ' ') i += 1; // <=3 lead spaces
     isize h = i;
@@ -2151,40 +3816,87 @@ static int atx(String rest, int *level, isize *hs, isize *he) {
     while (cs < rest.len && (rest.data[cs] == ' ' || rest.data[cs] == '\t')) cs += 1;
     isize ce = rest.len;
     while (ce > cs && (rest.data[ce - 1] == ' ' || rest.data[ce - 1] == '\t')) ce -= 1;
-    while (ce > cs && rest.data[ce - 1] == '#') ce -= 1;
-    while (ce > cs && (rest.data[ce - 1] == ' ' || rest.data[ce - 1] == '\t')) ce -= 1;
+    isize r = ce;
+    while (r > cs && rest.data[r - 1] == '#') r -= 1;
+    // CommonMark's closing sequence must be preceded by whitespace, or be the
+    // whole content: `# foo#` keeps its '#'. Markdown.pl's _DoHeaders strips any
+    // trailing run, which is what the default dialect keeps. An escaped `\#` is
+    // not special here -- the run simply isn't whitespace-preceded, and the
+    // backslash resolves later with every other inline escape.
+    if (r < ce && (!dl->atx_close_cm || r == cs ||
+                   rest.data[r - 1] == ' ' || rest.data[r - 1] == '\t')) {
+        ce = r;
+        while (ce > cs && (rest.data[ce - 1] == ' ' || rest.data[ce - 1] == '\t')) ce -= 1;
+    }
     *level = (int)run;
     *hs = cs;
     *he = ce;
     return 1;
 }
 
+// A list marker, or `len == 0` for none.
+typedef struct {
+    isize len;    // core marker plus first whitespace byte, if present
+    u8 ordered;
+    u8 delim;     // the bullet char, or an ordered marker's '.' / ')'
+    u8 digits;    // ordered: how many leading digits, 1-9
+    u8 is_one;    // ordered: the number is exactly 1
+    u8 empty;     // CM: marker with no content after its optional padding
+} ListMarker;
+
 // First-byte reject up front: this runs on every line through three call sites
 // (the list opener, block_starter, list_interrupts), and no marker can begin with
 // anything but a bullet char or a digit. Without it a letter-start line -- 64-80%
 // of prose lines -- pays the bullet compares, the digit loop and its exit test to
 // reach the same answer.
-static isize list_marker(String content, int *ordered, u8 *bullet_ch, int *is_one) {
-    if (content.len < 2) return 0;  // shortest marker is "- "; "1. " needs 3
+//
+// CommonMark additions all live behind `list_cm`: Markdown.pl's marker regex
+// is `\d+\.`, so `)` is not a delimiter there, there is no cap on the digit
+// count, the number itself carries no meaning (Gruber: "the actual numbers
+// you use ... have no effect on the HTML output"), and a marker without
+// following whitespace does not make an empty item.
+static ListMarker list_marker(String content, const Dialect *dl) {
+    ListMarker m = {0};
+    if (!content.len) return m;
     u8 f = content.data[0];
     if (f == '-' || f == '*' || f == '+') {
-        if (content.data[1] != ' ' && content.data[1] != '\t') return 0;
-        *ordered = 0;
-        *bullet_ch = f;
-        *is_one = 0;
-        return 2;
+        if (content.len == 1) {
+            if (!dl->list_cm) return m;
+            m.len = 1;
+            m.empty = 1;
+        } else {
+            if (content.data[1] != ' ' && content.data[1] != '\t') return m;
+            m.len = 2;
+        }
+        m.delim = f;
+        goto content_check;
     }
-    if (!char_is_digit(f)) return 0;
+    if (!char_is_digit(f)) return m;
     isize i = 0;
     while (i < content.len && char_is_digit(content.data[i])) i += 1;
-    if (i > 0 && i + 1 < content.len && content.data[i] == '.' &&
-        (content.data[i + 1] == ' ' || content.data[i + 1] == '\t')) {
-        *ordered = 1;
-        *bullet_ch = 0;
-        *is_one = (i == 1 && content.data[0] == '1');
-        return i + 2;
+    // CommonMark allows at most 9 digits, so `1234567890.` is a paragraph.
+    if (dl->list_cm && i > 9) return m;
+    if (i >= content.len || (!dl->list_cm && i + 1 >= content.len)) return m;
+    u8 delim = content.data[i];
+    if (delim != '.' && !(delim == ')' && dl->list_cm)) return m;
+    if (i + 1 == content.len) {
+        m.len = i + 1;
+        m.empty = 1;
+    } else {
+        if (content.data[i + 1] != ' ' && content.data[i + 1] != '\t') return m;
+        m.len = i + 2;
     }
-    return 0;
+    m.ordered = 1;
+    m.delim = delim;
+    m.digits = (u8)i;
+    m.is_one = (u8)(i == 1 && content.data[0] == '1');
+content_check:
+    if (dl->list_cm) {
+        isize j = m.len;
+        while (j < content.len && (content.data[j] == ' ' || content.data[j] == '\t')) j += 1;
+        m.empty = j == content.len;
+    }
+    return m;
 }
 
 // Minimum short prefix that may continue this item. Four-space/tab prefixes keep
@@ -2194,7 +3906,7 @@ static isize list_marker(String content, int *ordered, u8 *bullet_ch, int *is_on
 // walked those bytes, so it answers rather than the run being re-scanned here.
 static u8 list_partial_indent(String line, isize marker_start, isize marker_len, b32 lead_tab) {
     if (lead_tab) return 4;
-    isize i = marker_start + marker_len; // >= 2: the shortest marker is "- "
+    isize i = marker_start + marker_len; // Markdown always requires a separator
     if (line.data[i - 1] == '\t') return 4;
     while (i < line.len && (line.data[i] == ' ' || line.data[i] == '\t')) {
         if (line.data[i] == '\t') return 4;
@@ -2204,16 +3916,63 @@ static u8 list_partial_indent(String line, isize marker_start, isize marker_len,
     return (u8)(i < 4 ? i : 4);
 }
 
-// A fence opener: 3+ backticks with no further backtick after the run (the info
-// string may not contain one). Shared by block_starter and quote_breakout.
-static int fence_opener(String content, isize rcs) {
-    if (content.len == 0 || content.data[0] != '`' || rcs != 0) return 0;
+typedef struct { u8 indent; IndentCursor content; } CmListStart;
+
+// CM's item continuation is measured from the start of this container level,
+// not from the physical beginning of the line. A 1-4-column padding run is
+// consumed in full; a longer run contributes just one column, leaving its
+// remainder as content (possibly the rest of a tab). A marker-only item has
+// the same one-column indent but no initial content to dispatch.
+static CmListStart cm_list_start(String line, IndentCursor base,
+                                 isize marker_off, ListMarker m) {
+    isize core = m.ordered ? m.digits + 1 : 1;
+    // At column zero a marker followed by one ASCII space advances byte
+    // offsets and columns equally: no tab/padding walk is needed.
+    isize sep = marker_off + core;
+    if (base.column == 0 && !base.partial_tab && !m.empty && sep + 1 < line.len &&
+        line.data[sep] == ' ' && line.data[sep + 1] != ' ' &&
+        line.data[sep + 1] != '\t') {
+        isize k = base.off;
+        while (k < marker_off && line.data[k] == ' ') k += 1;
+        if (k == marker_off) {
+            isize n = sep + 1 - base.off;
+            base.off += n;
+            base.column += n;
+            return (CmListStart){(u8)n, base};
+        }
+    }
+    IndentCursor cur = base;
+    cm_cursor_bytes(&cur, line.data, line.len, marker_off - cur.off);
+    cm_cursor_bytes(&cur, line.data, line.len, core);
+    IndentCursor all = cur;
+    cm_cursor_indent(&all, line.data, line.len);
+    isize pad = all.column - cur.column;
+    if (!m.empty && pad <= 4) cur = all;
+    else if (pad > 0) (void)cm_cursor_columns(&cur, line.data, line.len, 1);
+    isize indent = cur.column - base.column;
+    if (pad == 0) indent += 1; // marker-only, no physical padding to consume
+    return (CmListStart){(u8)indent, cur};
+}
+
+// A fence opener: 3+ of the fence character. A backtick fence's info string may
+// not contain a backtick (CommonMark's rule, and what lets the opener be
+// recognized in one pass); a tilde fence's may contain anything. Shared by
+// block_starter and quote_breakout. Returns the fence character, or 0 for none,
+// so the caller can require the closer to match it.
+static u8 fence_opener(String content, isize rcs, const Dialect *d) {
+    if (content.len == 0) return 0;
+    if (rcs != 0 && !d->fence_indentable) return 0;
+    u8 c = content.data[0];
+    if (c == '`' ? !d->fence_backtick : !(c == '~' && d->fence_tilde)) return 0;
     isize i = 0;
-    while (i < content.len && content.data[i] == '`') i += 1;
+    while (i < content.len && content.data[i] == c) i += 1;
     if (i < 3) return 0;
-    isize j = i;
-    while (j < content.len && content.data[j] != '`') j += 1;
-    return j >= content.len;
+    if (c == '`') {
+        isize j = i;
+        while (j < content.len && content.data[j] != '`') j += 1;
+        if (j < content.len) return 0;
+    }
+    return c;
 }
 
 // Lines that end a lazily-continued paragraph whose blockquote prefix is gone.
@@ -2225,42 +3984,117 @@ static int fence_opener(String content, isize rcs) {
 //   - list markers: `> a\n- b` keeps the literal `- b`, which is what .pl does
 //     (its _DoLists needs a blank line before a list, so the stripped `a\n- b` is
 //     one paragraph). Matching .pl here is the point.
-//   - ATX: `> a\n# h` stays literal. cmark ejects the heading, .pl keeps it inside
-//     the quote, mausmark does neither -- open, recorded in cmark-todo.md.
+//   - ATX: Markdown keeps `> a\n# h` literal, as .pl does. CommonMark uses
+//     block_starter instead and ejects the heading.
 //   - setext underlines: `> Foo\n===` is a lazy continuation in cmark and mausmark
 //     already agrees. Only .pl breaks out, via _DoHeaders running before
 //     _DoBlockQuotes, which underlines the raw `> Foo` line -- marker included.
 //     Adding an arm here would import that bug.
-static int quote_breakout(String content, isize rcs, const u8 *d, isize abs_cs, isize le) {
+static int quote_breakout(String content, isize rcs, const u8 *d, isize abs_cs, isize le,
+                          const Dialect *dl) {
     if (content.len == 0 || rcs >= 4) return 0;
     u8 f = content.data[0];
     if ((f == '-' || f == '*' || f == '_') && is_hr(d, abs_cs, le)) return 1;
-    return fence_opener(content, rcs);
+    return fence_opener(content, rcs, dl) != 0;
 }
 
-static int block_starter(String content, isize rcs, const u8 *d, isize abs_cs, isize le) {
+static int block_starter(String content, isize rcs, const u8 *d, isize abs_cs, isize le,
+                         const Dialect *dl) {
     if (content.len == 0 || rcs >= 4) return 0;
     u8 f = content.data[0];
     if (f == '>') return 1;                              // TOK_QUOTE
     if ((f == '-' || f == '*' || f == '_') && is_hr(d, abs_cs, le)) return 1; // TOK_HR
-    { int lvl; isize hs, he; if (f == '#' && atx(content, &lvl, &hs, &he)) return 1; } // TOK_ATX
-    { int o, one; u8 bc; if (list_marker(content, &o, &bc, &one)) return 1; } // BULLET/ORDERED
-    return fence_opener(content, rcs);                   // TOK_FENCE
+    { int lvl; isize hs, he; if (f == '#' && atx(content, &lvl, &hs, &he, dl)) return 1; } // TOK_ATX
+    if (list_marker(content, dl).len) return 1;           // BULLET / ORDERED
+    return fence_opener(content, rcs, dl) != 0;          // TOK_FENCE
 }
 
-static int list_interrupts(String content) {
-    int o = 0, one = 0; u8 bc = 0;
-    isize m = list_marker(content, &o, &bc, &one);
-    if (!m) return 0;
-    isize i = m;
+static int list_interrupts(String content, const Dialect *dl) {
+    ListMarker m = list_marker(content, dl);
+    if (!m.len) return 0;
+    isize i = m.len;
     while (i < content.len && (content.data[i] == ' ' || content.data[i] == '\t')) i += 1;
-    if (i >= content.len) return 0; // empty item does not interrupt
-    if (o && !one) return 0;        // only "1." interrupts
+    if (i >= content.len) return 0;       // empty item does not interrupt
+    if (m.ordered && !m.is_one) return 0; // only "1." interrupts
+    return 1;
+}
+
+// CommonMark's paragraph-interruption set: a block start on the line after an
+// open paragraph ends that paragraph instead of continuing it. Original Markdown
+// has no such rule -- a depth-0 paragraph is blank-delimited and swallows glued
+// block starters as literal text, which is Markdown.pl's behaviour -- so this is
+// CommonMark-only. Lists interrupt in *both* dialects and are tested separately
+// by the caller (list_interrupts), which already carries CommonMark's two
+// restrictions on them.
+//
+// Deliberately absent, because CommonMark excludes them too:
+//   - an indented code block, which is why rcs >= 4 rejects. A tab in the
+//     leading run is 4 columns however few bytes it is, hence lead_tab.
+//   - an HTML block of type 7 (any complete tag alone on a line).
+//   - a link reference definition.
+//   - a setext underline, handled before the ordinary interruption checks both
+//     on fresh lines and within an open CommonMark paragraph.
+//
+// Every member's first byte is a non-letter, which is what keeps the caller's
+// soft-wrap hop sound: `stop` marks each newline whose next byte is not an ASCII
+// letter, so a hopped run can never contain one of these lines.
+static int para_interrupts_cm(String content, isize rcs, b32 lead_tab, const u8 *d,
+                              isize abs_cs, isize le, const Dialect *dl) {
+    if (content.len == 0 || rcs >= 4 || lead_tab) return 0;
+    u8 f = content.data[0];
+    if (f == '>') return 1;
+    if ((f == '-' || f == '*' || f == '_') && is_hr(d, abs_cs, le)) return 1;
+    { int lvl; isize hs, he; if (f == '#' && atx(content, &lvl, &hs, &he, dl)) return 1; }
+    // Use the same seven-type classifier as the block opener, with the open
+    // paragraph supplied so type 7 cannot interrupt. The older Markdown-only
+    // tag list misses </td> (#148), leaving it inside the preceding paragraph.
+    if (f == '<' && html_block_type_cm(content, 1)) return 1;
+    return fence_opener(content, rcs, dl) != 0;
+}
+
+static void close_container_html(Emit *e, Node *html, String pending, int type) {
+    // A type 1-5 block owns a final blank line too, even at EOF or when its
+    // container ends. Prefer its source newline; at EOF without one, record the
+    // same virtual line end using the existing JOIN_NL child representation.
+    b32 final_blank = type <= 5 && is_blank(pending);
+    b32 source_nl = final_blank && pending.data + pending.len < e->doc + e->doc_len &&
+                    pending.data[pending.len] == '\n';
+    emit_capped(e, (String){pending.data, pending.len + source_nl}, (u8)NODE_TEXT, (u8)JOIN_NONE);
+    if (final_blank && !source_nl) NODE_APPEND(node_create_join(e, (String){0}, JOIN_NL));
+    node_close(e, html);
+}
+
+// Cold continuation of an HTML block inside a CommonMark container. Return 1
+// when this line belongs to the block. On a blank-line or prefix break close it
+// and let the caller reprocess the line as a normal block line instead.
+static __attribute__((noinline)) b32 container_html_line(Emit *e, String rest, int matched,
+    const Container *stk, Node **open, String *pending, int depth, int type, String ender) {
+    b32 blank = is_blank(rest);
+    // An unprefixed blank still belongs to a list item if all surrounding
+    // blockquote markers matched. A missing blockquote marker ends the block.
+    b32 prefix_broke = matched < depth &&
+        !(blank && quote_count(stk, matched) >= quote_count(stk, depth));
+    if (prefix_broke || ((type == 6 || type == 7) && blank)) {
+        close_container_html(e, *open, *pending, type);
+        *open = NULL;
+        return 0;
+    }
+    // The pending line's physical newline is contiguous with its source slice;
+    // the current line begins after its container prefix.
+    emit_capped(e, (String){pending->data, pending->len + 1}, (u8)NODE_TEXT, (u8)JOIN_NONE);
+    *pending = rest;
+    b32 done = type == 1 ? line_has_rawtext_close(rest)
+        : (type >= 2 && type <= 5 && line_has_ender(rest, ender));
+    if (done) {
+        close_container_html(e, *open, rest, type);
+        *open = NULL;
+    }
     return 1;
 }
 
 static Node *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
-                           const u64 *doc_sp, const u64 *brk, Arena *a, Arena *scratch) {
+                           const u64 *doc_sp, const u64 *wsnl,
+                           Arena *a, Arena *scratch, const Dialect *dl) {
     const u8 *d = input.data;
     isize n = input.len;
     Node *doc = node_create(e, NODE_DOC);
@@ -2279,20 +4113,42 @@ static Node *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
     isize para_s0 = 0;
     Node *code = NULL;                      // open indented code block
     int code_blanks = 0;                    // pending interior blanks
+    isize code_blank_off = 0;               // where that pending run starts
+    b32 code_blank_top = 0;                 // ...and whether it is prefix-free
     // Open fenced block: a backtick code fence, or a custom block (a lone '{'
     // line, closed by a lone '}' line). Both are the same shape -- opener line,
     // raw content lines, closer line -- so they share one slot and one per-line
-    // check. fence_count is the opener's tick count, or 0 for a custom block.
+    // check. fence_count is the opener's fence run length, or 0 for a custom block.
     Node *fence = NULL;
-    int fence_depth = 0, fence_blanks = 0, fence_count = 0;
+    int fence_depth = 0, fence_count = 0;
+    u8 fence_char = 0;   // the opener's fence character; the closer must match it
+    isize fence_indent = 0; // the opener's own indent in columns: each content
+                             // line gives up to this many leading columns back
+    // CommonMark raw HTML inside a container is assembled one source-backed
+    // line at a time: its physical container prefix must not become HTML text.
+    // Keep the last line pending so its terminating '\n' is included only if a
+    // following line actually belongs to the block.
+    Node *container_html = NULL;
+    String html_line = {0}, html_ender = {0};
+    int html_depth = 0, html_type = 0;
+    b32 indent_cm = dl->indent_cm;
     void *sb = scratch->ptr;
 
 #define CUR      (depth > 0 ? stk[depth - 1].node : doc)
 #define FLUSH_PARA() do { \
     if (para) { scratch->ptr = sb; \
-        resolve_segs(e, para, input, pseg, para_s0, np - para_s0, 1, a, scratch, doc_sp, brk); \
+        resolve_segs(e, para, input, pseg, para_s0, np - para_s0, 1, a, scratch, doc_sp, nl, wsnl, dl); \
         node_close(e, para); /* close: inline children resolved */ \
         para = NULL; } } while (0)
+// Reuse the open paragraph's position in the flat preorder AST. Its inline
+// children have not been emitted yet, so a multi-line source range can become
+// one heading without splicing any nodes.
+#define SETEXT_PARA(lvl) do { \
+    para->type = NODE_HEADER; para->level = (u8)(lvl); scratch->ptr = sb; \
+    resolve_segs(e, para, input, pseg, para_s0, np - para_s0, 1, \
+                 a, scratch, doc_sp, nl, wsnl, dl); \
+    node_close(e, para); para = NULL; \
+} while (0)
 
     isize pos = 0;
     while (pos < n) {
@@ -2302,8 +4158,23 @@ static Node *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
         isize adv = le < n ? le + 1 : n; // next line start
 
         isize off = 0;
-        int matched = depth > 0 ? match_prefix(stk, depth, line, &off) : 0;
+        IndentCursor cursor;
+        b32 cursor_live = 0;
+        int matched = 0;
+        if (depth > 0) {
+            if (indent_cm) {
+                cursor = (IndentCursor){0};
+                cursor_live = 1;
+                matched = match_prefix_cm(stk, depth, line, &cursor);
+                off = cursor.off;
+            } else {
+                matched = match_prefix(stk, depth, line, &off);
+            }
+        }
         String rest = {line.data + off, line.len - off};
+
+        if (container_html && container_html_line(e, rest, matched, stk, &container_html,
+              &html_line, html_depth, html_type, html_ender)) { pos = adv; continue; }
 
         // ---- open fenced block: raw content until the closing fence -----------
         if (fence) {
@@ -2312,8 +4183,14 @@ static Node *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                 while (k < rest.len && rest.data[k] == ' ') k += 1;
                 isize i = k;
                 b32 closing;
-                if (fence_count) {              // backtick fence: >= opener's ticks
-                    while (i < rest.len && rest.data[i] == '`') i += 1;
+                // Four or more leading spaces makes the line indented content,
+                // never a closer -- otherwise `    ```` inside a block would end
+                // it instead of being code (#137).
+                if (fence_count && k >= 4) closing = 0;
+                else if (fence_count) {         // code fence: >= opener's run,
+                    // and of the same character -- a `~~~` block is not closed
+                    // by backticks, nor the reverse.
+                    while (i < rest.len && rest.data[i] == fence_char) i += 1;
                     closing = (i - k) >= fence_count;
                 } else {                        // custom block: a lone '}'
                     closing = i < rest.len && rest.data[i] == '}';
@@ -2321,13 +4198,27 @@ static Node *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                 }
                 for (isize j = i; closing && j < rest.len; j += 1)
                     if (rest.data[j] != ' ' && rest.data[j] != '\t') closing = 0;
-                if (closing) { node_close(e, fence); fence = NULL; fence_blanks = 0; pos = adv; continue; }
-                if (rest.len == 0) { fence_blanks += 1; pos = adv; continue; }
-                while (fence_blanks > 0) {
+                if (closing) { node_close(e, fence); fence = NULL; pos = adv; continue; }
+                // A blank is interior content and is emitted as it is seen. It is
+                // NOT deferred: a fence's extent is its closer, so unlike
+                // indented code -- where the blank run *is* the terminator and
+                // dropping a trailing one is correct -- no state under which a
+                // fence's blank should be discarded exists. Deferring it cost
+                // every blank run that a closer, a prefix break or EOF ended
+                // (#318).
+                if (rest.len == 0) {
                     NODE_APPEND(node_create_join(e, (String){0}, JOIN_NL));
-                    fence_blanks -= 1;
+                    pos = adv;
+                    continue;
                 }
-                String chunk = {rest.data, rest.len};
+                // An indented opener dedents its content by its own indent, but
+                // only as far as each line actually goes: `   ```` over a line
+                // indented 4 keeps one space (#131-#133). A tab stops the scan
+                // rather than being split -- the spec's column rule would need
+                // the partial-tab cursor, and no fence example exercises it.
+                isize ded = 0;
+                while (ded < fence_indent && ded < rest.len && rest.data[ded] == ' ') ded += 1;
+                String chunk = {rest.data + ded, rest.len - ded};
                 if (le < n) chunk.len += 1; // adopt the source '\n'
                 emit_capped(e, chunk, (u8)NODE_TEXT, (u8)JOIN_NONE);
                 if (le >= n) NODE_APPEND(node_create_join(e, (String){0}, JOIN_NL));
@@ -2337,18 +4228,24 @@ static Node *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
             // Under-matched prefix: a blank is an interior blank (fence spans
             // it); a non-blank under-match means the prefix broke — close and
             // reprocess the line below.
-            if (is_blank(rest)) { fence_blanks += 1; pos = adv; continue; }
+            if (is_blank(rest) &&
+                quote_count(stk, matched) >= quote_count(stk, fence_depth)) {
+                // A blank does not close a list item, so an under-matched blank
+                // inside one is still interior fence content. A dropped
+                // blockquote marker does close the quote, and the fence with it
+                // (#128) -- fall through so the blank branch below pops it.
+                NODE_APPEND(node_create_join(e, (String){0}, JOIN_NL));
+                pos = adv;
+                continue;
+            }
             node_close(e, fence); // close: fenced block done
             fence = NULL;
-            fence_blanks = 0;
         }
 
         // ---- blank line: flush; close blockquotes we no longer match ----------
         if (is_blank(rest)) {
             FLUSH_PARA();
-            int mq = 0, oq = 0;
-            for (int k = 0; k < matched; k += 1) mq += stk[k].kind == C_QUOTE;
-            for (int k = 0; k < depth; k += 1) oq += stk[k].kind == C_QUOTE;
+            int mq = quote_count(stk, matched), oq = quote_count(stk, depth);
             if (mq < oq) {
                 int seen = 0, target = 0;
                 for (int k = 0; k < depth; k += 1)
@@ -2358,15 +4255,41 @@ static Node *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                 code = NULL;
                 code_blanks = 0;
             } else if (code) {
+                if (code_blanks == 0) { code_blank_off = pos; code_blank_top = depth == 0; }
                 code_blanks += 1; // indented code suspends across blanks
             }
-            // Remember the blank for the innermost list: ratified as interior
-            // (=> loose) if more content follows, dropped at close otherwise.
-            for (int k = depth - 1; k >= 0; k -= 1) {
-                if (stk[k].kind == C_LIST) { stk[k].blank_pending = 1; break; }
+            if (indent_cm) {
+                for (int k = 0; k < depth; k += 1) {
+                    if (stk[k].kind == C_ITEM && matched <= k &&
+                        node_total(e) == node_index(e->a, stk[k].node) + 1)
+                        stk[k].empty_blank_break = 1;
+                    if (stk[k].kind != C_LIST) continue;
+                    // A blank explicitly inside a nested blockquote belongs to
+                    // that quote; it cannot loosen its containing list (#320).
+                    int in_quote = 0;
+                    for (int q = k + 1; q < matched; q += 1)
+                        if (stk[q].kind == C_QUOTE) { in_quote = 1; break; }
+                    if (!in_quote) stk[k].blank_pending = 1;
+                }
+            } else {
+                // Markdown's existing list-blank rule is a separate dialect.
+                for (int k = depth - 1; k >= 0; k -= 1) {
+                    if (stk[k].kind == C_LIST) { stk[k].blank_pending = 1; break; }
+                }
             }
             pos = adv;
             continue;
+        }
+
+        if (indent_cm) {
+            for (int k = 0; k < matched; k += 1) {
+                if (stk[k].kind != C_ITEM || !stk[k].empty_blank_break) continue;
+                cursor = (IndentCursor){0};
+                matched = match_prefix_cm(stk, k, line, &cursor);
+                off = cursor.off;
+                rest = (String){line.data + off, line.len - off};
+                break;
+            }
         }
 
         // ---- unmatched containers: sibling item / lazy continuation / close ---
@@ -2379,10 +4302,32 @@ static Node *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                 cs0 += 1;
             }
             String c0 = {rest.data + cs0, rest.len - cs0};
-            int mo = 0, mone = 0; u8 mbc = 0;
-            isize mlen = c0.len ? list_marker(c0, &mo, &mbc, &mone) : 0;
-            if (uc->kind == C_ITEM && mlen && !is_hr(d, (isize)(c0.data - d), le)) {
-                u8 partial_indent = list_partial_indent(rest, cs0, mlen, cs0_tab);
+            isize cs0col = cs0;
+            if (indent_cm && cs0_tab) {
+                IndentCursor lead = cursor;
+                cm_cursor_bytes(&lead, line.data, line.len,
+                                (isize)(c0.data - line.data) - lead.off);
+                cs0col = lead.column - cursor.column;
+            }
+            ListMarker mk = c0.len ? list_marker(c0, dl) : (ListMarker){0};
+            int sibling = uc->kind == C_ITEM && mk.len && !is_hr(d, (isize)(c0.data - d), le);
+            if (sibling && indent_cm && cs0col > 3) sibling = 0;
+            // CommonMark: a list is a run of items of the *same* type, so a
+            // changed bullet character or ordered delimiter ends it and starts
+            // another. Declining the sibling branch is the whole implementation
+            // -- the fall-through below already pops the item and its list, and
+            // the list opener then makes a fresh one. Markdown.pl continues the
+            // list whatever the marker, which the Markdown dialect keeps.
+            if (sibling && dl->list_cm) {
+                // A C_ITEM is always pushed directly onto its C_LIST, so the
+                // list is the entry below the one match_prefix stopped at.
+                const Node *ln = stk[matched - 1].node;
+                if (((ln->aux & AUX_ORDERED) != 0) != (mk.ordered != 0) ||
+                    (u8)ln->level != mk.delim) sibling = 0;
+            }
+            if (indent_cm) list_resolve_blank(e, stk, depth, matched, sibling);
+            if (sibling) {
+                u8 partial_indent = indent_cm ? 4 : list_partial_indent(rest, cs0, mk.len, cs0_tab);
                 // Sibling item: any marker continues the same list (Markdown.pl).
                 // HR guard: `* * *` / `- - -` parse as a marker + content but are
                 // thematic breaks (HR wins over bullet), not sibling items.
@@ -2400,18 +4345,26 @@ static Node *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                 Node *item = node_create(e, NODE_LIST_ITEM);
                 if (!item) { pos = adv; continue; }
                 NODE_APPEND(item);
-                stk[depth++] = (Container){C_ITEM, 0, partial_indent, item};
-                rest = (String){c0.data + mlen, c0.len - mlen};
+                if (indent_cm) {
+                    CmListStart start = cm_list_start(line, cursor, (isize)(c0.data - line.data), mk);
+                    stk[depth++] = (Container){C_ITEM, 0, partial_indent, start.indent, 0, item};
+                    cursor = start.content;
+                    cursor_live = 1;
+                } else {
+                    stk[depth++] = (Container){C_ITEM, 0, partial_indent, 0, 0, item};
+                }
+                if (mk.empty) { pos = adv; continue; }
+                rest = indent_cm ? (String){line.data + cursor.off, line.len - cursor.off}
+                                 : (String){c0.data + mk.len, c0.len - mk.len};
                 goto redispatch;
             }
-            // Does this prefix-less line end the open paragraph? A dropped
-            // blockquote marker is more forgiving than a dropped item indent: only
-            // a line that cannot be prose breaks out (quote_breakout), where an
-            // under-indented item takes the full block_starter set.
+            // Does this prefix-less line end the open paragraph? Markdown keeps
+            // the narrower quote_breakout rule; CommonMark and under-indented
+            // items use block_starter (including lists and ATX headings).
             isize c0_abs = (isize)(c0.data - d);
-            int ends_para = uc->kind == C_QUOTE
-                ? quote_breakout(c0, cs0, d, c0_abs, le)
-                : block_starter(c0, cs0, d, c0_abs, le);
+            int ends_para = uc->kind == C_QUOTE && !dl->para_interrupt_cm
+                ? quote_breakout(c0, cs0col, d, c0_abs, le, dl)
+                : block_starter(c0, cs0col, d, c0_abs, le, dl);
             if (para && !ends_para) {
                 // Lazy continuation into the open paragraph.
                 isize s0 = (isize)(c0.data - d);
@@ -2427,18 +4380,47 @@ static Node *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
             code_blanks = 0;
         }
 
-        // Non-blank content ratifies pending blanks as interior => loose list.
-        for (int k = 0; k < depth; k += 1) {
-            if (stk[k].kind == C_LIST && stk[k].blank_pending) {
-                stk[k].node->aux |= AUX_LOOSE;
-                stk[k].blank_pending = 0;
+        if (indent_cm) {
+            if (matched == depth) list_resolve_blank(e, stk, depth, matched, 0);
+        } else {
+            // Markdown's original rule ratifies every pending blank in scope.
+            for (int k = 0; k < depth; k += 1) {
+                if (stk[k].kind == C_LIST && stk[k].blank_pending) {
+                    stk[k].node->aux |= AUX_LOOSE;
+                    stk[k].blank_pending = 0;
+                }
             }
         }
 
     redispatch:;
         // ---- open new blockquote levels ---------------------------------------
         for (;;) {
-            int q = scan_quote(rest, 0);
+            if (rest.len == 0 || (rest.data[0] != ' ' && rest.data[0] != '\t' && rest.data[0] != '>')) break;
+            int q;
+            if (indent_cm) {
+                if (!cursor_live) {
+                    // Depth-zero fast path: reject or consume the overwhelmingly
+                    // common space-only shape before materializing cursor state.
+                    isize i = 0;
+                    while (i < rest.len && i < 3 && rest.data[i] == ' ') i += 1;
+                    if (i < rest.len && rest.data[i] == '>' &&
+                        (i + 1 >= rest.len || rest.data[i + 1] != '\t')) {
+                        q = (int)(i + 1);
+                        if (i + 1 < rest.len && rest.data[i + 1] == ' ') q += 1;
+                        cursor = (IndentCursor){q, q, 0};
+                        cursor_live = 1;
+                    } else {
+                        if (i >= rest.len || (rest.data[i] != '\t' && rest.data[i] != '>')) break;
+                        cursor = (IndentCursor){0};
+                        cursor_live = 1;
+                        q = scan_quote_cm(&cursor, line.data, line.len);
+                    }
+                } else {
+                    q = scan_quote_cm(&cursor, line.data, line.len);
+                }
+            } else {
+                q = scan_quote(rest, 0);
+            }
             if (q == 0) break;
             FLUSH_PARA();
             node_close(e, code); // close: code block done
@@ -2448,8 +4430,9 @@ static Node *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
             Node *bq = node_create(e, NODE_BLOCKQUOTE);
             if (!bq) break;
             NODE_APPEND(bq);
-            stk[depth++] = (Container){C_QUOTE, 0, 0, bq};
-            rest = (String){rest.data + q, rest.len - q};
+            stk[depth++] = (Container){C_QUOTE, 0, 0, 0, 0, bq};
+            if (indent_cm) rest = (String){line.data + cursor.off, line.len - cursor.off};
+            else rest = (String){rest.data + q, rest.len - q};
         }
 
 
@@ -2474,7 +4457,21 @@ static Node *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
         while (rcs < rest.len && rest.data[rcs] == ' ') rcs += 1;
         isize rcol = rcs;
         b32 rcs_tab = 0;
-        if (rcs < rest.len && rest.data[rcs] == '\t') {
+        if (indent_cm && ((cursor_live && cursor.partial_tab) ||
+                          (rcs < rest.len && rest.data[rcs] == '\t'))) {
+            if (!cursor_live) { cursor = (IndentCursor){0}; cursor_live = 1; }
+            IndentCursor content_cursor = cursor;
+            isize start_column = content_cursor.column;
+            isize start_off = content_cursor.off;
+            if (!content_cursor.partial_tab) {
+                content_cursor.off += rcs;
+                content_cursor.column += rcs;
+            }
+            cm_cursor_indent(&content_cursor, line.data, line.len);
+            rcs = content_cursor.off - start_off;
+            rcol = content_cursor.column - start_column;
+            rcs_tab = 1;
+        } else if (!indent_cm && rcs < rest.len && rest.data[rcs] == '\t') {
             rcs_tab = 1;
             while (rcs < rest.len && (rest.data[rcs] == ' ' || rest.data[rcs] == '\t')) {
                 rcol += rest.data[rcs] == '\t' ? 4 - (rcol & 3) : 1;
@@ -2496,11 +4493,44 @@ static Node *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                     NODE_APPEND(code);
                     code_blanks = 0;
                 }
+                // A blank line inside indented code keeps the whitespace it has
+                // past the 4-column strip (#112). Replaying it here rather than
+                // emitting at blank time is forced by the deferral itself: a
+                // blank run that ends the block is dropped, so it has to stay
+                // pending until content follows. Top level only -- with a
+                // container prefix the recorded offset is not the content start
+                // on every line of the run, and the residual would count the
+                // prefix.
+                if (indent_cm && code_blank_top) {
+                    isize bp = code_blank_off;
+                    while (code_blanks > 0) {
+                        isize be = bits_next(nl, bp, n);
+                        isize w = 0;
+                        for (isize q = bp; q < be; q += 1) w += d[q] == '\t' ? 4 - (w & 3) : 1;
+                        for (isize q = 4; q < w; q += 1)
+                            NODE_APPEND(node_create_join(e, (String){0}, JOIN_SPACE));
+                        NODE_APPEND(node_create_join(e, (String){0}, JOIN_NL));
+                        code_blanks -= 1;
+                        bp = be < n ? be + 1 : n;
+                    }
+                }
                 while (code_blanks > 0) {
                     NODE_APPEND(node_create_join(e, (String){0}, JOIN_NL));
                     code_blanks -= 1;
                 }
-                isize j = rbase + indent_unit(d, rbase, n); // trim one unit
+                isize j;
+                int residual = 0;
+                if (indent_cm && rcs_tab) {
+                    if (!cursor_live) { cursor = (IndentCursor){0}; cursor_live = 1; }
+                    IndentCursor code_cursor = cursor;
+                    (void)cm_cursor_columns(&code_cursor, line.data, line.len, 4);
+                    residual = code_cursor.partial_tab;
+                    j = pos + code_cursor.off + (residual ? 1 : 0);
+                    while (residual-- > 0)
+                        NODE_APPEND(node_create_join(e, (String){0}, JOIN_SPACE));
+                } else {
+                    j = rbase + indent_unit(d, rbase, n); // trim one unit
+                }
                 String chunk = {(u8 *)d + j, le - j};
                 if (le < n) chunk.len += 1; // adopt the source '\n'
                 emit_capped(e, chunk, (u8)NODE_TEXT, (u8)JOIN_NONE);
@@ -2513,64 +4543,209 @@ static Node *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
         code = NULL;
         code_blanks = 0;
 
-        // ---- fenced block opener at content indent 0 --------------------------
-        // 3+ backticks with no more after (info string is discarded — current
-        // behavior), or a lone '{'. The inline `{...}` form needs its closer on
-        // the same line, so a line that is nothing but '{' can only be a block
-        // opener, and an unclosed one runs to EOF like an unclosed code fence.
-        // Both are block starters like any other, so a depth-0 paragraph still
-        // swallows them as literal text and only a container's line-by-line
-        // continuation lets them interrupt (see the blank-delimited rule below).
+        // ---- fenced block opener, or a custom `{` block -----------------------
+        // A code fence is CommonMark's: fence_opener rejects every character in
+        // the Markdown dialect, which has 4-space indented code and nothing
+        // else. The `{...}` block is mausmark's own and is unconditional -- the
+        // inline form needs its closer on the same line, so a line that is
+        // nothing but '{' can only be a block opener, and an unclosed one runs
+        // to EOF like an unclosed fence.
         //
-        // One test, not two: a second `rcs == 0 && content.data[0] == ...` block
-        // for braces measured -3.2% AST on brace-free prose (0/10 layouts won).
-        if (rcs == 0 && (content.data[0] == '`' || content.data[0] == '{')) {
-            b32 tick = content.data[0] == '`';
-            isize count = 0;
-            b32 valid;
-            if (tick) {
-                while (count < content.len && content.data[count] == '`') count += 1;
-                valid = count >= 3;
-                for (isize j = count; valid && j < content.len; j += 1)
-                    if (content.data[j] == '`') valid = 0;
-            } else {
-                valid = 1;
-                for (isize j = 1; valid && j < content.len; j += 1)
-                    if (content.data[j] != ' ' && content.data[j] != '\t') valid = 0;
+        // Both are block starters like any other. Markdown's depth-0 paragraph
+        // swallows them as literal text; CommonMark's paragraph interruption
+        // check stops before them (see the paragraph loop below).
+        //
+        // One test, not two: a second `content.data[0] == ...` block for braces
+        // measured -3.2% AST on brace-free prose (0/10 layouts won), so all
+        // three openers share one first-byte gate. `rcs` moved inside because a
+        // CommonMark fence may carry 0-3 spaces while `{` may not.
+        if (content.data[0] == '`' || content.data[0] == '~' || content.data[0] == '{') {
+            u8 fc = fence_opener(content, rcs, dl);
+            isize count = 0, info_s = 0, info_e = 0;
+            b32 brace = 0;
+            if (fc) {
+                while (count < content.len && content.data[count] == fc) count += 1;
+                // Info string: the rest of the line, trimmed. A backtick fence
+                // cannot contain a backtick here -- fence_opener already
+                // rejected the line if it did.
+                info_s = count;
+                while (info_s < content.len &&
+                       (content.data[info_s] == ' ' || content.data[info_s] == '\t')) info_s += 1;
+                info_e = content.len;
+                while (info_e > info_s &&
+                       (content.data[info_e - 1] == ' ' || content.data[info_e - 1] == '\t')) info_e -= 1;
+            } else if (dl->custom_block && rcs == 0 && content.data[0] == '{') {
+                brace = 1;
+                for (isize j = 1; brace && j < content.len; j += 1)
+                    if (content.data[j] != ' ' && content.data[j] != '\t') brace = 0;
             }
-            if (valid) {
+            if (fc || brace) {
                 FLUSH_PARA();
-                fence = node_create(e, tick ? NODE_CODE_BLOCK : NODE_CUSTOM);
+                fence = node_create(e, fc ? NODE_CODE_BLOCK : NODE_CUSTOM);
                 if (fence) {
                     NODE_APPEND(fence);
                     fence_depth = depth;
-                    fence_blanks = 0;
-                    fence_count = tick ? (int)count : 0; // 0: closes on a lone '}'
+                    fence_count = fc ? (int)count : 0; // 0: closes on a lone '}'
+                    fence_char = fc;
+                    fence_indent = fc ? rcol : 0;
+                    // As a leading NODE_LABEL, the shape link fields already
+                    // use: node_link reads it back and reports where the
+                    // content children start. Empty is not emitted, so an
+                    // absent info string leaves no node behind.
+                    // keep_empty = 0: a fence with no info string leaves no node
+                    // behind, and unlike a title it has no empty-vs-absent
+                    // distinction to preserve.
+                    if (fc) emit_link_field(e, NODE_LABEL,
+                                            (String){content.data + info_s, info_e - info_s}, 0);
                 }
                 pos = adv;
                 continue;
             }
         }
 
-        // ---- HTML block: top level only, block-tag whitelist / '<!' -----------
-        // (Inside containers, or for inline-level tags, the line is a paragraph
-        // and its tags resolve as inline HTML spans.)
-        if (depth == 0 && rcs <= 3 && content.data[0] == '<' &&
-            is_html_block_start(d, abs_cs, n)) {
-            FLUSH_PARA();
-            isize hpos = abs_cs;
-            Node *html = parse_html_block(e, input, nl, abs_cs, &hpos);
-            node_close(e, html); // close: html block's line children done
-            if (html) NODE_APPEND(html);
-            pos = hpos;
-            continue;
+        // ---- HTML block: raw top-level slice, or prefix-stripped chunks -----
+        // Markdown keeps its historical top-level-only HTML rule. CommonMark
+        // can start a block inside a quote or item, where every following line
+        // must be matched and have its container prefix removed (#174/#175).
+        if (content.data[0] == '<' && rcs <= 3 && (depth == 0 || dl->html_block_cm)) {
+            // Markdown's rule answers yes/no and carries no type; CommonMark
+            // answers which of the seven, and parse_html_block takes 0 for
+            // Markdown's.
+            int cm_type = dl->html_block_cm ? html_block_type_cm(content, para != NULL) : 0;
+            int opens = dl->html_block_cm ? cm_type != 0 : is_html_block_start(d, abs_cs, n);
+            if (opens) {
+                FLUSH_PARA();
+                if (depth > 0) {
+                    container_html = node_create(e, NODE_HTML_BLOCK);
+                    if (!container_html) { pos = adv; continue; }
+                    NODE_APPEND(container_html);
+                    html_depth = depth;
+                    html_type = cm_type;
+                    html_ender = html_block_ender(content);
+                    html_line = (String){rest.data, rest.len}; // keep own indent
+                    b32 end_html = cm_type == 1 ? line_has_rawtext_close(rest)
+                        : (cm_type >= 2 && cm_type <= 5 && line_has_ender(rest, html_ender));
+                    if (end_html) {
+                        close_container_html(e, container_html, html_line, cm_type);
+                        container_html = NULL;
+                    }
+                    pos = adv;
+                    continue;
+                }
+                // CommonMark starts the block at the line, not at the content:
+                // its own 0-3 space indent is content, and only the type
+                // detection above wants it stripped. Every later line of the
+                // block already keeps its indent -- parse_html_block walks raw
+                // lines -- so it was the first line of each block that lost one
+                // (#150, #183, #184, #191). depth == 0 here, so rbase is the
+                // line start.
+                //
+                // Markdown.pl passes the indent through too, so the default
+                // dialect losing it is a plain bug rather than a dialect call --
+                // it rides html_block_cm for now and is on the port list.
+                isize hstart = dl->html_block_cm ? rbase : abs_cs;
+                isize hpos = hstart;
+                Node *html = parse_html_block(e, input, nl, hstart, &hpos, cm_type, NODE_HTML_BLOCK);
+                node_close(e, html); // close: html block's line children done
+                if (html) NODE_APPEND(html);
+                pos = hpos;
+                continue;
+            }
         }
 
         // ---- link reference definitions ---------------------------------------
         // Content starts with '[' (<=3 lead spaces). parse_link_def handles the
         // bare-url-title-on-next-line case (used_next) and rejects >=4-space
         // indent (indented code). Consecutive defs group into one NODE_REF_DEFS.
-        {
+        if (dl->link_cm) {
+            if (content.data[0] != '[') goto after_ref_defs;
+            isize close = find_any4(content.data, 1, content.len, ']', ']', ']', ']');
+            int maybe_ref = close >= content.len || // possibly a multi-line label
+                (close + 1 < content.len && content.data[close + 1] == ':');
+            if (!maybe_ref && close > 0 && close < content.len && content.data[close - 1] == '\\') {
+                // The first physical ']' may be escaped; only then pay for the
+                // reference-label grammar on an ordinary bracket-start line.
+                int end = ref_label_end(content, 1, dl);
+                maybe_ref = end >= content.len ||
+                    (end + 1 < content.len && content.data[end + 1] == ':');
+            }
+            if (!maybe_ref) goto after_ref_defs;
+        }
+        if (dl->link_cm && depth > 0) {
+            CmRefLocated ref;
+            if (scan_ref_def_contained(input, pos, abs_cs - pos, nl, stk, depth, scratch, dl, &ref)) {
+                FLUSH_PARA();
+                e->has_refs = 1;
+                Node *refs = node_create(e, NODE_REF_DEFS);
+                if (refs) NODE_APPEND(refs);
+                isize p2 = pos;
+                isize next_off = 0;
+                do {
+                    if (refs) {
+                        Node *def = node_create(e, NODE_REF_DEF);
+                        if (def) {
+                            emit_ref_field_located(e, NODE_URL, ref.url, input, nl, stk, depth);
+                            emit_ref_field_located(e, NODE_TITLE, ref.title, input, nl, stk, depth);
+                            emit_ref_field_located(e, NODE_LABEL, ref.id, input, nl, stk, depth);
+                            node_close(e, def);
+                            NODE_APPEND(def);
+                        }
+                    }
+                    p2 = ref.end;
+                    if (p2 >= n) break;
+                    isize e2 = bits_next(nl, p2, n);
+                    String next = {(u8 *)d + p2, e2 - p2};
+                    IndentCursor next_cur = {0};
+                    if (match_prefix_cm(stk, depth, next, &next_cur) != depth) break;
+                    isize q = next_cur.off;
+                    while (q < next.len && q - next_cur.off < 4 && next.data[q] == ' ') q += 1;
+                    if (q >= next.len || next.data[q] != '[') break;
+                    next_off = q;
+                } while (scan_ref_def_contained(input, p2, next_off, nl, stk, depth, scratch, dl, &ref));
+                node_close(e, refs);
+                pos = p2;
+                continue;
+            }
+        }
+        if (dl->link_cm && depth == 0) {
+            CmRefDef ref;
+            if (scan_ref_def_cm(input, pos, &ref, dl)) {
+                FLUSH_PARA();
+                e->has_refs = 1;
+                Node *refs = node_create(e, NODE_REF_DEFS);
+                if (refs) NODE_APPEND(refs);
+                isize p2 = pos;
+                do {
+                    if (refs) {
+                        Node *def = node_create(e, NODE_REF_DEF);
+                        if (def) {
+                            CmRefField url = {(isize)(ref.url.data - d),
+                                              (isize)(ref.url.data - d) + ref.url.len,
+                                              ref.url.data != NULL};
+                            CmRefField title = ref.title.data
+                                ? (CmRefField){(isize)(ref.title.data - d),
+                                               (isize)(ref.title.data - d) + ref.title.len, 1}
+                                : (CmRefField){0};
+                            CmRefField id = {(isize)(ref.id.data - d),
+                                             (isize)(ref.id.data - d) + ref.id.len, 1};
+                            emit_ref_field_located(e, NODE_URL, url, input, nl, stk, 0);
+                            emit_ref_field_located(e, NODE_TITLE, title, input, nl, stk, 0);
+                            emit_ref_field_located(e, NODE_LABEL, id, input, nl, stk, 0);
+                            node_close(e, def);
+                            NODE_APPEND(def);
+                        }
+                    }
+                    p2 = ref.end;
+                    isize q = p2;
+                    while (q < n && q - p2 < 4 && d[q] == ' ') q += 1;
+                    if (q >= n || d[q] != '[') break;
+                } while (scan_ref_def_cm(input, p2, &ref, dl));
+                node_close(e, refs);
+                pos = p2;
+                continue;
+            }
+        }
+        if (!dl->link_cm) {
             String defline = {(u8 *)d + rbase, le - rbase};
             isize lead = 0;
             while (lead < defline.len && lead < 4 && defline.data[lead] == ' ') lead += 1;
@@ -2599,7 +4774,7 @@ static Node *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                     isize o2 = 0; int m2 = depth > 0 ? match_prefix(stk, depth, l2, &o2) : 0;
                     if (m2 == depth) nx = (String){l2.data + o2, l2.len - o2};
                 }
-                if (parse_link_def(defline, nx, &id, &url, &title, &used_next)) {
+                if (parse_link_def(defline, nx, &id, &url, &title, &used_next, dl)) {
                     FLUSH_PARA();
                     e->has_refs = 1;
                     Node *refs = node_create(e, NODE_REF_DEFS);
@@ -2637,7 +4812,7 @@ static Node *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                             isize o3 = 0; int m3 = depth > 0 ? match_prefix(stk, depth, l3, &o3) : 0;
                             if (m3 == depth) nn2 = (String){l3.data + o3, l3.len - o3};
                         }
-                        if (!parse_link_def(rr, nn2, &id, &url, &title, &used_next)) break;
+                        if (!parse_link_def(rr, nn2, &id, &url, &title, &used_next, dl)) break;
                     }
                     node_close(e, refs); // close: ref-def group done
                     pos = p2;
@@ -2645,10 +4820,20 @@ static Node *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                 }
             }
         }
+    after_ref_defs:;
 
         // ---- thematic break ----------------------------------------------------
         u8 f0 = content.data[0];
-        if ((f0 == '*' || f0 == '_' || (f0 == '-' && !para)) &&
+        if ((f0 == '=' || f0 == '-') && para && depth > 0 &&
+            dl->para_interrupt_cm && rcol < 4) {
+            int lvl = setext_underline_cm(content);
+            if (lvl) {
+                SETEXT_PARA(lvl);
+                pos = adv;
+                continue;
+            }
+        }
+        if ((f0 == '*' || f0 == '_' || (f0 == '-' && (!para || dl->para_interrupt_cm))) &&
             is_hr(d, abs_cs, le)) {
             FLUSH_PARA();
             Node *hr = node_create(e, NODE_HR);
@@ -2659,35 +4844,61 @@ static Node *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
 
         // ---- list opener: marker at content start => NODE_LIST + first item ----
         {
-            int lo = 0, lone = 0; u8 lbc = 0;
-            isize lm = list_marker(content, &lo, &lbc, &lone);
-            if (lm && depth + 2 <= CONT_MAX) {
-                u8 partial_indent = list_partial_indent(rest, rcs, lm, rcs_tab);
+            ListMarker lm = list_marker(content, dl);
+            if (lm.len && !(lm.empty && para) && depth + 2 <= CONT_MAX) {
+                u8 partial_indent = indent_cm ? 4 : list_partial_indent(rest, rcs, lm.len, rcs_tab);
                 FLUSH_PARA();
                 Node *list = node_create(e, NODE_LIST);
                 Node *item = list ? node_create(e, NODE_LIST_ITEM) : NULL;
                 if (!item) { pos = adv; continue; }
-                list->aux = (i16)(lo ? AUX_ORDERED : 0);
-                list->level = lo ? 0 : lbc; // bullet char for the formatter
+                list->aux = (i16)(lm.ordered ? AUX_ORDERED : 0);
+                // `level` is the marker character either way: a bullet's
+                // `-`/`*`/`+` for the formatter, an ordered list's `.`/`)` for
+                // the delimiter a CommonMark consumer needs.
+                list->level = lm.delim;
+                // An ordered list's start number, as the digit slice rather than
+                // a parsed integer -- every text field in this AST is an offset
+                // into the document, and `003` vs `3` is the consumer's to
+                // decide. Unset for a bullet list, and for an ordered list in the
+                // Markdown dialect, where the number carries no meaning.
+                if (lm.ordered && dl->list_cm)
+                    node_set_text(e, list, (String){content.data, lm.digits});
                 NODE_APPEND(list);
-                stk[depth] = (Container){C_LIST, 0, 0, list};
+                stk[depth] = (Container){C_LIST, 0, 0, 0, 0, list};
                 depth += 1;
-                stk[depth++] = (Container){C_ITEM, 0, partial_indent, item};
-                rest = (String){content.data + lm, content.len - lm};
+                if (indent_cm) {
+                    if (!cursor_live) { cursor = (IndentCursor){0}; cursor_live = 1; }
+                    CmListStart start = cm_list_start(line, cursor, (isize)(content.data - line.data), lm);
+                    stk[depth++] = (Container){C_ITEM, 0, partial_indent, start.indent, 0, item};
+                    cursor = start.content;
+                } else {
+                    stk[depth++] = (Container){C_ITEM, 0, partial_indent, 0, 0, item};
+                }
+                if (lm.empty) { pos = adv; continue; }
+                rest = indent_cm ? (String){line.data + cursor.off, line.len - cursor.off}
+                                 : (String){content.data + lm.len, content.len - lm.len};
                 goto redispatch;
             }
         }
 
-        // ---- setext underline: current line becomes a header (matches the
-        //      current parser: any open paragraph is flushed separately first) --
+        // ---- setext underline: a fresh line plus its following underline -----
+        // CommonMark's open paragraphs are converted by SETEXT_PARA instead.
         // First-byte gate: an underline line can only start with '=', '-', ws
         // (indent/prefix), or '>' (quoted). Anything else skips the lookahead.
         if (adv < n && (d[adv] == '=' || d[adv] == '-' || d[adv] == ' ' ||
-                        d[adv] == '\t' || d[adv] == '>')) {
+                        d[adv] == '\t' || d[adv] == '>') &&
+            (!para || !dl->para_interrupt_cm)) {
             isize le2 = bits_next(nl, adv, n);
             String l2 = {(u8 *)d + adv, le2 - adv};
             isize off2 = 0;
-            int m2 = depth > 0 ? match_prefix(stk, depth, l2, &off2) : 0;
+            int m2 = 0;
+            if (depth > 0 && indent_cm) {
+                IndentCursor next = {0};
+                m2 = match_prefix_cm(stk, depth, l2, &next);
+                off2 = next.off;
+            } else if (depth > 0) {
+                m2 = match_prefix(stk, depth, l2, &off2);
+            }
             if (m2 == depth) {
                 String r2 = {l2.data + off2, l2.len - off2};
                 // An underline may be indented 0-3 columns; at 4 it is indented
@@ -2711,7 +4922,7 @@ static Node *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                         while (he > abs_cs && (d[he - 1] == ' ' || d[he - 1] == '\t')) he -= 1;
                         Seg s = {(u32)abs_cs, (u32)(he - abs_cs)};
                         scratch->ptr = sb;
-                        resolve_segs(e, h, input, &s, 0, 1, 0, a, scratch, doc_sp, brk);
+                        resolve_segs(e, h, input, &s, 0, 1, 0, a, scratch, doc_sp, nl, wsnl, dl);
                         node_close(e, h); // close: header inline children done
                         NODE_APPEND(h);
                     }
@@ -2724,14 +4935,14 @@ static Node *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
         // ---- ATX header --------------------------------------------------------
         if (f0 == '#') {
             int lvl; isize hs, he;
-            if (atx(rest, &lvl, &hs, &he)) {
+            if (atx(rest, &lvl, &hs, &he, dl)) {
                 FLUSH_PARA();
                 Node *h = node_create(e, NODE_HEADER);
                 if (h) {
                     h->level = (u8)lvl;
                     Seg s = {(u32)(rbase + hs), (u32)(he - hs)};
                     scratch->ptr = sb;
-                    resolve_segs(e, h, input, &s, 0, 1, 0, a, scratch, doc_sp, brk);
+                    resolve_segs(e, h, input, &s, 0, 1, 0, a, scratch, doc_sp, nl, wsnl, dl);
                     node_close(e, h); // close: header inline children done
                     NODE_APPEND(h);
                 }
@@ -2753,9 +4964,8 @@ static Node *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
         // At depth 0 a paragraph is blank-delimited (Markdown.pl): swallow every
         // following non-blank line as content — glued block starters (#, >, ---,
         // [id]:, ...) become literal text; only a blank line or an interrupting
-        // list marker ends it. (Setext is already handled above, on the FRESH
-        // line before it becomes a paragraph.) Inside containers, continuation is
-        // line-by-line via the main loop, so block starters interrupt there.
+        // list marker ends it. CommonMark checks block starts and setext here;
+        // inside containers, it checks the same line-by-line in the main loop.
         //
         // Stop-map jump: a letter-start line can never be blank, a marker, or an
         // underline — a run of them is provably all continuation, so swallow the
@@ -2782,11 +4992,37 @@ static Node *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                 String l2 = {(u8 *)d + pos, le2 - pos};
                 if (is_blank(l2)) break;
                 isize cs = 0;
-                while (cs < l2.len && (l2.data[cs] == ' ' || l2.data[cs] == '\t')) cs += 1;
+                b32 lead_tab = 0;
+                while (cs < l2.len && (l2.data[cs] == ' ' || l2.data[cs] == '\t')) {
+                    lead_tab |= l2.data[cs] == '\t';
+                    cs += 1;
+                }
                 isize s0 = pos + cs;
                 String c2 = {(u8 *)d + s0, le2 - s0};
-                if (list_interrupts(c2)) break; // bullet / "1." with content
-                pseg[np++] = (Seg){(u32)s0, (u32)(le2 - s0)};
+                if (dl->para_interrupt_cm && cs <= 3 && !lead_tab && c2.len &&
+                    (c2.data[0] == '=' || c2.data[0] == '-')) {
+                    int lvl = setext_underline_cm(c2);
+                    if (lvl) {
+                        SETEXT_PARA(lvl);
+                        pos = le2 < n ? le2 + 1 : n;
+                        break;
+                    }
+                }
+                if (list_interrupts(c2, dl)) break; // bullet / "1." with content
+                if (dl->para_interrupt_cm &&
+                    para_interrupts_cm(c2, cs, lead_tab, d, s0, le2, dl)) break;
+                // `cs` is only a classification view. Once a paragraph is open,
+                // continuation indentation is content: Daring Fireball's live
+                // HTML preserves it in multiline <style>/<img> constructs. At
+                // depth zero the physical bytes are contiguous with the current
+                // segment, so extend it through this line instead of creating a
+                // stripped segment. Besides preserving output, this keeps inline
+                // HTML zero-copy across line endings.
+                if (!dl->indent_cm) {
+                    pseg[np - 1].len = (u32)(le2 - pseg[np - 1].off);
+                } else {
+                    pseg[np++] = (Seg){(u32)s0, (u32)(le2 - s0)};
+                }
                 BSTAT(hop_loop_lines, 1);
                 if (stop) {
                     isize S = bits_next(stop, le2, n);
@@ -2801,6 +5037,9 @@ static Node *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
             }
         }
     }
+    if (container_html) {
+        close_container_html(e, container_html, html_line, html_type);
+    }
     FLUSH_PARA();
     while (depth > 0) cont_pop(e, stk, &depth); // propagate loose on open lists
     node_close(e, code);  // close: an code/fence block still open at EOF
@@ -2808,6 +5047,7 @@ static Node *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
     node_close(e, doc);   // close: the root spans every node emitted
 #undef CUR
 #undef FLUSH_PARA
+#undef SETEXT_PARA
     return doc;
 }
 
@@ -2819,7 +5059,7 @@ static Node *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
 //   main     head -> nodes, and nothing else. Kept exclusive so the nodes form
 //                    one unbroken run, which is what lets the flat AST hand
 //                    back a single contiguous array.
-//            tail -> everything else that outlives the parse: the nl/stop/sp/brk
+//            tail -> everything else that outlives the parse: the nl/stop/sp/wsnl
 //                    bitmaps, link data, the pseg array, multi-line graf copies
 //                    and their segment maps. Also the renderer's cached
 //                    escape bitmap and ref table (see md_render_html).
@@ -2831,7 +5071,7 @@ static Node *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
 // Only the main arena's internal head/tail division is dynamic; the 3/4 : 1/4
 // figure is the fixed part, and scratch peak is one leaf's tokens.
 // ----------------------------------------------------------------------------
-MdDoc *md_parse(String input, void *arena_buf, isize arena_size) {
+MdDoc *md_parse(String input, void *arena_buf, isize arena_size, MdDialect dialect) {
     isize scratch_size = arena_size / 4;
     isize main_size = arena_size - scratch_size;
     Arena *arena = arena_init(arena_buf, main_size);
@@ -2840,11 +5080,15 @@ MdDoc *md_parse(String input, void *arena_buf, isize arena_size) {
     NlStop ns = scan_nl_stop(input, arena);
     if (!ns.nl) return NULL;
 
+    // One of two file-static const tables, chosen once. Nothing downstream
+    // branches on the enum -- the block pass reads fields off this pointer.
+    const Dialect *d = dialect == MD_DIALECT_COMMONMARK ? &g_dialect_cm : &g_dialect_md;
+
     Emit em = {0};
     em.a = arena;
     em.doc = input.data;
     em.doc_len = input.len;
-    Node *root = parse_doc(&em, input, ns.nl, ns.stop, ns.sp, ns.brk, arena, scratch);
+    Node *root = parse_doc(&em, input, ns.nl, ns.stop, ns.sp, ns.wsnl, arena, scratch, d);
     if (!root || arena->oom || scratch->oom) return NULL;
 
     // The nodes ARE the result: they were written straight into the arena head,
@@ -2862,5 +5106,7 @@ MdDoc *md_parse(String input, void *arena_buf, isize arena_size) {
     doc->has_refs = em.has_refs;
     return doc;
 }
+
+#include "commonmark_punct.inc"
 
 #endif // PARSER_C

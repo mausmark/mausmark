@@ -83,9 +83,9 @@ static inline isize bits_next(const u64 *bm, isize pos, isize limit) {
     return r < limit ? r : limit;
 }
 
-// Set bits in [pos, limit). Only instrumentation calls this (BENCH_STATS), so it
-// stays a plain word-at-a-time popcount; being static inline it emits nothing in
-// a normal build.
+// Set bits in [pos, limit), word-at-a-time. On the hot path: emit_text_lines
+// sizes a text run's node block with it before cutting the run at each line end
+// (and BENCH_STATS counts hopped lines with it too).
 static inline isize bits_count(const u64 *bm, isize pos, isize limit) {
     if (pos >= limit) return 0;
     isize w = pos >> 6, lw = (limit - 1) >> 6, c = 0;
@@ -321,6 +321,8 @@ static inline void *arena_alloc_tail(Arena *a, isize n) {
 static struct {
     u64 graf_single, graf_zc, graf_multi; // graf builds: single-line / multi-line zero-copy / arena copy
     u64 graf_copy_bytes, graf_toks_out;   // bytes copied / tokens emitted
+    u64 graf_plain, graf_plain_bytes;     // token-free leaves / source bytes
+    u64 link_labels, link_plain, link_plain_bytes; // labels visited / one-token labels / bytes
     u64 hop_tries, hop_hits, hop_lines;   // stop-map hop: attempts / advances / lines swallowed
     u64 hop_loop_lines;                   // paragraph lines the per-line loop handled instead
     u64 esc_calls, esc_bitmap, esc_short, esc_bytes; // html_escape: total / bitmap path / len<16 / bytes in

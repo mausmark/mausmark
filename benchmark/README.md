@@ -1,0 +1,259 @@
+# Native Parser Benchmark
+
+This benchmark compares the time from Markdown source bytes to a retained render
+stream: the flat, byte-comparable record encoding in `native/stream.h`, with text
+already decoded and references resolved, carrying enough structure to render the
+document without knowing Markdown.
+
+No implementation builds a cmark node tree to get there, so none is measured on
+its home ground. Each pays for its own representation -- cmark's linked nodes,
+Mausmark's packed AST, MD4C's callbacks, pulldown's events -- plus the write into
+the shared encoding. Mausmark's caller-owned arena is reused capacity, analogous
+to pages retained by a system allocator.
+
+The benchmark reports the result it measures. It does not substitute a parser's
+native timing when its stream conversion loses. Differences below the recorded
+8.5% code-layout sensitivity band are labeled inconclusive.
+
+This system is independent of `test/bench.c` and `build.sh bench-layout`. It does
+not change or feed the development performance table.
+
+## Requirements
+
+- Node.js 22.14 or newer
+- a C11 compiler, `ar`, and `tar`
+- Rust 1.71.1 or newer, required only by `benchmark/`
+- network access for `setup` only
+
+`CC`, `AR`, `CARGO`, and `MAUSMARK_BENCH_CACHE` override the corresponding tools
+and the default `.benchmark-cache/` location.
+
+## Commands
+
+```sh
+./benchmark/bench.sh setup
+./benchmark/bench.sh check
+./benchmark/bench.sh run
+```
+
+`setup` downloads immutable, commit-addressed source archives, verifies their
+SHA-256 digests, checks the complete selected-file manifests, and prepares a
+local Cargo vendor directory. `check` and `run` are offline. Both rebuild all
+runners from the verified source; `run` cannot time a binary left by `check`.
+
+The default setup obtains the permissively licensed curl headline corpus, the
+CC BY 4.0 tldr corpus, and the correctness fixtures. Pro Git is optional:
+
+```sh
+./benchmark/bench.sh setup --with-progit
+./benchmark/bench.sh run --corpus=progit-bulk
+./benchmark/bench.sh run --corpus=progit-english
+```
+
+Use `--corpus=curl` or `--corpus=tldr` to run one public workload. A run includes
+the complete workload and every non-empty size bucket: small is at most 4 KiB,
+medium is 4-32 KiB, and large is over 32 KiB.
+
+Readable and JSON reports are written under ignored `benchmark/results/`. JSON
+contains every raw sample, environment and revision metadata, source and binary
+hashes, dependency pins, correctness scores, output agreement groups, component
+times, memory accounting, and native diagnostics.
+
+## Why These Corpora
+
+The corpus is meant to be culturally and technically neutral: foundational tools
+and broadly applicable technical documentation, rather than material identified
+with one language community, framework, vendor or Markdown flavor. Selections are
+whole documented directories, never hand-picked favorable files, and a corpus is
+never silently refreshed when upstream changes.
+
+**curl documentation is the headline workload.** Permissively licensed, ordinary
+infrastructure documentation, redistributable, and reproducible by commercial
+users without a license question. It supplies varied medium-sized documents with
+headings, prose, links, lists, code, tables and metadata, and each file is parsed
+as its own document rather than concatenated.
+
+**tldr pages are the small-document workload.** Thousands of short practical
+pages, parsed separately, which is what makes them measure per-document call and
+allocation overhead instead of throughput. The `{{...}}` placeholders are
+corpus-native text and are not rewritten.
+
+**Pro Git is the bulk workload and exists for one reason**: methodological
+comparability with cmark's own published benchmark, which concatenates it. That
+is why it is reproduced in cmark's language order rather than chosen on its
+merits, and why it is optional — see Pinned Inputs for how the concatenation is
+built and where it deliberately differs from cmark's Makefile.
+
+**The CommonMark suite is correctness only.** Its examples are specification
+cases rather than naturally authored documents, so using them as a speed corpus
+would tie the result to one flavor. `test/spec.mjs` remains Mausmark's own
+compliance gate and is untouched by this benchmark.
+
+## Pinned Inputs
+
+| Input | Release | Commit |
+|---|---|---|
+| cmark | 0.31.2 | `eec0eeba6d31189fd828314576494566d539b1e3` |
+| MD4C | release-0.5.3 | `472c417005c2c71b8617de4f7b8d6b30411d78f4` |
+| pulldown-cmark | 0.13.4 | `38e4d08f14ec4bd9783270e9623db7681ebed968` |
+| curl docs | curl-8_22_0 | `01346829096c61b372692f6dc43ffa778c6caccd` |
+| tldr pages | v2.3 | `3b17800dbd75c5e19287e2f955c5886c446d2ec3` |
+| Pro Git first edition | archived revision | `61833a527c6ac0c44cc40793c034b81599c25efc` |
+| CommonMark specification | 0.31.2 | `9103e341a973013013bb1a80e13567007c5cef6f` |
+
+All archive checksums, selected byte counts, and selection digests are in
+`benchmark/manifest.json`. `benchmark/manifests/` records every selected curl,
+tldr, and Pro Git file with its byte length and SHA-256. Setup rejects missing,
+added, or changed selected files.
+
+curl selects every `docs/**/*.md` file and parses each separately. tldr selects
+every English `pages/**/*.md` command page and preserves `{{...}}` placeholders.
+No fetched source or corpus content is committed or included in the npm package.
+
+The Pro Git bulk file reproduces cmark's language order and starts with exactly
+one newline. Within each language, `$lang/*/*.markdown` paths are bytewise
+sorted and appended without separators. Unlike cmark's published Makefile run,
+the repository revision is pinned and collation is forced to byte order. The
+corpus is comparable; the measured boundary is not, because cmark's own `bench`
+target measures source to HTML.
+
+## Licenses
+
+- cmark: BSD-2-Clause, with bundled notices
+- MD4C and pulldown-cmark: MIT
+- curl documentation: curl license
+- tldr pages: CC BY 4.0
+- CommonMark specification fixtures: CC BY-SA 4.0
+- Pro Git first edition: CC BY-NC-SA 3.0
+
+Pro Git is fetch-only, is never needed for a complete headline report, and must
+not be redistributed with Mausmark. Its non-commercial share-alike license can
+make that optional workload unsuitable for commercial benchmark users.
+
+## Render Stream Contract
+
+`native/stream.h` defines the encoding: preorder records, one byte of kind
+followed by fixed fields and length-prefixed strings, no padding and no
+pointers. Two buffers are therefore equal exactly when the documents they
+describe are, which is what makes byte-comparing them meaningful.
+
+Records use an explicit `STREAM_CLOSE` rather than a subtree-skip field.
+Enter/exit is what `cmark_iter`, MD4C's callbacks and pulldown's events all hand
+over natively; a skip field would mirror Mausmark's packed layout and hand it the
+encoding.
+
+Every implementation reserves by the same formula from input length
+(`stream_reserve_for`: four times input plus a small floor), so no producer pays
+growth reallocation and none is sized by what its own representation happens to
+know early. Overflow past the reservation is recorded, not hidden: the buffer is
+still correct, just no longer preallocated.
+
+Text is written through `stream_text_append`, which grows the trailing text
+record when nothing has been written after it. A producer handing text over in
+fragments -- MD4C, pulldown, and Mausmark's chunked runs -- therefore needs no
+buffer of its own, and a run split across chunks or soft-wrap seams lands as one
+record, the way cmark's parser coalesces.
+
+Two record details exist to keep a distinction a length alone cannot carry. An
+absent link title is not an empty one: cmark renders `title=""` for
+`[a](b "")` and no attribute at all for `[a](b)`, so `STREAM_LINK_HAS_TITLE` is
+a flag. A hard break's marking spaces are not content, and a producer that has
+already written the text learns of the break one record late, so
+`stream_text_trim_trailing_space` drops the space retroactively.
+
+Before timing, every stream must:
+
+- open with `STREAM_DOCUMENT` and close balanced (`stream_validate`);
+- keep every length in bounds and every nesting legal;
+- render fully through `stream_render_html`, from the buffer alone;
+- reproduce byte for byte on a repeated parse.
+
+The benchmark repeats byte-exact cmark HTML comparison over all 652 CommonMark
+0.31.2 examples, rendered from each implementation's own buffer, and separately
+reports how many buffers are byte-identical to cmark's. A row can render correct
+HTML from a buffer that still disagrees on representation, and only the second
+number makes a timing row like-for-like. Mismatches remain in the score and the
+corresponding documents remain in timing. Real-corpus render hashes are
+agreement data, not a claim that cmark's interpretation is the universal correct
+one.
+
+`stream_render_html` uses cmark's `strbuf` and `houdini` escapers through
+cmark's default allocator. That is output formatting shared by the gate, not a
+parser representation, and it is outside every timed path.
+
+Mausmark's producer walks the packed AST directly. It decodes CommonMark
+entities, strips punctuation escapes, resolves references with Unicode case
+folding from `src/commonmark_case_fold.inc`, rebuilds explicit soft/hard-break
+records, joins chunked literals, and inserts the paragraph cmark keeps inside a
+tight list item. It intentionally reports the current packed AST's missing
+ordered-list start, fence info string, and empty-versus-absent title rather than
+inventing values; the JSON report lists these as known gaps.
+
+MD4C attributes and callback fragments are decoded before callback storage
+expires. Pulldown-cmark strings are copied before parser storage is dropped, and
+its suppressed tight-list paragraphs are restored; a list's `)` delimiter is not
+exposed by its public events, which is reported as a known gap.
+
+cmark's stream producer includes cmark's private `node.h` and uses its 0.31.2
+layout to read node fields. This coupling is deliberate and covered by the
+source checksums in the manifest.
+
+## Timing And Memory
+
+Optimized C uses `-O3 -DNDEBUG -flto -ffreestanding -march=native`. Rust uses
+`opt-level=3`, fat LTO, one codegen unit, `panic=abort`, and `target-cpu=native`.
+No parser-specific SIMD or LTO variant is silently enabled. Commands and hashes
+are recorded in each result.
+
+Each sample is an isolated process operation over a deterministic document
+batch. Runners warm up, calibrate to approximately 250 ms, and the orchestrator
+collects five samples while rotating implementation order. Reports include
+median, minimum, maximum, and spread. Source loading, manifest validation, and
+immutable initialization occur before timing. That includes UTF-8 validation of
+every pulldown-cmark input, which is a pass over every source byte and happens
+at load time, not inside the measured interval.
+
+The headline interval contains construction and nothing else: no per-document
+phase timer, no structural validation of a parser's native output, and no event
+or node checksum. Those cost real time and are not part of reaching the common
+tree. Component splits come from a separate instrumented pass over the same
+batch, and the report states what that pass costs over the headline, so the
+instrumentation is visible instead of being charged to whichever implementation
+happens to expose a component boundary.
+
+Two asymmetries are known and not corrected. pulldown-cmark reaches the shared
+`bench_*` helpers across a non-LTO FFI boundary, so those calls cannot inline
+the way MD4C's and Mausmark's do under `-flto`; the adapters minimise the number
+of crossings instead, and cross-language LTO is not worth the toolchain
+coupling. And `-ffreestanding` in the recorded C flags implies `-fno-builtin` on
+GCC but not on Clang, so overriding `CC` changes memcpy and memset code
+generation for every implementation at once.
+
+The headline timer ends after every stream in the batch is complete and
+parser-specific objects and conversion scratch are released. Traversal, cmark
+rendering, tree destruction, and OS memory reclamation are separate lifecycle
+timers. Mausmark pre-grows one virtual arena to
+`max(64 MiB, largest_input * 128 + 64 KiB)` and reuses it between documents. The
+next parse logically resets the arena in constant time, just as `free` can return
+memory to a process allocator without returning its pages to the OS.
+
+One full-arena decommit is measured at the end of each isolated sample, after
+all calibrated timed batches, and stays outside the headline. It does not evict
+the arena between timed iterations. Correctness checks decommit before inspecting
+and rendering the stream, proving that no record borrows from the packed AST. Reserved, touched, and retained arena capacity remain separate
+memory diagnostics.
+
+Reported bytes are the stream itself: `retainedBytes` is the records written,
+`capacityBytes` the reservation every implementation sizes by the same formula.
+The footprint column therefore compares producers rather than allocators, and no
+allocator interposition is involved. It does not capture a parser's internal
+scratch. Mausmark's virtual arena reservation and packed payload are reported
+separately.
+
+Native diagnostics are not one leaderboard. Mausmark's packed AST and cmark's
+node tree appear together as retained native representations -- cmark's row is
+the one place a cmark tree is still built, because its native representation is
+that tree and the row has nothing else to measure. MD4C callback consumption and
+exhausted pulldown-cmark events appear in a separately labeled event-floor
+section. Parser components explain architecture but never replace the
+source-to-stream headline.

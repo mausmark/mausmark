@@ -1,0 +1,52 @@
+[
+  {
+    "name": "entities-and-escapes",
+    "markdown": "a &amp; b and \\*literal\\*\n",
+    "html": "<p>a &amp; b and *literal*</p>\n"
+  },
+  {
+    "name": "inline-nodes",
+    "markdown": "# *one* and **two** and `three`\n",
+    "html": "<h1><em>one</em> and <strong>two</strong> and <code>three</code></h1>\n"
+  },
+  {
+    "name": "breaks",
+    "markdown": "hard  \nbreak\nsoft\n",
+    "html": "<p>hard<br />\nbreak\nsoft</p>\n"
+  },
+  {
+    "name": "tight-list",
+    "markdown": "> - one\n> - two\n",
+    "html": "<blockquote>\n<ul>\n<li>one</li>\n<li>two</li>\n</ul>\n</blockquote>\n"
+  },
+  {
+    "name": "loose-list",
+    "markdown": "- one\n\n- two\n",
+    "html": "<ul>\n<li>\n<p>one</p>\n</li>\n<li>\n<p>two</p>\n</li>\n</ul>\n"
+  },
+  {
+    "name": "ordered-start",
+    "markdown": "3. three\n4. four\n",
+    "html": "<ol start=\"3\">\n<li>three</li>\n<li>four</li>\n</ol>\n"
+  },
+  {
+    "name": "fence-info",
+    "markdown": "``` c &amp; x\ncode\n```\n",
+    "html": "<pre><code class=\"language-c\">code\n</code></pre>\n"
+  },
+  {
+    "name": "links-and-reference-folding",
+    "markdown": "[inline](a&amp;b \"t&amp;t\") [SS]\n\n[ß]: /ref \"title\"\n",
+    "html": "<p><a href=\"a&amp;b\" title=\"t&amp;t\">inline</a> <a href=\"/ref\" title=\"title\">SS</a></p>\n"
+  },
+  {
+    "name": "image-owned-fields",
+    "markdown": "![a &amp; b](/image?q=1&amp;x=2 \"title\")\n",
+    "html": "<p><img src=\"/image?q=1&amp;x=2\" alt=\"a &amp; b\" title=\"title\" /></p>\n"
+  },
+  {
+    "name": "raw-html",
+    "markdown": "<div>raw</div>\n\ntext <i>x</i>\n",
+    "html": "<div>raw</div>\n<p>text <i>x</i></p>\n"
+  }
+]
