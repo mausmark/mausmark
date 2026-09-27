@@ -5,8 +5,8 @@
 // symbols and no -Wunused-function noise.
 // Freestanding-safe: depends only on <stdint.h> and <stddef.h>.
 // =============================================================================
-#ifndef BASE_H
-#define BASE_H
+#ifndef MM_BASE_H
+#define MM_BASE_H
 
 #include <stdint.h>
 #include <stddef.h>
@@ -229,6 +229,13 @@ static inline b32 char_is_alpha(u8 c) {
 static inline b32 char_is_alnum(u8 c) { return char_is_alpha(c) || char_is_digit(c); }
 static inline u8 ascii_lower(u8 c) { return (c >= 'A' && c <= 'Z') ? (u8)(c + 32) : c; }
 
+static inline b32 str_eq_ascii_ci(String a, String b) {
+    if (a.len != b.len) return 0;
+    for (isize i = 0; i < a.len; i += 1)
+        if (ascii_lower(a.data[i]) != ascii_lower(b.data[i])) return 0;
+    return 1;
+}
+
 // -----------------------------------------------------------------------------
 // Arena (double-ended bump allocator, zero-is-initialization)
 // arena_alloc returns zeroed memory, so a zeroed struct is always a valid value.
@@ -319,9 +326,9 @@ static inline void *arena_alloc_tail(Arena *a, isize n) {
 // -----------------------------------------------------------------------------
 #ifdef BENCH_STATS
 static struct {
-    u64 graf_single, graf_zc, graf_multi; // graf builds: single-line / multi-line zero-copy / arena copy
-    u64 graf_copy_bytes, graf_toks_out;   // bytes copied / tokens emitted
-    u64 graf_plain, graf_plain_bytes;     // token-free leaves / source bytes
+    u64 inline_single, inline_zero_copy, inline_copied; // single segment / multi-segment zero-copy / arena copy
+    u64 inline_copied_bytes, inline_tokens;   // bytes copied / tokens emitted
+    u64 inline_plain, inline_plain_bytes;     // token-free leaves / source bytes
     u64 link_labels, link_plain, link_plain_bytes; // labels visited / one-token labels / bytes
     u64 hop_tries, hop_hits, hop_lines;   // stop-map hop: attempts / advances / lines swallowed
     u64 hop_loop_lines;                   // paragraph lines the per-line loop handled instead
@@ -365,4 +372,4 @@ static inline b32 buf_byte(Buf *b, u8 c) {
     return 1;
 }
 
-#endif // BASE_H
+#endif // MM_BASE_H

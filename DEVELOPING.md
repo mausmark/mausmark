@@ -16,7 +16,8 @@ Default output is an HTML fragment; `--full` emits a complete document.
 
 ## Build Targets
 
-`build.sh` is the native build system. Each target is one compiler invocation.
+`build.sh` is the build system. Native targets compile one unity translation
+unit; WASM targets generate the shared ABI definitions first.
 
 ```sh
 ./build.sh test
@@ -27,8 +28,27 @@ Default output is an HTML fragment; `--full` emits a complete document.
 ./build.sh wasm
 ./build.sh wasm-core
 ./build.sh wasm-check
+./build.sh codegen
 npm test
 ```
+
+`codegen` compiles `src/codegen.c` on the host and regenerates `js/abi.ts` and
+`web/abi.js` from `src/abi.h` and `src/parser.h`. The C lists define wire values
+once; a node-kind or layout change must also bump `MM_ABI_VERSION`. npm builds
+and WASM builds regenerate their dependent files before compiling.
+`./build.sh codegen-check` verifies the checked-in files are current; CI checks
+that the build did not change either generated file.
+
+Names follow ownership: `mm_` / `Mm` / `MM_` for project-wide interfaces and
+types, `md_` for original Markdown-specific behavior, `cm_` for CommonMark
+behavior. The demo and equivalence tests import the generated wire vocabulary.
+This ABI revision changes `MdDoc`/`MdNode` to `MmDoc`/`MmNode`, shared `md_*`
+entry points to `mm_*`, and the node-kind values; native consumers should
+recompile and WASM consumers should check `MM_ABI_VERSION`.
+The no-op `mm_free` and the redundant `mm_node_count`/`mm_node_size` wrappers
+are gone: `MmDoc` exposes `node_count`, and `sizeof(MmNode)` gives its record
+size. `mm_render_fmt` no longer takes an unused input-dialect argument; it
+always emits Markdown.
 
 `wasm` builds the browser demo artifact at `web/mausmark.wasm`.
 `wasm-core` builds the AST-only npm artifact at `dist/mausmark.wasm`.
@@ -96,13 +116,12 @@ sound inside code blocks or containers. That change would also make definition
 availability affect AST structure, so revisit the documented consumer-owned
 reference-resolution contract before doing it.
 
-An escaped `&` in CommonMark text is `NODE_TEXT_RAW` (spec #14), a source-backed
-single-byte leaf that interrupts ordinary TEXT coalescing. It prevents
-`\&ouml;` from becoming an entity while leaving the default dialect unchanged.
-The older `NODE_TEXT.aux`/renderer-branch approach cost 3.6% of prose render
-in a paired measurement and was discarded. The new type is appended to the
-wire enum; C, JS, demo and WASM ABI version must move together. Avoid adding a
-per-text-node renderer branch to handle it.
+An escaped `&` in CommonMark text is `MM_NODE_LITERAL_TEXT` (spec #14), a
+source-backed single-byte leaf that interrupts ordinary TEXT coalescing. It
+prevents `\&ouml;` from becoming an entity while leaving the default dialect
+unchanged. The grouped node values live in `src/abi.h`; C, generated JS, demo
+and WASM ABI version must move together. Avoid a per-text-node renderer branch
+on the ordinary TEXT path.
 
 The parser marks Markdown syntax and the extent of embedded HTML; it does not
 validate, decode or repair HTML. Do not conflate parser recognition with HTML
@@ -123,7 +142,9 @@ CC=clang SANITIZE=1 WERROR=1 ./build.sh test
 
 The native API is declared in `src/parser.h`. Consumer roots in
 `src/mausmark.c`, `src/wasm.c`, and `test/test.c` demonstrate the unity-build
-include layout.
+include order: base, parser header, document operations, parser, formatter,
+HTML renderer, then platform code. `src/document.c` owns tree operations;
+reference lookup and render caches belong to `src/render.c`.
 
 The core is freestanding: it uses no C standard library or OS calls, and all
 memory comes from a caller-provided arena.

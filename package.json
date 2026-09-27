@@ -19,7 +19,7 @@
   "scripts": {
     "clean": "rm -rf dist",
     "build:wasm": "./build.sh wasm-core",
-    "build:js": "tsc -p tsconfig.json",
+    "build:js": "./build.sh codegen && tsc -p tsconfig.json",
     "build": "npm run clean && npm run build:wasm && npm run build:js",
     "test:package": "node --test test/npm-package.test.mjs",
     "test:types": "tsc -p tsconfig.test.json --noEmit",

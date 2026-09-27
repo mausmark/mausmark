@@ -5,21 +5,20 @@
 // "mailto:" for email autolinks, and destination unescaping.
 // Run: node test/dom_equiv.mjs
 import { readFileSync } from 'node:fs';
+import { ABI_VERSION, Join, NODE_SIZE, NodeLayout, NodeType as T, ReferenceStyle as REF } from '../web/abi.js';
+import { referenceTable } from '../web/refs.js';
 
 const wasm = readFileSync(new URL('../web/mausmark-simd.wasm', import.meta.url));
 const ex = (await WebAssembly.instantiate(wasm, {})).instance.exports;
+if (ex.mm_abi_version() !== ABI_VERSION) throw new Error('mausmark: unsupported WASM ABI version');
 const heapBase = ex.__heap_base.value;
 const enc = new TextEncoder(), dec = new TextDecoder();
 const align = n => (n + 15) & ~15;
 
-const T = { DOC:0,PARAGRAPH:1,HEADER:2,BLOCKQUOTE:3,LIST:4,LIST_ITEM:5,CODE_BLOCK:6,
-  HR:7,TEXT:8,EMPH:9,STRONG:10,CODE_SPAN:11,LINK:12,IMAGE:13,HTML_SPAN:14,LINE_BREAK:15,SPAN:16,CUSTOM:17,
-  REF_DEFS:18,REF_DEF:19,URL:20,TITLE:21,LABEL:22,HTML_BLOCK:23,TEXT_RAW:24 };
 // A link's parts are the leading children of its LINK / IMAGE / REF_DEF node, so
 // every walk that wants content children starts past them (fieldsEnd).
 const isField = t => t === T.URL || t === T.TITLE || t === T.LABEL;
 // Node.level on a LINK/IMAGE is its reference style (REF_* in parser.c).
-const REF = { INLINE:0, FULL:1, COLLAPSED:2, SHORTCUT:3, AUTOLINK_EMAIL:4, AUTOLINK_URI:5 };
 
 function layout(inLen) {
   const inPtr = align(heapBase);
@@ -30,8 +29,8 @@ function layout(inLen) {
   return { inPtr, pPtr, pSize };
 }
 
-// MdDoc header: two i32 on wasm32 (nodes, node_count). There is no second array
-// -- a link's url/title/label are child nodes. MdNode is a packed 16-byte record;
+// MmDoc header: two i32 on wasm32 (nodes, node_count). There is no second array
+// -- a link's url/title/label are child nodes. MmNode is a packed 16-byte record;
 // read each field with a strided typed-array view rather than unpacking into
 // columns.
 //   0 u8 type | 1 u8 level | 2 i16 aux | 4 i32 skip | 8 u32 text_off | 12 u16 text_len
@@ -44,23 +43,23 @@ function dom(md, dialect = 0) {
   const buf = ex.memory.buffer;
   const hdr = new Int32Array(buf, h, 2);
   const nodesPtr = hdr[0], n = hdr[1];
-  const b  = new Uint8Array(buf, nodesPtr, n * 16);
-  const i16 = new Int16Array(buf, nodesPtr, n * 8);
-  const i32 = new Int32Array(buf, nodesPtr, n * 4);
-  const u32 = new Uint32Array(buf, nodesPtr, n * 4);
-  const u16 = new Uint16Array(buf, nodesPtr, n * 8);
+  const b  = new Uint8Array(buf, nodesPtr, n * NODE_SIZE);
+  const i16 = new Int16Array(buf, nodesPtr, n * NODE_SIZE / 2);
+  const i32 = new Int32Array(buf, nodesPtr, n * NODE_SIZE / 4);
+  const u32 = new Uint32Array(buf, nodesPtr, n * NODE_SIZE / 4);
+  const u16 = new Uint16Array(buf, nodesPtr, n * NODE_SIZE / 2);
   const d = {
     n, inPtr: L.inPtr, inLen,
-    type: i => b[i * 16], level: i => b[i * 16 + 1],
-    aux:  i => i16[i * 8 + 1], skip: i => i32[i * 4 + 1],
-    off:  i => u32[i * 4 + 2], len:  i => u16[i * 8 + 6],
+    type: i => b[i * NODE_SIZE + NodeLayout.TYPE], level: i => b[i * NODE_SIZE + NodeLayout.LEVEL],
+    aux:  i => i16[i * NODE_SIZE / 2 + NodeLayout.FLAGS / 2], skip: i => i32[i * NODE_SIZE / 4 + NodeLayout.SUBTREE_END / 4],
+    off:  i => u32[i * NODE_SIZE / 4 + NodeLayout.OFFSET / 4], len:  i => u16[i * NODE_SIZE / 2 + NodeLayout.LENGTH / 2],
   };
   d.txt = i => sl(L.inPtr + d.off(i), d.len(i));
   d.fieldText = i => {
     if (d.skip(i) === i + 1) return d.txt(i);
     let text = '';
     for (let j = i + 1; j < d.skip(i); j = d.skip(j)) {
-      text += d.level(j) === 2 ? '\n' : d.level(j) === 1 ? ' ' : '';
+      text += d.level(j) === Join.NL ? '\n' : d.level(j) === Join.SPACE ? ' ' : '';
       text += d.txt(j);
     }
     return text;
@@ -120,7 +119,7 @@ const chunks = (d, i) => {
 const altChunks = (d, i) => {
   let out = '', run = '';
   for (let j = d.fieldsEnd(i); j < d.skip(i); j = d.skip(j)) {
-    if (d.type(j) === T.TEXT_RAW) {
+    if (d.type(j) === T.LITERAL_TEXT) {
       out += esc(run, true) + escCode(d.txt(j));
       run = '';
     } else run += JOIN[d.level(j)] + d.txt(j);
@@ -140,21 +139,6 @@ const unescape = s => {
   return out;
 };
 
-// Reference definitions are preserved in the flat AST and links are left
-// unresolved, so build the label table here. render.c's collect_refs appends in
-// document order, making the FIRST definition win; match that. Labels compare
-// case-insensitively.
-function refTable(d) {
-  const m = new Map();
-  for (let i = 0; i < d.n; i += 1) {
-    if (d.type(i) !== T.REF_DEF) continue;
-    const l = d.link(i);
-    const key = l.label.toLowerCase();
-    if (!m.has(key)) m.set(key, { url: l.url, title: l.title });
-  }
-  return m;
-}
-
 // Resolve a LINK/IMAGE to {url, title}, or null when a reference has no
 // definition (the caller then re-emits the literal source text).
 function resolve(d, i, refs) {
@@ -162,7 +146,7 @@ function resolve(d, i, refs) {
   let url = l.url, title = l.title;
   if (style === REF.AUTOLINK_EMAIL) return { url: 'mailto:' + url, title };
   // Both autolink spellings carry their own url; only a reference style needs
-  // the label lookup (mirrors ref_needs_lookup in parser.h).
+  // the label lookup (mirrors mm_ref_needs_lookup in parser.h).
   if (style !== REF.INLINE && style !== REF.AUTOLINK_URI) {
     const r = refs.get(l.label.toLowerCase());
     if (!r) return null;
@@ -209,13 +193,13 @@ function emit(d, i, out, refs, depth = 0) {
         if (!first) out.push('\n\n'); first = 0; emit(d, j, out, refs, depth);
       } return; }
     case T.PARAGRAPH: blkCr(out, depth); out.push('<p>'); kids(out); out.push('</p>'); return;
-    case T.HEADER: blkCr(out, depth);
+    case T.HEADING: blkCr(out, depth);
       out.push('<h'+d.level(i)+'>'); kids(out); out.push('</h'+d.level(i)+'>'); return;
     // The join is content the document does not hold: a soft line break is
     // JOIN_NL on the chunk that follows it, so the newline comes from the tree
     // rather than from a '\n' inside the slice.
     case T.TEXT: out.push(JOIN[d.level(i)] + esc(d.txt(i), false)); return;
-    case T.TEXT_RAW: out.push(escCode(d.txt(i))); return;
+    case T.LITERAL_TEXT: out.push(escCode(d.txt(i))); return;
     case T.EMPH: out.push('<em>'); kids(out); out.push('</em>'); return;
     case T.STRONG: out.push('<strong>'); kids(out); out.push('</strong>'); return;
     case T.CODE_SPAN: out.push('<code>'+escCode(chunks(d,i))+'</code>'); return;
@@ -231,7 +215,7 @@ function emit(d, i, out, refs, depth = 0) {
       out.push('<img src="'+escHref(r.url)+'" alt="'+altChunks(d,i));
       if (r.title.length) out.push('" title="'+esc(r.title,true));
       out.push('" />'); return; }
-    case T.HR: blkCr(out, depth); out.push('<hr />'); return;
+    case T.THEMATIC_BREAK: blkCr(out, depth); out.push('<hr />'); return;
     case T.CODE_BLOCK: { const txt = d.skip(i) > i+1 ? chunks(d,i) : d.txt(i);
       blkCr(out, depth); // open tag only: the body is verbatim
       out.push('<pre><code>'+escCode(txt)+'</code></pre>'); return; }
@@ -255,9 +239,9 @@ function emit(d, i, out, refs, depth = 0) {
       }
       if (blockChild) blkCr(out, depth);
       out.push('</li>'); return; }
-    case T.HTML_SPAN: case T.HTML_BLOCK: { if (d.skip(i) > i+1) for (let j=i+1;j<d.skip(i);j=d.skip(j)) out.push(d.txt(j));
+    case T.HTML_INLINE: case T.HTML_BLOCK: { if (d.skip(i) > i+1) for (let j=i+1;j<d.skip(i);j=d.skip(j)) out.push(d.txt(j));
       else out.push(d.txt(i)); return; }
-    case T.LINE_BREAK: out.push('<br />'); return;
+    case T.HARD_BREAK: out.push('<br />'); return;
     case T.SPAN: kids(out); return;
     case T.CUSTOM: if (d.len(i) > 0) out.push(d.txt(i)); return;
     case T.REF_DEFS: case T.REF_DEF: return; // produce no HTML
@@ -280,7 +264,7 @@ let fail = 0;
 for (const [name, md] of [
   ...['mobydick', 'mobydick-hard'].map(name => [name, readFileSync(new URL(`../test/cases/${name}.md`, import.meta.url), 'utf8')]),
   ['unresolved-reference', 'x [missing][nope] y'],
-  // Duplicate label: refTable must pick the same definition collect_refs does
+  // Duplicate label: referenceTable must pick the same definition collect_refs does
   // (the first), or the two resolution policies have drifted apart.
   ['duplicate-ref-def', '[foo]\n\n[foo]: /first\n[foo]: /second'],
   ['entities', '[x](/a&amp;b "t&amp;q") &amp;'],
@@ -294,7 +278,7 @@ for (const [name, md] of [
 ]) {
   const want = mmConvert(md);          // reference HTML string
   const d = dom(md);                   // SoA columns (separate call, fresh layout)
-  const out = []; emit(d, 0, out, refTable(d));
+  const out = []; emit(d, 0, out, referenceTable(d));
   const got = out.join('');
   if (got === want) { console.log(`${name}: PASS (${d.n} nodes)`); }
   else {
@@ -327,9 +311,9 @@ for (const [name, md, want] of [
   ['cm-escaped-entity-alt', '![\\&ouml;](/u)', '<p><img src="/u" alt="&amp;ouml;" /></p>\n'],
 ]) {
   const d = dom(md, 1);
-  const out = []; emit(d, 0, out, refTable(d));
+  const out = []; emit(d, 0, out, referenceTable(d));
   const actual = mmConvert(md, 3, 1);
-  const raw = [...Array(d.n).keys()].filter(i => d.type(i) === T.TEXT_RAW);
+  const raw = [...Array(d.n).keys()].filter(i => d.type(i) === T.LITERAL_TEXT);
   if (actual === want && out.join('') + '\n' === want && raw.length === 1 && d.txt(raw[0]) === '&')
     console.log(`${name}: PASS`);
   else { fail++; console.log(`${name}: FAIL`, { actual, emitted: out.join(''), raw }); }

@@ -1,7 +1,9 @@
 #include "base.h"
 
 #include "parser.h"
+#include "document.c"
 #include "parser.c"
+#include "formatter.c"
 #include "render.c"
 
 #include "os.h"
@@ -23,7 +25,7 @@ static b32 out_eq(const char *out, isize len, const char *expected) {
 // Test driver: parse + render. The core renderer returns a length and does NOT
 // terminate; a NUL is written here (scaffolding) only so the failure-path
 // diagnostics can print the buffer with eprint_cstr. Comparisons use out_eq.
-isize md_to_html(String input, char *output, isize output_len, MdHtmlMode mode, MdDialect dialect) {
+isize mm_to_html(String input, char *output, isize output_len, MmHtmlMode mode, MmDialect dialect) {
     isize floor_size = (isize)64 * 1024 * 1024;
     isize arena_size = input.len * 128 + (64 * 1024);
     if (arena_size < floor_size) arena_size = floor_size;
@@ -31,10 +33,10 @@ isize md_to_html(String input, char *output, isize output_len, MdHtmlMode mode, 
     void *arena_buf = os_alloc(arena_size);
     if (!arena_buf) return -1;
 
-    MdDoc *doc = md_parse(input, arena_buf, arena_size, dialect);
+    MmDoc *doc = mm_parse(input, arena_buf, arena_size, dialect);
     if (!doc) { os_free(arena_buf, arena_size); return -1; }
 
-    isize len = md_render_html(doc, output, output_len, mode);
+    isize len = mm_render_html(doc, output, output_len, mode);
     if (len >= 0 && len < output_len) output[len] = '\0';
 
     os_free(arena_buf, arena_size);
@@ -45,7 +47,7 @@ isize md_to_html(String input, char *output, isize output_len, MdHtmlMode mode, 
 // check_html. Returns 0 on success, 1 on mismatch.
 static int check_both(String input, const char *expected) {
     char out[8192];
-    isize l = md_to_html(input, out, (int)sizeof out, MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize l = mm_to_html(input, out, (int)sizeof out, MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     if (!out_eq(out, l, expected)) {
         eprint_cstr("  exp <<"); eprint_cstr(expected);
         eprint_cstr(">> got <<"); eprint(str_from_cstr(out)); eprint_cstr(">>\n");
@@ -189,7 +191,7 @@ TEST(arena_double_ended_exhaustion) {
 }
 
 // The parse arena's head holds the working node array and nothing else: every
-// other allocation goes to the tail. That is what lets the conversion to MdDoc
+// other allocation goes to the tail. That is what lets the conversion to MmDoc
 // be a contiguous 1:1 pass, so assert it directly rather than trusting the call
 // sites. sizeof(Node) is a multiple of the 16-byte arena alignment, so
 // consecutive nodes are exactly adjacent and head usage divides evenly by it.
@@ -203,15 +205,15 @@ TEST(arena_head_is_nodes_only) {
         "```\nfenced\n```\n\n"
         "wrapped `span\nacross` a seam, and a  \nhard break\n\n"
         "[ref]: /target \"ti\"\n");
-    MdDoc *doc = md_parse(input, arena_buf, (isize)sizeof(arena_buf), MD_DIALECT_MARKDOWN);
+    MmDoc *doc = mm_parse(input, arena_buf, (isize)sizeof(arena_buf), MM_DIALECT_MARKDOWN);
     ASSERT(doc != NULL);
 
     Arena *a = (Arena *)(((uintptr_t)arena_buf + 15) & ~(uintptr_t)15);
     isize head = a->ptr - a->base;
     ASSERT(head > 0);
-    ASSERT(head % (isize)sizeof(Node) == 0);
+    ASSERT(head % (isize)sizeof(MmNode) == 0);
     // 1:1 conversion, so the head's node count is exactly the document's.
-    ASSERT(head / (isize)sizeof(Node) == doc->node_count);
+    ASSERT(head / (isize)sizeof(MmNode) == doc->node_count);
     ASSERT(a->end < a->base + a->size); // the tail really is in use
     return 0;
 }
@@ -220,7 +222,7 @@ TEST(arena_head_is_nodes_only) {
 // [i+1, skip) exactly, in index order. That makes the array preorder, gap-free,
 // and walkable by skip alone. Checking it on the public structure also covers
 // the conversion, not just the parser's bookkeeping.
-static int skip_check(MdDoc *d, isize i) {
+static int skip_check(MmDoc *d, isize i) {
     isize expect = i + 1; // where the next child must start
     for (isize j = i + 1; j < d->nodes[i].skip; j = d->nodes[j].skip) {
         if (j != expect) return 0;              // gap, or out of order
@@ -249,7 +251,7 @@ TEST(node_skip_is_well_formed) {
     };
     for (isize k = 0; k < (isize)countof(cases); k += 1) {
         String in = str_from_cstr(cases[k]);
-        MdDoc *doc = md_parse(in, arena_buf, (isize)sizeof(arena_buf), MD_DIALECT_MARKDOWN);
+        MmDoc *doc = mm_parse(in, arena_buf, (isize)sizeof(arena_buf), MM_DIALECT_MARKDOWN);
         ASSERT(doc != NULL);
         if (!skip_check(doc, 0)) { eprint(S("skip malformed for case ")); eprint_cstr(cases[k]); eprint(S("\n")); }
         ASSERT(skip_check(doc, 0));
@@ -262,13 +264,10 @@ TEST(parser_basic) {
     char arena_buf[4096];
     String input = S("# Hello\n\nWorld");
     
-    MdDoc *doc = md_parse(input, arena_buf, (isize)sizeof(arena_buf), MD_DIALECT_MARKDOWN);
+    MmDoc *doc = mm_parse(input, arena_buf, (isize)sizeof(arena_buf), MM_DIALECT_MARKDOWN);
     ASSERT(doc != NULL);
     
-    // For now, just check that parsing doesn't crash
-    // More detailed tests will be added later
-    
-    md_free(doc);
+    ASSERT(doc->nodes[0].type == MM_NODE_DOC);
     return 0;
 }
 
@@ -276,7 +275,7 @@ TEST(html_rendering) {
     char output[1024];
     String input = S("# Hello");
     
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     
     // Check that output contains <h1>
@@ -294,7 +293,7 @@ TEST(html_full_document) {
     char output[1024];
     String input = S("# Hello");
 
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FULL, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FULL, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
 
     String out = {(u8 *)output, len};
@@ -304,14 +303,14 @@ TEST(html_full_document) {
     ASSERT(str_ends_with(out, S("\n</body>\n</html>")));
 
     // No header: title falls back to "Document".
-    len = md_to_html(S("just text"), output, sizeof(output), MD_HTML_FULL, MD_DIALECT_MARKDOWN);
+    len = mm_to_html(S("just text"), output, sizeof(output), MM_HTML_FULL, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     out = (String){(u8 *)output, len};
     ASSERT(str_starts_with(out, S("<!doctype html>\n<html>\n"
                                   "<head><meta charset=\"utf-8\"><title>Document</title>")));
 
     // Same input as a fragment carries no wrapper.
-    len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     out = (String){(u8 *)output, len};
     ASSERT(str_starts_with(out, S("<h1>")));
@@ -323,7 +322,7 @@ TEST(multiline_paragraph) {
     char output[1024];
     String input = S("Hello\nWorld");
     
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     
     // Output should be <p>HelloWorld</p> (no newline handling yet)
@@ -337,7 +336,7 @@ TEST(setext_header) {
     char output[1024];
     String input = S("Hello\n=====\nWorld");
     
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     
     // Should contain <h1>Hello</h1><p>World</p>
@@ -350,7 +349,7 @@ TEST(horizontal_rule) {
     char output[1024];
     String input = S("---\nWorld");
     
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     
     // Should contain <hr /><p>World</p>
@@ -363,7 +362,7 @@ TEST(blockquote) {
     char output[1024];
     String input = S("> Hello\n\nWorld");
 
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
 
     // Quoted content is parsed as blocks (wrapped in <p>); a blank line ends it.
@@ -376,7 +375,7 @@ TEST(blockquote_multiparagraph) {
     char output[1024];
     String input = S("> a\n> b\n>\n> c");
 
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
 
     // Lazy line join within a quoted paragraph; ">" alone separates paragraphs.
@@ -391,7 +390,7 @@ TEST(blockquote_with_code) {
     // indented code inside a quote is '>' + 1 + 4 spaces.
     String input = S("> text\n>\n>     code");
 
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
 
     // Quoted content parses as blocks: a paragraph then an indented code block.
@@ -404,7 +403,7 @@ TEST(list) {
     char output[1024];
     String input = S("* Item 1\n* Item 2");
 
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
 
     ASSERT(str_eq(str_from_cstr(output), S("<ul>\n  <li>Item 1</li>\n  <li>Item 2</li>\n</ul>")));
@@ -416,7 +415,7 @@ TEST(code_block) {
     char output[1024];
     String input = S("    code\ntext");
 
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
 
     ASSERT(str_eq(str_from_cstr(output), S("<pre><code>code\n</code></pre>\n\n<p>text</p>")));
@@ -428,7 +427,7 @@ TEST(emphasis) {
     char output[1024];
     String input = S("*hello* world");
     
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
 
     ASSERT(str_eq(str_from_cstr(output), S("<p><em>hello</em> world</p>")));
@@ -440,7 +439,7 @@ TEST(code_span) {
     char output[1024];
     String input = S("`code` text");
     
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
 
     ASSERT(str_eq(str_from_cstr(output), S("<p><code>code</code> text</p>")));
@@ -453,7 +452,7 @@ TEST(code_span) {
 TEST(code_span_unmatched_tick) {
     char output[1024];
     String input = S("a `b then\nmore");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<p>a `b then\nmore</p>")));
     return 0;
@@ -467,7 +466,7 @@ TEST(code_span_unmatched_tick) {
 TEST(code_span_wrap_is_space) {
     char output[1024];
     String input = S("wrap `a\nb` end");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<p>wrap <code>a b</code> end</p>")));
     return 0;
@@ -479,7 +478,7 @@ TEST(code_span_wrap_is_space) {
 TEST(code_span_wrap_single_element) {
     char output[1024];
     String input = S("a `one\ntwo\nthree` b");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<p>a <code>one two three</code> b</p>")));
     return 0;
@@ -488,7 +487,7 @@ TEST(code_span_wrap_single_element) {
 TEST(image_alt_wrap) {
     char output[1024];
     String input = S("x ![alt\ntext](/u) y");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output),
                   S("<p>x <img src=\"/u\" alt=\"alt\ntext\" /> y</p>")));
@@ -498,7 +497,7 @@ TEST(image_alt_wrap) {
 TEST(image_alt_empty) {
     char output[1024];
     String input = S("![](/u)");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<p><img src=\"/u\" alt=\"\" /></p>")));
     return 0;
@@ -508,7 +507,7 @@ TEST(strong_emphasis) {
     char output[1024];
     String input = S("**bold** text");
     
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
 
     ASSERT(str_eq(str_from_cstr(output), S("<p><strong>bold</strong> text</p>")));
@@ -520,7 +519,7 @@ TEST(html_block) {
     char output[1024];
     String input = S("<div>\n  hi\n</div>\n\ntext");
 
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
 
     // Block-level HTML passes through verbatim (not escaped, not wrapped); the
@@ -537,7 +536,7 @@ TEST(html_block_interior_blank) {
     // re-parsed fragments at the first blank line.
     String input = S("<div>\n<ol>\n\n<li>a</li>\n\n</ol>\n</div>\n\ntext");
 
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<div>\n<ol>\n\n<li>a</li>\n\n</ol>\n</div>\n\n<p>text</p>")));
 
@@ -550,7 +549,7 @@ TEST(html_comment_blank_terminated) {
     // (not swallowing the rest of the document).
     String input = S("para\n\n<!-- c -->\n\nbar");
 
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<p>para</p>\n\n<!-- c -->\n\n<p>bar</p>")));
 
@@ -572,16 +571,16 @@ TEST(html_inline_continuation_indent) {
                       "\twidth = 500\n"
                       "  /></a></p>") == 0);
 
-    MdDoc *doc = md_parse(input, arena_buf, (isize)sizeof(arena_buf), MD_DIALECT_MARKDOWN);
+    MmDoc *doc = mm_parse(input, arena_buf, (isize)sizeof(arena_buf), MM_DIALECT_MARKDOWN);
     ASSERT(doc != NULL);
     ASSERT(doc->node_count >= 3);
-    ASSERT(doc->nodes[1].type == NODE_PARAGRAPH);
+    ASSERT(doc->nodes[1].type == MM_NODE_PARAGRAPH);
 
     int img_spans = 0;
     for (isize i = 2; i < doc->nodes[1].skip; i = doc->nodes[i].skip) {
-        if (doc->nodes[i].type != NODE_HTML_SPAN) continue;
-        String text = ast_get_string(doc->base, doc->len,
-                                     (StrSlice){doc->nodes[i].text_off, doc->nodes[i].text_len});
+        if (doc->nodes[i].type != MM_NODE_HTML_INLINE) continue;
+        String text = mm_slice_text(doc->base, doc->len,
+                                     (MmSlice){doc->nodes[i].text_off, doc->nodes[i].text_len});
         if (str_starts_with(text, S("<img"))) {
             img_spans += 1;
             ASSERT(str_eq(text, S("<img\n\twidth = 500\n  />")));
@@ -598,12 +597,12 @@ TEST(html_table_block) {
     String input = S("<table>\n<tr><td>x</td></tr>\n</table>");
     if (check_both(input, "<table>\n<tr><td>x</td></tr>\n</table>")) return 1;
 
-    MdDoc *doc = md_parse(input, arena_buf, (isize)sizeof(arena_buf), MD_DIALECT_MARKDOWN);
+    MmDoc *doc = mm_parse(input, arena_buf, (isize)sizeof(arena_buf), MM_DIALECT_MARKDOWN);
     ASSERT(doc != NULL);
     ASSERT(doc->node_count == 2);
-    ASSERT(doc->nodes[1].type == NODE_HTML_BLOCK && doc->nodes[1].skip == 2);
-    ASSERT(str_eq(ast_get_string(doc->base, doc->len,
-                                 (StrSlice){doc->nodes[1].text_off, doc->nodes[1].text_len}),
+    ASSERT(doc->nodes[1].type == MM_NODE_HTML_BLOCK && doc->nodes[1].skip == 2);
+    ASSERT(str_eq(mm_slice_text(doc->base, doc->len,
+                                 (MmSlice){doc->nodes[1].text_off, doc->nodes[1].text_len}),
                   input));
     if (check_both(S("before\n\n<table>\n<tr><td>x</td></tr>\n</table>\n\nafter"),
                    "<p>before</p>\n\n<table>\n<tr><td>x</td></tr>\n</table>\n\n<p>after</p>")) return 1;
@@ -614,7 +613,7 @@ TEST(nested_list_links) {
     char output[1024];
     String input = S("* [a](#a)\n    * [b](#b)");
 
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
 
     // List items are inline-parsed (links render); deeper indent nests a <ul>.
@@ -627,7 +626,7 @@ TEST(multiline_code_block) {
     char output[1024];
     String input = S("    a\n    b\n\ntext");
 
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
 
     // Both indented lines belong to one block; the trailing blank ends it.
@@ -640,12 +639,12 @@ TEST(quotes_not_escaped) {
     char output[1024];
     String input = S("say \"hi\"");
 
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
 
     // A double quote in body text is not escaped in the default mode (only
     // attributes escape it), matching Markdown.pl's _EncodeAmpsAndAngles. Under
-    // MD_HTML_CM it does escape -- see cm_quotes_escaped.
+    // MM_HTML_COMMONMARK it does escape -- see cm_quotes_escaped.
     ASSERT(str_eq(str_from_cstr(output), S("<p>say \"hi\"</p>")));
 
     return 0;
@@ -655,7 +654,7 @@ TEST(reference_link) {
     char output[1024];
     String input = S("see [a][1] now\n\n[1]: /u");
 
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
 
     // [a][1] resolves against the definition; the definition line emits nothing.
@@ -671,7 +670,7 @@ TEST(reference_link) {
 TEST(image_inline) { // B1: real syntax is ![alt](url), not [!alt](url)
     char output[1024];
     String input = S("![alt](/u)");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<p><img src=\"/u\" alt=\"alt\" /></p>")));
     return 0;
@@ -680,7 +679,7 @@ TEST(image_inline) { // B1: real syntax is ![alt](url), not [!alt](url)
 TEST(trailing_backslash) { // B2: must not duplicate the flushed run
     char output[1024];
     String input = S("ab\\");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<p>ab\\</p>")));
     return 0;
@@ -689,7 +688,7 @@ TEST(trailing_backslash) { // B2: must not duplicate the flushed run
 TEST(unclosed_emphasis_literal) { // B3: unmatched '*' stays literal
     char output[1024];
     String input = S("a*b");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<p>a*b</p>")));
     return 0;
@@ -698,7 +697,7 @@ TEST(unclosed_emphasis_literal) { // B3: unmatched '*' stays literal
 TEST(triple_emphasis) { // B4: *** must not be silently deleted
     char output[1024];
     String input = S("***bold***");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<p><strong><em>bold</em></strong></p>")));
     return 0;
@@ -707,7 +706,7 @@ TEST(triple_emphasis) { // B4: *** must not be silently deleted
 TEST(mixed_delimiters_nest) { // B5: '*' and '_' are distinct runs
     char output[1024];
     String input = S("_*a*_");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<p><em><em>a</em></em></p>")));
     return 0;
@@ -727,7 +726,7 @@ TEST(mixed_delimiters_nest) { // B5: '*' and '_' are distinct runs
 TEST(intraword_asterisk) { // foo*bar*baz emphasises within the word
     char output[1024];
     String input = S("foo*bar*baz");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<p>foo<em>bar</em>baz</p>")));
     return 0;
@@ -736,7 +735,7 @@ TEST(intraword_asterisk) { // foo*bar*baz emphasises within the word
 TEST(intraword_underscore) { // '_' behaves the same (no snake_case protection)
     char output[1024];
     String input = S("foo_bar_baz");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<p>foo<em>bar</em>baz</p>")));
     return 0;
@@ -745,7 +744,7 @@ TEST(intraword_underscore) { // '_' behaves the same (no snake_case protection)
 TEST(intraword_no_cross_word) { // mid-word opener can't reach a closer past a space
     char output[1024];
     String input = S("foo*bar baz*qux");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<p>foo*bar baz*qux</p>")));
     return 0;
@@ -754,7 +753,7 @@ TEST(intraword_no_cross_word) { // mid-word opener can't reach a closer past a s
 TEST(intraword_two_delim_cross_word) { // stray mid-word '_' + boundary closer: both literal
     char output[1024];
     String input = S("bl_ah blah_ blah");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<p>bl_ah blah_ blah</p>")));
     return 0;
@@ -763,7 +762,7 @@ TEST(intraword_two_delim_cross_word) { // stray mid-word '_' + boundary closer: 
 TEST(intraword_stray_before_pair) { // stray mid-word '_' stays literal; the real pair wins
     char output[1024];
     String input = S("bl_ah _blah_ blah");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<p>bl_ah <em>blah</em> blah</p>")));
     return 0;
@@ -772,7 +771,7 @@ TEST(intraword_stray_before_pair) { // stray mid-word '_' stays literal; the rea
 TEST(intraword_no_cross_word_close) { // boundary opener, mid-word closer across a space: literal
     char output[1024];
     String input = S("*blah bl*ah");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<p>*blah bl*ah</p>")));
     return 0;
@@ -781,7 +780,7 @@ TEST(intraword_no_cross_word_close) { // boundary opener, mid-word closer across
 TEST(mid_word_close_across_space_literal) { // symmetric to intraword_no_cross_word
     char output[1024];
     String input = S("*a b*c");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<p>*a b*c</p>")));
     return 0;
@@ -790,7 +789,7 @@ TEST(mid_word_close_across_space_literal) { // symmetric to intraword_no_cross_w
 TEST(punct_flanked_spans_space) { // '(' before '*' is a boundary, not a word char: spans freely
     char output[1024];
     String input = S("(*foo bar*)");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<p>(<em>foo bar</em>)</p>")));
     return 0;
@@ -799,7 +798,7 @@ TEST(punct_flanked_spans_space) { // '(' before '*' is a boundary, not a word ch
 TEST(unicode_punct_flanked_spans_space) { // em-dash before '*', curly quote after: Unicode punct is a boundary
     char output[1024];
     String input = S("blah\xE2\x80\x94*Some Dude*\xE2\x80\x9D");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<p>blah\xE2\x80\x94<em>Some Dude</em>\xE2\x80\x9D</p>")));
     return 0;
@@ -808,7 +807,7 @@ TEST(unicode_punct_flanked_spans_space) { // em-dash before '*', curly quote aft
 TEST(boundary_open_spans_space) { // a word-boundary opener still emphasises across spaces
     char output[1024];
     String input = S("*foo bar*");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<p><em>foo bar</em></p>")));
     return 0;
@@ -817,7 +816,7 @@ TEST(boundary_open_spans_space) { // a word-boundary opener still emphasises acr
 TEST(dangling_opener_literal) { // leftover opener (closer consumed by inner pair) -> literal
     char output[1024];
     String input = S("_a _b_");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<p>_a <em>b</em></p>")));
     return 0;
@@ -826,7 +825,7 @@ TEST(dangling_opener_literal) { // leftover opener (closer consumed by inner pai
 TEST(dangling_two_openers_literal) { // two leftover openers both go literal
     char output[1024];
     String input = S("_a _b _c_");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<p>_a _b <em>c</em></p>")));
     return 0;
@@ -835,7 +834,7 @@ TEST(dangling_two_openers_literal) { // two leftover openers both go literal
 TEST(space_after_opener_literal) { // space after the run blocks opening
     char output[1024];
     String input = S("foo* bar");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<p>foo* bar</p>")));
     return 0;
@@ -844,7 +843,7 @@ TEST(space_after_opener_literal) { // space after the run blocks opening
 TEST(indented_list_marker_is_code) { // B6: 4-space indent wins over list marker
     char output[1024];
     String input = S("    * item");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<pre><code>* item\n</code></pre>")));
     return 0;
@@ -853,7 +852,7 @@ TEST(indented_list_marker_is_code) { // B6: 4-space indent wins over list marker
 TEST(setext_only_after_paragraph) { // B7: '---' after a list line is an hr
     char output[1024];
     String input = S("* a\n---");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<ul>\n  <li>a</li>\n</ul>\n\n<hr />")));
     return 0;
@@ -862,7 +861,7 @@ TEST(setext_only_after_paragraph) { // B7: '---' after a list line is an hr
 TEST(link_def_false_positive) { // B8: prose shaped like a def must survive
     char output[1024];
     String input = S("[word]: rest of sentence");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<p>[word]: rest of sentence</p>")));
     return 0;
@@ -871,7 +870,7 @@ TEST(link_def_false_positive) { // B8: prose shaped like a def must survive
 TEST(inline_link_title) { // B9: title must not leak into href
     char output[1024];
     String input = S("see [a](/u \"t\")");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<p>see <a href=\"/u\" title=\"t\">a</a></p>")));
     return 0;
@@ -883,7 +882,7 @@ TEST(inline_link_title) { // B9: title must not leak into href
 TEST(link_trailing_text) {
     char output[1024];
     String input = S("[a](u) trailing text here");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<p><a href=\"u\">a</a> trailing text here</p>")));
     return 0;
@@ -892,7 +891,7 @@ TEST(link_trailing_text) {
 TEST(link_surrounded_text) {
     char output[1024];
     String input = S("before [a](u) after");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<p>before <a href=\"u\">a</a> after</p>")));
     return 0;
@@ -901,7 +900,7 @@ TEST(link_surrounded_text) {
 TEST(image_trailing_text) {
     char output[1024];
     String input = S("![a](u) tail");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<p><img src=\"u\" alt=\"a\" /> tail</p>")));
     return 0;
@@ -910,7 +909,7 @@ TEST(image_trailing_text) {
 TEST(link_title_trailing_text) {
     char output[1024];
     String input = S("[a](/u \"t\"), then more");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<p><a href=\"/u\" title=\"t\">a</a>, then more</p>")));
     return 0;
@@ -921,7 +920,7 @@ TEST(link_title_trailing_text) {
 TEST(blockquote_closed_by_blank) {
     char output[1024];
     String input = S("> q\n\nafter");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<blockquote>\n  <p>q</p>\n</blockquote>\n\n<p>after</p>")));
     return 0;
@@ -930,7 +929,7 @@ TEST(blockquote_closed_by_blank) {
 TEST(header_inline_content) { // B10: headers parse inline constructs
     char output[1024];
     String input = S("# *T*");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<h1><em>T</em></h1>")));
     return 0;
@@ -939,13 +938,13 @@ TEST(header_inline_content) { // B10: headers parse inline constructs
 TEST(header_closing_hashes) { // B10: trailing '#' run is stripped
     char output[1024];
     String input = S("## T ##");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<h2>T</h2>")));
     return 0;
 }
 
-// Large/adversarial inputs: md_to_html must provision enough memory (B11, the
+// Large/adversarial inputs: mm_to_html must provision enough memory (B11, the
 // mmap arena) and the parser must not recurse per nesting level (loop rewrite).
 static char g_big_in[1 << 20];
 static char g_big_out[4 << 20];
@@ -957,7 +956,7 @@ TEST(node_dense_input) { // B11: 64KB of tiny list items
         g_big_in[n++] = 'a'; g_big_in[n++] = '\n';
     }
     String input = {(u8 *)g_big_in, n};
-    isize len = md_to_html(input, g_big_out, sizeof(g_big_out), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, g_big_out, sizeof(g_big_out), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_starts_with(str_from_cstr(g_big_out), S("<ul>\n  <li>a</li>\n")));
     return 0;
@@ -968,7 +967,7 @@ TEST(deep_blockquote_nesting) { // 50k '>' markers: no per-level recursion/recop
     for (isize k = 0; k < depth; k++) g_big_in[k] = '>';
     g_big_in[depth] = 'x';
     String input = {(u8 *)g_big_in, depth + 1};
-    isize len = md_to_html(input, g_big_out, sizeof(g_big_out), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, g_big_out, sizeof(g_big_out), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_starts_with(str_from_cstr(g_big_out), S("<blockquote>")));
     return 0;
@@ -981,9 +980,9 @@ TEST(container_depth_limit) {
     for (int i = 0; i < 33; i += 1) { g_big_in[n++] = '>'; g_big_in[n++] = ' '; }
     g_big_in[n++] = 'y';
     char arena[32768];
-    MdDoc *doc = md_parse((String){(u8 *)g_big_in, n}, arena, sizeof arena, MD_DIALECT_MARKDOWN);
+    MmDoc *doc = mm_parse((String){(u8 *)g_big_in, n}, arena, sizeof arena, MM_DIALECT_MARKDOWN);
     ASSERT(doc != NULL);
-    isize out = md_render_html(doc, g_big_out, sizeof g_big_out, MD_HTML_FRAGMENT);
+    isize out = mm_render_html(doc, g_big_out, sizeof g_big_out, MM_HTML_FRAGMENT);
     ASSERT(out > 0);
     int literal = 0;
     for (isize i = 0; i + 6 <= out; i += 1)
@@ -997,15 +996,15 @@ TEST(parse_scratch_oom) {
     for (isize i = 0; i < (isize)sizeof input; i += 1) input[i] = 'a';
     // Plain text needs no token array; a special byte forces the scratch path
     // this test is meant to exhaust.
-    ASSERT(md_parse((String){(u8 *)input, sizeof input}, arena, sizeof arena, MD_DIALECT_MARKDOWN) != NULL);
+    ASSERT(mm_parse((String){(u8 *)input, sizeof input}, arena, sizeof arena, MM_DIALECT_MARKDOWN) != NULL);
     input[450] = '*';
-    ASSERT(md_parse((String){(u8 *)input, sizeof input}, arena, sizeof arena, MD_DIALECT_MARKDOWN) == NULL);
+    ASSERT(mm_parse((String){(u8 *)input, sizeof input}, arena, sizeof arena, MM_DIALECT_MARKDOWN) == NULL);
     return 0;
 }
 
 TEST(repeated_render_refs) {
     char arena[16384], one[1024], two[1024];
-    MdDoc *doc = md_parse(S("[a][x]\n\n[x]: /u"), arena, sizeof arena, MD_DIALECT_MARKDOWN);
+    MmDoc *doc = mm_parse(S("[a][x]\n\n[x]: /u"), arena, sizeof arena, MM_DIALECT_MARKDOWN);
     ASSERT(doc != NULL);
     Arena *a = doc->arena;
     // First render with the arena artificially full: the ref table cannot be
@@ -1013,15 +1012,15 @@ TEST(repeated_render_refs) {
     // state (a doc with refs renders wrong without the table).
     u8 *saved = a->ptr;
     a->ptr = a->base + a->size - 1;
-    ASSERT(md_render_html(doc, one, sizeof one, MD_HTML_FRAGMENT) == -1);
+    ASSERT(mm_render_html(doc, one, sizeof one, MM_HTML_FRAGMENT) == -1);
     ASSERT(a->ptr == a->base + a->size - 1 && !a->oom && doc->refs == NULL);
     a->ptr = saved;
     // With room, render succeeds and caches the ref table on the doc; repeat
     // renders reuse it — identical output, and no further arena allocation.
-    isize n1 = md_render_html(doc, one, sizeof one, MD_HTML_FRAGMENT);
+    isize n1 = mm_render_html(doc, one, sizeof one, MM_HTML_FRAGMENT);
     ASSERT(n1 > 0 && doc->refs != NULL);
     u8 *after = a->ptr;
-    isize n2 = md_render_html(doc, two, sizeof two, MD_HTML_FRAGMENT);
+    isize n2 = mm_render_html(doc, two, sizeof two, MM_HTML_FRAGMENT);
     ASSERT(n2 == n1 && str_eq((String){(u8 *)one, n1}, (String){(u8 *)two, n2}));
     ASSERT(a->ptr == after); // cached: the second render allocated nothing
     return 0;
@@ -1029,24 +1028,24 @@ TEST(repeated_render_refs) {
 
 TEST(repeated_render_chunked_ref_fields) {
     char arena[32768], one[1024], two[1024];
-    MdDoc *doc = md_parse(S("[Foo\n  bar]: /url \"a\nb\"\n\n[Foo bar]\n"),
-                          arena, sizeof arena, MD_DIALECT_COMMONMARK);
+    MmDoc *doc = mm_parse(S("[Foo\n  bar]: /url \"a\nb\"\n\n[Foo bar]\n"),
+                          arena, sizeof arena, MM_DIALECT_COMMONMARK);
     ASSERT(doc != NULL);
-    isize n1 = md_render_html(doc, one, sizeof one, MD_HTML_CM);
+    isize n1 = mm_render_html(doc, one, sizeof one, MM_HTML_COMMONMARK);
     ASSERT(n1 > 0 && doc->refs != NULL);
     u8 *end = doc->arena->end;
-    isize n2 = md_render_html(doc, two, sizeof two, MD_HTML_CM);
+    isize n2 = mm_render_html(doc, two, sizeof two, MM_HTML_COMMONMARK);
     ASSERT(n1 == n2 && str_eq((String){(u8 *)one, n1}, (String){(u8 *)two, n2}));
     ASSERT(doc->arena->end == end);
-    n1 = md_render_fmt(doc, one, sizeof one, MD_DIALECT_COMMONMARK);
-    n2 = md_render_fmt(doc, two, sizeof two, MD_DIALECT_COMMONMARK);
+    n1 = mm_render_fmt(doc, one, sizeof one);
+    n2 = mm_render_fmt(doc, two, sizeof two);
     ASSERT(n1 > 0 && n1 == n2 && doc->arena->end == end);
     return 0;
 }
 
 // An arena too small to hold the parse result must fail cleanly rather than
 // write past it. The flat array now comes out of the same arena as the parse,
-// so this is md_parse's own failure path.
+// so this is mm_parse's own failure path.
 TEST(parse_arena_too_small_for_result) {
     char input[1024], arena[600];
     isize n = 0;
@@ -1055,7 +1054,7 @@ TEST(parse_arena_too_small_for_result) {
         input[n++] = '/'; input[n++] = 'u'; input[n++] = '\n';
     }
     String in = {(u8 *)input, n};
-    ASSERT(md_parse(in, arena, sizeof arena, MD_DIALECT_MARKDOWN) == NULL);
+    ASSERT(mm_parse(in, arena, sizeof arena, MM_DIALECT_MARKDOWN) == NULL);
     return 0;
 }
 
@@ -1065,7 +1064,7 @@ TEST(deep_emphasis_nesting) { // "*a"*10k + "*": no per-level recursion
     for (isize k = 0; k < pairs; k++) { g_big_in[n++] = '*'; g_big_in[n++] = 'a'; }
     g_big_in[n++] = '*';
     String input = {(u8 *)g_big_in, n};
-    isize len = md_to_html(input, g_big_out, sizeof(g_big_out), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, g_big_out, sizeof(g_big_out), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     return 0;
 }
@@ -1075,12 +1074,12 @@ TEST(deep_emphasis_nesting) { // "*a"*10k + "*": no per-level recursion
 // =============================================================================
 
 // The Markdown dialect, which is what almost every test here pins.
-static int check_dialect(const char *in, const char *expected, MdDialect dialect) {
+static int check_dialect(const char *in, const char *expected, MmDialect dialect) {
     char output[4096];
     String input = str_from_cstr(in);
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, dialect);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, dialect);
     if (len <= 0) {
-        eprint(S("md_to_html failed for: ")); eprint_cstr(in); eprint(S("\n"));
+        eprint(S("mm_to_html failed for: ")); eprint_cstr(in); eprint(S("\n"));
         return 1;
     }
     if (!out_eq(output, len, expected)) {
@@ -1093,23 +1092,23 @@ static int check_dialect(const char *in, const char *expected, MdDialect dialect
 }
 
 static int check_html(const char *in, const char *expected) {
-    return check_dialect(in, expected, MD_DIALECT_MARKDOWN);
+    return check_dialect(in, expected, MM_DIALECT_MARKDOWN);
 }
 
 // The CommonMark dialect. Used where the two dialects genuinely differ, so both
 // answers stay pinned rather than one silently replacing the other.
 static int check_html_cm(const char *in, const char *expected) {
-    return check_dialect(in, expected, MD_DIALECT_COMMONMARK);
+    return check_dialect(in, expected, MM_DIALECT_COMMONMARK);
 }
 
 // Full CommonMark mode: parser dialect and CommonMark HTML serialization together.
 static int check_commonmark(const char *in, const char *expected) {
     char output[4096];
     String input = str_from_cstr(in);
-    isize len = md_to_html(input, output, sizeof(output),
-                           (MdHtmlMode)(MD_HTML_FRAGMENT | MD_HTML_CM), MD_DIALECT_COMMONMARK);
+    isize len = mm_to_html(input, output, sizeof(output),
+                           (MmHtmlMode)(MM_HTML_FRAGMENT | MM_HTML_COMMONMARK), MM_DIALECT_COMMONMARK);
     if (len <= 0) {
-        eprint(S("md_to_html failed for: ")); eprint_cstr(in); eprint(S("\n"));
+        eprint(S("mm_to_html failed for: ")); eprint_cstr(in); eprint(S("\n"));
         return 1;
     }
     if (!out_eq(output, len, expected)) {
@@ -1133,15 +1132,15 @@ TEST(cm_escaped_ampersand_provenance) {
                          "<p><code>\\&amp;ouml;</code> \\ö</p>\n")) return 1;
     const char *input = "\\&ouml;";
     char arena[65536];
-    MdDoc *doc = md_parse(str_from_cstr(input), arena, sizeof arena, MD_DIALECT_COMMONMARK);
+    MmDoc *doc = mm_parse(str_from_cstr(input), arena, sizeof arena, MM_DIALECT_COMMONMARK);
     ASSERT(doc != NULL);
     ASSERT(doc->node_count == 4); // DOC, PARAGRAPH, escaped '&', literal suffix
-    ASSERT(doc->nodes[2].type == NODE_TEXT_RAW);
+    ASSERT(doc->nodes[2].type == MM_NODE_LITERAL_TEXT);
     ASSERT(doc->nodes[2].text_off == 1 && doc->nodes[2].text_len == 1);
-    ASSERT(doc->nodes[3].type == NODE_TEXT);
-    doc = md_parse(str_from_cstr(input), arena, sizeof arena, MD_DIALECT_MARKDOWN);
+    ASSERT(doc->nodes[3].type == MM_NODE_TEXT);
+    doc = mm_parse(str_from_cstr(input), arena, sizeof arena, MM_DIALECT_MARKDOWN);
     ASSERT(doc != NULL);
-    for (isize i = 0; i < doc->node_count; i += 1) ASSERT(doc->nodes[i].type != NODE_TEXT_RAW);
+    for (isize i = 0; i < doc->node_count; i += 1) ASSERT(doc->nodes[i].type != MM_NODE_LITERAL_TEXT);
     return 0;
 }
 
@@ -1239,16 +1238,16 @@ TEST(cm_logical_indent_examples) {
 TEST(cm_partial_tab_code_ast) {
     static const char source[] = "- foo\n\n\t\tbar\n";
     char arena[65536];
-    MdDoc *doc = md_parse(str_from_cstr(source), arena, sizeof arena, MD_DIALECT_COMMONMARK);
+    MmDoc *doc = mm_parse(str_from_cstr(source), arena, sizeof arena, MM_DIALECT_COMMONMARK);
     ASSERT(doc != NULL);
     isize code = 0;
-    while (code < doc->node_count && doc->nodes[code].type != NODE_CODE_BLOCK) code += 1;
+    while (code < doc->node_count && doc->nodes[code].type != MM_NODE_CODE_BLOCK) code += 1;
     ASSERT(code + 3 < doc->node_count);
-    ASSERT(doc->nodes[code + 1].type == NODE_TEXT && doc->nodes[code + 1].text_len == 0);
-    ASSERT(doc->nodes[code + 1].level == JOIN_SPACE);
-    ASSERT(doc->nodes[code + 2].type == NODE_TEXT && doc->nodes[code + 2].text_len == 0);
-    ASSERT(doc->nodes[code + 2].level == JOIN_SPACE);
-    ASSERT(doc->nodes[code + 3].type == NODE_TEXT && doc->nodes[code + 3].text_len > 0);
+    ASSERT(doc->nodes[code + 1].type == MM_NODE_TEXT && doc->nodes[code + 1].text_len == 0);
+    ASSERT(doc->nodes[code + 1].level == MM_JOIN_SPACE);
+    ASSERT(doc->nodes[code + 2].type == MM_NODE_TEXT && doc->nodes[code + 2].text_len == 0);
+    ASSERT(doc->nodes[code + 2].level == MM_JOIN_SPACE);
+    ASSERT(doc->nodes[code + 3].type == MM_NODE_TEXT && doc->nodes[code + 3].text_len > 0);
     ASSERT(doc->base + doc->nodes[code + 3].text_off == (const u8 *)source + 9);
     return 0;
 }
@@ -1430,7 +1429,7 @@ TEST(indented_para_continuation) { // no blank line => continuation, not code;
     return check_html("a\n    b", "<p>a\n    b</p>");
 }
 
-// Whole-graf inline semantics (Markdown.pl): the paragraph is inline-parsed
+// Whole-paragraph inline semantics (Markdown.pl): it is inline-parsed
 // as one unit, so emphasis spans wrapped lines; hard breaks are placed after
 // emphasis matching, so a break can sit inside an emphasis span.
 
@@ -1447,7 +1446,7 @@ TEST(emphasis_across_hard_break) {
 TEST(quote_para_leading_trim) { // '>   text' == '> text'
     char output[1024];
     String input = S(">   text\n> y");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<blockquote>\n  <p>text\ny</p>\n</blockquote>")));
     return 0;
@@ -1456,7 +1455,7 @@ TEST(quote_para_leading_trim) { // '>   text' == '> text'
 TEST(hard_line_break) { // 2+ trailing spaces -> <br />
     char output[1024];
     String input = S("a  \nb \nc");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     // Markdown.pl: s/ {2,}\n/ <br \/>\n/ — one space kept before the tag;
     // a single trailing space is not a break and stays.
@@ -1467,7 +1466,7 @@ TEST(hard_line_break) { // 2+ trailing spaces -> <br />
 TEST(ordered_list_ol) { // digit markers render <ol>
     char output[1024];
     String input = S("1. a\n2. b");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<ol>\n  <li>a</li>\n  <li>b</li>\n</ol>")));
     return 0;
@@ -1476,7 +1475,7 @@ TEST(ordered_list_ol) { // digit markers render <ol>
 TEST(link_def_next_line_title) { // title may sit alone on the following line
     char output[1024];
     String input = S("see [a][1]\n\n[1]: /u\n    \"t\"");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<p>see <a href=\"/u\" title=\"t\">a</a></p>")));
     return 0;
@@ -1490,7 +1489,7 @@ TEST(link_destination_parens) {
 TEST(entity_passthrough) { // &copy; / &#169; / &#xA9; stay literal in body text
     char output[1024];
     String input = S("AT&T &copy; &#169; &#xA9; a&b &bogus &;");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<p>AT&amp;T &copy; &#169; &#xA9; a&amp;b &amp;bogus &amp;;</p>")));
     return 0;
@@ -1499,7 +1498,7 @@ TEST(entity_passthrough) { // &copy; / &#169; / &#xA9; stay literal in body text
 TEST(entity_in_code_escaped) { // code contexts always escape '&'
     char output[1024];
     String input = S("`&copy;`");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<p><code>&amp;copy;</code></p>")));
     return 0;
@@ -1508,7 +1507,7 @@ TEST(entity_in_code_escaped) { // code contexts always escape '&'
 TEST(code_span_space_strip) { // `` ` `` -> <code>`</code>
     char output[1024];
     String input = S("a `` ` `` b");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<p>a <code>`</code> b</p>")));
     return 0;
@@ -1628,7 +1627,7 @@ TEST(fenced_code_basic) {
     return check_html("```\ncode\n```", "<p><code>code</code></p>");
 }
 
-TEST(fenced_code_info_string) { // retained as a leading NODE_LABEL, named by the renderer
+TEST(fenced_code_info_string) { // retained as a leading MM_NODE_LABEL, named by the renderer
     if (check_html_cm("```python\nx = 1\n```",
                       "<pre><code class=\"language-python\">x = 1\n</code></pre>")) return 1;
     return check_html_cm("```  ruby  extra words \nx\n```",
@@ -1637,7 +1636,7 @@ TEST(fenced_code_info_string) { // retained as a leading NODE_LABEL, named by th
 
 TEST(fenced_code_info_string_escapes) {
     // The class is an attribute value: backslash escapes resolve and entities
-    // decode, the same as a link title. Both are MD_HTML_CM serialization, so
+    // decode, the same as a link title. Both are MM_HTML_COMMONMARK serialization, so
     // this needs check_commonmark -- check_html_cm selects the parse dialect
     // only and would leave the renderer on the Markdown convention.
     if (check_commonmark("``` foo\\+bar\nfoo\n```",
@@ -1686,7 +1685,7 @@ TEST(fenced_code_closer_indent_cap) {
 
 // =============================================================================
 // Custom spans: `{...}`. Braces are mausmark's extension point, not CommonMark
-// text. The HTML here is the placeholder NODE_CUSTOM render (raw content, no
+// text. The HTML here is the placeholder MM_NODE_CUSTOM render (raw content, no
 // braces) -- these pin the parse, not that output shape.
 // =============================================================================
 
@@ -1772,12 +1771,12 @@ static char g_fmt_arena_b[1 << 19];
 
 static int check_fmt(const char *in, const char *expected) {
     String input = str_from_cstr(in);
-    MdDoc *doc = md_parse(input, g_fmt_arena_a, (isize)sizeof g_fmt_arena_a, MD_DIALECT_MARKDOWN);
+    MmDoc *doc = mm_parse(input, g_fmt_arena_a, (isize)sizeof g_fmt_arena_a, MM_DIALECT_MARKDOWN);
     if (!doc) {
         eprint(S("fmt: parse failed for [")); eprint_cstr(in); eprint(S("]\n"));
         return 1;
     }
-    isize fn = md_render_fmt(doc, g_fmt_out, (isize)sizeof g_fmt_out, MD_DIALECT_MARKDOWN);
+    isize fn = mm_render_fmt(doc, g_fmt_out, (isize)sizeof g_fmt_out);
     if (fn >= 0 && fn < (isize)sizeof g_fmt_out) g_fmt_out[fn] = '\0';
     if (!out_eq(g_fmt_out, fn, expected)) {
         eprint(S("FMT mismatch\n  in : [")); eprint_cstr(in);
@@ -1788,22 +1787,22 @@ static int check_fmt(const char *in, const char *expected) {
     return 0;
 }
 
-// Parse, format, re-parse, and require an identical AST (md_ast_equal).
+// Parse, format, re-parse, and require an identical AST (mm_ast_equal).
 static int check_roundtrip(const char *in) {
     String input = str_from_cstr(in);
-    MdDoc *a = md_parse(input, g_fmt_arena_a, (isize)sizeof g_fmt_arena_a, MD_DIALECT_MARKDOWN);
+    MmDoc *a = mm_parse(input, g_fmt_arena_a, (isize)sizeof g_fmt_arena_a, MM_DIALECT_MARKDOWN);
     if (!a) {
         eprint(S("rt: parse A failed for [")); eprint_cstr(in); eprint(S("]\n"));
         return 1;
     }
-    isize fn = md_render_fmt(a, g_fmt_out, (isize)sizeof g_fmt_out, MD_DIALECT_MARKDOWN);
+    isize fn = mm_render_fmt(a, g_fmt_out, (isize)sizeof g_fmt_out);
     if (fn < 0) {
         eprint(S("rt: format overflow for [")); eprint_cstr(in); eprint(S("]\n"));
         return 1;
     }
     String f = {(u8 *)g_fmt_out, fn};
-    MdDoc *b = md_parse(f, g_fmt_arena_b, (isize)sizeof g_fmt_arena_b, MD_DIALECT_MARKDOWN);
-    if (!b || !md_ast_equal(a, b)) {
+    MmDoc *b = mm_parse(f, g_fmt_arena_b, (isize)sizeof g_fmt_arena_b, MM_DIALECT_MARKDOWN);
+    if (!b || !mm_ast_equal(a, b)) {
         eprint(S("ROUNDTRIP mismatch\n  in : [")); eprint_cstr(in);
         eprint(S("]\n  fmt: [")); eprint_cstr(g_fmt_out); eprint(S("]\n"));
         return 1;
@@ -1890,10 +1889,10 @@ TEST(rt_refdef_positional)    { return check_roundtrip("p\n\n[x]: /u\n\nq uses [
 TEST(ast_equal_ref_vs_inline) { // a reference link must not equal an inline link
     String ia = S("[a][1]\n\n[1]: /u");
     String ib = S("[a](/u)");
-    MdDoc *a = md_parse(ia, g_fmt_arena_a, (isize)sizeof g_fmt_arena_a, MD_DIALECT_MARKDOWN);
-    MdDoc *b = md_parse(ib, g_fmt_arena_b, (isize)sizeof g_fmt_arena_b, MD_DIALECT_MARKDOWN);
+    MmDoc *a = mm_parse(ia, g_fmt_arena_a, (isize)sizeof g_fmt_arena_a, MM_DIALECT_MARKDOWN);
+    MmDoc *b = mm_parse(ib, g_fmt_arena_b, (isize)sizeof g_fmt_arena_b, MM_DIALECT_MARKDOWN);
     ASSERT(a && b);
-    ASSERT(!md_ast_equal(a, b));
+    ASSERT(!mm_ast_equal(a, b));
     return 0;
 }
 
@@ -1916,7 +1915,7 @@ TEST(shortcut_ref_html) {
 // A duplicated label resolves to its FIRST definition (CommonMark; Markdown.pl
 // overwrites %g_urls as it scans and so takes the last). The policy is the
 // renderer's -- collect_refs appends in document order and lookup_ref stops at the
-// first match. Second case: definitions in separate NODE_REF_DEFS groups.
+// first match. Second case: definitions in separate MM_NODE_REF_DEFS groups.
 TEST(dup_ref_def_first_wins) {
     if (check_html("[foo]\n\n[foo]: first\n[foo]: second",
                    "<p><a href=\"first\">foo</a></p>")) return 1;
@@ -1981,24 +1980,24 @@ TEST(p7_ref_fields_source_backed) {
     static const char nested[] = "[[*foo* bar]]\n\n[*foo* bar]: /url \"title\"\n";
     static const char explicit_ref[] = "[foo *bar [baz][ref]*][ref]\n\n[ref]: /uri\n";
     char arena[65536];
-    for (int dialect = MD_DIALECT_MARKDOWN; dialect <= MD_DIALECT_COMMONMARK; dialect += 1) {
-        MdDoc *doc = md_parse(str_from_cstr(nested), arena, sizeof arena, (MdDialect)dialect);
+    for (int dialect = MM_DIALECT_MARKDOWN; dialect <= MM_DIALECT_COMMONMARK; dialect += 1) {
+        MmDoc *doc = mm_parse(str_from_cstr(nested), arena, sizeof arena, (MmDialect)dialect);
         ASSERT(doc != NULL);
         isize link = 0;
-        while (link < doc->node_count && doc->nodes[link].type != NODE_LINK) link += 1;
+        while (link < doc->node_count && doc->nodes[link].type != MM_NODE_LINK) link += 1;
         ASSERT(link + 1 < doc->node_count);
-        MdNode *label = &doc->nodes[link + 1];
-        ASSERT(label->type == NODE_LABEL);
+        MmNode *label = &doc->nodes[link + 1];
+        ASSERT(label->type == MM_NODE_LABEL);
         ASSERT(doc->base + label->text_off == (const u8 *)nested + 2);
         ASSERT(str_eq((String){(u8 *)doc->base + label->text_off, label->text_len}, S("*foo* bar")));
 
-        doc = md_parse(str_from_cstr(explicit_ref), arena, sizeof arena, (MdDialect)dialect);
+        doc = mm_parse(str_from_cstr(explicit_ref), arena, sizeof arena, (MmDialect)dialect);
         ASSERT(doc != NULL);
         link = 0;
-        while (link < doc->node_count && doc->nodes[link].type != NODE_LINK) link += 1;
+        while (link < doc->node_count && doc->nodes[link].type != MM_NODE_LINK) link += 1;
         ASSERT(link + 1 < doc->node_count);
         label = &doc->nodes[link + 1];
-        ASSERT(label->type == NODE_LABEL);
+        ASSERT(label->type == MM_NODE_LABEL);
         ASSERT(doc->base + label->text_off == (const u8 *)explicit_ref + 16);
         ASSERT(str_eq((String){(u8 *)doc->base + label->text_off, label->text_len}, S("ref")));
     }
@@ -2008,10 +2007,10 @@ TEST(p7_ref_fields_source_backed) {
 TEST(ast_equal_shortcut_vs_full) { // shortcut [1] != full [1][1] (different style)
     String ia = S("[1]\n\n[1]: /u");
     String ib = S("[1][1]\n\n[1]: /u");
-    MdDoc *a = md_parse(ia, g_fmt_arena_a, (isize)sizeof g_fmt_arena_a, MD_DIALECT_MARKDOWN);
-    MdDoc *b = md_parse(ib, g_fmt_arena_b, (isize)sizeof g_fmt_arena_b, MD_DIALECT_MARKDOWN);
+    MmDoc *a = mm_parse(ia, g_fmt_arena_a, (isize)sizeof g_fmt_arena_a, MM_DIALECT_MARKDOWN);
+    MmDoc *b = mm_parse(ib, g_fmt_arena_b, (isize)sizeof g_fmt_arena_b, MM_DIALECT_MARKDOWN);
     ASSERT(a && b);
-    ASSERT(!md_ast_equal(a, b));
+    ASSERT(!mm_ast_equal(a, b));
     return 0;
 }
 
@@ -2020,11 +2019,11 @@ TEST(fmt_hr_spaced) { return check_fmt("a\n\n---\n\nb", "a\n\n- - -\n\nb\n"); }
 TEST(ast_equal_detects_change) { // a corrupted re-parse must be caught
     String ia = S("hello *world*");
     String ib = S("hello world"); // emphasis dropped
-    MdDoc *a = md_parse(ia, g_fmt_arena_a, (isize)sizeof g_fmt_arena_a, MD_DIALECT_MARKDOWN);
-    MdDoc *b = md_parse(ib, g_fmt_arena_b, (isize)sizeof g_fmt_arena_b, MD_DIALECT_MARKDOWN);
+    MmDoc *a = mm_parse(ia, g_fmt_arena_a, (isize)sizeof g_fmt_arena_a, MM_DIALECT_MARKDOWN);
+    MmDoc *b = mm_parse(ib, g_fmt_arena_b, (isize)sizeof g_fmt_arena_b, MM_DIALECT_MARKDOWN);
     ASSERT(a && b);
-    ASSERT(md_ast_equal(a, a));
-    ASSERT(!md_ast_equal(a, b));
+    ASSERT(mm_ast_equal(a, a));
+    ASSERT(!mm_ast_equal(a, b));
     return 0;
 }
 
@@ -2109,15 +2108,15 @@ TEST(block_html_no_md)     { return check_html("<div>\n*x*\n</div>", "<div>\n*x*
 // on the HTML output", so the Markdown dialect has none of the three.
 // -----------------------------------------------------------------------------
 // An empty title is not an absent one. `[a](b "")` renders title="" and
-// `[a](b)` renders no attribute at all, so a zero-length NODE_TITLE has to exist
+// `[a](b)` renders no attribute at all, so a zero-length MM_NODE_TITLE has to exist
 // -- the node's presence is the whole signal. Two guards used to collapse them:
 // emit_link_field treated empty as absent, and p_doc mapped a zero-length range
 // to a NULL pointer, which is why the wrapped-paragraph case is here too (that
 // is the copy path). Unconditional: it is a representation fix, not a rule.
 // `<http://x/>` and `[http://x/](http://x/)` render identically, so the AST is
 // the only place the difference can live -- and it must, because the AST is meant
-// to represent its input closely enough to re-render it. REF_AUTOLINK_URI is the
-// spelling; REF_AUTOLINK_EMAIL already did this job for the other form.
+// to represent its input closely enough to re-render it. MM_REF_AUTOLINK_URI is the
+// spelling; MM_REF_AUTOLINK_EMAIL already did this job for the other form.
 //
 // Note this is deliberately NOT cmark's behaviour: `cmark --to commonmark`
 // normalises `[u](u)` *into* `<u>`, discarding the distinction in the other
@@ -2131,7 +2130,7 @@ TEST(fmt_autolink_spelling_preserved) {
 }
 
 // A URI autolink carries its own url, so it must not take the label lookup that
-// a reference style does -- the gate was `!= REF_INLINE`, which was right only
+// a reference style does -- the gate was `!= MM_REF_INLINE`, which was right only
 // while EMAIL was the single exception.
 TEST(autolink_uri_takes_no_lookup) {
     return check_html_cm("<http://x/> and [a][r]\n\n[r]: u",
@@ -2149,7 +2148,7 @@ TEST(link_title_empty_vs_absent) {
     return check_html("[g]: h \"\"\n\n[g]", "<p><a href=\"h\" title=\"\">g</a></p>");
 }
 
-// The formatter must round-trip it, or run_format's md_ast_equal assertion fires
+// The formatter must round-trip it, or run_format's mm_ast_equal assertion fires
 // on any document with an empty title.
 TEST(fmt_link_title_empty) {
     return check_fmt("[a](b \"\") and [c](d)", "[a](b \"\") and [c](d)\n");
@@ -2268,13 +2267,13 @@ TEST(html_block_cm_trailing_raw_blanks) {
 TEST(html_block_cm_container_source_slices) {
     static char arena_buf[1 << 16];
     String input = S(">   <div>\n> foo\n> </div>\n\nbar");
-    MdDoc *doc = md_parse(input, arena_buf, (isize)sizeof(arena_buf), MD_DIALECT_COMMONMARK);
-    ASSERT(doc && doc->nodes[1].type == NODE_BLOCKQUOTE);
-    ASSERT(doc->nodes[2].type == NODE_HTML_BLOCK && doc->nodes[2].skip == 6);
+    MmDoc *doc = mm_parse(input, arena_buf, (isize)sizeof(arena_buf), MM_DIALECT_COMMONMARK);
+    ASSERT(doc && doc->nodes[1].type == MM_NODE_BLOCKQUOTE);
+    ASSERT(doc->nodes[2].type == MM_NODE_HTML_BLOCK && doc->nodes[2].skip == 6);
     ASSERT(doc->nodes[2].text_len == 0);
-    ASSERT(str_eq(node_text(doc, 3, doc->base, doc->len), S("  <div>\n")));
-    ASSERT(str_eq(node_text(doc, 4, doc->base, doc->len), S("foo\n")));
-    ASSERT(str_eq(node_text(doc, 5, doc->base, doc->len), S("</div>")));
+    ASSERT(str_eq(node_text(doc, 3), S("  <div>\n")));
+    ASSERT(str_eq(node_text(doc, 4), S("foo\n")));
+    ASSERT(str_eq(node_text(doc, 5), S("</div>")));
     return 0;
 }
 
@@ -2286,13 +2285,13 @@ TEST(html_block_cm_container_long_line) {
     String suffix = S("\n\nend");
     mem_copy(input + prefix.len + CHUNK_MAX + 10, suffix.data, suffix.len);
     String in = {(u8 *)input, prefix.len + CHUNK_MAX + 10 + suffix.len};
-    MdDoc *doc = md_parse(in, arena_buf, (isize)sizeof(arena_buf), MD_DIALECT_COMMONMARK);
-    ASSERT(doc && doc->nodes[2].type == NODE_HTML_BLOCK);
-    ASSERT(doc->nodes[3].type == NODE_TEXT && doc->nodes[3].text_len == 6);
+    MmDoc *doc = mm_parse(in, arena_buf, (isize)sizeof(arena_buf), MM_DIALECT_COMMONMARK);
+    ASSERT(doc && doc->nodes[2].type == MM_NODE_HTML_BLOCK);
+    ASSERT(doc->nodes[3].type == MM_NODE_TEXT && doc->nodes[3].text_len == 6);
     ASSERT(doc->nodes[4].text_len == CHUNK_MAX && doc->nodes[5].text_len == 10);
     ASSERT(doc->nodes[4].text_off + CHUNK_MAX == doc->nodes[5].text_off);
-    isize len = md_render_html(doc, output, (isize)sizeof(output),
-                               (MdHtmlMode)(MD_HTML_FRAGMENT | MD_HTML_CM));
+    isize len = mm_render_html(doc, output, (isize)sizeof(output),
+                               (MmHtmlMode)(MM_HTML_FRAGMENT | MM_HTML_COMMONMARK));
     String head = S("<blockquote>\n<div>\n"), tail = S("\n</blockquote>\n<p>end</p>\n");
     ASSERT(len == head.len + CHUNK_MAX + 10 + tail.len);
     ASSERT(str_eq((String){(u8 *)output, head.len}, head));
@@ -2585,7 +2584,7 @@ TEST(emph_rule_of_3_not_over_eager) {
 }
 
 // =============================================================================
-// MD_HTML_CM: CommonMark HTML serialization
+// MM_HTML_COMMONMARK: CommonMark HTML serialization
 //
 // Opt-in bit on top of FULL/FRAGMENT. Besides CommonMark's block newline
 // convention, this selects its text/entity and reference-label normalization.
@@ -2595,10 +2594,10 @@ TEST(emph_rule_of_3_not_over_eager) {
 static int check_cm(const char *in, const char *expected) {
     char output[4096];
     String input = str_from_cstr(in);
-    isize len = md_to_html(input, output, sizeof(output),
-                           (MdHtmlMode)(MD_HTML_FRAGMENT | MD_HTML_CM), MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output),
+                           (MmHtmlMode)(MM_HTML_FRAGMENT | MM_HTML_COMMONMARK), MM_DIALECT_MARKDOWN);
     if (len <= 0) {
-        eprint(S("md_to_html failed for: ")); eprint_cstr(in); eprint(S("\n"));
+        eprint(S("mm_to_html failed for: ")); eprint_cstr(in); eprint(S("\n"));
         return 1;
     }
     if (!out_eq(output, len, expected)) {
@@ -2713,8 +2712,8 @@ TEST(cm_code_block) {
 // first block's cr is a no-op, and </body> gets one cr and no more.
 TEST(cm_full_document) {
     char output[1024];
-    isize len = md_to_html(S("# T\n\npara"), output, sizeof(output),
-                           (MdHtmlMode)(MD_HTML_FULL | MD_HTML_CM), MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(S("# T\n\npara"), output, sizeof(output),
+                           (MmHtmlMode)(MM_HTML_FULL | MM_HTML_COMMONMARK), MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(out_eq(output, len,
                   "<!doctype html>\n<html>\n"
@@ -2779,9 +2778,9 @@ TEST(cm_entity_crosses_text_chunk) {
     for (isize i = 0; i < CHUNK_MAX - 1; i += 1) input[i] = 'a';
     String entity = S("&copy;\n");
     for (isize i = 0; i < entity.len; i += 1) input[CHUNK_MAX - 1 + i] = (char)entity.data[i];
-    isize len = md_to_html((String){(u8 *)input, CHUNK_MAX - 1 + entity.len},
+    isize len = mm_to_html((String){(u8 *)input, CHUNK_MAX - 1 + entity.len},
                            g_big_out, sizeof(g_big_out),
-                           (MdHtmlMode)(MD_HTML_FRAGMENT | MD_HTML_CM), MD_DIALECT_MARKDOWN);
+                           (MmHtmlMode)(MM_HTML_FRAGMENT | MM_HTML_COMMONMARK), MM_DIALECT_MARKDOWN);
     ASSERT(len == CHUNK_MAX + 9);
     ASSERT(g_big_out[CHUNK_MAX + 2] == (char)0xC2);
     ASSERT(g_big_out[CHUNK_MAX + 3] == (char)0xA9);
@@ -2796,8 +2795,8 @@ TEST(cm_entity_crosses_alt_chunk) {
     for (isize i = 0; i < CHUNK_MAX - 1; i += 1) input[n++] = 'a';
     String tail = S("&copy;](/u)\n");
     for (isize i = 0; i < tail.len; i += 1) input[n++] = (char)tail.data[i];
-    isize len = md_to_html((String){(u8 *)input, n}, g_big_out, sizeof(g_big_out),
-                           (MdHtmlMode)(MD_HTML_FRAGMENT | MD_HTML_CM), MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html((String){(u8 *)input, n}, g_big_out, sizeof(g_big_out),
+                           (MmHtmlMode)(MM_HTML_FRAGMENT | MM_HTML_COMMONMARK), MM_DIALECT_MARKDOWN);
     String prefix = S("<p><img src=\"/u\" alt=\"");
     String suffix = S("\" /></p>\n");
     ASSERT(len == prefix.len + CHUNK_MAX - 1 + 2 + suffix.len);
@@ -3012,12 +3011,12 @@ static void run_conformance(String name, String text_path, String expected_path)
     }
 
     String input = {(u8 *)g_md_input, in_len};
-    MdDoc *doc = md_parse(input, g_md_arena, (isize)sizeof g_md_arena, MD_DIALECT_MARKDOWN);
+    MmDoc *doc = mm_parse(input, g_md_arena, (isize)sizeof g_md_arena, MM_DIALECT_MARKDOWN);
     if (!doc) {
-        conformance_status(name, S("FAIL (md_parse returned NULL)\n"));
+        conformance_status(name, S("FAIL (mm_parse returned NULL)\n"));
         return;
     }
-    isize out_len = md_render_html(doc, g_md_output, (isize)sizeof g_md_output, MD_HTML_FRAGMENT);
+    isize out_len = mm_render_html(doc, g_md_output, (isize)sizeof g_md_output, MM_HTML_FRAGMENT);
     if (out_len < 0) {
         conformance_status(name, S("FAIL (output overflow)\n"));
         return;
@@ -3066,7 +3065,7 @@ static void conformance_check(void) {
 TEST(link_text_emphasis) {
     char output[1024];
     String input = S("[*hi* there](/u)");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<p><a href=\"/u\"><em>hi</em> there</a></p>")));
     return 0;
@@ -3075,7 +3074,7 @@ TEST(link_text_emphasis) {
 TEST(link_text_inline_html) {
     char output[1024];
     String input = S("[a<s>b</s>c](/u)");
-    isize len = md_to_html(input, output, sizeof(output), MD_HTML_FRAGMENT, MD_DIALECT_MARKDOWN);
+    isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
     ASSERT(len > 0);
     ASSERT(str_eq(str_from_cstr(output), S("<p><a href=\"/u\">a<s>b</s>c</a></p>")));
     return 0;
@@ -3129,7 +3128,7 @@ TEST(indent_never_inside_verbatim) {
 }
 
 // A child that emits nothing must leave no trace: no indent, and no line for the
-// closing tag to land on. A nested NODE_REF_DEFS is a real child (the parser
+// closing tag to land on. A nested MM_NODE_REF_DEFS is a real child (the parser
 // appends it to whichever container is open), so an item holding only one stays
 // <li></li> rather than gaining a break.
 TEST(indent_invisible_child) {
@@ -3180,12 +3179,10 @@ TEST(special_set_consistency) {
 }
 
 // =============================================================================
-// MdDoc (index-based AST, parser.h/render.c) tests.
+// MmDoc (index-based AST, parser.h/render.c) tests.
 //
 // Two reusable checks, run over every case below: structural invariants over
-// one MdDoc alone, and an equivalence walk against the pointer-based Node
-// tree it was flattened from (lockstep traversal; a split-eligible pointer
-// leaf may consume 1..k consecutive same-type arena chunks).
+// one MmDoc alone, checking nested ranges and source-backed fields.
 // =============================================================================
 
 // Nested-range check for arena indices [lo, hi): every node's skip partitions
@@ -3193,51 +3190,49 @@ TEST(special_set_consistency) {
 // scalar fields are in bounds. Recursion depth tracks tree nesting depth, not
 // node count.
 // `parent_type` is the type of the node whose children [lo, hi) are, or -1 at the
-// root: link-field nodes are only legal directly under a LINK / IMAGE / REF_DEF,
+// root: link-field nodes are only legal directly under a LINK / IMAGE / MM_NODE_REF_DEF,
 // and only as a leading run, which this checks.
-static int da_check_range(MdDoc *da, isize doc_len, isize lo, isize hi, int parent_type) {
+static int da_check_range(MmDoc *da, isize doc_len, isize lo, isize hi, int parent_type) {
     isize i = lo;
     int seen_content = 0; // a field child may not follow a content child
     // Children of these keep their embedded newlines by design (parser.h): the
     // body of a code block, HTML block or custom block is one verbatim slice,
     // not inline content, and nothing downstream wants it cut per line.
-    int inline_text = parent_type != NODE_CODE_BLOCK && parent_type != NODE_HTML_BLOCK
-                   && parent_type != NODE_HTML_SPAN && parent_type != NODE_CUSTOM;
+    int inline_text = parent_type != MM_NODE_CODE_BLOCK && parent_type != MM_NODE_HTML_BLOCK
+                   && parent_type != MM_NODE_HTML_INLINE && parent_type != MM_NODE_CUSTOM;
     while (i < hi) {
-        MdNode *nd = &da->nodes[i];
+        MmNode *nd = &da->nodes[i];
         ASSERT(nd->skip > i);
         ASSERT(nd->skip <= hi);
-        ASSERT(nd->type <= NODE_TYPE_MAX);
-        if (nd->text_off != STR_SLICE_UNREPRESENTABLE) {
-            ASSERT((isize)nd->text_off + nd->text_len <= doc_len);
-        }
+        ASSERT(nd->type <= MM_NODE_TYPE_MAX);
+        ASSERT((isize)nd->text_off + nd->text_len <= doc_len);
         switch (nd->type) {
-            case NODE_URL: case NODE_TITLE: case NODE_LABEL:
-                ASSERT(parent_type == NODE_LINK || parent_type == NODE_IMAGE ||
-                       parent_type == NODE_REF_DEF);
+            case MM_NODE_URL: case MM_NODE_TITLE: case MM_NODE_LABEL:
+                ASSERT(parent_type == MM_NODE_LINK || parent_type == MM_NODE_IMAGE ||
+                       parent_type == MM_NODE_REF_DEF);
                 ASSERT(!seen_content);       // fields lead; link_fields_end relies on it
                 ASSERT(nd->skip == i + 1);   // and are leaves
                 ASSERT(nd->aux == 0);
                 break;
-            case NODE_LIST: case NODE_LIST_ITEM:
+            case MM_NODE_LIST: case MM_NODE_LIST_ITEM:
                 ASSERT(((int)nd->aux & ~3) == 0);
                 seen_content = 1;
                 break;
-            case NODE_TEXT:
-                ASSERT(((int)nd->aux & ~TEXT_NO_WS_NL) == 0);
+            case MM_NODE_TEXT:
+                ASSERT(((int)nd->aux & ~MM_TEXT_NO_WS_NL) == 0);
                 // The bit is a promise the renderer merges chunks on, so verify
                 // it against the bytes: a false positive keeps trailing
                 // whitespace that CommonMark drops at a soft break. Checked in
                 // document coordinates, since what matters is the byte before
                 // the newline wherever the run's chunks sit.
-                if ((nd->aux & TEXT_NO_WS_NL) && da->base)
+                if ((nd->aux & MM_TEXT_NO_WS_NL) && da->base)
                     for (isize b = 0; b < nd->text_len; b += 1) {
                         isize at2 = (isize)nd->text_off + b;
                         if (da->base[at2] != '\n') continue;
                         ASSERT(at2 == 0 || !char_is_space(da->base[at2 - 1]));
                     }
                 // The shape's promise, checked rather than assumed: an inline
-                // text chunk is one source line, so the line ends are JOIN_NL on
+                // text chunk is one source line, so the line ends are MM_JOIN_NL on
                 // the chunks that follow and never bytes inside a slice. A path
                 // that forgot to cut would otherwise degrade quietly -- the HTML
                 // would still be right, and every consumer would be back to
@@ -3260,7 +3255,7 @@ static int da_check_range(MdDoc *da, isize doc_len, isize lo, isize hi, int pare
     return 0;
 }
 
-static int check_arena_invariants(MdDoc *da, isize doc_len) {
+static int check_arena_invariants(MmDoc *da, isize doc_len) {
     ASSERT(da != NULL);
     ASSERT(da->node_count > 0);
     ASSERT(da->nodes[0].skip == da->node_count);
@@ -3271,7 +3266,7 @@ static int check_arena_invariants(MdDoc *da, isize doc_len) {
 // consecutive same-type/level arena chunks starting at *ai, advancing *ai past
 // all of them. A chunk run may be non-contiguous in document offset (Phase 3.5
 // copy-registry translation), so chunks are identified purely by accumulating
-// text_len until it reaches p->raw_text.len -- see parser.h's MdNode comment.
+// text_len until it reaches p->raw_text.len -- see parser.h's MmNode comment.
 // *chunked is set (not cleared) when this leaf consumed more than one chunk.
 static char g_da_parse[1 << 17]; // parse arena for the small cases below
 
@@ -3281,9 +3276,9 @@ static char g_da_parse[1 << 17]; // parse arena for the small cases below
 // There is no longer a second representation to diff against: the parser's
 // working tree is private and the flat array IS the parse result, so these
 // invariants plus the byte-equality of rendered output are what pin it down.
-static int da_check(const char *in, MdDoc **doc_out) {
+static int da_check(const char *in, MmDoc **doc_out) {
     String input = str_from_cstr(in);
-    MdDoc *doc = md_parse(input, g_da_parse, (isize)sizeof g_da_parse, MD_DIALECT_MARKDOWN);
+    MmDoc *doc = mm_parse(input, g_da_parse, (isize)sizeof g_da_parse, MM_DIALECT_MARKDOWN);
     if (!doc) {
         eprint(S("da_check: parse failed for [")); eprint_cstr(in); eprint(S("]\n"));
         return 1;
@@ -3358,43 +3353,43 @@ TEST(da_links) { // inline w/ and w/o title, image, full/collapsed/shortcut refs
         NULL);
 }
 
-// One past a LINK / IMAGE / REF_DEF's leading run of url/title/label children,
+// One past a LINK / IMAGE / MM_REF_DEF's leading run of url/title/label children,
 // i.e. where its *content* children (link text, image alt) begin.
 //
 // This lives here rather than in render.c because no renderer needs it: they all
 // read the url through node_link, which hands back the same boundary in
 // content_out for free. See the note there for why the generic child walk does
 // not skip the field run itself.
-static isize link_fields_end(const MdDoc *da, isize i) {
+static isize link_fields_end(const MmDoc *da, isize i) {
     isize j = i + 1, end = da->nodes[i].skip;
     for (; j < end; j = da->nodes[j].skip) {
         u8 t = da->nodes[j].type;
-        if (t != NODE_URL && t != NODE_TITLE && t != NODE_LABEL) break;
+        if (t != MM_NODE_URL && t != MM_NODE_TITLE && t != MM_NODE_LABEL) break;
     }
     return j;
 }
 
 // Blockquote, multi-line paragraph, a link whose "](" completion lands on the
-// next line: graf_zero_copy_ok forces the joined-copy path, so the resolver's
+// next line: inline_zero_copy_ok forces the joined-copy path, so the resolver's
 // byte store is the copy rather than the document. The parser translates each
 // emitted string back through the segment map at emit time, so the link's text
 // arrives as two TEXT chunks -- one per source line -- and every chunk is a
 // verbatim document slice with no sentinel anywhere.
 TEST(da_custom_block) { // block form: content in chunk children, like a code
     // block -- the node itself carries no slice
-    MdDoc *da;
+    MmDoc *da;
     if (da_check("{\nx\ny\n}", &da)) return 1;
 
     isize cn = -1;
     for (isize i = 0; i < da->node_count; i += 1) {
-        if (da->nodes[i].type == NODE_CUSTOM) { ASSERT(cn < 0); cn = i; }
+        if (da->nodes[i].type == MM_NODE_CUSTOM) { ASSERT(cn < 0); cn = i; }
     }
     ASSERT(cn >= 0);
     ASSERT(da->nodes[cn].skip > cn + 1);
     ASSERT(da->nodes[cn].text_len == 0);
     isize nchunk = 0;
     for (isize j = cn + 1; j < da->nodes[cn].skip; j = da->nodes[j].skip) {
-        ASSERT(da->nodes[j].type == NODE_TEXT);
+        ASSERT(da->nodes[j].type == MM_NODE_TEXT);
         nchunk += 1;
     }
     ASSERT(nchunk == 2);   // "x\n" and "y\n"
@@ -3402,46 +3397,45 @@ TEST(da_custom_block) { // block form: content in chunk children, like a code
 }
 
 TEST(da_custom_span) { // the node carries the inner span itself, as one slice
-    MdDoc *da;
+    MmDoc *da;
     const char *in = "a {b c} d";
     if (da_check(in, &da)) return 1;
 
     isize cn = -1;
     for (isize i = 0; i < da->node_count; i += 1) {
-        if (da->nodes[i].type == NODE_CUSTOM) { ASSERT(cn < 0); cn = i; }
+        if (da->nodes[i].type == MM_NODE_CUSTOM) { ASSERT(cn < 0); cn = i; }
     }
     ASSERT(cn >= 0);
     ASSERT(da->nodes[cn].skip == cn + 1);   // a leaf: no children to concatenate
     // Exactly the bytes between the braces -- "a {" is 3 long, "b c" is 3.
     ASSERT(da->nodes[cn].text_off == 3);
     ASSERT(da->nodes[cn].text_len == 3);
-    ASSERT(str_eq(node_text(da, cn, (const u8 *)in, 9), S("b c")));
+    ASSERT(str_eq(node_text(da, cn), S("b c")));
     return 0;
 }
 
 TEST(da_copy_path_seam_link) {
-    MdDoc *da;
+    MmDoc *da;
     if (da_check("> before [a\n> b](/u) after\n", &da)) return 1;
 
     isize link = -1;
     for (isize i = 0; i < da->node_count; i += 1) {
-        ASSERT(da->nodes[i].text_off != STR_SLICE_UNREPRESENTABLE);
-        if (da->nodes[i].type == NODE_LINK) { ASSERT(link < 0); link = i; }
+        if (da->nodes[i].type == MM_NODE_LINK) { ASSERT(link < 0); link = i; }
     }
     ASSERT(link >= 0);
 
-    // The link text spans the seam, spelled as two chunks with JOIN_NL on the
+    // The link text spans the seam, spelled as two chunks with MM_JOIN_NL on the
     // second. Assert the logical bytes rather than a chunk count, plus the part
     // that is the point of this test: each chunk resolves inside the document.
     // The walk starts past the url/title/label children, which lead.
     u8 got[32];
     isize n = 0;
     for (isize j = link_fields_end(da, link); j < da->nodes[link].skip; j = da->nodes[j].skip) {
-        MdNode nd = da->nodes[j];
-        ASSERT(nd.type == NODE_TEXT);
-        if (nd.level != JOIN_NONE) {
+        MmNode nd = da->nodes[j];
+        ASSERT(nd.type == MM_NODE_TEXT);
+        if (nd.level != MM_JOIN_NONE) {
             ASSERT(n < (isize)sizeof got);
-            got[n++] = nd.level == JOIN_SPACE ? (u8)' ' : (u8)'\n';
+            got[n++] = nd.level == MM_JOIN_SPACE ? (u8)' ' : (u8)'\n';
         }
         ASSERT((isize)nd.text_off + nd.text_len <= 26);
         ASSERT(n + nd.text_len <= (isize)sizeof got);
@@ -3452,27 +3446,26 @@ TEST(da_copy_path_seam_link) {
 }
 
 // Same shape, but the seam falls inside a code span. CommonMark renders the
-// hard wrap as a single space; that space is carried by JOIN_SPACE on the
+// hard wrap as a single space; that space is carried by MM_JOIN_SPACE on the
 // following chunk rather than by rewriting the bytes into a scratch buffer, so
-// every chunk stays a verbatim slice of the document and NOTHING sentinels.
+// every chunk stays a verbatim slice of the document.
 // Splitting at the seam also puts each chunk strictly inside one source line, so
 // the paragraph's segment map takes each to exactly one document range.
 TEST(da_code_span_seam_is_chunked) {
-    MdDoc *da;
+    MmDoc *da;
     if (da_check("> a `code\n> b` end\n", &da)) return 1;
 
     isize cs = -1;
     for (isize i = 0; i < da->node_count; i += 1) {
-        ASSERT(da->nodes[i].text_off != STR_SLICE_UNREPRESENTABLE); // no sentinels left
-        if (da->nodes[i].type == NODE_CODE_SPAN) { ASSERT(cs < 0); cs = i; }
+        if (da->nodes[i].type == MM_NODE_CODE_SPAN) { ASSERT(cs < 0); cs = i; }
     }
     ASSERT(cs >= 0);
 
     // Two chunks ("code" / "b"), the second joined by a space.
     isize nchunk = 0;
     for (isize j = cs + 1; j < da->nodes[cs].skip; j = da->nodes[j].skip) {
-        ASSERT(da->nodes[j].type == NODE_TEXT);
-        ASSERT(da->nodes[j].level == (nchunk == 0 ? JOIN_NONE : JOIN_SPACE));
+        ASSERT(da->nodes[j].type == MM_NODE_TEXT);
+        ASSERT(da->nodes[j].level == (nchunk == 0 ? MM_JOIN_NONE : MM_JOIN_SPACE));
         nchunk += 1;
     }
     ASSERT(nchunk == 2);
@@ -3480,15 +3473,14 @@ TEST(da_code_span_seam_is_chunked) {
 }
 
 // A code block whose final line has no trailing newline: the newline it renders
-// has no byte in the document, so it is a zero-length JOIN_NL chunk.
+// has no byte in the document, so it is a zero-length MM_JOIN_NL chunk.
 TEST(da_code_block_eof_newline_is_join) {
-    MdDoc *da;
+    MmDoc *da;
     if (da_check("    code", &da)) return 1;
 
     isize joins = 0;
     for (isize i = 0; i < da->node_count; i += 1) {
-        ASSERT(da->nodes[i].text_off != STR_SLICE_UNREPRESENTABLE);
-        if (da->nodes[i].type == NODE_TEXT && da->nodes[i].level == JOIN_NL) {
+        if (da->nodes[i].type == MM_NODE_TEXT && da->nodes[i].level == MM_JOIN_NL) {
             ASSERT(da->nodes[i].text_len == 0); // the join *is* the content
             joins += 1;
         }
@@ -3536,7 +3528,7 @@ static int da_check_fixture(const char *path) {
         os_free(src, cap);
         return 1;
     }
-    MdDoc *doc = md_parse(input, arena_buf, arena_size, MD_DIALECT_MARKDOWN);
+    MmDoc *doc = mm_parse(input, arena_buf, arena_size, MM_DIALECT_MARKDOWN);
     if (!doc) {
         eprint(S("da fixture: parse failed for ")); eprint_cstr(path); eprint(S("\n"));
         os_free(arena_buf, arena_size);
@@ -3592,7 +3584,7 @@ TEST(da_long_text_split) {
     isize arena_size = p * 128 + (1 << 20);
     void *arena_buf = os_alloc(arena_size);
     ASSERT(arena_buf != NULL);
-    MdDoc *doc = md_parse(input, arena_buf, arena_size, MD_DIALECT_MARKDOWN);
+    MmDoc *doc = mm_parse(input, arena_buf, arena_size, MM_DIALECT_MARKDOWN);
     ASSERT(doc != NULL);
     ASSERT(check_arena_invariants(doc, input.len) == 0);
     ASSERT(skip_check(doc, 0));
@@ -3938,7 +3930,7 @@ int run_all_tests(void) {
     failed += test_emph_closer_reaches_past_strong();
     failed += test_emph_rule_of_3_not_over_eager();
 
-    // MD_HTML_CM newline convention
+    // MM_HTML_COMMONMARK newline convention
     failed += test_cm_blocks_self_terminate();
     failed += test_cm_list_tight();
     failed += test_cm_list_loose();
@@ -3971,7 +3963,7 @@ int run_all_tests(void) {
     failed += test_href_encodes_late_unsafe();
     failed += test_href_safe_set();
 
-    // MdDoc (index-based AST) tests
+    // MmDoc (index-based AST) tests
     failed += test_da_simple_doc();
     failed += test_da_links();
     failed += test_da_custom_span();

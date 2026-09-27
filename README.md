@@ -44,7 +44,8 @@ TypeScript declarations and runtime constants are included.
 -   `joinedText(index)` joins a node's text chunks back into one string.
 -   `link(index)` returns raw URL, title, label, and `ReferenceStyle`.
 -   `level(index)` carries heading levels and other type-specific values.
--   `flags(index)` carries `ListFlags.ORDERED` and `ListFlags.LOOSE`.
+-   `flags(index)` carries `ListFlags.ORDERED` and `ListFlags.LOOSE` on lists;
+    text chunks can carry an internal whitespace hint.
 -   `offset(index)` and `length(index)` are UTF-8 byte offsets.
 -   `subtreeEnd(index)` supports lower-level preorder traversal.
 
@@ -54,7 +55,7 @@ tree rather than by scanning for newlines. `joinedText()` reassembles a run when
 you just want the string; `children()` walks the chunks when you care where the
 lines were.
 
-In the CommonMark dialect, an escaped ampersand is `NodeType.TEXT_RAW` rather
+In the CommonMark dialect, an escaped ampersand is `NodeType.LITERAL_TEXT` rather
 than `NodeType.TEXT`: its text is literal and must not be entity-decoded together
 with the following chunk. Both types contain source-backed text slices.
 
@@ -62,7 +63,14 @@ with the following chunk. Both types contain source-backed text slices.
 unresolved so renderers can choose their own lookup approach. The tree is meant
 to carry enough info about the document so that you could reproduce it exactly
 (minus whitespace). Raw HTML is returned as `NodeType.HTML_BLOCK` or
-`NodeType.HTML_SPAN`; sanitize it when parsing untrusted input.
+`NodeType.HTML_INLINE`; sanitize it when parsing untrusted input.
+
+The exported node values are a versioned WASM wire format, not an ordering to
+infer node behavior from. Package, demo, and test constants are generated from
+the C definitions; the current ABI is 4. Older AST consumers must update their
+node-kind names and numbers (`HEADER` → `HEADING`, `HR` →
+`THEMATIC_BREAK`, `HTML_SPAN` → `HTML_INLINE`, `LINE_BREAK` →
+`HARD_BREAK`, `TEXT_RAW` → `LITERAL_TEXT`).
 
 ## Notes
 

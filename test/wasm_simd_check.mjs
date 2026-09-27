@@ -30,14 +30,14 @@ function parse(ex, bytes) {
     const h = ex.mm_parse_dom(inPtr, inLen, pPtr, pSize);
     if (h < 0) throw new Error('parse failed');
     const buf = ex.memory.buffer;
-    // MdDoc header: nodes ptr, node count (i32 each on wasm32), and that is all JS
+    // MmDoc header: nodes ptr, node count (i32 each on wasm32), and that is all JS
     // reads -- a link's url/title/label are child nodes, so the node array carries
     // the whole document. Reading a third or fourth field here lands on doc->base
     // and doc->len, which is what this did until the two-field cutover: it hashed
     // ~29 MB of arena bytes per call and still compared equal, because both builds
     // produced the same garbage.
     //
-    // MdNode records are position-independent -- every text field is a document
+    // MmNode records are position-independent -- every text field is a document
     // offset, not a pointer -- so the raw bytes are directly comparable between the
     // two builds, with no arena base to normalize away. Hash them instead of
     // unpacking per column.

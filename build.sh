@@ -26,14 +26,22 @@ setup_wasm_tools() {
     fi
 }
 
-# The scalar/SIMD variant pair that wasm-check diffs and bench-wasm times. One
-# definition so the timed binaries are the ones the check validated -- flags
-# drifting between the two would benchmark a build nothing verified.
-build_wasm_variants() {
+# Every WASM target shares the same compiler and linker flags; only SIMD and
+# the AST-only define differ between variants.
+compile_wasm() {
+    output=$1
+    shift
     setup_wasm_tools
-    COMMON="-O2 $WASM_WARN -Isrc --target=wasm32 -nostdlib -ffreestanding -mbulk-memory -Wl,--no-entry -Wl,--export=__heap_base -Wl,--strip-all"
-    PATH="$WASM_LD_DIR:$PATH" "$WASM_CC" $COMMON            src/wasm.c -o web/mausmark-nosimd.wasm
-    PATH="$WASM_LD_DIR:$PATH" "$WASM_CC" $COMMON -msimd128 src/wasm.c -o web/mausmark-simd.wasm
+    PATH="$WASM_LD_DIR:$PATH" "$WASM_CC" -O2 $WASM_WARN -Isrc \
+        --target=wasm32 -nostdlib -ffreestanding -mbulk-memory \
+        -Wl,--no-entry -Wl,--export=__heap_base -Wl,--strip-all \
+        "$@" src/wasm.c -o "$output"
+}
+
+# The scalar/SIMD variant pair that wasm-check diffs and bench-wasm times.
+build_wasm_variants() {
+    compile_wasm web/mausmark-nosimd.wasm
+    compile_wasm web/mausmark-simd.wasm -msimd128
 }
 
 # Optional: Address + Undefined Behavior sanitizers
@@ -53,9 +61,9 @@ WASM_WARN="-Wall -Wextra"
 [ "${STATS:-0}" = "1" ] && CFLAGS="$CFLAGS -DBENCH_STATS"
 
 # Unity build: each binary is a single translation unit. The consumer source
-# (#includes base.h, parser.c, render.c, os.c) is compiled and linked in one
-# step, so the core inlines into the consumer instead of crossing an object
-# boundary.
+# (#includes base.h, parser.h, document.c, parser.c, formatter.c, render.c,
+# os.c) is compiled and linked in one step, so the core inlines into the
+# consumer instead of crossing an object boundary.
 # -ffreestanding keeps the core's codegen identical to the wasm build (no hosted
 # libc assumptions in the core); libc is still linked for the consumer's IO.
 
@@ -74,6 +82,24 @@ check_nolibc() {
 
 cmd=${1:-test}
 case "$cmd" in
+    codegen|codegen-check)
+        # Build the host generator; C definitions and sizeof(MmNode) are the
+        # single source for the package, demo and equivalence tests.
+        $CC -std=c11 -Wall -Wextra -Werror -Isrc src/codegen.c -o mausmark_codegen
+        ./mausmark_codegen ts > js/abi.ts.tmp
+        ./mausmark_codegen js > web/abi.js.tmp
+        if [ "$cmd" = codegen-check ]; then
+            cmp -s js/abi.ts.tmp js/abi.ts && cmp -s web/abi.js.tmp web/abi.js || {
+                rm js/abi.ts.tmp web/abi.js.tmp
+                echo 'generated ABI files are stale; run ./build.sh codegen' >&2
+                exit 1
+            }
+            rm js/abi.ts.tmp web/abi.js.tmp
+        else
+            cmp -s js/abi.ts.tmp js/abi.ts && rm js/abi.ts.tmp || mv js/abi.ts.tmp js/abi.ts
+            cmp -s web/abi.js.tmp web/abi.js && rm web/abi.js.tmp || mv web/abi.js.tmp web/abi.js
+        fi
+        ;;
     test)
         # Test harness: hosted consumer; test.c includes the core + os.c.
         $CC $CFLAGS -ffreestanding test/test.c -o mausmark_test
@@ -104,114 +130,13 @@ case "$cmd" in
         # test/cases, and a directory argument expands to its .md files.
         # Requires node.
         shift
+        "$0" codegen
         build_wasm_variants
         node test/bench_wasm.mjs "$@"
         ;;
     bench-layout)
-        # Layout-ensemble A/B: is a few-percent delta real, or one draw from the
-        # code-layout distribution?
-        #
-        # A single build cannot resolve a few percent on the megabyte fixtures.
-        # Building the *same source* ten ways with only semantics-preserving
-        # alignment flags moves mobydick-hard's end-to-end number by ~8.5%, so
-        # comparing two revisions one-build-each puts the delta anywhere in an
-        # ~12-point span. This builds both revisions under each layout, pairs
-        # them, and reports the median delta together with how many of the ten
-        # pairs the working tree won. Treat under 8/10 as unproven — the median
-        # alone is not a result.
-        #
-        #   ./build.sh bench-layout <ref-dir> [--cm|--cm-html] <fixture> [fixture...]
-        #
-        # <ref-dir> is a source tree at the revision to compare against (a git
-        # worktree), not a binary: the sign test needs both sides built with the
-        # same flags, which a prebuilt reference cannot provide.
-        #
-        # Harness flags are forwarded to every invocation on both sides, so an
-        # ensemble can be run on the CommonMark output path -- which is a
-        # different amount of renderer work, and the only path some changes
-        # touch at all.
         shift
-        ref_dir=$1
-        [ -d "$ref_dir/src" ] || { echo "bench-layout: <ref-dir> must be a source tree (got '$ref_dir')" >&2; exit 2; }
-        shift
-        bflags=""
-        while [ $# -gt 0 ]; do
-            case "$1" in
-                --*) bflags="$bflags $1"; shift ;;
-                *) break ;;
-            esac
-        done
-        [ $# -gt 0 ] || { echo "bench-layout: need at least one fixture" >&2; exit 2; }
-        out_dir=$(pwd)
-
-        # Semantics-preserving only: these perturb function and block alignment,
-        # not function order, so the spread they show is a lower bound on true
-        # layout sensitivity.
-        i=0
-        for fl in "" "-falign-functions=16" "-falign-functions=32" \
-                  "-falign-functions=64" "-falign-functions=128" \
-                  "-mllvm -align-all-functions=4" "-mllvm -align-all-functions=5" \
-                  "-mllvm -align-all-functions=6" \
-                  "-mllvm -align-all-nofallthru-blocks=4" \
-                  "-mllvm -align-all-nofallthru-blocks=5"; do
-            i=$((i + 1))
-            # $fl must word-split, so it is deliberately unquoted. Abort on a
-            # failed build rather than silently re-measuring the previous
-            # layout's binary, which is how a bogus 10/10 gets manufactured.
-            $CC $CFLAGS $fl -ffreestanding test/bench.c -o mausmark_bench_layout \
-                || { echo "bench-layout: layout $i failed to build (flags: $fl)" >&2; exit 1; }
-            ( cd "$ref_dir" && $CC $CFLAGS $fl -ffreestanding test/bench.c \
-                -o "$out_dir/mausmark_bench_layout_ref" ) \
-                || { echo "bench-layout: layout $i failed to build in $ref_dir (flags: $fl)" >&2; exit 1; }
-            for f in "$@"; do
-                for w in cur ref; do
-                    [ "$w" = cur ] && b=./mausmark_bench_layout || b=./mausmark_bench_layout_ref
-                    # $bflags must word-split, so it is deliberately unquoted.
-                    "$b" $bflags "$f" | awk -v i="$i" -v f="$f" -v w="$w" '
-                        /source -> AST/  { print i"\t"f"\t"w"\tAST\t"$4 }
-                        /source -> HTML/ { print i"\t"f"\t"w"\tHTML\t"$4 }
-                        /^ *render /     { print i"\t"f"\t"w"\trender\t"$2 }'
-                done
-            done
-        done > mausmark_bench_layout.tsv
-
-        awk -F'\t' '
-            { v[$2 SUBSEP $4 SUBSEP $3 SUBSEP $1] = $5
-              if (!(($2 SUBSEP $4) in seen)) { seen[$2 SUBSEP $4] = 1; ord[++nk] = $2 SUBSEP $4 }
-              if ($1 > nl) nl = $1 }
-            function med(f, m, w,   a, c, j, k, t) {
-                c = 0
-                for (j = 1; j <= nl; j++) if ((f SUBSEP m SUBSEP w SUBSEP j) in v) a[++c] = v[f SUBSEP m SUBSEP w SUBSEP j] + 0
-                for (j = 1; j <= c; j++) for (k = j + 1; k <= c; k++) if (a[k] < a[j]) { t = a[j]; a[j] = a[k]; a[k] = t }
-                return c ? a[int((c + 1) / 2)] : 0
-            }
-            function lo(f, m, w,   j, r, x) { r = 0
-                for (j = 1; j <= nl; j++) if ((f SUBSEP m SUBSEP w SUBSEP j) in v) { x = v[f SUBSEP m SUBSEP w SUBSEP j] + 0; if (!r || x < r) r = x }
-                return r }
-            function hi(f, m, w,   j, r, x) { r = 0
-                for (j = 1; j <= nl; j++) if ((f SUBSEP m SUBSEP w SUBSEP j) in v) { x = v[f SUBSEP m SUBSEP w SUBSEP j] + 0; if (x > r) r = x }
-                return r }
-            END {
-                printf "\n%-24s %-7s %19s %19s %8s %7s\n", \
-                       "fixture", "metric", "cur  min..max (med)", "ref  min..max (med)", "delta", "won"
-                for (n = 1; n <= nk; n++) {
-                    split(ord[n], p, SUBSEP); f = p[1]; m = p[2]
-                    c = med(f, m, "cur"); r = med(f, m, "ref")
-                    won = 0; pairs = 0
-                    for (j = 1; j <= nl; j++) {
-                        if (!((f SUBSEP m SUBSEP "cur" SUBSEP j) in v)) continue
-                        if (!((f SUBSEP m SUBSEP "ref" SUBSEP j) in v)) continue
-                        pairs++
-                        if (v[f SUBSEP m SUBSEP "cur" SUBSEP j] + 0 > v[f SUBSEP m SUBSEP "ref" SUBSEP j] + 0) won++
-                    }
-                    b = f; sub(/.*\//, "", b)
-                    printf "%-24s %-7s %6.0f..%-6.0f (%5.0f) %6.0f..%-6.0f (%5.0f) %+7.1f%% %4d/%-2d%s\n", \
-                           b, m, lo(f,m,"cur"), hi(f,m,"cur"), c, lo(f,m,"ref"), hi(f,m,"ref"), r, \
-                           r ? 100 * (c - r) / r : 0, won, pairs, \
-                           (won >= 8 || pairs - won >= 8) ? "" : "  (unproven)"
-                }
-                printf "\nMB/s, higher is better. Raw pairs in mausmark_bench_layout.tsv.\n"
-            }' mausmark_bench_layout.tsv
+        CC="$CC" CFLAGS="$CFLAGS" ./benchmark/bench-layout.sh "$@"
         ;;
     cli)
         # CLI: hosted consumer; markdown (file arg or stdin) -> HTML on stdout.
@@ -245,7 +170,7 @@ case "$cmd" in
     wasm)
         # Browser build: wasm.c is a sibling os-layer (unity TU, no mmap).
         # Apple clang ships no wasm backend; use Homebrew llvm + lld.
-        setup_wasm_tools
+        "$0" codegen
         # -mbulk-memory: lower struct/loop mem ops to wasm memory.copy/fill
         # instructions instead of libc memcpy/memset calls (we have no libc).
         # -msimd128: enables the wasm_simd128 scan paths (defines __wasm_simd128__);
@@ -257,24 +182,15 @@ case "$cmd" in
         # worth it over download size at this binary size. --strip-all still
         # drops the name section, so wasm frames in devtools show indices,
         # not function names.
-        PATH="$WASM_LD_DIR:$PATH" "$WASM_CC" \
-            -O2 $WASM_WARN -Isrc \
-            --target=wasm32 -nostdlib -ffreestanding -mbulk-memory -msimd128 \
-            -Wl,--no-entry -Wl,--export=__heap_base -Wl,--strip-all \
-            src/wasm.c -o web/mausmark.wasm
+        compile_wasm web/mausmark.wasm -msimd128
         ls -l web/mausmark.wasm
         ;;
     wasm-core)
         # npm package build: SIMD AST parser only. The JS wrapper owns loading,
         # memory layout, and copying the packed document out of wasm memory.
-        setup_wasm_tools
+        "$0" codegen
         mkdir -p dist
-        PATH="$WASM_LD_DIR:$PATH" "$WASM_CC" \
-            -O2 $WASM_WARN -Isrc \
-            --target=wasm32 -nostdlib -ffreestanding -mbulk-memory -msimd128 \
-            -DMAUSMARK_AST_ONLY \
-            -Wl,--no-entry -Wl,--export=__heap_base -Wl,--strip-all \
-            src/wasm.c -o dist/mausmark.wasm
+        compile_wasm dist/mausmark.wasm -msimd128 -DMAUSMARK_AST_ONLY
         ls -l dist/mausmark.wasm
         ;;
     wasm-check)
@@ -283,12 +199,13 @@ case "$cmd" in
         # the JS-built DOM against the C renderer's HTML. Correctness only --
         # throughput on the same two binaries is `./build.sh bench-wasm`.
         # Requires node.
+        "$0" codegen
         build_wasm_variants
         node test/wasm_simd_check.mjs
         node test/dom_equiv.mjs
         ;;
     *)
-        echo "usage: $0 [test|bench [--cm] [input-file]|bench-wasm [--scalar|--simd|--both] [file|dir ...]|bench-layout <ref-dir> <fixture>...|spec [--failures] [--section=NAME]|golden [--update]|cli|debug|wasm|wasm-core|wasm-check]" >&2
+        echo "usage: $0 [test|bench [--cm] [input-file]|bench-ast-batch [files|--list=file]|bench-wasm [--scalar|--simd|--both] [file|dir ...]|bench-layout <ref-dir> <fixture>...|spec [--failures] [--section=NAME]|golden [--update]|cli|debug|wasm|wasm-core|wasm-check|codegen|codegen-check]" >&2
         exit 2
         ;;
 esac

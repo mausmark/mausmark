@@ -3,18 +3,18 @@
 //
 // Output is two levels. First the pipelines a caller actually runs, which are
 // the same two the README's Performance table reports: source -> AST
-// (md_parse) and source -> HTML (md_parse + md_render_html), each against a
+// (mm_parse) and source -> HTML (mm_parse + mm_render_html), each against a
 // memory-copy baseline. This single-buffer copy is a hot-cache floor, not a
 // target for constructing and retaining an AST. For real file boundaries use
 // bench-ast-batch, which copies each document to its own destination.
 // Then, nested under those, the parts each decomposes into.
 //
-// source -> AST is md_parse, which produces MdDoc: the flat node array the
+// source -> AST is mm_parse, which produces MmDoc: the flat node array the
 // renderers read directly. There is no second representation and no conversion
 // on the render path.
 //
-// It calls md_parse / md_render_html directly (not md_to_html) so the timed
-// loop reuses one allocation instead of paying md_to_html's per-call
+// It calls mm_parse / mm_render_html directly (not mm_to_html) so the timed
+// loop reuses one allocation instead of paying mm_to_html's per-call
 // mmap/munmap of a fresh arena.
 //
 // Methodology: monotonic wall clock; per-rep iteration counts calibrated so
@@ -30,7 +30,7 @@
 //
 // Build knobs (env vars for build.sh, composable):
 //   PROF=1   ./build.sh bench   # -g -fno-omit-frame-pointer, still -O2
-//   STATS=1  ./build.sh bench   # -DBENCH_STATS event counters (graf copies,
+//   STATS=1  ./build.sh bench   # -DBENCH_STATS event counters (inline copies,
 //                               # html_escape paths, buf_write calls); counting
 //                               # build — do not record throughput from it
 //
@@ -48,7 +48,9 @@
 #include "base.h"
 
 #include "parser.h"
+#include "document.c"
 #include "parser.c"
+#include "formatter.c"
 #include "render.c"
 
 #include "os.h"
@@ -118,15 +120,14 @@ static long read_stdin(char **out) {
 
 static volatile u32 g_sink = 0;
 
-// Event-count table for the stats report (order matches NodeType).
+// Event-count table from the same C list used to generate JS constants.
+#define MM_NODE_NAME(name, value) [MM_NODE_##name] = #name,
 static const char *node_names[] = {
-    "DOC", "PARAGRAPH", "HEADER", "BLOCKQUOTE", "LIST", "LIST_ITEM",
-    "CODE_BLOCK", "HR", "TEXT", "EMPH", "STRONG", "CODE_SPAN", "LINK",
-    "IMAGE", "HTML", "LINE_BREAK", "SPAN", "CUSTOM", "REF_DEFS", "REF_DEF",
-    "URL", "TITLE", "LABEL",
+    MM_NODE_KINDS(MM_NODE_NAME)
 };
+#undef MM_NODE_NAME
 
-static void count_nodes(MdDoc *doc, isize *by_type) {
+static void count_nodes(MmDoc *doc, isize *by_type) {
     for (isize i = 0; i < doc->node_count; i += 1)
         if (doc->nodes[i].type < countof(node_names)) by_type[doc->nodes[i].type]++;
 }
@@ -228,12 +229,12 @@ int main(int argc, char **argv) {
     // is a different amount of renderer work (entity decoding, and the soft-break
     // whitespace strip in html_escape_text). It composes with `--cm` rather than
     // implying it, so either can be timed without the other.
-    MdDialect dialect = MD_DIALECT_MARKDOWN;
-    MdHtmlMode hmode = MD_HTML_FRAGMENT;
+    MmDialect dialect = MM_DIALECT_MARKDOWN;
+    MmHtmlMode hmode = MM_HTML_FRAGMENT;
     const char *path = NULL;
     for (int i = 1; i < argc; i += 1) {
-        if (!strcmp(argv[i], "--cm")) dialect = MD_DIALECT_COMMONMARK;
-        else if (!strcmp(argv[i], "--cm-html")) hmode = MD_HTML_FRAGMENT | MD_HTML_CM;
+        if (!strcmp(argv[i], "--cm")) dialect = MM_DIALECT_COMMONMARK;
+        else if (!strcmp(argv[i], "--cm-html")) hmode = MM_HTML_FRAGMENT | MM_HTML_COMMONMARK;
         else path = argv[i];
     }
     if (!path) path = "test/cases/mobydick.md";
@@ -258,9 +259,9 @@ int main(int argc, char **argv) {
     if (!arena || !out || !cp) { fprintf(stderr, "bench: out of memory\n"); return 1; }
 
     // Correctness gate: one parse must succeed before timing anything.
-    MdDoc *doc = md_parse(input, arena, arena_size, dialect);
+    MmDoc *doc = mm_parse(input, arena, arena_size, dialect);
     if (!doc) { fprintf(stderr, "bench: parse failed (arena too small for %ld bytes)\n", n); return 1; }
-    md_render_html(doc, out, out_cap, hmode);
+    mm_render_html(doc, out, out_cap, hmode);
 
     // Profiling mode: a tight per-phase loop for an external sampler (samply/
     // sample/xctrace). MAUSMARK_PROF=[phase][:count] with phase one of
@@ -282,12 +283,12 @@ int main(int argc, char **argv) {
             case 's': PROF_LOOP({ Arena *la = arena_init(arena, arena_size);
                                   NlStop ns = scan_nl_stop(input, la);
                                   g_sink += ns.nl ? (u32)ns.nl[0] : 0u; }); break;
-            case 'r': PROF_LOOP({ md_render_html(doc, out, out_cap, hmode);
+            case 'r': PROF_LOOP({ mm_render_html(doc, out, out_cap, hmode);
                                   g_sink += (u32)(u8)out[0]; }); break;
-            case 'c': PROF_LOOP({ MdDoc *d = md_parse(input, arena, arena_size, dialect);
-                                  md_render_html(d, out, out_cap, hmode);
+            case 'c': PROF_LOOP({ MmDoc *d = mm_parse(input, arena, arena_size, dialect);
+                                  mm_render_html(d, out, out_cap, hmode);
                                   g_sink += (u32)(u8)out[0]; }); break;
-            default:  PROF_LOOP({ MdDoc *d = md_parse(input, arena, arena_size, dialect);
+            default:  PROF_LOOP({ MmDoc *d = mm_parse(input, arena, arena_size, dialect);
                                   g_sink += d ? 1u : 0u; }); break;
             }
 #undef PROF_LOOP
@@ -297,8 +298,8 @@ int main(int argc, char **argv) {
     }
 
     // Node stats.
-    isize nodes = md_node_count(doc);
-    isize node_sz = md_node_size();
+    isize nodes = doc->node_count;
+    isize node_sz = (isize)sizeof(MmNode);
 
     double mb = (double)n / (1024.0 * 1024.0);
     double parse_med, parse_lo, parse_hi;
@@ -317,18 +318,18 @@ int main(int argc, char **argv) {
 
     // Parse only (re-inits the arena each call).
     TIME_PHASE(parse_med, parse_lo, parse_hi,
-               { MdDoc *d = md_parse(input, arena, arena_size, dialect); g_sink += d ? 1u : 0u; });
+               { MmDoc *d = mm_parse(input, arena, arena_size, dialect); g_sink += d ? 1u : 0u; });
 
     // Render only, pointer tree. Parse once and keep doc valid in the arena.
-    doc = md_parse(input, arena, arena_size, dialect);
+    doc = mm_parse(input, arena, arena_size, dialect);
     TIME_PHASE(rptr_med, rptr_lo, rptr_hi,
-               { md_render_html(doc, out, out_cap, hmode); g_sink += (u32)(u8)out[0]; });
+               { mm_render_html(doc, out, out_cap, hmode); g_sink += (u32)(u8)out[0]; });
 
 
     // Combined parse+render (reparses the arena; doc/f are stale after this).
     TIME_PHASE(comb_med, comb_lo, comb_hi,
-               { MdDoc *d = md_parse(input, arena, arena_size, dialect);
-                 md_render_html(d, out, out_cap, hmode);
+               { MmDoc *d = mm_parse(input, arena, arena_size, dialect);
+                 mm_render_html(d, out, out_cap, hmode);
                  g_sink += (u32)(u8)out[0]; });
 
     // Baseline: libc memcpy of the same input (cache-resident). The asm barrier
@@ -343,11 +344,11 @@ int main(int argc, char **argv) {
 
     // Node array size, straight off the parse result. One array is all there is:
     // a link's url/title/label are child nodes, so they are already counted.
-    isize da_bytes = doc ? doc->node_count * (isize)sizeof(MdNode) + (isize)sizeof(MdDoc)
+    isize da_bytes = doc ? doc->node_count * (isize)sizeof(MmNode) + (isize)sizeof(MmDoc)
                          : 0;
 
     // Two levels: the two end-to-end pipelines a caller actually runs, then the
-    // parts each decomposes into. "source -> AST" is md_parse, which writes the
+    // parts each decomposes into. "source -> AST" is mm_parse, which writes the
     // node array the renderers read directly -- there is no second representation
     // and nothing is converted between the two.
     double x_ast  = base_med / parse_med;
@@ -387,7 +388,7 @@ int main(int argc, char **argv) {
     printf("  node array\n");
     printf("    size         %9.0f KB                          %lld x %lld B, %.2f B/input-byte\n",
            (double)da_bytes / 1024.0, (long long)(doc ? doc->node_count : 0),
-           (long long)sizeof(MdNode), (double)da_bytes / (double)n);
+           (long long)sizeof(MmNode), (double)da_bytes / (double)n);
 
     #undef SPREAD
 
@@ -397,13 +398,13 @@ int main(int argc, char **argv) {
 #ifdef BENCH_STATS
         mem_zero(&g_bstat, sizeof g_bstat);
 #endif
-        MdDoc *d1 = md_parse(input, arena, arena_size, dialect);
-        md_render_html(d1, out, out_cap, hmode);
+        MmDoc *d1 = mm_parse(input, arena, arena_size, dialect);
+        mm_render_html(d1, out, out_cap, hmode);
 
         // Arena header sits at the aligned start of the malloc'd buffer. The
         // main arena is double-ended: the head is the node array and nothing
         // else, the tail is everything else that outlives the parse (scan
-        // bitmaps, link data, graf copies, render caches). Report both — head
+        // bitmaps, link data, inline copies, render caches). Report both — head
         // alone would look like the parse got dramatically cheaper when work
         // merely moved to the other end.
         Arena *ar = (Arena *)(((uintptr_t)arena + 15) & ~(uintptr_t)15);
@@ -425,15 +426,15 @@ int main(int argc, char **argv) {
 
 #ifdef BENCH_STATS
         printf("\n  event counters  (parse+render of one doc)\n");
-        printf("    graf builds     %8llu single-line, %llu multi-line zero-copy, %llu arena copy (%llu B copied)\n",
-               (unsigned long long)g_bstat.graf_single, (unsigned long long)g_bstat.graf_zc,
-               (unsigned long long)g_bstat.graf_multi, (unsigned long long)g_bstat.graf_copy_bytes);
+        printf("    inline runs     %8llu single-segment, %llu multi-segment zero-copy, %llu arena copy (%llu B copied)\n",
+               (unsigned long long)g_bstat.inline_single, (unsigned long long)g_bstat.inline_zero_copy,
+               (unsigned long long)g_bstat.inline_copied, (unsigned long long)g_bstat.inline_copied_bytes);
         printf("    tokens out      %8llu (%.3f per input byte; the array reserves ~2)\n",
-               (unsigned long long)g_bstat.graf_toks_out, (double)g_bstat.graf_toks_out / (double)n);
+               (unsigned long long)g_bstat.inline_tokens, (double)g_bstat.inline_tokens / (double)n);
         printf("    plain leaves    %8llu (%llu B, %.1f%% of input)\n",
-                (unsigned long long)g_bstat.graf_plain,
-                (unsigned long long)g_bstat.graf_plain_bytes,
-                100.0 * (double)g_bstat.graf_plain_bytes / (double)n);
+                (unsigned long long)g_bstat.inline_plain,
+                (unsigned long long)g_bstat.inline_plain_bytes,
+                100.0 * (double)g_bstat.inline_plain_bytes / (double)n);
         printf("    stop-map hop    %8llu tries, %llu hits (%.0f%%), %llu lines swallowed (%.1f per hit)\n",
                (unsigned long long)g_bstat.hop_tries, (unsigned long long)g_bstat.hop_hits,
                g_bstat.hop_tries ? 100.0 * (double)g_bstat.hop_hits / (double)g_bstat.hop_tries : 0.0,

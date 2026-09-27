@@ -1,23 +1,33 @@
 // =============================================================================
-// Renderers — output layer over the parser AST.
+// HTML rendering over the source-backed flat document.
 //
-// Amalgamation unit: #included into the platform root after parser.c (one TU
-// per binary), so it sees the parser's internal types (Node, NodeType, LinkData,
-// DocSrc) and the base-layer helpers (Buf, String, arena_*, bits_next, the
-// SWAR/NEON scanners).
+// Amalgamation unit: #included into the platform root after document.c and parser.c (one TU
+// per binary), so it sees the document and the base-layer helpers (Buf,
+// String, arena_*, bits_next and the SWAR/NEON scanners).
 // No parsing, no platform decisions: every entry point takes a parsed AST and
-// writes to a caller buffer. Not side-effect free, though — md_render_html
+// writes to a caller buffer. Not side-effect free, though — mm_render_html
 // allocates HTML-only scratch (the escape bitmap, the reference-def list) into
-// the doc's parse arena (DocSrc.arena) and caches the bitmap on the doc, so a
+// the document's parse arena and caches it on the document, so a
 // render can trip that arena's sticky oom and mutates cached state on the tree.
 // TODO: review overall memory usage / arena ownership across parse+render.
 //
-// Targets:
-//   - md_render_html  : AST -> HTML string
-//   - md_render_fmt   : AST -> canonical Markdown
+// Entry point: mm_render_html (AST -> HTML string).
 // =============================================================================
-#ifndef RENDER_C
-#define RENDER_C
+#ifndef MM_RENDER_C
+#define MM_RENDER_C
+
+// Reference resolution belongs to the renderer. The parser preserves raw
+// definitions as nodes and only records whether any were seen.
+typedef struct LinkRef {
+    String id, url, title;
+    struct LinkRef *next;
+} LinkRef;
+
+static LinkRef *lookup_ref(LinkRef *head, String id) {
+    for (LinkRef *ref = head; ref; ref = ref->next)
+        if (str_eq_ascii_ci(ref->id, id)) return ref;
+    return NULL;
+}
 
 // =============================================================================
 // HTML Renderer
@@ -38,97 +48,8 @@ typedef struct {
 #include "commonmark_entities.inc"
 #include "commonmark_case_fold.inc"
 
-// -----------------------------------------------------------------------------
-// Flat-AST accessors, shared by both renderers. `i` is a preorder index: a
-// node's first child is i + 1 when skip[i] > i + 1, and the next sibling is at
-// skip[j]. Text is a document offset resolved through ast_get_string, so a slice
-// costs no dereference and lands already in the coordinates the escape bitmap is
-// indexed by.
-// -----------------------------------------------------------------------------
-
-#define ND(da, i) ((da)->nodes[i])
-
-// A node's children. The bound is hoisted into a local: skip[i] is fixed for the
-// whole render, but `da->nodes` points to mutable MdNode and the compiler cannot
-// prove a buf_write into the output does not alias it, so leaving it in the
-// condition costs a reload of the parent's skip on every sibling step.
-#define KIDS_FROM(da, i, j, first) \
-    for (isize j = (first), j##_end = ND(da, i).skip; j < j##_end; j = ND(da, j).skip)
-#define KIDS(da, i, j)  KIDS_FROM(da, i, j, (i) + 1)
-
-// Both renderers resolve text and link fields the same way, against the document
-// bytes the offsets were carved from.
-static inline String node_text(const MdDoc *da, isize i, const u8 *base, isize len) {
-    return ast_get_string(base, len, (StrSlice){ND(da, i).text_off, ND(da, i).text_len});
-}
-
-// A link's url/title/label, read off its leading children. A part the source did
-// not have has no child, and comes back as the empty String the renderers
-// already test for. Reference-definition fields that span source lines are
-// assembled separately, off this ordinary LINK / IMAGE path.
-//
-// `content_out` (may be NULL) receives where the field run ended, so a caller
-// that goes on to render the link's text does not walk those children twice.
-// That is why skipping the field run does NOT live in KIDS: teaching the generic
-// child walk to skip them cost 5-11% of render, because it lands a type load on
-// every parent in the document to serve the few links. Every renderer path that
-// needs the boundary is already reading the url here and gets it for free.
-static LinkData node_link(const MdDoc *da, isize i, const u8 *base, isize len, isize *content_out) {
-    LinkData ld = {0};
-    isize end = ND(da, i).skip, j = i + 1;
-    for (; j < end; j = ND(da, j).skip) {
-        MdNode nd = ND(da, j);
-        String s = ast_get_string(base, len, (StrSlice){nd.text_off, nd.text_len});
-        if (nd.type == NODE_URL)        ld.url = s;
-        else if (nd.type == NODE_TITLE) ld.title = s;
-        else if (nd.type == NODE_LABEL) ld.label = s;
-        else break; // past the leading field run
-    }
-    if (content_out) *content_out = j;
-    return ld;
-}
-
-// Only a multi-line definition field reaches this slow path; ordinary link
-// fields stay on the single-slice path in node_link.
-static __attribute__((noinline, cold)) String node_field_chunks(
-        const MdDoc *da, isize field, const u8 *base, isize len) {
-    isize size = 0;
-    KIDS(da, field, c) size += ND(da, c).text_len + (ND(da, c).level == JOIN_NONE ? 0 : 1);
-    if (!da->arena) return (String){0};
-    u8 *dst = arena_alloc_tail_nozero(da->arena, size);
-    if (!dst) return (String){0};
-    isize at = 0;
-    KIDS(da, field, c) {
-        u8 join = ND(da, c).level;
-        if (join != JOIN_NONE) dst[at++] = join == JOIN_NL ? '\n' : ' ';
-        String part = node_text(da, c, base, len);
-        mem_copy(dst + at, part.data, part.len);
-        at += part.len;
-    }
-    return (String){dst, at};
-}
-
-// Only reference definitions can have multi-line fields. Keep node_link's
-// ordinary LINK/IMAGE path unchanged and materialize exceptional fields while
-// building the render-side definition table or writing the formatter output.
-static __attribute__((noinline, cold)) LinkData node_refdef(
-        const MdDoc *da, isize i, const u8 *base, isize len) {
-    LinkData ld = node_link(da, i, base, len, NULL);
-    for (isize j = i + 1, end = ND(da, i).skip; j < end; j = ND(da, j).skip) {
-        u8 type = ND(da, j).type;
-        if (type != NODE_URL && type != NODE_TITLE && type != NODE_LABEL) break;
-        if (ND(da, j).skip == j + 1) continue;
-        String s = node_field_chunks(da, j, base, len);
-        if (type == NODE_URL) ld.url = s;
-        else if (type == NODE_TITLE) ld.title = s;
-        else ld.label = s;
-    }
-    return ld;
-}
-
-
 // Collect the document's reference definitions into a lookup list. Definitions
-// live only in the tree, as NODE_REF_DEF nodes wherever they were found; over the
+// live only in the tree, as MM_NODE_REF_DEF nodes wherever they were found; over the
 // flat array they are picked out by type in one linear scan, which finds the ones
 // nested in blockquotes and list items for free. Resolution policy lives here,
 // not in the parser: appending keeps the list in document order, so lookup_ref
@@ -137,14 +58,14 @@ static __attribute__((noinline, cold)) LinkData node_refdef(
 // that scan is already the hottest thing in render on link-dense input, and
 // taking away its early exit would cost every lookup to serve duplicate ids that
 // almost never occur. The parser's only contribution is has_refs.
-static LinkRef *collect_refs(MdDoc *doc, Arena *a) {
+static LinkRef *collect_refs(MmDoc *doc, Arena *a) {
     LinkRef *head = NULL, **tailp = &head;
     if (!doc || !a || !doc->has_refs) return NULL; // set at parse time
     for (isize i = 0; i < doc->node_count; i += 1) {
-        if (doc->nodes[i].type != NODE_REF_DEF) continue;
+        if (doc->nodes[i].type != MM_NODE_REF_DEF) continue;
         LinkRef *r = arena_alloc_tail(a, (isize)sizeof(LinkRef));
         if (!r) return head;
-        LinkData ld = node_refdef(doc, i, doc->base, doc->len);
+        LinkData ld = node_refdef(doc, i);
         r->id    = ld.label;
         r->url   = ld.url;
         r->title = ld.title;
@@ -270,7 +191,7 @@ static LinkRef *lookup_ref_cm(LinkRef *head, String id) {
 // & < > " candidate bitmap over the input, one sweep per document. Escaping is
 // the HTML renderer's own peculiarity (a DOM renderer escapes nothing), so the
 // build lives here rather than in the scan substrate; the parse arena
-// (DocSrc.arena) provides the scratch, and the result is cached for repeat renders.
+// arena provides the scratch, and the result is cached for repeat renders.
 static const u64 *esc_bitmap_build(const u8 *d, isize n, Arena *a) {
     isize words = (n + 63) >> 6;
     if (words == 0) words = 1;
@@ -456,7 +377,7 @@ static int entity_next(EntityIter *it) {
 
 // Escape HTML specials, flushing clean runs in one buf_write. Always escapes
 // &, <, >; quote!=0 also escapes ". Attributes always pass 1 (a literal " would
-// close them). Text and code contexts pass MD_HTML_CM: cmark escapes " there
+// close them). Text and code contexts pass MM_HTML_COMMONMARK: cmark escapes " there
 // too, from one houdini table shared with its attribute path, and the spec's
 // expected output inherits that -- while Markdown.pl leaves body-text " alone.
 // The tell that it is an escaper artifact rather than a rule is that cmark does
@@ -467,10 +388,10 @@ static int entity_next(EntityIter *it) {
 // strings scan word/vector-at-a-time. keep_entities leaves complete HTML
 // entities untouched (text/attrs); code contexts pass 0.
 static void html_escape(Buf *hb, String s, const RenderSrc *src, int quote, int keep_entities) {
-    // Every caller passes an ast_get_string result or a sub-slice of one, so the
+    // Every caller passes an mm_slice_text result or a sub-slice of one, so the
     // slice is inside [base, base+len) by construction and the bitmap is usable
     // whenever it exists -- the containment test this used to re-derive per call
-    // could only ever fail via a NULL slice, which ast_get_string pairs with a
+    // could only ever fail via a NULL slice, which mm_slice_text pairs with a
     // zero length, so the early return covers it. That return also drops the work
     // for an absent title or empty url, which every link used to pay for.
     //
@@ -521,7 +442,7 @@ static void html_escape(Buf *hb, String s, const RenderSrc *src, int quote, int 
         // into the scan above (a fresh bits_next on the bitmap path). Two kinds
         // produce that, and both are counted so their real frequency is known
         // before either is optimized: a '"' in a quote==0 context (the bitmap
-        // marks '"' unconditionally; under MD_HTML_CM text and code escape it, so
+        // marks '"' unconditionally; under MM_HTML_COMMONMARK text and code escape it, so
         // this one only fires in the default mode), and a '&' that begins a
         // complete entity being kept verbatim.
         BSTAT(esc_cand, 1);
@@ -775,11 +696,11 @@ static void buf_cr(Buf *b) {
     if (b->len > 0 && b->data[b->len - 1] != '\n') buf_byte(b, '\n');
 }
 
-// A block's leading break. MD_HTML_CM wants the newline alone (one line per
+// A block's leading break. MM_HTML_COMMONMARK wants the newline alone (one line per
 // block, no indent); the default convention adds this block's nesting indent, so
 // containers read as indented HTML. Same call in both, which is why indentation
 // belongs to a block's own opening rather than to a separator between siblings:
-// a child that emits nothing (a nested NODE_REF_DEFS, an empty NODE_CUSTOM)
+// a child that emits nothing (a nested MM_NODE_REF_DEFS, an empty MM_NODE_CUSTOM)
 // leaves no stray indent behind, and no caller needs to track a first child.
 //
 // Depth counts BLOCKQUOTE/LIST/LIST_ITEM levels only, and only the open tag is
@@ -789,7 +710,7 @@ static void buf_cr(Buf *b) {
 // reason it needs a <pre> fixup.
 //
 // Two spaces per level, and the loop is deliberate: skipping the buf_cr at depth 0
-// (provably a no-op, the NODE_DOC loop already ended the line) and writing the
+// (provably a no-op, the MM_NODE_DOC loop already ended the line) and writing the
 // indent as one sliced buf_write both measured *worse* than this on mobydick.md.
 // Keep indentation at the block opening, not in a sibling separator.
 static void blk_cr(Buf *b, int cm, int depth) {
@@ -798,48 +719,48 @@ static void blk_cr(Buf *b, int cm, int depth) {
 }
 
 // -----------------------------------------------------------------------------
-// The HTML renderer walks the flat index AST (MdDoc/MdNode, parser.h), not the
+// The HTML renderer walks the flat index AST (MmDoc/MmNode, parser.h), not the
 // pointer tree: `i` is a preorder index, a node's first child is i+1 when
 // skip[i] > i+1, and the next sibling is at skip[j]. Text is a document offset
-// resolved through ast_get_string, so a slice costs no dereference and lands
+// resolved through mm_slice_text, so a slice costs no dereference and lands
 // already in the coordinates the escape bitmap is indexed by.
 // -----------------------------------------------------------------------------
 
 // `depth` is the block nesting level, for blk_cr's indent. Inline paths carry it
 // through untouched -- an inline node never starts a line, so it never indents.
-static void render_node(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mode, const RenderSrc *src, int depth);
+static void render_node(const MmDoc *da, isize i, Buf *hb, MmHtmlMode mode, const RenderSrc *src, int depth);
 
 // Consecutive source-contiguous TEXT leaves are one logical run split only by
 // the node's 16-bit length cap. Render them as one range so a construct such as
 // an entity can straddle that storage boundary. Noncontiguous seam chunks stay
 // separate because their source gap is not content.
 // Does a soft line break sit at `next`? The break is the following chunk's
-// JOIN_NL, so this is what a consumer reads instead of scanning for a '\n'.
-static inline int soft_break_at(const MdDoc *da, isize next, isize end) {
+// MM_JOIN_NL, so this is what a consumer reads instead of scanning for a '\n'.
+static inline int soft_break_at(const MmDoc *da, isize next, isize end) {
     if (next >= end) return 0;
-    MdNode n = ND(da, next);
-    return n.type == NODE_TEXT && n.level == JOIN_NL;
+    MmNode n = ND(da, next);
+    return n.type == MM_NODE_TEXT && n.level == MM_JOIN_NL;
 }
 
-static void render_child_range(const MdDoc *da, isize first, isize end, Buf *hb,
-                               MdHtmlMode mode, const RenderSrc *src, int depth) {
-    const int cm = (mode & MD_HTML_CM) != 0;
+static void render_child_range(const MmDoc *da, isize first, isize end, Buf *hb,
+                               MmHtmlMode mode, const RenderSrc *src, int depth) {
+    const int cm = (mode & MM_HTML_COMMONMARK) != 0;
     for (isize j = first; j < end;) {
-        MdNode nd = ND(da, j);
-        if (nd.type == NODE_TEXT && nd.skip == j + 1) {
-            if (nd.level == JOIN_SPACE) buf_byte(hb, ' ');
-            else if (nd.level == JOIN_NL) buf_byte(hb, '\n');
+        MmNode nd = ND(da, j);
+        if (nd.type == MM_NODE_TEXT && nd.skip == j + 1) {
+            if (nd.level == MM_JOIN_SPACE) buf_byte(hb, ' ');
+            else if (nd.level == MM_JOIN_NL) buf_byte(hb, '\n');
             u32 off = nd.text_off;
             isize len = nd.text_len;
             isize next = nd.skip;
             // Extend the run one unit at a time. A unit is a contiguous
-            // JOIN_NONE chunk, or a soft break plus the chunk after it,
+            // MM_JOIN_NONE chunk, or a soft break plus the chunk after it,
             // absorbing the document's own '\n' as the gap byte. That second
             // case is what keeps a per-line tree from costing this renderer
             // anything: the paragraph goes back to being one slice and one
             // html_escape call (see the gate below for when it can).
             while (next < end) {
-                MdNode more = ND(da, next);
+                MmNode more = ND(da, next);
                 isize at = next;
                 isize gap = 0;
                 // A soft break's '\n' is a real document byte sitting exactly
@@ -847,19 +768,19 @@ static void render_child_range(const MdDoc *da, isize first, isize end, Buf *hb,
                 // be escaped in one call. Under CommonMark that is only true
                 // when the strip has nothing to remove -- otherwise the slice
                 // would have to be taken apart again per line, which is what
-                // TEXT_NO_WS_NL answers for the whole leaf. Without the fact the
+                // MM_TEXT_NO_WS_NL answers for the whole leaf. Without the fact the
                 // CM path escapes line by line: correct, and 34% more calls.
-                if (more.type == NODE_TEXT && more.level == JOIN_NL
-                    && (!cm || ((nd.aux & more.aux) & TEXT_NO_WS_NL))) {
+                if (more.type == MM_NODE_TEXT && more.level == MM_JOIN_NL
+                    && (!cm || ((nd.aux & more.aux) & MM_TEXT_NO_WS_NL))) {
                     gap = 1;
-                } else if (more.level != JOIN_NONE) {
+                } else if (more.level != MM_JOIN_NONE) {
                     // Any other join is a byte the source does not hold, so the
                     // chunk cannot join its predecessor's slice -- alt_text has
                     // always tested this. Also stops two zero-length join chunks,
                     // which are contiguous by text_off and would merge away.
                     break;
                 }
-                if (more.type != NODE_TEXT || more.skip != at + 1) break;
+                if (more.type != MM_NODE_TEXT || more.skip != at + 1) break;
                 if ((isize)more.text_off != (isize)off + len + gap) break;
                 // Merging across the gap must not invent content: the byte has to
                 // be the newline the break stands for. It is not, when a stripped
@@ -895,12 +816,12 @@ static void render_child_range(const MdDoc *da, isize first, isize end, Buf *hb,
     }
 }
 
-static void render_children(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mode, const RenderSrc *src, int depth) {
+static void render_children(const MmDoc *da, isize i, Buf *hb, MmHtmlMode mode, const RenderSrc *src, int depth) {
     render_child_range(da, i + 1, ND(da, i).skip, hb, mode, src, depth);
 }
 
 // A LINK's content children: its link text. `first` is node_link's content_out.
-static void render_link_children(const MdDoc *da, isize i, isize first, Buf *hb, MdHtmlMode mode, const RenderSrc *src, int depth) {
+static void render_link_children(const MmDoc *da, isize i, isize first, Buf *hb, MmHtmlMode mode, const RenderSrc *src, int depth) {
     render_child_range(da, first, ND(da, i).skip, hb, mode, src, depth);
 }
 
@@ -908,18 +829,18 @@ static void render_link_children(const MdDoc *da, isize i, isize first, Buf *hb,
 // inserting each chunk's join byte before it. See the JOIN_* enum in parser.c:
 // the join is how a run reproduces a byte the document does not contain, which
 // is what keeps every chunk a verbatim slice. `cm` is the quote flag, not a
-// layout switch: code content escapes " under MD_HTML_CM like text does.
+// layout switch: code content escapes " under MM_HTML_COMMONMARK like text does.
 // `first` is where the content children begin: node_link's content_out, so a
 // leading field run (a code block's info string) is not emitted as content.
-static void chunk_run_from(const MdDoc *da, isize i, isize first, Buf *hb, const RenderSrc *src, int cm) {
+static void chunk_run_from(const MmDoc *da, isize i, isize first, Buf *hb, const RenderSrc *src, int cm) {
     KIDS_FROM(da, i, j, first) {
-        if (ND(da, j).level == JOIN_SPACE) buf_byte(hb, ' ');
-        else if (ND(da, j).level == JOIN_NL) buf_byte(hb, '\n');
-        html_escape(hb, node_text(da, j, src->base, src->len), src, cm, 0);
+        if (ND(da, j).level == MM_JOIN_SPACE) buf_byte(hb, ' ');
+        else if (ND(da, j).level == MM_JOIN_NL) buf_byte(hb, '\n');
+        html_escape(hb, node_text(da, j), src, cm, 0);
     }
 }
 
-static void chunk_run(const MdDoc *da, isize i, Buf *hb, const RenderSrc *src, int cm) {
+static void chunk_run(const MmDoc *da, isize i, Buf *hb, const RenderSrc *src, int cm) {
     chunk_run_from(da, i, i + 1, hb, src, cm);
 }
 
@@ -933,28 +854,28 @@ static void chunk_run(const MdDoc *da, isize i, Buf *hb, const RenderSrc *src, i
 // *into*, not over, so its content reaches the attribute; and a nested link or
 // image is entered at node_link's content_out, because its url and title are
 // leading field children that would otherwise be emitted as alt text.
-static void alt_text(const MdDoc *da, isize i, isize first, Buf *hb, const RenderSrc *src, int quote, int cm) {
+static void alt_text(const MmDoc *da, isize i, isize first, Buf *hb, const RenderSrc *src, int quote, int cm) {
     for (isize j = first, end = ND(da, i).skip; j < end;) {
-        MdNode nd = ND(da, j);
-        if (nd.type != NODE_TEXT && nd.type != NODE_TEXT_RAW) {
-            if (nd.type == NODE_LINK || nd.type == NODE_IMAGE) {
+        MmNode nd = ND(da, j);
+        if (nd.type != MM_NODE_TEXT && nd.type != MM_NODE_LITERAL_TEXT) {
+            if (nd.type == MM_NODE_LINK || nd.type == MM_NODE_IMAGE) {
                 isize inner = j + 1;
-                node_link(da, j, src->base, src->len, &inner);
+                node_link(da, j, &inner);
                 j = inner;
             } else {
                 j += 1;  // descend into the wrapper
             }
             continue;
         }
-        if (nd.level == JOIN_SPACE) buf_byte(hb, ' ');
-        else if (nd.level == JOIN_NL) buf_byte(hb, '\n');
+        if (nd.level == MM_JOIN_SPACE) buf_byte(hb, ' ');
+        else if (nd.level == MM_JOIN_NL) buf_byte(hb, '\n');
         u32 off = nd.text_off;
         isize len = nd.text_len;
         isize next = nd.skip;
         while (next < end) {
-            MdNode more = ND(da, next);
-            if (more.type != NODE_TEXT || more.skip != next + 1
-                || more.level != JOIN_NONE
+            MmNode more = ND(da, next);
+            if (more.type != MM_NODE_TEXT || more.skip != next + 1
+                || more.level != MM_JOIN_NONE
                 || (isize)more.text_off != (isize)off + len) break;
             len += more.text_len;
             next = more.skip;
@@ -962,8 +883,8 @@ static void alt_text(const MdDoc *da, isize i, isize first, Buf *hb, const Rende
         String text = {0};
         if ((isize)off + len <= src->len)
             text = (String){(u8 *)src->base + off, len};
-        if (cm && nd.type != NODE_TEXT_RAW) html_escape_cm(hb, text, src, quote);
-        else html_escape(hb, text, src, quote, nd.type != NODE_TEXT_RAW);
+        if (cm && nd.type != MM_NODE_LITERAL_TEXT) html_escape_cm(hb, text, src, quote);
+        else html_escape(hb, text, src, quote, nd.type != MM_NODE_LITERAL_TEXT);
         j = next;
     }
 }
@@ -971,27 +892,27 @@ static void alt_text(const MdDoc *da, isize i, isize first, Buf *hb, const Rende
 // A reference link/image whose label has no matching definition is rendered as
 // the literal source text: the bracketed text plus the style-specific tail
 // ("[id]" for full, "[]" for collapsed, nothing for shortcut).
-static void render_ref_literal(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mode, const RenderSrc *src, int depth) {
+static void render_ref_literal(const MmDoc *da, isize i, Buf *hb, MmHtmlMode mode, const RenderSrc *src, int depth) {
     isize content = 0;
-    LinkData ld = node_link(da, i, src->base, src->len, &content);
+    LinkData ld = node_link(da, i, &content);
     // Both branches render the children, not the alt: this is the source text,
     // so an image's label keeps the markup that alt_text exists to drop. With an
     // inline-resolved alt the label can hold a whole nested link, and rendering
     // it as alt would swallow its brackets (`![[foo]]` -> `![foo]`).
-    buf_write(hb, ND(da, i).type == NODE_IMAGE ? S("![") : S("["));
+    buf_write(hb, ND(da, i).type == MM_NODE_IMAGE ? S("![") : S("["));
     render_link_children(da, i, content, hb, mode, src, depth);
     buf_byte(hb, ']');
-    if (ND(da, i).level == REF_FULL) {
+    if (ND(da, i).level == MM_REF_FULL) {
         buf_byte(hb, '[');
         // A failed reference's label reverts to ordinary inline content, so its
         // backslash escapes resolve -- `[bar][foo\!]` is `[bar][foo!]` (#545).
         // html_escape_title is that exact transform (entity decode, then drop a
         // backslash before an escapee); the name says title only because that
         // was its first caller.
-        if (mode & MD_HTML_CM) html_escape_title(hb, ld.label, src, 1);
+        if (mode & MM_HTML_COMMONMARK) html_escape_title(hb, ld.label, src, 1);
         else html_escape(hb, ld.label, src, 0, 1);
         buf_byte(hb, ']');
-    } else if (ND(da, i).level == REF_COLLAPSED) {
+    } else if (ND(da, i).level == MM_REF_COLLAPSED) {
         buf_write(hb, S("[]"));
     }
 }
@@ -1001,44 +922,56 @@ static void render_ref_literal(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mod
 // covers a code span's chunk children as well. quote=0 unconditionally: <title>
 // is an element, not an attribute, and full-document mode is mausmark's own --
 // no spec example renders it, so the CM quote convention does not reach here.
-static void title_text(const MdDoc *da, isize i, isize end, Buf *hb, const RenderSrc *src, int *wrote) {
+static void title_text(const MmDoc *da, isize i, isize end, Buf *hb, const RenderSrc *src, int *wrote) {
     for (isize j = i; j < end; j += 1) {
         u8 type = ND(da, j).type;
-        if ((type != NODE_TEXT && type != NODE_TEXT_RAW) || ND(da, j).text_len == 0) continue;
-        html_escape(hb, node_text(da, j, src->base, src->len), src, 0, type != NODE_TEXT_RAW);
+        if ((type != MM_NODE_TEXT && type != MM_NODE_LITERAL_TEXT) || ND(da, j).text_len == 0) continue;
+        html_escape(hb, node_text(da, j), src, 0, type != MM_NODE_LITERAL_TEXT);
         *wrote = 1;
     }
 }
 
-static void render_node(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mode, const RenderSrc *src, int depth) {
-    int cm = mode & MD_HTML_CM;
-    MdNode nd = ND(da, i);
+// Raw HTML and custom blocks share the same source-backed chunk encoding.
+static void render_raw(const MmDoc *doc, isize index, Buf *out) {
+    if (ND(doc, index).skip == index + 1) {
+        buf_write(out, node_text(doc, index));
+        return;
+    }
+    KIDS(doc, index, child) {
+        if (ND(doc, child).level == MM_JOIN_NL) buf_byte(out, '\n');
+        buf_write(out, node_text(doc, child));
+    }
+}
+
+static void render_node(const MmDoc *da, isize i, Buf *hb, MmHtmlMode mode, const RenderSrc *src, int depth) {
+    int cm = mode & MM_HTML_COMMONMARK;
+    MmNode nd = ND(da, i);
 
     switch (nd.type) {
-        case NODE_DOC: {
-            if (!(mode & MD_HTML_FRAGMENT)) {
+        case MM_NODE_DOC: {
+            if (!(mode & MM_HTML_FRAGMENT)) {
                 // Minimal valid HTML5 document; a non-empty <title> is
                 // required, taken from the first top-level header.
                 buf_write(hb, S("<!doctype html>\n<html>\n<head><meta charset=\"utf-8\"><title>"));
                 isize h = -1;
-                KIDS(da, i, j) { if (ND(da, j).type == NODE_HEADER) { h = j; break; } }
+                KIDS(da, i, j) { if (ND(da, j).type == MM_NODE_HEADING) { h = j; break; } }
                 int wrote = 0;
                 if (h >= 0) title_text(da, h + 1, ND(da, h).skip, hb, src, &wrote);
                 if (!wrote) buf_write(hb, S("Document"));
                 buf_write(hb, S("</title></head>\n<body>\n"));
             }
             // Top-level blocks are separated by a blank line (Markdown.pl style);
-            // under MD_HTML_CM each block self-terminates instead, so no separator.
+            // under MM_HTML_COMMONMARK each block self-terminates instead, so no separator.
             // Reference-definition blocks are invisible: skip them entirely so no
             // separator is emitted around them (HTML stays as if they weren't there).
             int first = 1;
             KIDS(da, i, j) {
-                if (ND(da, j).type == NODE_REF_DEFS) continue;
+                if (ND(da, j).type == MM_NODE_REF_DEFS) continue;
                 if (!first && !cm) buf_write(hb, S("\n\n"));
                 first = 0;
                 render_node(da, j, hb, mode, src, depth);
             }
-            if (!(mode & MD_HTML_FRAGMENT)) {
+            if (!(mode & MM_HTML_FRAGMENT)) {
                 if (!cm) buf_byte(hb, '\n');
                 else buf_cr(hb);
                 buf_write(hb, S("</body>\n</html>"));
@@ -1046,7 +979,7 @@ static void render_node(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mode, cons
             break;
         }
 
-        case NODE_PARAGRAPH:
+        case MM_NODE_PARAGRAPH:
             blk_cr(hb, cm, depth);
             buf_write(hb, S("<p>"));
             render_children(da, i, hb, mode, src, depth);
@@ -1054,7 +987,7 @@ static void render_node(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mode, cons
             if (cm) buf_byte(hb, '\n');
             break;
 
-        case NODE_HEADER:
+        case MM_NODE_HEADING:
             blk_cr(hb, cm, depth);
             buf_byte(hb, '<');
             buf_byte(hb, 'h');
@@ -1069,34 +1002,34 @@ static void render_node(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mode, cons
             if (cm) buf_byte(hb, '\n');
             break;
 
-        case NODE_TEXT:
-            // A text chunk holds no '\n': the line ends are structure (JOIN_NL),
+        case MM_NODE_TEXT:
+            // A text chunk holds no '\n': the line ends are structure (MM_JOIN_NL),
             // so there is nothing here for a per-line split loop to find. The
             // trailing-whitespace strip at a break happens in render_child_range,
             // which is where the break is visible.
-            if (cm) html_escape_cm(hb, node_text(da, i, src->base, src->len), src, 1);
-            else html_escape(hb, node_text(da, i, src->base, src->len), src, 0, 1);
+            if (cm) html_escape_cm(hb, node_text(da, i), src, 1);
+            else html_escape(hb, node_text(da, i), src, 0, 1);
             break;
 
-        case NODE_TEXT_RAW:
+        case MM_NODE_LITERAL_TEXT:
             // The escaped '&' is not an entity introducer. A distinct node
             // already stopped the coalescing loop from absorbing its suffix.
-            html_escape(hb, node_text(da, i, src->base, src->len), src, cm, 0);
+            html_escape(hb, node_text(da, i), src, cm, 0);
             break;
 
-        case NODE_EMPH:
+        case MM_NODE_EMPH:
             buf_write(hb, S("<em>"));
             render_children(da, i, hb, mode, src, depth);
             buf_write(hb, S("</em>"));
             break;
 
-        case NODE_STRONG:
+        case MM_NODE_STRONG:
             buf_write(hb, S("<strong>"));
             render_children(da, i, hb, mode, src, depth);
             buf_write(hb, S("</strong>"));
             break;
 
-        case NODE_CODE_SPAN:
+        case MM_NODE_CODE_SPAN:
             buf_write(hb, S("<code>"));
             // One <code> over the concatenation of the chunk children (see the
             // parser). Chunking is why they cannot be separate CODE_SPAN
@@ -1105,13 +1038,13 @@ static void render_node(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mode, cons
             buf_write(hb, S("</code>"));
             break;
 
-        case NODE_LINK: {
+        case MM_NODE_LINK: {
             isize content = 0;
-            LinkData ld = node_link(da, i, src->base, src->len, &content);
-            // REF_AUTOLINK_EMAIL is not a reference style -- treat it like
-            // REF_INLINE for resolution purposes (skip label lookup), but its
+            LinkData ld = node_link(da, i, &content);
+            // MM_REF_AUTOLINK_EMAIL is not a reference style -- treat it like
+            // MM_REF_INLINE for resolution purposes (skip label lookup), but its
             // url is the bare email; the "mailto:" prefix is added below.
-            if (ref_needs_lookup(nd.level)) {
+            if (mm_ref_needs_lookup(nd.level)) {
                 // Reference link: resolve the label now. No definition => literal.
                 LinkRef *r = src ? (cm ? lookup_ref_cm(src->refs, ld.label)
                                        : lookup_ref(src->refs, ld.label)) : NULL;
@@ -1123,12 +1056,12 @@ static void render_node(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mode, cons
                 ld.title = r->title;
             }
             buf_write(hb, S("<a href=\""));
-            if (nd.level == REF_AUTOLINK_EMAIL) buf_write(hb, S("mailto:"));
+            if (nd.level == MM_REF_AUTOLINK_EMAIL) buf_write(hb, S("mailto:"));
             if (cm) html_escape_destination_cm(hb, ld.url, src,
-                    nd.level == REF_AUTOLINK_URI || nd.level == REF_AUTOLINK_EMAIL);
+                    nd.level == MM_REF_AUTOLINK_URI || nd.level == MM_REF_AUTOLINK_EMAIL);
             else html_escape_destination(hb, ld.url, src);
             buf_byte(hb, '"');
-            // Presence, not length: a zero-length NODE_TITLE means the source
+            // Presence, not length: a zero-length MM_NODE_TITLE means the source
             // wrote `""`, which is title="" and not "no title" (parser.h).
             if (ld.title.data) {
                 buf_write(hb, S(" title=\""));
@@ -1141,10 +1074,10 @@ static void render_node(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mode, cons
             break;
         }
 
-        case NODE_IMAGE: {
+        case MM_NODE_IMAGE: {
             isize content = 0;
-            LinkData ld = node_link(da, i, src->base, src->len, &content);
-            if (nd.level != REF_INLINE) {
+            LinkData ld = node_link(da, i, &content);
+            if (nd.level != MM_REF_INLINE) {
                 LinkRef *r = src ? (cm ? lookup_ref_cm(src->refs, ld.label)
                                        : lookup_ref(src->refs, ld.label)) : NULL;
                 if (!r) { render_ref_literal(da, i, hb, mode, src, depth); break; }
@@ -1164,23 +1097,23 @@ static void render_node(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mode, cons
             break;
         }
 
-        case NODE_HR:
+        case MM_NODE_THEMATIC_BREAK:
             blk_cr(hb, cm, depth);
             buf_write(hb, S("<hr />"));
             if (cm) buf_byte(hb, '\n');
             break;
 
-        case NODE_CODE_BLOCK: {
+        case MM_NODE_CODE_BLOCK: {
             // Content is either chunk children (parser) or the node's own slice.
             // Only the open tag is indented: the body is verbatim, so </code></pre>
             // lands wherever the content's last newline left it (column 0).
             //
-            // A fenced block's info string is a leading NODE_LABEL child, the
+            // A fenced block's info string is a leading MM_NODE_LABEL child, the
             // same shape link fields use, so node_link reads it and reports
             // where the content starts. Only the first word of it names the
             // class, per CommonMark.
             isize content = i + 1;
-            LinkData info = node_link(da, i, src->base, src->len, &content);
+            LinkData info = node_link(da, i, &content);
             blk_cr(hb, cm, depth);
             buf_write(hb, S("<pre><code"));
             if (info.label.len) {
@@ -1200,16 +1133,16 @@ static void render_node(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mode, cons
             if (nd.skip > content) {
                 chunk_run_from(da, i, content, hb, src, cm);
             } else if (nd.skip == i + 1) {
-                html_escape(hb, node_text(da, i, src->base, src->len), src, cm, 0);
+                html_escape(hb, node_text(da, i), src, cm, 0);
             }
             buf_write(hb, S("</code></pre>"));
             if (cm) buf_byte(hb, '\n');
             break;
         }
 
-        case NODE_BLOCKQUOTE:
+        case MM_NODE_BLOCKQUOTE:
             // The newline after the open tag is unconditional, not left to the
-            // first child's blk_cr: raw HTML and NODE_CUSTOM emit no leading
+            // first child's blk_cr: raw HTML and MM_NODE_CUSTOM emit no leading
             // break, so a container whose first child is one would otherwise
             // glue it to the tag. A child that does blk_cr finds the newline already there and
             // contributes only its indent.
@@ -1221,16 +1154,16 @@ static void render_node(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mode, cons
             if (cm) buf_byte(hb, '\n');
             break;
 
-        case NODE_LIST:
-            // MdDoc packs list flags bit0=ordered, bit1=loose (parser.h).
+        case MM_NODE_LIST:
+            // List flags are shared with the formatter and AST consumers.
             blk_cr(hb, cm, depth);
-            if (nd.aux & 1) {
+            if (nd.aux & MM_AUX_ORDERED) {
                 // `start` is on the node as a digit slice, and only when the
                 // parse dialect gave the number meaning -- so this is gated by
                 // the slice being there, not by the output convention. cmark
                 // omits the attribute for 1 and strips leading zeros, so `003.`
                 // is start="3" and `1.` is a bare <ol>.
-                String digits = node_text(da, i, src->base, src->len);
+                String digits = node_text(da, i);
                 // Leading zeros are stripped and the attribute is then omitted
                 // for exactly "1". No integer conversion: the digits are a
                 // document slice and stay one, which is also why a 9-digit cap
@@ -1248,22 +1181,22 @@ static void render_node(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mode, cons
             } else {
                 buf_write(hb, S("<ul>"));
             }
-            buf_byte(hb, '\n'); // unconditional, same reason as NODE_BLOCKQUOTE
+            buf_byte(hb, '\n'); // unconditional, same reason as MM_NODE_BLOCKQUOTE
             render_children(da, i, hb, mode, src, depth + 1);
             blk_cr(hb, cm, depth);
-            buf_write(hb, (nd.aux & 1) ? S("</ol>") : S("</ul>"));
+            buf_write(hb, (nd.aux & MM_AUX_ORDERED) ? S("</ol>") : S("</ul>"));
             if (cm) buf_byte(hb, '\n');
             break;
 
-        case NODE_LIST_ITEM: {
+        case MM_NODE_LIST_ITEM: {
             blk_cr(hb, cm, depth);
             buf_write(hb, S("<li>"));
-            int loose = nd.aux & 2;
+            int loose = nd.aux & MM_AUX_LOOSE;
             int block_child = 0; // did a child start its own line? decides </li>
             KIDS(da, i, j) {
                 u8 kt = ND(da, j).type;
-                if (kt == NODE_REF_DEFS || kt == NODE_REF_DEF) continue; // emits nothing
-                if (!loose && kt == NODE_PARAGRAPH) {
+                if (kt == MM_NODE_REF_DEFS || kt == MM_NODE_REF_DEF) continue; // emits nothing
+                if (!loose && kt == MM_NODE_PARAGRAPH) {
                     // Tight item: paragraph content renders without <p> tags.
                     render_children(da, j, hb, mode, src, depth + 1);
                     continue;
@@ -1272,7 +1205,7 @@ static void render_node(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mode, cons
                 block_child = 1;
             }
             // </li> goes on its own aligned line only when a block child put us on
-            // one. Under MD_HTML_CM, block children (including HTML_BLOCK) emit
+            // one. Under MM_HTML_COMMONMARK, block children (including HTML_BLOCK) emit
             // their own trailing newline; inline content stays on the <li> line.
             // Either way a tight item's inline content must not gain a newline.
             if (block_child && !cm) blk_cr(hb, cm, depth);
@@ -1281,25 +1214,18 @@ static void render_node(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mode, cons
             break;
         }
 
-        case NODE_HTML_SPAN:
-        case NODE_HTML_BLOCK:
+        case MM_NODE_HTML_INLINE:
+        case MM_NODE_HTML_BLOCK:
             // Either one raw input slice (top level) or per-line chunk children
             // (block assembled inside containers).
             // Only a block gets CommonMark's surrounding line breaks; an inline
             // raw tag inside a paragraph must never acquire them (#175).
-            if (cm && nd.type == NODE_HTML_BLOCK) buf_cr(hb);
-            if (nd.skip > i + 1) {
-                KIDS(da, i, j) {
-                    if (ND(da, j).level == JOIN_NL) buf_byte(hb, '\n');
-                    buf_write(hb, node_text(da, j, src->base, src->len));
-                }
-            } else {
-                buf_write(hb, node_text(da, i, src->base, src->len));
-            }
-            if (cm && nd.type == NODE_HTML_BLOCK) buf_cr(hb);
+            if (cm && nd.type == MM_NODE_HTML_BLOCK) buf_cr(hb);
+            render_raw(da, i, hb);
+            if (cm && nd.type == MM_NODE_HTML_BLOCK) buf_cr(hb);
             break;
 
-        case NODE_LINE_BREAK:
+        case MM_NODE_HARD_BREAK:
             // The parser deliberately retains exactly one of the source spaces
             // that formed this break. Remove that byte, not all output
             // whitespace: a preceding entity may itself have decoded to space.
@@ -1307,32 +1233,25 @@ static void render_node(const MdDoc *da, isize i, Buf *hb, MdHtmlMode mode, cons
             buf_write(hb, S("<br />"));
             break;
 
-        case NODE_SPAN:
+        case MM_NODE_SPAN:
             render_children(da, i, hb, mode, src, depth);
             break;
 
-        case NODE_CUSTOM:
+        case MM_NODE_CUSTOM:
             // Custom nodes: for now, just output raw text. The block form (a
             // lone '{' / '}' pair) carries its lines as chunk children like a
             // code block; the inline form is a leaf holding its own slice. Raw
             // in both cases, so no chunk_run -- that escapes.
-            if (nd.skip > i + 1) {
-                KIDS(da, i, j) {
-                    if (ND(da, j).level == JOIN_NL) buf_byte(hb, '\n');
-                    buf_write(hb, node_text(da, j, src->base, src->len));
-                }
-            } else if (nd.text_len > 0) {
-                buf_write(hb, node_text(da, i, src->base, src->len));
-            }
+            render_raw(da, i, hb);
             break;
 
-        case NODE_REF_DEFS:
-        case NODE_REF_DEF:
+        case MM_NODE_REF_DEFS:
+        case MM_NODE_REF_DEF:
             break; // link reference definitions produce no HTML
     }
 }
 
-isize md_render_html(MdDoc *doc, char *output, isize output_len, MdHtmlMode mode) {
+isize mm_render_html(MmDoc *doc, char *output, isize output_len, MmHtmlMode mode) {
     Buf hb = buf_make(output, output_len);
     if (!doc || doc->node_count == 0) return hb.overflow ? -1 : hb.len;
     Arena *a = doc->arena;
@@ -1373,597 +1292,4 @@ isize md_render_html(MdDoc *doc, char *output, isize output_len, MdHtmlMode mode
 }
 
 
-// =============================================================================
-// Format Output Mode — re-emit the AST as canonical Markdown.
-//
-// Layout rules:
-//   - blocks separated by one blank line;
-//   - a marker block's marker ('>', '-'/'*'/'+', 'N.') is padded so content
-//     starts at column 4, and appears only on the block's first line;
-//   - continuation (wrapped) lines and later blocks of the same item are
-//     indented 4 spaces per nesting level;
-//   - a blockquote's blank separator line carries a bare '>' (keeps a
-//     multi-paragraph quote one block); a list item's is a plain blank line;
-//   - code blocks render 4-space indented (fenced info strings were discarded).
-//
-// Re-parsing the output yields an identical AST (verified by md_ast_equal).
-// =============================================================================
-
-// The formatter's document context: the flat AST plus the bytes its offsets are
-// carved from. Threaded by pointer so each fmt_* function keeps its existing
-// prefix/state parameters rather than growing three more.
-typedef struct { const MdDoc *da; const u8 *base; isize len; } FmtCtx;
-#define FTEXT(f, i) node_text((f)->da, (i), (f)->base, (f)->len)
-
-enum { FMT_PFX_MAX = 512 };
-
-// Escape characters that would otherwise start inline markdown syntax, so a
-// literal that was escaped in the source ("\*") does not re-form a construct.
-// The parser's escape unsplits to the same literal, and md_ast_equal coalesces
-// adjacent TEXT, so the extra node boundary the escape introduces does not
-// matter.
-static void md_escape(Buf *b, String s) {
-    isize run = 0, i = 0;
-    while (i < s.len) {
-        u8 c = s.data[i];
-        // '{' opens a custom span, so a literal one must go back out escaped or
-        // it would re-parse as syntax. '}' needs no escape: it is only special
-        // after an unescaped '{', and this run has none left.
-        int esc = c == '\\' || c == '*' || c == '_' || c == '`' || c == '[' || c == '{';
-        if (!esc) { i++; continue; }
-        if (i > run) buf_write(b, (String){s.data + run, i - run});
-        buf_byte(b, '\\');
-        buf_byte(b, c);
-        i++;
-        run = i;
-    }
-    if (i > run) buf_write(b, (String){s.data + run, i - run});
-}
-
-// Concatenate two prefix slices into buf (clamped). Returns the joined slice.
-static String fmt_pfx(u8 *buf, String a, String b) {
-    isize n = 0;
-    for (isize i = 0; i < a.len && n < FMT_PFX_MAX; i+= 1) buf[n++] = a.data[i];
-    for (isize i = 0; i < b.len && n < FMT_PFX_MAX; i+= 1) buf[n++] = b.data[i];
-    return (String){buf, n};
-}
-
-// Emit a code span, choosing a backtick fence longer than any internal run and
-// padding with a space when the content abuts a backtick (CommonMark). Content
-// is the concatenation of the node's chunk children, so the run counter carries
-// across a chunk boundary and the first/last byte come from the first and last
-// non-empty chunk.
-static void fmt_code_span(const FmtCtx *f, Buf *b, isize ni) {
-    int maxrun = 0, cur = 0;
-    u8 first = 0, last = 0;
-    isize total = 0;
-    KIDS(f->da, ni, k) {
-        // A join contributes a real content byte (' ' or '\n') between chunks:
-        // it breaks a backtick run and can be the first or last byte overall.
-        if (ND(f->da, k).level != JOIN_NONE) {
-            u8 j = ND(f->da, k).level == JOIN_SPACE ? (u8)' ' : (u8)'\n';
-            cur = 0;
-            if (!total) first = j;
-            last = j;
-            total += 1;
-        }
-        String s = FTEXT(f, k);
-        for (isize i = 0; i < s.len; i += 1) {
-            if (s.data[i] == '`') {
-                cur += 1;
-                if (cur > maxrun) maxrun = cur;
-            }
-            else cur = 0;
-        }
-        if (s.len) {
-            if (!total) first = s.data[0];
-            last = s.data[s.len - 1];
-            total += s.len;
-        }
-    }
-    int fence = maxrun + 1;
-    int pad = total > 0 && (first == '`' || last == '`');
-    for (int i = 0; i < fence; i += 1) buf_byte(b, '`');
-    if (pad) buf_byte(b, ' ');
-    KIDS(f->da, ni, k) {
-        if (ND(f->da, k).level == JOIN_SPACE) buf_byte(b, ' ');
-        else if (ND(f->da, k).level == JOIN_NL) buf_byte(b, '\n');
-        buf_write(b, FTEXT(f, k));
-    }
-    if (pad) buf_byte(b, ' ');
-    for (int i = 0; i < fence; i += 1) buf_byte(b, '`');
-}
-
-static isize fmt_ordered_period(String s) {
-    isize i = 0;
-    while (i < s.len && char_is_digit(s.data[i])) i += 1;
-    return i > 0 && i + 1 < s.len && s.data[i] == '.' &&
-           (s.data[i + 1] == ' ' || s.data[i + 1] == '\t') ? i : -1;
-}
-
-static int fmt_needs_block_escape(String s) {
-    if (s.len == 0) return 0;
-    u8 c = s.data[0];
-    if (c == '#') {
-        isize i = 0;
-        while (i < s.len && s.data[i] == '#') i += 1;
-        return i <= 6 && (i == s.len || s.data[i] == ' ' || s.data[i] == '\t');
-    }
-    if ((c == '+' || c == '-') &&
-        (s.len == 1 || s.data[1] == ' ' || s.data[1] == '\t')) return 1;
-    if (c == '-') {
-        isize marks = 0;
-        for (isize i = 0; i < s.len; i += 1) {
-            if (s.data[i] == '-') marks += 1;
-            else if (s.data[i] != ' ' && s.data[i] != '\t') return 0;
-        }
-        return marks >= 3;
-    }
-    return 0; // '*' and '_' are already escaped by md_escape.
-}
-
-// line_state: 1 at content start, 2 after an all-digit text node at content
-// start (an escaped ordered-list period may be in the next text node), 0 after
-// ordinary content.
-static void fmt_text_part(Buf *b, String s, int *line_state) {
-    if (*line_state == 2) {
-        if (s.len > 1 && s.data[0] == '.' && (s.data[1] == ' ' || s.data[1] == '\t'))
-            buf_byte(b, '\\');
-        md_escape(b, s);
-        if (s.len > 0) *line_state = 0;
-        return;
-    }
-    if (*line_state == 1) {
-        isize period = fmt_ordered_period(s);
-        if (period >= 0) {
-            md_escape(b, (String){s.data, period});
-            buf_byte(b, '\\');
-            md_escape(b, (String){s.data + period, s.len - period});
-            *line_state = 0;
-            return;
-        }
-        if (fmt_needs_block_escape(s)) buf_byte(b, '\\');
-    }
-    md_escape(b, s);
-    if (s.len > 0) {
-        isize i = 0;
-        while (i < s.len && char_is_digit(s.data[i])) i += 1;
-        *line_state = (*line_state == 1 && i == s.len) ? 2 : 0;
-    }
-}
-
-// A soft break in formatted output. line_state goes back to 1 so the new line
-// re-escapes a leading '#' or '1.' that would otherwise become a block marker --
-// losing that breaks the round trip, not just the layout.
-static void fmt_soft_break(Buf *b, String cont, int *line_state) {
-    buf_byte(b, '\n');
-    buf_write(b, cont);
-    *line_state = 1;
-}
-
-// Escaped inline text, translating soft-break '\n' into newline + continuation.
-static void fmt_text(Buf *b, String s, String cont, int *line_state) {
-    isize start = 0;
-    for (isize i = 0; i < s.len; i += 1) {
-        if (s.data[i] == '\n') {
-            String part = {s.data + start, i - start};
-            fmt_text_part(b, part, line_state);
-            buf_byte(b, '\n');
-            buf_write(b, cont);
-            *line_state = 1;
-            start = i + 1;
-        }
-    }
-    String part = {s.data + start, s.len - start};
-    fmt_text_part(b, part, line_state);
-}
-
-static void fmt_title(Buf *b, String title) {
-    u8 open = '"', close = '"';
-    if (str_find_char(title, '"') >= 0) { open = '\''; close = '\''; }
-    if (str_find_char(title, '"') >= 0 && str_find_char(title, '\'') >= 0) { open = '('; close = ')'; }
-    if (close == ')' && str_find_char(title, ')') >= 0) { b->overflow = 1; return; }
-    buf_byte(b, ' '); buf_byte(b, open); buf_write(b, title); buf_byte(b, close);
-}
-
-// Raw (unescaped) multi-line content, translating '\n' into newline + cont.
-static void fmt_raw_wrapped(Buf *b, String s, String cont) {
-    isize start = 0;
-    for (isize i = 0; i < s.len; i += 1) {
-        if (s.data[i] == '\n') {
-            buf_write(b, (String){s.data + start, i - start});
-            buf_byte(b, '\n');
-            buf_write(b, cont);
-            start = i + 1;
-        }
-    }
-    buf_write(b, (String){s.data + start, s.len - start});
-}
-
-static void fmt_inline(const FmtCtx *f, isize i, Buf *b, String cont, int *line_start);
-
-static void fmt_inline_children(const FmtCtx *f, isize i, Buf *b, String cont, int *line_start) {
-    KIDS(f->da, i, j) fmt_inline(f, j, b, cont, line_start);
-}
-
-// A LINK's content children: its link text. `first` is node_link's content_out.
-static void fmt_link_inline_children(const FmtCtx *f, isize i, isize first, Buf *b, String cont, int *line_start) {
-    KIDS_FROM(f->da, i, j, first) fmt_inline(f, j, b, cont, line_start);
-}
-
-// Emit the part of a link/image after the closing ']' for its reference style:
-// inline (url + optional title), full ([id]), collapsed ([]), shortcut (nothing).
-// REF_AUTOLINK_EMAIL never reaches here: fmt_inline's NODE_LINK case re-emits
-// the whole autolink as <email> (and images never carry that style).
-static void fmt_link_tail(Buf *b, int style, LinkData ld) {
-    switch (style) {
-        case REF_FULL:
-            buf_byte(b, '[');
-            buf_write(b, ld.label);
-            buf_byte(b, ']');
-            break;
-        case REF_COLLAPSED:
-            buf_write(b, S("[]"));
-            break;
-        case REF_SHORTCUT:
-            break;
-        default: // REF_INLINE
-            buf_byte(b, '(');
-            buf_write(b, ld.url);
-            if (ld.title.data) fmt_title(b, ld.title);
-            buf_byte(b, ')');
-            break;
-    }
-}
-
-static void fmt_inline(const FmtCtx *f, isize i, Buf *b, String cont, int *line_start) {
-    MdNode nd = ND(f->da, i);
-    switch (nd.type) {
-        case NODE_TEXT:
-        case NODE_TEXT_RAW:
-            // The soft break IS the join: the chunk that follows one carries
-            // JOIN_NL, so the continuation indent is written from the tree
-            // rather than from a scan for '\n'.
-            if (nd.level == JOIN_NL) fmt_soft_break(b, cont, line_start);
-            else if (nd.level == JOIN_SPACE) buf_byte(b, ' ');
-            fmt_text(b, FTEXT(f, i), cont, line_start);
-            break;
-        case NODE_STRONG: {
-            u8 d = nd.level ? (u8)nd.level : '*';
-            *line_start = 0;
-            buf_byte(b, d);
-            buf_byte(b, d);
-            fmt_inline_children(f, i, b, cont, line_start);
-            buf_byte(b, d);
-            buf_byte(b, d);
-            break;
-        }
-        case NODE_EMPH: {
-            u8 d = nd.level ? (u8)nd.level : '*';
-            *line_start = 0;
-            buf_byte(b, d);
-            fmt_inline_children(f, i, b, cont, line_start);
-            buf_byte(b, d);
-            break;
-        }
-        case NODE_CODE_SPAN:
-            *line_start = 0;
-            fmt_code_span(f, b, i);
-            break;
-        case NODE_LINK: {
-            isize content = 0;
-            LinkData ld = node_link(f->da, i, f->base, f->len, &content);
-            // Autolink, either spelling: re-emit the source form <url>. ld.url
-            // is the exact input slice between the angle brackets (see
-            // angle_node), written raw -- routing it through fmt_text would
-            // escape bytes like '_' inside it. Re-parsing yields the identical
-            // AST (same REF_AUTOLINK_* level, same url slice), which the
-            // "[text](url)" shape would not: that reparses as a plain inline
-            // link, losing the spelling the source chose. cmark's own Markdown
-            // renderer goes the other way and normalises `[u](u)` *into* `<u>`;
-            // this AST is meant to represent its input, so it keeps both.
-            if (nd.level == REF_AUTOLINK_EMAIL || nd.level == REF_AUTOLINK_URI) {
-                *line_start = 0;
-                buf_byte(b, '<');
-                buf_write(b, ld.url);
-                buf_byte(b, '>');
-                break;
-            }
-            *line_start = 0;
-            buf_byte(b, '[');
-            fmt_link_inline_children(f, i, content, b, cont, line_start);
-            buf_byte(b, ']');
-            fmt_link_tail(b, nd.level, ld);
-            break;
-        }
-        case NODE_IMAGE: {
-            isize content = 0;
-            LinkData ld = node_link(f->da, i, f->base, f->len, &content);
-            *line_start = 0;
-            buf_write(b, S("!["));
-            // alt: the concatenation of the chunk children (see set_image_alt).
-            KIDS_FROM(f->da, i, j, content) {
-                if (ND(f->da, j).level == JOIN_SPACE) buf_byte(b, ' ');
-                else if (ND(f->da, j).level == JOIN_NL) buf_byte(b, '\n');
-                buf_write(b, FTEXT(f, j));
-            }
-            buf_byte(b, ']');
-            fmt_link_tail(b, nd.level, ld);
-            break;
-        }
-        case NODE_LINE_BREAK:
-            // Hard break: two trailing spaces. The newline after them comes from
-            // the following text node, as its JOIN_NL, which lands in the arm
-            // above -- so there is nothing to write here.
-            buf_write(b, S("  "));
-            break;
-        case NODE_HTML_SPAN:
-        case NODE_HTML_BLOCK:
-            *line_start = 0;
-            fmt_raw_wrapped(b, FTEXT(f, i), cont);
-            break;
-        case NODE_CUSTOM:
-            // Put back the braces the parser consumed, so the span survives the
-            // round trip. The content goes out raw: it is a verbatim source
-            // slice that re-lexes to this same node -- by construction it holds
-            // no '}' and no line seam -- and escaping would alter the bytes the
-            // node carries. No cont handling for the same reason: single line.
-            *line_start = 0;
-            buf_byte(b, '{');
-            buf_write(b, FTEXT(f, i));
-            buf_byte(b, '}');
-            break;
-        case NODE_SPAN:
-        default:
-            fmt_inline_children(f, i, b, cont, line_start);
-            break;
-    }
-}
-
-// Width of the padded marker for an ordered item N (digits of N, '.', then
-// spaces to reach column 4 with at least one trailing space).
-static void fmt_uint(Buf *b, int v) {
-    u8 tmp[12];
-    int n = 0;
-    if (v == 0) tmp[n++] = '0';
-    while (v > 0) {
-        tmp[n++] = (u8)('0' + v % 10);
-        v /= 10;
-    }
-    while (n > 0) buf_byte(b, tmp[--n]);
-}
-
-// Stream a run of literal code bytes, prefixing each new line with cont+indent.
-// Newlines are buffered in `pending` (returned) so the block-terminating newline
-// — the final pending one with no content after it — is naturally dropped, and
-// blank lines (consecutive newlines) are preserved as indented blank lines.
-static int fmt_code_run(Buf *b, String s, String cont, String indent, int pending) {
-    for (isize i = 0; i < s.len; i += 1) {
-        u8 ch = s.data[i];
-        if (ch == '\n') {
-            pending += 1;
-            continue;
-        }
-        while (pending > 0) {
-            buf_byte(b, '\n');
-            buf_write(b, cont);
-            buf_write(b, indent);
-            pending -= 1;
-        }
-        buf_byte(b, ch);
-    }
-    return pending;
-}
-
-static void fmt_block(const FmtCtx *f, isize i, Buf *b, String first, String cont);
-
-// Render the block children of a list item. `mark` prefixes the item's first
-// block only (later blocks indent to `cont`). `blank_sep` inserts a blank line
-// between blocks (loose item) versus a single newline (tight item — e.g. a
-// paragraph immediately followed by a nested sublist). `outer_first` is the
-// item's first-line prefix (marker included); `cont` the continuation prefix.
-static void fmt_children(
-    const FmtCtx *f, isize parent, Buf *b,
-    String outer_first, String outer_cont, String cont, String mark, int blank_sep
-) {
-    u8 fb[FMT_PFX_MAX];
-    int i = 0;
-    KIDS(f->da, parent, c) {
-        String base = i == 0 ? outer_first : outer_cont;
-        String cfirst = fmt_pfx(fb, base, i == 0 ? mark : S(""));
-        if (i > 0) {
-            buf_byte(b, '\n');                 // close previous block's last line
-            if (blank_sep) buf_byte(b, '\n');  // blank line between loose-item blocks
-        }
-        fmt_block(f, c, b, cfirst, cont);
-        i += 1;
-    }
-}
-
-static void fmt_block(const FmtCtx *f, isize i, Buf *b, String first, String cont) {
-    MdNode nd = ND(f->da, i);
-    switch (nd.type) {
-        case NODE_PARAGRAPH:
-            buf_write(b, first);
-            { int line_start = 1; fmt_inline_children(f, i, b, cont, &line_start); }
-            break;
-        case NODE_REF_DEFS: {
-            // Each definition on its own line: [id]: url "title". Tight group.
-            int k = 0;
-            KIDS(f->da, i, c) {
-                if (k > 0) buf_byte(b, '\n');
-                buf_write(b, k == 0 ? first : cont);
-                LinkData ld = node_refdef(f->da, c, f->base, f->len);
-                buf_write(b, S("  ["));
-                buf_write(b, ld.label); // id
-                buf_write(b, S("]: "));
-                buf_write(b, ld.url);
-                if (ld.title.data) fmt_title(b, ld.title);
-                k += 1;
-            }
-            break;
-        }
-        case NODE_HEADER:
-            buf_write(b, first);
-            for (int k = 0; k < nd.level; k += 1) buf_byte(b, '#');
-            buf_byte(b, ' ');
-            { int line_start = 0; fmt_inline_children(f, i, b, cont, &line_start); }
-            break;
-        case NODE_HR:
-            buf_write(b, first);
-            buf_write(b, S("- - -"));
-            break;
-        case NODE_CODE_BLOCK: {
-            // Always 4-space indented -- the output is the Markdown dialect,
-            // which has no fenced code, so a CommonMark source's fence and its
-            // info string are dropped here. That is the documented lossy
-            // direction; see md_render_fmt. The info string is a leading
-            // NODE_LABEL child, so content starts at node_link's content_out.
-            String indent = S("    ");
-            isize content = i + 1;
-            node_link(f->da, i, f->base, f->len, &content);
-            buf_write(b, first);
-            buf_write(b, indent);
-            int pending = 0;
-            if (nd.skip > content) {
-                KIDS_FROM(f->da, i, c, content) {
-                    // A JOIN_NL chunk is the newline (blank interior line, or a
-                    // missing final one): it has no bytes of its own, so feed
-                    // the join straight into the pending-newline counter that
-                    // fmt_code_run would otherwise get from a '\n' in the slice.
-                    if (ND(f->da, c).level == JOIN_NL) pending += 1;
-                    pending = fmt_code_run(b, FTEXT(f, c), cont, indent, pending);
-                }
-            } else {
-                pending = fmt_code_run(b, FTEXT(f, i), cont, indent, pending);
-            }
-            break;
-        }
-        case NODE_HTML_SPAN:
-        case NODE_HTML_BLOCK: {
-            buf_write(b, first);
-            if (nd.skip > i + 1) {
-                KIDS(f->da, i, c) {
-                    String s = FTEXT(f, c);
-                    // Last child: its skip closes the parent's subtree too.
-                    int last = ND(f->da, c).skip == nd.skip;
-                    if (last && s.len > 0 && s.data[s.len - 1] == '\n') s.len -= 1;
-                    fmt_raw_wrapped(b, s, cont);
-                }
-            } else {
-                String s = FTEXT(f, i);
-                if (s.len > 0 && s.data[s.len - 1] == '\n') s.len -= 1;
-                fmt_raw_wrapped(b, s, cont);
-            }
-            break;
-        }
-        case NODE_CUSTOM: {
-            // Block form: the delimiter lines back, content raw between them.
-            // Each content chunk carries its own source '\n', which
-            // fmt_raw_wrapped turns into newline + cont -- so the last one
-            // leaves the cursor at a line start and '}' lands on its own line.
-            // A JOIN_NL chunk is a blank interior line: the join IS the newline.
-            buf_write(b, first);
-            buf_write(b, S("{\n"));
-            buf_write(b, cont);
-            KIDS(f->da, i, c) {
-                if (ND(f->da, c).level == JOIN_NL) { buf_byte(b, '\n'); buf_write(b, cont); }
-                fmt_raw_wrapped(b, FTEXT(f, c), cont);
-            }
-            buf_byte(b, '}');
-            break;
-        }
-        case NODE_BLOCKQUOTE: {
-            u8 fb[FMT_PFX_MAX], cb[FMT_PFX_MAX];
-            int k = 0;
-            KIDS(f->da, i, c) {
-                String base = k == 0 ? first : cont;
-                String cfirst = fmt_pfx(fb, base, S("> "));
-                // A wrapped paragraph uses bare 2-space lazy continuation; any
-                // other block keeps the quote marker on every line so it stays
-                // inside the quote on re-parse (lazy continuation is paragraph-only).
-                String ccont = ND(f->da, c).type == NODE_PARAGRAPH
-                    ? fmt_pfx(cb, cont, S("  "))
-                    : fmt_pfx(cb, cont, S("> "));
-                if (k > 0) {
-                    buf_byte(b, '\n');
-                    buf_write(b, cont); buf_byte(b, '>'); buf_byte(b, '\n');
-                }
-                fmt_block(f, c, b, cfirst, ccont);
-                k += 1;
-            }
-            break;
-        }
-        case NODE_LIST: {
-            // MdDoc packs list flags bit0=ordered, bit1=loose (parser.h).
-            u8 cc[FMT_PFX_MAX];
-            u8 mb[16];
-            String ccont = fmt_pfx(cc, cont, S("    "));
-            int loose = (nd.aux & 2) != 0;
-            int ordered = (nd.aux & 1) != 0;
-            int num = 1;
-            int k = 0;
-            KIDS(f->da, i, it) {
-                // Build this item's marker, padded so content starts at column 4
-                // with at least one trailing space.
-                Buf mk = buf_make(mb, sizeof(mb));
-                if (ordered) {
-                    fmt_uint(&mk, num++);
-                    buf_byte(&mk, '.');
-                } else {
-                    buf_byte(&mk, nd.level ? (u8)nd.level : '-');
-                }
-                while (mk.len < 4) buf_byte(&mk, ' ');
-                if (mk.len > 0 && mb[mk.len - 1] != ' ') buf_byte(&mk, ' ');
-                String marker = {mb, mk.len};
-                u8 fb[FMT_PFX_MAX];
-                String base = k == 0 ? first : cont;
-                String cfirst = fmt_pfx(fb, base, marker);
-                if (k > 0) {
-                    buf_byte(b, '\n');
-                    if (loose) { buf_write(b, cont); buf_byte(b, '\n'); }
-                }
-                // Render the item's block children: marker on the item's first
-                // line only, later blocks indent to ccont. Tight items keep their
-                // blocks adjacent; loose items separate them with a blank line.
-                fmt_children(f, it, b, cfirst, ccont, ccont, S(""), loose);
-                k += 1;
-            }
-            break;
-        }
-        case NODE_LIST_ITEM:
-            // Items are driven by NODE_LIST; if reached directly, treat plainly.
-            fmt_children(f, i, b, first, cont, cont, S(""), (nd.aux & 2) != 0);
-            break;
-        default:
-            buf_write(b, first);
-            { int line_start = 0; fmt_inline(f, i, b, cont, &line_start); }
-            break;
-    }
-}
-
-isize md_render_fmt(MdDoc *doc, char *output, isize output_len, MdDialect source) {
-    (void)source;  // output is always Markdown; `source` documents what that costs
-    Buf b = buf_make(output, output_len);
-    if (!doc || doc->node_count == 0) return b.overflow ? -1 : b.len;
-    if (doc->arena && doc->arena->oom) return -1;
-
-    u8 *scratch_mark = doc->arena ? doc->arena->end : NULL;
-
-    FmtCtx f = {doc, doc->base, doc->len};
-    int i = 0;
-    KIDS(doc, 0, c) {
-        if (i > 0) buf_write(&b, S("\n\n"));
-        fmt_block(&f, c, &b, S(""), S(""));
-        i += 1;
-    }
-    buf_byte(&b, '\n'); // final newline
-    int oom = doc->arena && doc->arena->oom;
-    if (doc->arena) {
-        doc->arena->end = scratch_mark;
-        doc->arena->oom = 0;
-    }
-    return b.overflow || oom ? -1 : b.len;
-}
-
-#endif // RENDER_C
+#endif // MM_RENDER_C

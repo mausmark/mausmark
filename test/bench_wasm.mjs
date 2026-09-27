@@ -91,7 +91,7 @@ function setup(mod, bytes) {
 }
 
 // Node count for the bytes/node column: one parse, read outside any timing. The
-// MdDoc header is two i32 on wasm32 (nodes pointer, node count) and that is all.
+// MmDoc header is two i32 on wasm32 (nodes pointer, node count) and that is all.
 function nodeCount(mod, s) {
     const h = mod.mm_parse_dom(s.inPtr, s.inLen, s.pPtr, s.pSize);
     return h < 0 ? -1 : new Int32Array(mod.memory.buffer, h, 2)[1];

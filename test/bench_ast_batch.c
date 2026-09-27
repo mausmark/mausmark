@@ -10,7 +10,9 @@
 // absolute paths). Each result is the median of five ~250-ms repetitions.
 #include "base.h"
 #include "parser.h"
+#include "document.c"
 #include "parser.c"
+#include "formatter.c"
 #include "render.c"
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,14 +22,14 @@
 typedef struct { u8 *src, *dst; isize len; } Input;
 static volatile u32 sink;
 
-static u64 ast_hash(const Input *in, isize count, void *arena, isize size, MdDialect dialect) {
+static u64 ast_hash(const Input *in, isize count, void *arena, isize size, MmDialect dialect) {
     u64 hash = 14695981039346656037ULL;
     for (isize j = 0; j < count; ++j) {
-        MdDoc *d = md_parse((String){in[j].src, in[j].len}, arena, size, dialect);
+        MmDoc *d = mm_parse((String){in[j].src, in[j].len}, arena, size, dialect);
         if (!d) { fprintf(stderr, "parse failed on document %lld\n", (long long)j); exit(1); }
         hash = (hash ^ (u64)d->node_count) * 1099511628211ULL;
         for (isize k = 0; k < d->node_count; ++k) {
-            const MdNode *node = d->nodes + k;
+            const MmNode *node = d->nodes + k;
             // Hash logical fields, not potentially unspecified struct padding.
             u64 fields[] = {node->type, node->level, (u16)node->aux,
                             (u32)node->skip, node->text_off, node->text_len};
@@ -92,20 +94,20 @@ static int add_list(Input **in, isize *count, isize *cap, const char *path, isiz
     return ok;
 }
 
-static void parse_batch(const Input *in, isize count, void *arena, isize size, MdDialect dialect) {
+static void parse_batch(const Input *in, isize count, void *arena, isize size, MmDialect dialect) {
     for (isize j = 0; j < count; ++j) {
-        MdDoc *d = md_parse((String){in[j].src, in[j].len}, arena, size, dialect);
+        MmDoc *d = mm_parse((String){in[j].src, in[j].len}, arena, size, dialect);
         if (!d) { fprintf(stderr, "parse failed on document %lld\n", (long long)j); exit(1); }
         sink += (u32)d->node_count;
     }
 }
 
 static void html_batch(const Input *in, isize count, void *arena, isize size,
-                       MdDialect dialect, char *out, isize out_cap) {
+                       MmDialect dialect, char *out, isize out_cap) {
     for (isize j = 0; j < count; ++j) {
-        MdDoc *d = md_parse((String){in[j].src, in[j].len}, arena, size, dialect);
+        MmDoc *d = mm_parse((String){in[j].src, in[j].len}, arena, size, dialect);
         if (!d) { fprintf(stderr, "parse failed on document %lld\n", (long long)j); exit(1); }
-        isize n = md_render_html(d, out, out_cap, MD_HTML_FRAGMENT);
+        isize n = mm_render_html(d, out, out_cap, MM_HTML_FRAGMENT);
         if (n < 0) { fprintf(stderr, "render failed on document %lld\n", (long long)j); exit(1); }
         sink += (u32)n;
         __asm__ volatile("" : : "r"(out) : "memory");
@@ -121,7 +123,7 @@ static void copy_batch(const Input *in, isize count) {
 }
 
 static double measure(const Input *in, isize count, void *arena, isize size,
-                      MdDialect dialect, int mode, char *out, isize out_cap) {
+                      MmDialect dialect, int mode, char *out, isize out_cap) {
     long iterations = 1;
     for (;;) {
         double start = seconds();
@@ -154,12 +156,12 @@ static double measure(const Input *in, isize count, void *arena, isize size,
 int main(int argc, char **argv) {
     Input *in = NULL;
     isize count = 0, cap = 0, bytes = 0, largest = 0;
-    MdDialect dialect = MD_DIALECT_MARKDOWN;
+    MmDialect dialect = MM_DIALECT_MARKDOWN;
     int hash_only = 0;
     int stats_only = 0;
     int html = 0;
     for (int i = 1; i < argc; ++i) {
-        if (!strcmp(argv[i], "--cm")) dialect = MD_DIALECT_COMMONMARK;
+        if (!strcmp(argv[i], "--cm")) dialect = MM_DIALECT_COMMONMARK;
         else if (!strcmp(argv[i], "--hash")) hash_only = 1;
         else if (!strcmp(argv[i], "--stats")) stats_only = 1;
         else if (!strcmp(argv[i], "--html")) html = 1;

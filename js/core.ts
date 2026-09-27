@@ -1,42 +1,16 @@
-/** The flat AST node kinds produced by mausmark. */
-export const NodeType = Object.freeze({
-  DOC: 0, PARAGRAPH: 1, HEADER: 2, BLOCKQUOTE: 3, LIST: 4, LIST_ITEM: 5,
-  CODE_BLOCK: 6, HR: 7, TEXT: 8, EMPH: 9, STRONG: 10, CODE_SPAN: 11,
-  LINK: 12, IMAGE: 13, HTML_SPAN: 14, LINE_BREAK: 15, SPAN: 16, CUSTOM: 17,
-  REF_DEFS: 18, REF_DEF: 19, URL: 20, TITLE: 21, LABEL: 22,
-  // Appended, not inserted: these are the C wire values, so a new kind goes on
-  // the end even though this one is a block. See NodeType in src/parser.h.
-  HTML_BLOCK: 23,
-  TEXT_RAW: 24, // escaped '&' in CommonMark: do not entity-decode with adjacent text
-} as const);
-
-/** Highest NodeType value, for bounds-checking a node's kind. */
-export const NODE_TYPE_MAX = NodeType.TEXT_RAW;
-export type NodeType = (typeof NodeType)[keyof typeof NodeType];
-
-/** Raw reference syntax carried by LINK and IMAGE node levels. */
-export const ReferenceStyle = Object.freeze({
-  INLINE: 0, FULL: 1, COLLAPSED: 2, SHORTCUT: 3, AUTOLINK_EMAIL: 4, AUTOLINK_URI: 5,
-} as const);
-export type ReferenceStyle = (typeof ReferenceStyle)[keyof typeof ReferenceStyle];
-
-/** Prefix emitted before a TEXT chunk while joining chunk children. */
-export const Join = Object.freeze({ NONE: 0, SPACE: 1, NL: 2 } as const);
-export type Join = (typeof Join)[keyof typeof Join];
-
-export const ListFlags = Object.freeze({ ORDERED: 1, LOOSE: 2 } as const);
-export type ListFlags = (typeof ListFlags)[keyof typeof ListFlags];
+import { ABI_VERSION, Dialect, Join, NODE_SIZE, NODE_TYPE_MAX, NodeLayout, NodeType } from './abi.js';
+import type { Dialect as DialectValue, NodeType as NodeKind, ReferenceStyle as RefStyle } from './abi.js';
+export { ABI_VERSION, Dialect, HtmlMode, Join, ListFlags, NODE_SIZE, NODE_TYPE_MAX, NodeLayout, NodeType, ReferenceStyle } from './abi.js';
 
 export interface LinkFields {
   readonly url: string;
   readonly title: string;
   readonly label: string;
-  readonly style: ReferenceStyle;
+  readonly style: RefStyle;
 }
 
 const PAGE_SIZE = 64 * 1024;
 const ALIGNMENT = 16;
-const NODE_SIZE = 16;
 const MAX_INPUT_BYTES = 64 * 1024 * 1024;
 const MAX_ARENA_BYTES = 512 * 1024 * 1024;
 const MAX_WASM_ADDRESS = 0x7fffffff;
@@ -67,14 +41,14 @@ function initialArenaSize(inputLength: number): number {
   return Math.min(MAX_ARENA_BYTES, Math.max(PAGE_SIZE, inputLength * 8 + 4096));
 }
 
-function isField(type: NodeType): boolean {
+function isField(type: NodeKind): boolean {
   return type === NodeType.URL || type === NodeType.TITLE || type === NodeType.LABEL;
 }
 
 /** An immutable JS-owned snapshot of a parsed mausmark AST. */
 export interface MausmarkDocument {
   readonly nodeCount: number;
-  type(index: number): NodeType;
+  type(index: number): NodeKind;
   level(index: number): number;
   flags(index: number): number;
   subtreeEnd(index: number): number;
@@ -104,34 +78,34 @@ class PackedDocument implements MausmarkDocument {
     return this.#nodeCount;
   }
 
-  type(index: number): NodeType {
+  type(index: number): NodeKind {
     this.checkIndex(index);
-    return this.#view.getUint8(index * NODE_SIZE) as NodeType;
+    return this.#view.getUint8(index * NODE_SIZE + NodeLayout.TYPE) as NodeKind;
   }
 
   level(index: number): number {
     this.checkIndex(index);
-    return this.#view.getUint8(index * NODE_SIZE + 1);
+    return this.#view.getUint8(index * NODE_SIZE + NodeLayout.LEVEL);
   }
 
   flags(index: number): number {
     this.checkIndex(index);
-    return this.#view.getInt16(index * NODE_SIZE + 2, true);
+    return this.#view.getInt16(index * NODE_SIZE + NodeLayout.FLAGS, true);
   }
 
   subtreeEnd(index: number): number {
     this.checkIndex(index);
-    return this.#view.getInt32(index * NODE_SIZE + 4, true);
+    return this.#view.getInt32(index * NODE_SIZE + NodeLayout.SUBTREE_END, true);
   }
 
   offset(index: number): number {
     this.checkIndex(index);
-    return this.#view.getUint32(index * NODE_SIZE + 8, true);
+    return this.#view.getUint32(index * NODE_SIZE + NodeLayout.OFFSET, true);
   }
 
   length(index: number): number {
     this.checkIndex(index);
-    return this.#view.getUint16(index * NODE_SIZE + 12, true);
+    return this.#view.getUint16(index * NODE_SIZE + NodeLayout.LENGTH, true);
   }
 
   text(index: number): string {
@@ -183,7 +157,7 @@ class PackedDocument implements MausmarkDocument {
       else if (this.type(child) === NodeType.TITLE) title = this.joinedText(child);
       else label = this.joinedText(child);
     }
-    return { url, title, label, style: this.level(index) as ReferenceStyle };
+    return { url, title, label, style: this.level(index) as RefStyle };
   }
 
   private checkIndex(index: number): void {
@@ -218,18 +192,9 @@ class PackedDocument implements MausmarkDocument {
   }
 }
 
-/**
- * Which of the two input languages the source is written in. They are peers:
- * MARKDOWN is original Markdown (4-space indented code, no fences), COMMONMARK
- * is CommonMark 0.31.2 (fenced code, info strings). mausmark's own `{...}`
- * custom spans and blocks exist in both.
- */
-export const Dialect = { MARKDOWN: 0, COMMONMARK: 1 } as const;
-export type Dialect = (typeof Dialect)[keyof typeof Dialect];
-
 /** A synchronously usable parser after its WASM module has initialized. */
 export interface MausmarkParser {
-  parse(markdown: string, dialect?: Dialect): MausmarkDocument;
+  parse(markdown: string, dialect?: DialectValue): MausmarkDocument;
 }
 
 class WasmParser implements MausmarkParser {
@@ -239,7 +204,7 @@ class WasmParser implements MausmarkParser {
     this.#wasm = wasm;
   }
 
-  parse(markdown: string, dialect: Dialect = Dialect.MARKDOWN): MausmarkDocument {
+  parse(markdown: string, dialect: DialectValue = Dialect.MARKDOWN): MausmarkDocument {
     if (typeof markdown !== 'string') throw new TypeError('mausmark: markdown must be a string');
     const source = new TextEncoder().encode(markdown);
     if (source.byteLength > MAX_INPUT_BYTES) {
@@ -303,7 +268,7 @@ export function parserFromInstance(instance: WebAssembly.Instance): MausmarkPars
   if (typeof heapBase.value !== 'number' || !Number.isInteger(heapBase.value) || heapBase.value < 0) {
     throw new Error('mausmark: WASM __heap_base is invalid');
   }
-  if (abiVersion() !== 3) throw new Error('mausmark: unsupported WASM ABI version');
+  if (abiVersion() !== ABI_VERSION) throw new Error('mausmark: unsupported WASM ABI version');
   return new WasmParser({
     memory,
     heapBase: heapBase.value,

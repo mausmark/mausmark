@@ -11,6 +11,7 @@ mausmark_bench_layout.tsv
 mausmark_debug
 mausmark_debug.dSYM/
 mausmark_test
+mausmark_codegen
 web/*.wasm
 dist/
 node_modules/

@@ -20,6 +20,7 @@ jobs:
       - run: sudo apt-get install --yes clang lld
       - run: npm ci
       - run: npm test
+      - run: git diff --exit-code -- js/abi.ts web/abi.js
       - run: CC=clang SANITIZE=1 WERROR=1 ./build.sh test
       - run: CC=clang WERROR=1 ./build.sh spec
       - run: CC=clang WERROR=1 ./build.sh golden
