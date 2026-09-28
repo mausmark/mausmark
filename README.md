@@ -72,6 +72,87 @@ node-kind names and numbers (`HEADER` → `HEADING`, `HR` →
 `THEMATIC_BREAK`, `HTML_SPAN` → `HTML_INLINE`, `LINE_BREAK` →
 `HARD_BREAK`, `TEXT_RAW` → `LITERAL_TEXT`).
 
+## Writing a renderer
+
+Walk from node `0` with `children(index)`, which yields direct content children
+and skips a link's leading URL/title/label fields. Do not iterate every node
+index as though each were a sibling: `subtreeEnd(index)` is the next sibling in
+the preorder table. For example, this deliberately simple plain-text renderer
+omits URLs, raw HTML, custom nodes, list markers, and entity decoding:
+
+```ts
+import {createParser, Join, NodeType} from "mausmark"
+import type {MausmarkDocument} from "mausmark"
+
+function plainText(doc: MausmarkDocument): string {
+  function content(index: number): string {
+    return [...doc.children(index)].map(visit).join("")
+  }
+
+  function visit(index: number): string {
+    switch (doc.type(index)) {
+      case NodeType.TEXT: {
+        const join = doc.level(index)
+        return (join === Join.SPACE ? " " : join === Join.NL ? "\n" : "") + doc.text(index)
+      }
+      case NodeType.LITERAL_TEXT:
+        return doc.text(index)
+      case NodeType.HARD_BREAK:
+        return "\n"
+      case NodeType.CODE_SPAN:
+      case NodeType.CODE_BLOCK:
+        return doc.joinedText(index)
+      case NodeType.HTML_INLINE:
+      case NodeType.HTML_BLOCK:
+      case NodeType.CUSTOM:
+      case NodeType.REF_DEFS:
+      case NodeType.REF_DEF:
+        return ""
+      case NodeType.PARAGRAPH:
+      case NodeType.HEADING:
+      case NodeType.LIST_ITEM:
+        return content(index) + "\n"
+      default:
+        return content(index)
+    }
+  }
+
+  return visit(0)
+}
+
+const parser = await createParser()
+console.log(plainText(parser.parse("# Hello\n\nA **wrapped** paragraph.")))
+```
+
+Things to decide when building a richer renderer:
+
+-   Text is source-backed and split into chunks, often by line or by the 65,535-byte
+    slice limit. For `TEXT` chunks, `level()` is a `Join` code to emit *before*
+    `text()` (`Join.NL` is a soft break). `joinedText()` assembles a node's
+    immediate text chunks, useful for code spans/blocks and metadata fields; it
+    does not recursively render arbitrary inline markup. In CommonMark, a
+    `LITERAL_TEXT` leaf must not be entity-decoded with its neighboring `TEXT`.
+-   `link(index)` works on `LINK`, `IMAGE`, and `REF_DEF` and returns **raw** URL,
+    title, label, and `ReferenceStyle`. Inline links and autolinks already have
+    destinations; `FULL`, `COLLAPSED`, and `SHORTCUT` need a definition lookup.
+    Scan all node indexes for `REF_DEF` (including definitions in containers),
+    store the first definition for each normalized label, and decide how to
+    render unresolved references. CommonMark label matching uses Unicode case
+    folding and whitespace collapse, not just `toLowerCase()`. An
+    `AUTOLINK_EMAIL` URL is the bare address; add `mailto:` when emitting it.
+    `title === ""` alone does not distinguish an absent title from an explicit
+    empty title; inspect the leading `TITLE` field if that matters to your output.
+-   For lists, `flags(index)` has `ListFlags.ORDERED` and `ListFlags.LOOSE` on
+    `LIST` / `LIST_ITEM`. `level()` on a list records its marker character;
+    `text()` on a CommonMark ordered list holds its starting digits. Tight list
+    items normally omit paragraph wrappers. A fenced code block's info string
+    is its `LABEL` field (available via `link(index)` only for link-like nodes,
+    so inspect the leading field node for code blocks).
+-   `HTML_BLOCK` and `HTML_INLINE` are raw input, not sanitized HTML. Escape
+    output for your target format and apply an explicit policy for untrusted
+    input. The built-in native HTML renderer in `src/render.c` is an example of
+    output-specific rules, not a parser guarantee.
+
 ## Notes
 
 -   ESM-only.

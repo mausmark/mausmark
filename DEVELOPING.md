@@ -149,6 +149,35 @@ reference lookup and render caches belong to `src/render.c`.
 The core is freestanding: it uses no C standard library or OS calls, and all
 memory comes from a caller-provided arena.
 
+## Renderer development
+
+The npm-facing traversal guide is in [README.md](README.md#writing-a-renderer).
+For native renderers, `src/parser.h` defines the node contract and
+`src/document.c` supplies the internal `ND`, `KIDS`, `node_text`, `node_link`,
+and `node_refdef` helpers. The latter are unity-build helpers, not separate
+linkable library symbols. Keep the input bytes and parse arena alive as long as
+the `MmDoc` is used: its slices refer to the caller's input buffer. For a direct
+child walk, start at `i + 1`, stop at `nodes[i].skip`, and advance to each
+child's `skip`; walking every index visits descendants too. Unlike the JS
+`children()` accessor, `KIDS` includes leading URL/title/label field nodes.
+`node_link` reports where content begins for links/images; `node_refdef`
+assembles fields that span lines in reference definitions.
+
+Keep rendering policy out of the parser. `src/render.c` demonstrates collecting
+definitions from the entire flat tree (first matching definition wins),
+handling unresolved references, distinguishing the two input dialects' entity
+rules, and treating raw HTML as raw input. `src/formatter.c` demonstrates a
+different output target over the same AST. Neither HTML escaping nor reference
+normalization is implicit in `MmDoc`.
+
+When adding a renderer or changing the AST contract, exercise at least a
+soft-wrapped paragraph (including whitespace before the break), a long chunked
+text run, inline and reference links (including missing and duplicate
+definitions), nested tight/loose lists, code with an info string, an escaped
+CommonMark ampersand, and raw HTML. Run `npm test`, `./build.sh test`, and
+`./build.sh golden`; the latter detects per-example output changes that the
+CommonMark pass count alone cannot catch.
+
 ## Performance
 
 Measured on an M3 Pro, cache-resident, sanitizer-free, `clang -O2`, 2026-09-23.
