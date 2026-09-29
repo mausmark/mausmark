@@ -718,7 +718,10 @@ static inline isize node_total(const Emit *e) { return e->n; }
 
 // A record is 16 bytes: build it whole and store it once rather than filling
 // seven fields over pre-zeroed memory.
-static inline MmNode *node_create(Emit *e, MmNodeType type) {
+//
+// always_inline on this and the other small per-line helpers: see bits_next in
+// base.h.
+static inline __attribute__((always_inline)) MmNode *node_create(Emit *e, MmNodeType type) {
     MmNode *n = arena_alloc_nozero(e->a, sizeof(MmNode));
     if (!n) return NULL;
     e->n += 1;
@@ -778,7 +781,7 @@ static void emit_link_field(Emit *e, MmNodeType type, String s, int keep_empty) 
 // the only one where empty and absent render differently: `[a](b "")` is
 // title="" and `[a](b)` has no attribute at all. An empty url renders href=""
 // either way, and an empty label cannot match a definition either way.
-static void emit_link_fields(Emit *e, String url, String title, String label) {
+static inline __attribute__((always_inline)) void emit_link_fields(Emit *e, String url, String title, String label) {
     emit_link_field(e, MM_NODE_URL, url, 0);
     emit_link_field(e, MM_NODE_TITLE, title, 1);
     emit_link_field(e, MM_NODE_LABEL, label, 0);
@@ -838,7 +841,7 @@ static int is_blank(String s) {
 // is `\#{1,6}`, so the underline was left unbounded on purpose. An earlier `>= 3`
 // here came from the documentation's examples (`=============`), not its prose or
 // its code; same mistake as the 4-space list-nesting figure. Do not re-derive 3.
-static int setext_underline(String line) {
+static inline __attribute__((always_inline)) int setext_underline(String line) {
     if (line.len < 1) return 0;
     u8 c = line.data[0];
     if (c != '=' && c != '-') return 0;
@@ -1171,7 +1174,7 @@ static int line_has_close_tag(String line, String name, int anywhere) {
 // The whole of an ordinary text node, in one store. Returns it so the emitter
 // can stamp a fact about the slice (see text_aux); NULL when the arena is
 // exhausted, and every other caller ignores the return.
-static inline MmNode *emit_one(Emit *e, String s, u8 type, u8 join) {
+static inline __attribute__((always_inline)) MmNode *emit_one(Emit *e, String s, u8 type, u8 join) {
     MmNode *n = arena_alloc_nozero(e->a, sizeof(MmNode));
     if (!n) return NULL;
     u32 off = 0; u16 len = 0;
@@ -1772,7 +1775,7 @@ static void emit_slice_runs(Parser *p, isize ro, isize re, u8 type, u8 join) {
     seg_visit_runs(p->segs, p->nseg, ro, re, emit_chunk_cb, &e);
 }
 
-static inline void emit_slice_as(Parser *p, isize ro, isize re, u8 type, u8 join) {
+static inline __attribute__((always_inline)) void emit_slice_as(Parser *p, isize ro, isize re, u8 type, u8 join) {
     if (re <= ro) return;
     if (!p->segs) { // zero-copy: inline run coordinates are already document offsets
         String s = {(u8 *)p->gd + ro, re - ro};
@@ -1787,7 +1790,7 @@ static inline void emit_slice_as(Parser *p, isize ro, isize re, u8 type, u8 join
     emit_slice_runs(p, ro, re, type, join);
 }
 
-static inline void emit_slice(Parser *p, isize ro, isize re, u8 join) {
+static inline __attribute__((always_inline)) void emit_slice(Parser *p, isize ro, isize re, u8 join) {
     emit_slice_as(p, ro, re, (u8)MM_NODE_TEXT, join);
 }
 
@@ -2055,7 +2058,7 @@ static void emit_text_lines(Parser *p, const u8 *D, isize ro, isize re) {
 // without a second special case here. The
 // backslash spelling in scan_inline leaves its '\n' the same way, and so needs no
 // handling of its own either.
-static void emit_text_run(Parser *p, const u8 *D, isize ro, isize re) {
+static inline __attribute__((always_inline)) void emit_text_run(Parser *p, const u8 *D, isize ro, isize re) {
     isize start = ro;
     if (p->allow_break) {
         for (isize i = start + 1; i < re; i += 1) {
@@ -2859,7 +2862,7 @@ static int quote_count(const Container *stk, int k) {
 
 // Match the open containers' line prefixes against a raw line; returns how many
 // levels matched and sets *off past the consumed prefix bytes.
-static int match_prefix(const Container *stk, int depth, String raw, isize *off) {
+static inline __attribute__((always_inline)) int match_prefix(const Container *stk, int depth, String raw, isize *off) {
     isize o = 0;
     int m = 0;
     for (; m < depth; m += 1) {
@@ -3521,40 +3524,66 @@ static inline int range_has_hard_break(const u8 *d, const u64 *wsnl, isize lo, i
     return 0;
 }
 
+// Only ( ) ] ! among the range's specials: none of them forms anything without
+// a '[', which is itself live, so such a leaf is plain text. Stops at the first
+// live special, which is usually near the start of a leaf that has one.
+static inline int leaf_is_plain(const u8 *d, const u64 *sp, isize lo, isize hi) {
+    for (isize q = bits_next(sp, lo, hi); q < hi; q = bits_next(sp, q + 1, hi)) {
+        u8 c = d[q];
+        if (c != '(' && c != ')' && c != ']' && c != '!') return 0;
+    }
+    return 1;
+}
+
 static void resolve_segs(Emit *e, MmNode *node, String input, const Seg *segs, isize s0, isize nseg,
                              int allow_break, Arena *a, Arena *scratch,
                              const u64 *doc_sp, const u64 *nl, const u64 *wsnl,
                              const ParseRules *dl) {
     if (nseg <= 0) return;
-    // A source-contiguous leaf with no inline-special byte cannot form an
-    // inline construct. The document scan has already classified every byte;
-    // use that fact before reserving a token array and walking it twice. A
-    // single Seg may contain several soft-wrapped lines (the paragraph hop
-    // extends it), so use the normal text emitter to preserve MM_JOIN_NL and hard
-    // breaks. Disjoint segments still need the tokenizer's seam handling.
-    if (nseg == 1 && doc_sp) {
-        Seg sg = segs[s0];
-        isize lo = sg.off, hi = lo + sg.len;
-        if (bits_next(doc_sp, lo, hi) == hi) {
+    // A leaf with no live inline-special byte cannot form an inline construct.
+    // The document scan has already classified every byte; use that fact before
+    // reserving a token array and walking it twice. A single Seg may contain
+    // several soft-wrapped lines (the paragraph hop extends it), so use the
+    // normal text emitter to preserve MM_JOIN_NL and hard breaks.
+    //
+    // Several Segs are a container paragraph, one per line. Testing the whole
+    // range is exact for them: the stripped prefixes in the gaps are '>' and
+    // whitespace, which are not specials. Emission mirrors the token path: each
+    // seam's '\n' ends the run, a prefix gap after it starts the next one, and a
+    // lazy line with no prefix just extends it. Only the leaf's outer whitespace
+    // is trimmed.
+    if (doc_sp) {
+        const Seg *last = &segs[s0 + nseg - 1];
+        isize lo = segs[s0].off, hi = last->off + last->len;
+        if (leaf_is_plain(input.data, doc_sp, lo, hi)) {
             BSTAT(inline_plain, 1);
             BSTAT(inline_plain_bytes, hi - lo);
+            BSTAT(inline_single, nseg == 1);
+            BSTAT(inline_zero_copy, nseg > 1);
             while (lo < hi && (input.data[lo] == ' ' || input.data[lo] == '\t')) lo += 1;
             while (hi > lo && (input.data[hi - 1] == ' ' || input.data[hi - 1] == '\t')) hi -= 1;
-            if (lo < hi) {
-                int ws_at_nl = !wsnl || bits_next(wsnl, lo, hi) < hi;
-                Parser pp = {0};
-                pp.e = e;
-                pp.gd = input.data;
-                pp.doc = input.data;
-                pp.arena = a;
-                pp.nl = nl;
-                pp.multiline = nl && bits_next(nl, lo, hi) < hi;
-                pp.ws_at_nl = ws_at_nl;
-                pp.allow_break = allow_break && ws_at_nl &&
-                                 range_has_hard_break(input.data, wsnl, lo, hi);
-                emit_text_run(&pp, input.data, lo, hi);
+            if (lo >= hi) return;
+            int ws_at_nl = !wsnl || bits_next(wsnl, lo, hi) < hi;
+            Parser pp = {0};
+            pp.e = e;
+            pp.gd = input.data;
+            pp.doc = input.data;
+            pp.arena = a;
+            pp.nl = nl;
+            pp.multiline = nl && bits_next(nl, lo, hi) < hi;
+            pp.ws_at_nl = ws_at_nl;
+            pp.allow_break = allow_break && ws_at_nl &&
+                             range_has_hard_break(input.data, wsnl, lo, hi);
+            isize ro = lo;
+            for (isize s = 1; s < nseg; s += 1) {
+                const Seg *pr = &segs[s0 + s - 1], *sg = &segs[s0 + s];
+                isize re = (isize)pr->off + pr->len + 1; // through the seam's '\n'
+                if ((isize)sg->off > re) {
+                    emit_text_run(&pp, input.data, ro, re);
+                    ro = sg->off;
+                }
             }
-            BSTAT(inline_single, 1);
+            emit_text_run(&pp, input.data, ro, hi);
             return;
         }
     }
@@ -3661,7 +3690,7 @@ static void resolve_segs(Emit *e, MmNode *node, String input, const Seg *segs, i
     resolve_tokens(&pp, node, g, dl->inline_mask);
 }
 
-static int atx(String rest, int *level, isize *hs, isize *he, const ParseRules *dl) {
+static inline __attribute__((always_inline)) int atx(String rest, int *level, isize *hs, isize *he, const ParseRules *dl) {
     isize i = 0;
     while (i < rest.len && i < 3 && rest.data[i] == ' ') i += 1; // <=3 lead spaces
     isize h = i;
@@ -3712,7 +3741,7 @@ typedef struct {
 // count, the number itself carries no meaning (Gruber: "the actual numbers
 // you use ... have no effect on the HTML output"), and a marker without
 // following whitespace does not make an empty item.
-static ListMarker list_marker(String content, const ParseRules *dl) {
+static inline __attribute__((always_inline)) ListMarker list_marker(String content, const ParseRules *dl) {
     ListMarker m = {0};
     if (!content.len) return m;
     u8 f = content.data[0];
@@ -3982,6 +4011,18 @@ typedef struct {
     isize first;        // first segment of the open paragraph
 } ParagraphState;
 
+// Where a line's text starts when the line is at most three spaces, `>`, one
+// optional space and then a letter -- scan_quote's prefix with nothing a block
+// could begin with after it. -1 for any other line.
+static inline isize quote_text_start(const u8 *d, isize p, isize n) {
+    isize i = p;
+    while (i < n && i - p < 3 && d[i] == ' ') i += 1;
+    if (i >= n || d[i] != '>') return -1;
+    i += 1;
+    if (i < n && d[i] == ' ') i += 1;
+    return i < n && char_is_alpha(d[i]) ? i : -1;
+}
+
 static inline void paragraph_extend(ParagraphState *paragraph, isize end) {
     Seg *last = &paragraph->segments[paragraph->count - 1];
     last->len = (u32)(end - last->off);
@@ -4034,6 +4075,14 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
 #define FLUSH_PARA() FINISH_PARA(0)
 #define SETEXT_PARA(lvl) FINISH_PARA(lvl)
 
+    // The setext lookahead below matches the next line's container prefix, and
+    // nothing between it and that line's own turn changes the stack (only an ATX
+    // heading or a paragraph append can follow it), so that turn takes the
+    // result instead of matching the same prefix again.
+    isize memo_pos = -1, memo_off = 0;
+    int memo_matched = 0;
+    IndentCursor memo_cursor = {0};
+
     isize pos = 0;
     while (pos < n) {
         if (a->oom) break;
@@ -4046,7 +4095,11 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
         b32 cursor_live = 0;
         int matched = 0;
         if (depth > 0) {
-            if (indent_cm) {
+            if (pos == memo_pos) {
+                matched = memo_matched;
+                off = memo_off;
+                if (indent_cm) { cursor = memo_cursor; cursor_live = 1; }
+            } else if (indent_cm) {
                 cursor = (IndentCursor){0};
                 cursor_live = 1;
                 matched = match_prefix_cm(stk, depth, line, &cursor);
@@ -4055,6 +4108,7 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                 matched = match_prefix(stk, depth, line, &off);
             }
         }
+        memo_pos = -1;
         String rest = {line.data + off, line.len - off};
 
         if (html.node && container_html_line(e, rest, matched, stk, &html)) {
@@ -4758,9 +4812,11 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                 IndentCursor next = {0};
                 m2 = match_prefix_cm(stk, depth, l2, &next);
                 off2 = next.off;
+                memo_cursor = next;
             } else if (depth > 0) {
                 m2 = match_prefix(stk, depth, l2, &off2);
             }
+            if (depth > 0) { memo_pos = adv; memo_matched = m2; memo_off = off2; }
             if (m2 == depth) {
                 String r2 = {l2.data + off2, l2.len - off2};
                 // An underline may be indented 0-3 columns; at 4 it is indented
@@ -4819,6 +4875,25 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
         }
         paragraph.segments[paragraph.count++] = (Seg){(u32)abs_cs, (u32)(le - abs_cs)};
         pos = adv;
+
+        // Quote-continuation hop, the depth-0 stop-map hop's counterpart inside a
+        // single blockquote, where articles hard-wrap quoted text. In an open
+        // paragraph a line that is `>`, maybe one space, then a letter can only
+        // continue it -- no block starts with a letter -- unless the line after
+        // makes it a setext title, so a line is taken only when its successor has
+        // the same shape. Its Seg is the one the loop would build: the prefix
+        // scan_quote strips and nothing more. Tabs and nested quotes take the loop.
+        if (depth == 1 && stk[0].kind == C_QUOTE) {
+            for (;;) {
+                isize c1 = quote_text_start(d, pos, n);
+                if (c1 < 0) break;
+                isize le1 = bits_next(nl, pos, n);
+                if (le1 >= n || quote_text_start(d, le1 + 1, n) < 0) break;
+                paragraph.segments[paragraph.count++] = (Seg){(u32)c1, (u32)(le1 - c1)};
+                BSTAT(quote_hop_lines, 1);
+                pos = le1 + 1;
+            }
+        }
 
         // At depth 0 a paragraph is blank-delimited (Markdown.pl): swallow every
         // following non-blank line as content — glued block starters (#, >, ---,

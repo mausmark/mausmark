@@ -180,39 +180,55 @@ CommonMark pass count alone cannot catch.
 
 ## Performance
 
-Measured on an M3 Pro, cache-resident, sanitizer-free, `clang -O2`, 2026-09-23.
+Measured on an M3 Pro, cache-resident, sanitizer-free, `clang -O2`, 2026-09-29.
 Absolute figures are the median across ten differently aligned builds (five
-~250-ms repetitions per phase per build). Changes compare `ac10019` against
-`c04b8f1`, before the plain-inline and simple-link-label fast paths: each build
-is paired with the same code alignment, and the delta is the median of those
-ten pairs, not a ratio of the rounded absolute figures. The Moby-Dick rows use
-`test/bench.c`:
+~250-ms repetitions per phase per build). Changes compare this revision
+against `285869b`: each build is paired with the same code alignment, and the
+delta is the median of those ten pairs, not a ratio of the rounded absolute
+figures. The Moby-Dick rows use `test/bench.c`:
 
 | Input | To AST | To HTML | AST change (wins) | HTML change (wins) |
 |---|---:|---:|---:|---:|
-| `mobydick.md` (1.2 MB, prose) | 4.85 GiB/s (~0.233 ms) | 3.06 GiB/s (~0.37 ms) | +5.39% (10/10) | +2.92% (10/10) |
-| `mobydick-hard.md` (1.2 MB, wrapped) | 3.62 GiB/s (~0.312 ms) | 2.31 GiB/s (~0.49 ms) | +4.27% (9/10) | +2.81% (8/10) |
+| `mobydick.md` (1.2 MB, prose) | 5.13 GiB/s (~0.219 ms) | 3.17 GiB/s (~0.354 ms) | +9.2% (10/10) | +6.3% (10/10) |
+| `mobydick-hard.md` (1.2 MB, wrapped) | 3.74 GiB/s (~0.303 ms) | 2.27 GiB/s (~0.498 ms) | +6.5% (9/10) | +3.8% (8/10) |
 
 Other real input shapes, each file parsed separately with
 `test/bench_ast_batch.c` (the pinned curl/tldr corpora below):
 
 | Input | AST time | HTML time | AST change (wins) | HTML change (wins) |
 |---|---:|---:|---:|---:|
-| curl (910 files, median 1.7 KB) | 4.35 µs/doc | 6.24 µs/doc | +1.86% (9/10) | +1.45% (10/10) |
-| tldr (5,519 files, median 0.5 KB) | 1.15 µs/doc | 1.63 µs/doc | +3.19% (9/10) | +1.87% (9/10) |
+| curl (910 files, median 1.7 KB) | 4.13 µs/doc | 6.18 µs/doc | +4.5% (9/10) | +4.2% (10/10) |
+| tldr (5,519 files, median 0.5 KB) | 1.13 µs/doc | 1.64 µs/doc | +3.8% (8/10) | +3.4% (10/10) |
 
-Render-only timings are flat: the HTML changes come from parsing. The earlier
-2026-09-21 table was a snapshot of an older revision, not a before measurement
-for these two fast paths. In particular, wrapped Moby-Dick already ran around
-3.44 GiB/s to AST at `c04b8f1`; its move from the old table's 2.9 GiB/s cannot
-be attributed to the two changes measured here.
+The changes since `285869b` are all in the parse:
 
-On CommonMark input, the same paired AST batch comparison finds curl +2.56%
-(10/10 layouts) and tldr +3.07% (9/10 layouts). HTML figures above use the
+-   the small per-line helpers (`bits_next`, `node_create`, `match_prefix`,
+    `list_marker`, `emit_slice_as`, `emit_text_run` and a few more) are forced
+    inline, because `parse_doc` is past clang's inlining budget;
+-   a leaf with no live inline special takes the plain-text path whatever its
+    segment count, so quoted and list paragraphs skip the tokenizer, and `( ) ] !`
+    alone no longer count as live;
+-   the setext lookahead's prefix match is reused by the next line's turn;
+-   quoted continuation lines are hopped the way depth-0 continuation lines
+    already were.
+
+Render-only timings move −0.3% to −1.4%, since `bits_next` is inlined into the
+escaper too. The gains are largest on quote-heavy documents: on the ten Daring
+Fireball articles used as a reference row (not in the repo), AST gains run from
++2.4% to +51.9%, and the row's mean AST time went from 40.3x to 34.1x memcpy.
+
+On CommonMark input, the same paired AST batch comparison finds curl +3.6%
+(9/10 layouts) and tldr +3.3% (9/10 layouts). HTML figures above use the
 default Markdown input and output conventions.
 
 Run `./build.sh bench <file>` to reproduce native measurements. The wasm build
-runs at roughly 0.55-0.65x native speed on the tested inputs.
+runs at roughly 0.55-0.65x native speed on the tested inputs. Its SIMD parse
+moved +10% on `mobydick.md` and +15% on `mobydick-hard.md` (single runs).
+
+`test/bench.c` times one document in a loop, so the branch predictor learns it:
+a looped article loses 2-4% of its cycles to mispredicts, while curl and tldr,
+concatenated into one document that never repeats, lose 27% and 15%.
+Mispredict-bound work only shows on input like that.
 
 For a source-to-AST or source-to-HTML comparison at real document boundaries, run
 `./build.sh bench-ast-batch --list=.benchmark-cache/corpora/curl/files.txt` or
@@ -229,7 +245,7 @@ not suitable for timing.
 
 The spread between the two megabyte fixtures is the point of having both:
 `mobydick-hard.md` is the same book soft-wrapped, so it carries 2.9x the line
-ends (19,343 against 6,581) and 2.5x the nodes, and costs ~1.3x the AST time
+ends (19,343 against 6,581) and 2.5x the nodes, and costs ~1.4x the AST time
 per byte. Inline text is one chunk per source line, so what the wrapped fixture
 measures is how the cost tracks line count rather than byte count.
 
@@ -282,3 +298,54 @@ second bitmap for every document to carry.
     Design their UTF-8 recognition, indentation/continuation, and formatter
     round-trip together; neither the Markdown nor CommonMark dialect accepts
     them as list markers today.
+
+### Performance
+
+Ordered by expected effect on source → AST. Figures are 10-layout paired
+measurements against `285869b` unless noted.
+
+-   **PGO.** A clang `-fprofile-instr-generate`/`-use` build is +26% to +43%
+    to AST on the reference articles, +36% on `mobydick.md`, +8% on curl and
+    +21% on tldr. A profile trained without the measured files gives +30% to
+    +36% on those articles and on Moby-Dick, and +5% on curl.
+    -   Mechanism: block layout from real frequencies. It cuts front-end
+        stalls from 29% to 17% of cycles on a quote-heavy article. In single
+        builds, turning off hot/cold splitting and the outliner loses nothing,
+        and turning the inlining back down to normal thresholds keeps +24-29%.
+    -   Source hints don't reproduce it (see below); forced inlining got part
+        of it.
+    -   Open: whether a native-trained profile applies to the wasm build, and
+        where the profile lives and how it is refreshed.
+-   **Line-offset array.** Newline offsets written during `scan_nl_stop`'s
+    existing per-newline walk, one store and 4 bytes per line; keep the bitmap
+    for short-line input.
+    -   Readers: the `parse_doc` line loop, the setext lookahead,
+        `emit_text_lines`' cuts (`bits_count` becomes an index difference), and
+        `resolve_segs`' multiline test. Today there are 3.7-4.8 `bits_next`
+        calls per line with variable trip counts, and `emit_text_lines` is
+        10-17% of AST on wrapped or quoted input.
+    -   Risk: keeping the line index in step with `pos` at every multi-line
+        jump (hop, HTML block, refdef groups, two-line setext).
+    -   Prototype the line loop and `emit_text_lines` first.
+-   **Branch-reduced line dispatch.** Mispredicts are 27% (curl) and 15% (tldr)
+    of cycles on non-repeating input; see the predictor note above. Measure
+    again after the line-offset array before designing a table-driven
+    dispatch on the first content byte.
+-   **Escape bitmap (HTML).** `esc_bitmap_build` is a second whole-document
+    sweep that every source → HTML call pays and never reuses: 7-14% of HTML on
+    prose. The render row of `test/bench.c` reuses the cached bitmap and hides
+    it.
+-   **Wider container hop.** Nested quotes and list-item continuation lines
+    still take the per-line dispatch. Count their traffic before building it;
+    the reference articles barely have any.
+
+Tried with no gain; don't retry without a new mechanism:
+
+-   `__builtin_expect` hints. Eight by hand were neutral to −4%, and ~700
+    generated from llvm-cov branch bias (≥98% one way in every run, both
+    dialects) were −1% to −6%.
+-   `-O3`, `-mllvm -inline-threshold=500` or `=2000`, `-fno-jump-tables`.
+-   Folding a quoted line's soft break into the next line's chunk instead of a
+    zero-length `MM_JOIN_NL` chunk. It had 27% fewer nodes on a quote-heavy
+    article and was −0.4% to −1.9% to AST: the pending-join bookkeeping in every
+    flush costs more than the node stores it removes.

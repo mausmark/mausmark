@@ -70,7 +70,12 @@ static inline void mem_zero(void *dest, isize n) {
 
 // First position >= pos whose bit is set in the 1-bit-per-byte bitmap, or limit
 // if none. One ctz per set bit; the block/inline scan fills the maps.
-static inline isize bits_next(const u64 *bm, isize pos, isize limit) {
+//
+// always_inline here and on the parser's small per-line helpers: parse_doc is
+// far past clang's inlining budget, so at -O2 these stay calls from it. A PGO
+// build inlines them at the hot call sites; forcing the same without a profile
+// is the part of PGO's gain a source change can reproduce (2026-09-28).
+static inline __attribute__((always_inline)) isize bits_next(const u64 *bm, isize pos, isize limit) {
     if (pos >= limit) return limit;
     isize w = pos >> 6;
     u64 m = bm[w] & (~0ULL << (pos & 63));
@@ -332,6 +337,7 @@ static struct {
     u64 link_labels, link_plain, link_plain_bytes; // labels visited / one-token labels / bytes
     u64 hop_tries, hop_hits, hop_lines;   // stop-map hop: attempts / advances / lines swallowed
     u64 hop_loop_lines;                   // paragraph lines the per-line loop handled instead
+    u64 quote_hop_lines;                  // quoted continuation lines taken without dispatch
     u64 esc_calls, esc_bitmap, esc_short, esc_bytes; // html_escape: total / bitmap path / len<16 / bytes in
     u64 esc_cand, esc_real, esc_fp_quote, esc_fp_entity; // candidates examined / escaped / '"' in text / kept entity
     u64 buf_writes, buf_bytes;          // buf_write calls / bytes appended

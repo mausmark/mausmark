@@ -442,6 +442,8 @@ int main(int argc, char **argv) {
                g_bstat.hop_hits ? (double)g_bstat.hop_lines / (double)g_bstat.hop_hits : 0.0);
         printf("    para lines      %8llu hopped, %llu through the per-line loop\n",
                (unsigned long long)g_bstat.hop_lines, (unsigned long long)g_bstat.hop_loop_lines);
+        printf("    quoted lines    %8llu hopped inside a blockquote\n",
+               (unsigned long long)g_bstat.quote_hop_lines);
         printf("    html_escape     %8llu calls (%llu bitmap-path, %llu len<16), %llu bytes in\n",
                (unsigned long long)g_bstat.esc_calls, (unsigned long long)g_bstat.esc_bitmap,
                (unsigned long long)g_bstat.esc_short, (unsigned long long)g_bstat.esc_bytes);
