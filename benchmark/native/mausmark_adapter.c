@@ -77,10 +77,12 @@ static int ast_valid(MmDoc *doc, uint64_t *checksum) {
   return ast_valid_node(doc, 0, doc->node_count, checksum);
 }
 
-static int semantic_text_write(String input, unsigned char *output, size_t *written) {
+// `raw` keeps backslashes: an autolink's destination decodes entities but takes
+// no escapes (CommonMark 6.5, #20 / #603), the same split render.c makes.
+static int semantic_text_write(String input, unsigned char *output, size_t *written, int raw) {
   size_t write = 0;
   for (isize at = 0; at < input.len;) {
-    isize special = find_any4(input.data, at, input.len, '&', '\\', 0, 0);
+    isize special = find_any4(input.data, at, input.len, '&', raw ? '&' : '\\', 0, 0);
     if (special > at) {
       size_t run = (size_t)(special - at);
       memcpy(output + write, input.data + at, run);
@@ -162,13 +164,13 @@ typedef struct {
 } StreamConvert;
 
 static int maus_stream_clean_into(StreamConvert *convert, Bytes *out, String input,
-                                  const unsigned char *prefix, size_t prefix_len) {
+                                  const unsigned char *prefix, size_t prefix_len, int raw) {
   out->len = 0;
   if (input.len < 0) return convert->failed = 1, 0;
   if (!bytes_reserve(out, prefix_len + (size_t)input.len)) return convert->failed = 1, 0;
   if (prefix_len) memcpy(out->data, prefix, prefix_len);
   size_t written = 0;
-  if (input.len && !semantic_text_write(input, out->data + prefix_len, &written)) return convert->failed = 1, 0;
+  if (input.len && !semantic_text_write(input, out->data + prefix_len, &written, raw)) return convert->failed = 1, 0;
   out->len = prefix_len + written;
   return 1;
 }
@@ -184,7 +186,7 @@ static int maus_stream_clean(StreamConvert *convert, const unsigned char *data, 
   unsigned char *tail = stream_text_reserve(convert->stream, len);
   if (!tail) return convert->failed = 1, 0;
   size_t written = 0;
-  if (!semantic_text_write((String){(u8 *)data, (isize)len}, tail, &written)) return convert->failed = 1, 0;
+  if (!semantic_text_write((String){(u8 *)data, (isize)len}, tail, &written, 0)) return convert->failed = 1, 0;
   if (!stream_text_commit(convert->stream, written)) return convert->failed = 1, 0;
   return 1;
 }
@@ -338,15 +340,16 @@ static int maus_stream_link(StreamConvert *convert, isize index) {
     fields.title = reference->title;
   }
   Bytes *url = &convert->url, *title = &convert->title;
+  int autolink = source.level == MM_REF_AUTOLINK_URI || source.level == MM_REF_AUTOLINK_EMAIL;
   int ok = source.level == MM_REF_AUTOLINK_EMAIL
-               ? maus_stream_clean_into(convert, url, fields.url, (const unsigned char *)"mailto:", 7)
-               : maus_stream_clean_into(convert, url, fields.url, NULL, 0);
+               ? maus_stream_clean_into(convert, url, fields.url, (const unsigned char *)"mailto:", 7, 1)
+               : maus_stream_clean_into(convert, url, fields.url, NULL, 0, autolink);
   // Presence, not length. node_link leaves `title.data` NULL when the node is
   // absent and pointing into the document when it is there but zero-length, so
   // `[a](b "")` reports HAS_TITLE with no bytes and `[a](b)` reports neither --
   // the distinction the packed AST used not to carry.
   int has_title = fields.title.data != NULL;
-  if (ok) ok = maus_stream_clean_into(convert, title, fields.title, NULL, 0);
+  if (ok) ok = maus_stream_clean_into(convert, title, fields.title, NULL, 0, 0);
   if (ok) {
     unsigned flags = STREAM_LINK_HAS_URL | (has_title ? STREAM_LINK_HAS_TITLE : 0u);
     static const unsigned char empty[] = "";
@@ -371,7 +374,7 @@ static int maus_stream_leaf_literal(StreamConvert *convert, isize index, StreamK
     // An info string is stored raw, like a link's url and title, so it takes the
     // same semantic pass -- `c &amp; x` is the info `c & x`.
     if (fields.label.len > 0) {
-      if (!maus_stream_clean_into(convert, &convert->info, fields.label, NULL, 0)) return 0;
+      if (!maus_stream_clean_into(convert, &convert->info, fields.label, NULL, 0, 0)) return 0;
       info_data = convert->info.data;
       info_len = convert->info.len;
     }
@@ -499,6 +502,13 @@ static int maus_stream_one(StreamConvert *convert, isize index, int block_contex
     return maus_stream_leaf_literal(convert, index, block_context ? STREAM_HTML_BLOCK : STREAM_HTML_INLINE);
   case MM_NODE_HARD_BREAK:
     return stream_leaf(convert->stream, STREAM_LINEBREAK) ? 1 : (convert->failed = 1, 0);
+  // An escaped '&' under CommonMark (spec #14): text that must not be decoded as
+  // an entity together with the chunk after it, so it bypasses the text run's
+  // decoder and joins the surrounding text record as it is.
+  case MM_NODE_LITERAL_TEXT: {
+    String text = maus_text(convert->doc, index);
+    return stream_text_append(convert->stream, text.data, (size_t)text.len) ? 1 : (convert->failed = 1, 0);
+  }
   case MM_NODE_SPAN: return maus_stream_walk(convert, index + 1, source.skip, block_context);
   case MM_NODE_REF_DEFS:
   case MM_NODE_REF_DEF: return 1;
