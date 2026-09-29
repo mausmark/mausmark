@@ -4,7 +4,8 @@
 #define MM_DOCUMENT_C
 
 // -----------------------------------------------------------------------------
-// Structural equality (round-trip verification for the `format` renderer).
+// Strict structural equality, spelling included. `format` output is canonical,
+// so its check is the semantic dump below, not this.
 //
 // MmNode boundaries inside a run of consecutive same-type chunks are NOT
 // significant: the parser splits a run at a soft-wrap seam or a 65535-byte
@@ -175,6 +176,347 @@ static __attribute__((noinline, cold)) LinkData node_refdef(const MmDoc *da, isi
     return ld;
 }
 
+// -----------------------------------------------------------------------------
+// Reference-label order, shared by the semantic dump and the formatter's
+// definition placement. ASCII case-insensitive, the Markdown dialect's matching
+// rule (render.c lookup_ref), so equal labels sort together and the first of a
+// run in document order is the definition that wins.
+// -----------------------------------------------------------------------------
+static int mm_label_cmp(String a, String b) {
+    isize n = a.len < b.len ? a.len : b.len;
+    for (isize i = 0; i < n; i += 1) {
+        u8 x = ascii_lower(a.data[i]), y = ascii_lower(b.data[i]);
+        if (x != y) return x < y ? -1 : 1;
+    }
+    return a.len < b.len ? -1 : a.len > b.len;
+}
+
+// Stable bottom-up merge sort of an index array; `cmp(ctx, a, b)` orders two
+// items. Stability is the point: ties keep document order.
+static void mm_sort_idx(isize *v, isize *tmp, isize n, int (*cmp)(const void *, isize, isize), const void *ctx) {
+    for (isize w = 1; w < n; w *= 2) {
+        for (isize lo = 0; lo < n; lo += 2 * w) {
+            isize mid = lo + w < n ? lo + w : n, hi = lo + 2 * w < n ? lo + 2 * w : n;
+            isize i = lo, j = mid, k = lo;
+            while (i < mid && j < hi) tmp[k++] = cmp(ctx, v[j], v[i]) < 0 ? v[j++] : v[i++];
+            while (i < mid) tmp[k++] = v[i++];
+            while (j < hi) tmp[k++] = v[j++];
+        }
+        mem_copy(v, tmp, n * (isize)sizeof(isize));
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Semantic dump: the correctness check for canonical `format` output.
+//
+// Canonical output changes spelling -- delimiter and bullet characters, escapes,
+// line breaks, heading style, where definitions sit -- so node-for-node equality
+// (mm_ast_equal) cannot hold. Both documents are instead written as what they
+// mean, and the two dumps must be byte-equal:
+//   - one line per block, indented by depth; a paragraph's or heading's inline
+//     content flattened onto its line;
+//   - text as decoded (escape backslashes already sit outside the slices), each
+//     whitespace run -- soft breaks included -- one space, dropped at both ends
+//     and moved outside emphasis and link boundaries, so where the parser hangs
+//     a soft break does not matter;
+//   - emphasis without its delimiter; links by style, collapsed == shortcut;
+//     fields and verbatim content (code, HTML, custom, alt) byte for byte;
+//   - reference definitions taken out of the tree and listed at the end sorted
+//     by label, stably, so position is ignored but the winner of a duplicate
+//     stays first.
+// Text is written raw except '\': markers are '\' plus a letter, so they cannot
+// be confused with content.
+// -----------------------------------------------------------------------------
+typedef struct {
+    Buf *b;
+    int pending;   // a whitespace run waits to be written as one space
+    int started;   // the line has content, so a whitespace run is not leading
+    isize open_at; // start of the run of open markers just written, or -1
+    int open_ctx;  // content preceded that run
+} DumpInl;
+
+static void di_flush(DumpInl *d) {
+    if (d->pending) buf_byte(d->b, ' ');
+    d->pending = 0;
+}
+
+static void di_ws(DumpInl *d) {
+    if (d->open_at >= 0) {
+        // Whitespace just inside an opener belongs before it.
+        Buf *b = d->b;
+        if (!d->open_ctx || b->data[d->open_at - 1] == ' ') return;
+        if (b->len + 1 > b->cap) { b->overflow = 1; return; }
+        for (isize k = b->len; k > d->open_at; k -= 1) b->data[k] = b->data[k - 1];
+        b->data[d->open_at] = ' ';
+        b->len += 1;
+        d->open_at += 1;
+        return;
+    }
+    if (d->started) d->pending = 1;
+}
+
+static void di_content(DumpInl *d) {
+    di_flush(d);
+    d->started = 1;
+    d->open_at = -1;
+}
+
+static void di_open(DumpInl *d, String marker) {
+    di_flush(d);
+    if (d->open_at < 0) {
+        d->open_at = d->b->len;
+        d->open_ctx = d->started;
+    }
+    buf_write(d->b, marker);
+    d->started = 1;
+}
+
+static void di_close(DumpInl *d, String marker) {
+    buf_write(d->b, marker); // a pending space moves after the closer
+    d->open_at = -1;
+}
+
+static void dump_quoted_byte(Buf *b, u8 c) {
+    if (c == '\\' || c == '"') { buf_byte(b, '\\'); buf_byte(b, c); }
+    else if (c == '\n') buf_write(b, S("\\n"));
+    else if (c == '\t') buf_write(b, S("\\t"));
+    else buf_byte(b, c);
+}
+
+static void dump_quoted(Buf *b, String s) {
+    for (isize i = 0; i < s.len; i += 1) dump_quoted_byte(b, s.data[i]);
+}
+
+// Chunk children [first, end) as one logical run: each chunk's join byte, then
+// its slice. Every leaf below counts, so a wrapper cannot hide content.
+static void dump_chunks(const MmDoc *doc, isize first, isize end, Buf *b) {
+    for (isize j = first; j < end; j += 1) {
+        MmNode nd = ND(doc, j);
+        if (nd.type != MM_NODE_TEXT && nd.type != MM_NODE_LITERAL_TEXT) continue;
+        if (nd.level == MM_JOIN_SPACE) buf_byte(b, ' ');
+        else if (nd.level == MM_JOIN_NL) dump_quoted_byte(b, '\n');
+        dump_quoted(b, node_text(doc, j));
+    }
+}
+
+static void dump_field(Buf *b, String name, String v) {
+    if (!v.data) return;
+    buf_byte(b, ' ');
+    buf_write(b, name);
+    buf_write(b, S("=\""));
+    dump_quoted(b, v);
+    buf_byte(b, '"');
+}
+
+static void dump_inlines(const MmDoc *doc, isize first, isize end, DumpInl *d) {
+    Buf *b = d->b;
+    for (isize j = first; j < end;) {
+        MmNode nd = ND(doc, j);
+        switch (nd.type) {
+            case MM_NODE_TEXT:
+            case MM_NODE_LITERAL_TEXT: {
+                if (nd.level != MM_JOIN_NONE) di_ws(d);
+                String s = node_text(doc, j);
+                for (isize k = 0; k < s.len; k += 1) {
+                    u8 c = s.data[k];
+                    if (char_is_space(c)) { di_ws(d); continue; }
+                    di_content(d);
+                    if (c == '\\') buf_byte(b, '\\');
+                    buf_byte(b, c);
+                }
+                break;
+            }
+            case MM_NODE_EMPH:
+            case MM_NODE_STRONG:
+                di_open(d, nd.type == MM_NODE_EMPH ? S("\\E(") : S("\\S("));
+                dump_inlines(doc, j + 1, nd.skip, d);
+                di_close(d, S("\\)"));
+                break;
+            case MM_NODE_CODE_SPAN:
+                di_content(d);
+                buf_write(b, S("\\C\""));
+                dump_chunks(doc, j + 1, nd.skip, b);
+                buf_byte(b, '"');
+                break;
+            case MM_NODE_LINK:
+            case MM_NODE_IMAGE: {
+                isize content = j + 1;
+                LinkData ld = node_link(doc, j, &content);
+                if (nd.level == MM_REF_AUTOLINK_URI || nd.level == MM_REF_AUTOLINK_EMAIL) {
+                    di_content(d);
+                    buf_write(b, nd.level == MM_REF_AUTOLINK_URI ? S("\\A") : S("\\M"));
+                    dump_field(b, S("url"), ld.url);
+                    break;
+                }
+                String style = nd.level == MM_REF_INLINE ? S("I")
+                             : nd.level == MM_REF_FULL   ? S("F") : S("R");
+                if (nd.type == MM_NODE_IMAGE) {
+                    di_content(d);
+                    buf_write(b, S("\\I"));
+                    buf_write(b, style);
+                    dump_field(b, S("url"), ld.url);
+                    dump_field(b, S("title"), ld.title);
+                    dump_field(b, S("label"), ld.label);
+                    buf_write(b, S(" alt=\""));
+                    dump_chunks(doc, content, nd.skip, b);
+                    buf_byte(b, '"');
+                    break;
+                }
+                di_open(d, S("\\L"));
+                buf_write(b, style);
+                dump_field(b, S("url"), ld.url);
+                dump_field(b, S("title"), ld.title);
+                dump_field(b, S("label"), ld.label);
+                buf_byte(b, '(');
+                dump_inlines(doc, content, nd.skip, d);
+                di_close(d, S("\\)"));
+                break;
+            }
+            case MM_NODE_HTML_INLINE: {
+                // A tag spanning a container seam is one piece per line.
+                di_content(d);
+                buf_write(b, S("\\H\""));
+                while (j < end && ND(doc, j).type == MM_NODE_HTML_INLINE) {
+                    dump_quoted(b, node_text(doc, j));
+                    j = ND(doc, j).skip;
+                }
+                buf_byte(b, '"');
+                continue;
+            }
+            case MM_NODE_CUSTOM:
+                di_content(d);
+                buf_write(b, S("\\U\""));
+                dump_quoted(b, node_text(doc, j));
+                buf_byte(b, '"');
+                break;
+            case MM_NODE_HARD_BREAK:
+                d->pending = 0;
+                buf_write(b, S("\\B"));
+                d->started = 0;
+                d->open_at = -1;
+                break;
+            case MM_NODE_URL:
+            case MM_NODE_TITLE:
+            case MM_NODE_LABEL:
+                break;
+            default:
+                dump_inlines(doc, j + 1, nd.skip, d);
+                break;
+        }
+        j = nd.skip;
+    }
+}
+
+static void dump_line_inlines(const MmDoc *doc, isize i, Buf *b) {
+    DumpInl d = {b, 0, 0, -1, 0};
+    buf_byte(b, ' ');
+    dump_inlines(doc, i + 1, ND(doc, i).skip, &d);
+}
+
+static void dump_block(const MmDoc *doc, isize i, Buf *b, int depth) {
+    MmNode nd = ND(doc, i);
+    if (nd.type == MM_NODE_REF_DEFS) return;
+    for (int k = 0; k < depth; k += 1) buf_write(b, S("  "));
+    switch (nd.type) {
+        case MM_NODE_PARAGRAPH:
+            buf_byte(b, 'P');
+            dump_line_inlines(doc, i, b);
+            break;
+        case MM_NODE_HEADING:
+            buf_byte(b, 'H');
+            buf_byte(b, (u8)('0' + nd.level));
+            dump_line_inlines(doc, i, b);
+            break;
+        case MM_NODE_THEMATIC_BREAK:
+            buf_write(b, S("HR"));
+            break;
+        case MM_NODE_CODE_BLOCK: {
+            isize content = i + 1;
+            node_link(doc, i, &content);
+            buf_write(b, S("CODE \""));
+            if (nd.skip > i + 1) dump_chunks(doc, content, nd.skip, b);
+            else dump_quoted(b, node_text(doc, i));
+            buf_byte(b, '"');
+            break;
+        }
+        case MM_NODE_HTML_BLOCK:
+        case MM_NODE_CUSTOM:
+            buf_write(b, nd.type == MM_NODE_HTML_BLOCK ? S("HTML \"") : S("CUSTOM \""));
+            if (nd.skip > i + 1) dump_chunks(doc, i + 1, nd.skip, b);
+            else dump_quoted(b, node_text(doc, i));
+            buf_byte(b, '"');
+            break;
+        case MM_NODE_BLOCKQUOTE:
+        case MM_NODE_LIST:
+        case MM_NODE_LIST_ITEM:
+        case MM_NODE_DOC:
+            if (nd.type == MM_NODE_BLOCKQUOTE) buf_write(b, S("QUOTE"));
+            else if (nd.type == MM_NODE_DOC) buf_write(b, S("DOC"));
+            else {
+                buf_write(b, nd.type == MM_NODE_LIST ? S("LIST") : S("ITEM"));
+                if (nd.type == MM_NODE_LIST && (nd.aux & MM_AUX_ORDERED)) buf_write(b, S(" ordered"));
+                if (nd.aux & MM_AUX_LOOSE) buf_write(b, S(" loose"));
+            }
+            buf_byte(b, '\n');
+            KIDS(doc, i, c) dump_block(doc, c, b, depth + 1);
+            return;
+        default: {
+            u8 t[24];
+            buf_write(b, S("KIND "));
+            buf_write(b, str_from_i64(t, nd.type));
+            break;
+        }
+    }
+    buf_byte(b, '\n');
+}
+
+static int dump_def_cmp(const void *ctx, isize a, isize b) {
+    const String *labels = ctx;
+    return mm_label_cmp(labels[a], labels[b]);
+}
+
+// Returns the dump length, or -1 if it did not fit or scratch ran out. Scratch
+// comes off the document arena's tail and is given back.
+isize mm_ast_dump(MmDoc *doc, char *out, isize cap) {
+    Buf b = buf_make(out, cap);
+    if (!doc || doc->node_count == 0 || !doc->arena) return -1;
+    Arena *a = doc->arena;
+    u8 *mark = a->end;
+    dump_block(doc, 0, &b, 0);
+
+    isize n = 0;
+    for (isize i = 0; i < doc->node_count; i += 1) n += doc->nodes[i].type == MM_NODE_REF_DEF;
+    isize *v = arena_alloc_tail_nozero(a, (n + 1) * (isize)sizeof(isize));
+    isize *tmp = arena_alloc_tail_nozero(a, (n + 1) * (isize)sizeof(isize));
+    String *labels = arena_alloc_tail_nozero(a, (n + 1) * (isize)sizeof(String));
+    LinkData *lds = arena_alloc_tail_nozero(a, (n + 1) * (isize)sizeof(LinkData));
+    if (!v || !tmp || !labels || !lds) {
+        a->end = mark;
+        a->oom = 0;
+        return -1;
+    }
+    isize k = 0;
+    for (isize i = 0; i < doc->node_count; i += 1) {
+        if (doc->nodes[i].type != MM_NODE_REF_DEF) continue;
+        lds[k] = node_refdef(doc, i);
+        labels[k] = lds[k].label;
+        v[k] = k;
+        k += 1;
+    }
+    mm_sort_idx(v, tmp, n, dump_def_cmp, labels);
+    for (isize j = 0; j < n; j += 1) {
+        LinkData ld = lds[v[j]];
+        buf_write(&b, S("DEF"));
+        dump_field(&b, S("label"), ld.label);
+        dump_field(&b, S("url"), ld.url);
+        dump_field(&b, S("title"), ld.title);
+        buf_byte(&b, '\n');
+    }
+    int oom = a->oom;
+    a->end = mark;
+    a->oom = 0;
+    return b.overflow || oom ? -1 : b.len;
+}
 
 #endif // !MAUSMARK_AST_ONLY
 

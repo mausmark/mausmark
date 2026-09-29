@@ -75,14 +75,34 @@ static isize load_input(String path, File f, u8 **out) {
     return read_all(f, out);
 }
 
-// `format` subcommand: parse, re-emit as canonical Markdown, then re-parse the
-// output and require an identical AST. A mismatch is treated as a bug — nothing
-// is written and the process exits non-zero.
+// On a failed check, show the first line where the two sides part, with the
+// line before it for context.
+static void report_diff(String la, String a, String lb, String b) {
+    isize i = 0, line = 0, prev = 0;
+    while (i < a.len && i < b.len && a.data[i] == b.data[i]) {
+        if (a.data[i] == '\n') { prev = line; line = i + 1; }
+        i += 1;
+    }
+    for (int k = 0; k < 2; k += 1) {
+        String s = k ? b : a;
+        isize end = line;
+        while (end < s.len && s.data[end] != '\n') end += 1;
+        eprint(k ? lb : la);
+        if (prev < line) eprint((String){s.data + prev, line - prev});
+        eprint((String){s.data + line, end - line});
+        eprint(S("\n"));
+    }
+}
+
+// `format` subcommand: parse, re-emit as canonical Markdown, then check the
+// output twice. Re-parsed, it must mean the same (equal mm_ast_dump), and
+// formatted again it must come back byte for byte. Either failure is a bug:
+// nothing is written and the process exits non-zero.
 //
-// The round trip is only asserted for a Markdown source, because it is only
-// lossless there. Converting CommonMark to Markdown drops what Markdown cannot
-// say -- a fenced block becomes indented code and its info string is gone -- so
-// a differing AST is the expected outcome, not a bug. See mm_render_fmt.
+// The checks only run for a Markdown source, because only there is the output
+// meaning-preserving. Converting CommonMark to Markdown drops what Markdown
+// cannot say -- a fenced block becomes indented code and its info string is
+// gone -- so a different meaning is the expected outcome. See mm_render_fmt.
 static int run_format(String prog, String path, MmDialect dialect) {
     File f = path.len ? os_open_read(path) : OS_STDIN;
     if (!file_valid(f)) {
@@ -129,10 +149,29 @@ static int run_format(String prog, String path, MmDialect dialect) {
 
     String formatted = {(u8 *)out, wrote};
     if (dialect == MM_DIALECT_MARKDOWN) {
+        // Two dumps and a second format: each fits in what the output buffer's
+        // sizing allows for.
+        char *dump_a = os_alloc(out_cap), *dump_b = os_alloc(out_cap), *again = os_alloc(out_cap);
         MmDoc *doc_b = mm_parse(formatted, arena_b, arena_size, MM_DIALECT_MARKDOWN);
-        if (!doc_b || !mm_ast_equal(doc_a, doc_b)) {
+        if (!dump_a || !dump_b || !again || !doc_b) {
             eprint(prog);
-            eprint(S(": format round-trip mismatch (AST changed); refusing to emit\n"));
+            eprint(S(": check failed to run\n"));
+            return 1;
+        }
+        isize na = mm_ast_dump(doc_a, dump_a, out_cap), nb = mm_ast_dump(doc_b, dump_b, out_cap);
+        String da = {(u8 *)dump_a, na}, db = {(u8 *)dump_b, nb};
+        if (na < 0 || nb < 0 || !str_eq(da, db)) {
+            eprint(prog);
+            eprint(S(": format changed the document's meaning; refusing to emit\n"));
+            if (na >= 0 && nb >= 0) report_diff(S("  source dump:    "), da, S("  formatted dump: "), db);
+            return 1;
+        }
+        isize n2 = mm_render_fmt(doc_b, again, out_cap);
+        String twice = {(u8 *)again, n2};
+        if (n2 < 0 || !str_eq(formatted, twice)) {
+            eprint(prog);
+            eprint(S(": format is not stable (formatting its output changes it); refusing to emit\n"));
+            if (n2 >= 0) report_diff(S("  once:  "), formatted, S("  twice: "), twice);
             return 1;
         }
     }

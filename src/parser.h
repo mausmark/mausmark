@@ -70,23 +70,28 @@ MmDoc *mm_parse(String input, void *arena_buf, isize arena_size, MmDialect diale
 // callers use the returned length.
 isize mm_render_html(MmDoc *doc, char *output, isize output_len, MmHtmlMode mode);
 
-// Render to canonical Markdown (the `format` command): blocks separated by a
-// blank line, marker blocks padded so content starts at column 4, continuation
-// lines indented 4 spaces.
+// Render to canonical Markdown (the `format` command): one spelling per element
+// whatever the source wrote, defined per node kind in formatter.c.
 //
 // The output is always the MARKDOWN dialect, whichever dialect the input was.
-// Thus the round-trip guarantee depends on the input dialect:
+// Thus what survives depends on the input dialect:
 //
-//   MM_DIALECT_MARKDOWN   -- lossless. Re-parsing the output as MARKDOWN yields
-//                            an identical AST, which mm_ast_equal asserts.
+//   MM_DIALECT_MARKDOWN   -- meaning-preserving. Re-parsing the output as
+//                            MARKDOWN yields a document with the same
+//                            mm_ast_dump, and formatting that again yields the
+//                            same bytes.
 //   MM_DIALECT_COMMONMARK -- conversion, and lossy where Markdown has no way to
 //                            say it: a fenced block becomes 4-space indented
-//                            code and its info string is dropped. Re-parsing
-//                            will NOT give an identical AST, by construction.
+//                            code and its info string is dropped.
 isize mm_render_fmt(MmDoc *doc, char *output, isize output_len);
 
-// Strict structural+content equality of two documents (round-trip verification).
+// Strict node-for-node equality of two documents, spelling included.
 int mm_ast_equal(MmDoc *a, MmDoc *b);
+
+// Write what a document means, ignoring how it was spelled (see document.c).
+// Two documents mean the same iff their dumps are byte-equal. Returns the
+// number of bytes written, or -1 if the output did not fit.
+isize mm_ast_dump(MmDoc *doc, char *output, isize output_len);
 
 // =============================================================================
 // The document's tree is one flat preorder array of fixed-size nodes.

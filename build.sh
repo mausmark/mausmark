@@ -167,6 +167,16 @@ case "$cmd" in
         shift
         node test/golden.mjs "$@"
         ;;
+    fmt-check)
+        # Canonical-format gate: `format` over the spec examples, test/cases,
+        # the fetched bench corpora and any extra paths; the CLI checks meaning
+        # and stability itself. Reuses the spec fixture, so run `spec` once
+        # first to fetch it. Requires node.
+        $CC $CFLAGS -ffreestanding src/mausmark.c -o mausmark
+        check_nolibc mausmark
+        shift
+        node test/fmt_check.mjs "$@"
+        ;;
     wasm)
         # Browser build: wasm.c is a sibling os-layer (unity TU, no mmap).
         # Apple clang ships no wasm backend; use Homebrew llvm + lld.
@@ -205,7 +215,7 @@ case "$cmd" in
         node test/dom_equiv.mjs
         ;;
     *)
-        echo "usage: $0 [test|bench [--cm] [input-file]|bench-ast-batch [files|--list=file]|bench-wasm [--scalar|--simd|--both] [file|dir ...]|bench-layout <ref-dir> <fixture>...|spec [--failures] [--section=NAME]|golden [--update]|cli|debug|wasm|wasm-core|wasm-check|codegen|codegen-check]" >&2
+        echo "usage: $0 [test|bench [--cm] [input-file]|bench-ast-batch [files|--list=file]|bench-wasm [--scalar|--simd|--both] [file|dir ...]|bench-layout <ref-dir> <fixture>...|spec [--failures] [--section=NAME]|golden [--update]|fmt-check [file|dir ...]|cli|debug|wasm|wasm-core|wasm-check|codegen|codegen-check]" >&2
         exit 2
         ;;
 esac

@@ -3,69 +3,297 @@
 #define MM_FORMAT_C
 
 // =============================================================================
-// Format Output Mode — re-emit the AST as canonical Markdown.
+// Canonical format -- one spelling per element, whatever the source wrote.
 //
-// Layout rules:
-//   - blocks separated by one blank line;
-//   - a marker block's marker ('>', '-'/'*'/'+', 'N.') is padded so content
-//     starts at column 4, and appears only on the block's first line;
-//   - continuation (wrapped) lines and later blocks of the same item are
-//     indented 4 spaces per nesting level;
-//   - a blockquote's blank separator line carries a bare '>' (keeps a
-//     multi-paragraph quote one block); a list item's is a plain blank line;
-//   - code blocks render 4-space indented (fenced info strings were discarded).
+// Output is the Markdown dialect and a function of what the document means
+// (mm_ast_dump), never of how it was spelled: re-parsing it gives the same dump,
+// and formatting that again gives the same bytes. `format` checks both.
 //
-// Markdown input round-trips to an identical AST (verified by mm_ast_equal).
-// CommonMark input is converted to Markdown and may lose unsupported syntax.
+// Content is either canonicalized -- container syntax, and TEXT in paragraphs,
+// headings, emphasis and inline/full link text: escaped, whitespace normalized,
+// rewrapped -- or verbatim: url, title, label, shortcut/collapsed link text,
+// image alt, code, HTML and custom content go out byte for byte, never escaped
+// and never wrapped.
+//
+// Layout
+//   document       top-level blocks separated by one blank line, one final
+//                  '\n'; an empty document is empty output. No trailing
+//                  whitespace except a hard break's two spaces, an empty item's
+//                  "- " and code content.
+//   wrap           paragraphs refilled to FMT_WIDTH code points, prefix
+//                  included. A break replaces a space in canonical text, and
+//                  never lands before a line start that could open a block
+//                  (> # = - + or digits + '.'); with no allowed break in reach
+//                  the line runs long. A hard break, or a '\n'
+//                  inside verbatim content, is a forced break.
+//
+// Blocks
+//   paragraph      refilled. Its first line and the line after a hard break
+//                  escape a leading block starter: \# \- \+ 1986\.
+//   heading        ATX "# text", never wrapped. Level 1-2 text ending in '#'
+//                  goes setext, since ATX strips a trailing '#' run even when
+//                  it is escaped.
+//   thematic break "___": '_' is never a bullet, and '_' breaks interrupt a
+//                  paragraph in a container, where '-' ones do not.
+//   code block     4 spaces past the content column; a blank line carries only
+//                  the trimmed prefix. First in an item: marker, 1 + 4 spaces.
+//   HTML block     depth 0 only; verbatim.
+//   custom block   "{", verbatim lines, "}". First in an item: marker and one
+//                  space, since the opener must not be indented.
+//   blockquote     "> " on every line, ">" on blank ones; an empty quote is ">".
+//   list           bullet '-' at even list depth, '*' at odd; ordered 1. 2. ...
+//                  (Markdown gives the numbers no meaning). Markers padded to
+//                  column 4: "-   ", "1.  ", "10. ". A tight list separates
+//                  items, and an item's blocks, by '\n'; a loose one by a
+//                  blank line.
+//   list item      later lines 4 spaces per level; an empty item is "- ". In
+//                  a tight item a nested list or quote is still followed by a
+//                  blank line, or the next block would continue it lazily.
+//   ref defs       lifted out of the tree into top-level groups of
+//                  `  [label]: url "title"`. A definition goes after the
+//                  top-level block holding its first reference; an
+//                  unreferenced one after the top-level block holding or
+//                  preceding it (document start if none); a losing duplicate
+//                  right after its winner, so it cannot come to win. Within a
+//                  group: referenced by first reference, then source order.
+//
+// Inlines
+//   text           always escape \ ` * _ [ {; ']' inside inline/full link text;
+//                  '!' right before a link. < > & = are not escapable in this
+//                  dialect and go out raw. A whitespace run is one space.
+//   emphasis       *em* and **strong**; the character alternates to '_' by
+//                  emphasis depth, and flips when it would touch the same
+//                  character, so delimiters never merge into a longer run.
+//   code span      fence one longer than the longest backtick run; a space of
+//                  padding each side when the content starts or ends with '`',
+//                  starts and ends with a space, or is empty ("`  `").
+//   inline link    [text](url "title"); url in <> when empty with a title, or
+//                  spaced, paren-unbalanced, or ending in '\'.
+//   full ref       [text][label]
+//   short ref      [label], verbatim: the text is the label, and labels match
+//                  by bytes. [label][] when it holds a bracket, or a '(', a ':'
+//                  or a link follows.
+//   autolink       <url>
+//   image          ![alt] plus the tail for its style; alt verbatim, since
+//                  Markdown does not parse it.
+//   HTML, custom   verbatim ({...} around custom).
+//   hard break     two spaces, newline.
+//   title          "...", else '...', else (...).
+//
+// CommonMark input converts with losses: fences and info strings, the start
+// number and ')' delimiter; a backslash hard break becomes two spaces.
+//
+// Known limits (format refuses): a reference label wrapped across a prefixed
+// line in a container has no LABEL node, so nothing can reproduce it (parser);
+// lifting a definition out of a one-item list can remove the only blank line
+// that made the list loose.
 // =============================================================================
 
-// The formatter reads source slices directly from its document.
-
-enum { FMT_PFX_MAX = 512 };
-
-// Escape characters that would otherwise start inline markdown syntax, so a
-// literal that was escaped in the source ("\*") does not re-form a construct.
-// The parser's escape unsplits to the same literal, and mm_ast_equal coalesces
-// adjacent TEXT, so the extra node boundary the escape introduces does not
-// matter.
-static void md_escape(Buf *b, String s) {
-    isize run = 0, i = 0;
-    while (i < s.len) {
-        u8 c = s.data[i];
-        // '{' opens a custom span, so a literal one must go back out escaped or
-        // it would re-parse as syntax. '}' needs no escape: it is only special
-        // after an unescaped '{', and this run has none left.
-        int esc = c == '\\' || c == '*' || c == '_' || c == '`' || c == '[' || c == '{';
-        if (!esc) { i++; continue; }
-        if (i > run) buf_write(b, (String){s.data + run, i - run});
-        buf_byte(b, '\\');
-        buf_byte(b, c);
-        i++;
-        run = i;
-    }
-    if (i > run) buf_write(b, (String){s.data + run, i - run});
-}
+enum { FMT_PFX_MAX = 512, FMT_WIDTH = 72 };
 
 // Concatenate two prefix slices into buf (clamped). Returns the joined slice.
 static String fmt_pfx(u8 *buf, String a, String b) {
     isize n = 0;
-    for (isize i = 0; i < a.len && n < FMT_PFX_MAX; i+= 1) buf[n++] = a.data[i];
-    for (isize i = 0; i < b.len && n < FMT_PFX_MAX; i+= 1) buf[n++] = b.data[i];
+    for (isize i = 0; i < a.len && n < FMT_PFX_MAX; i += 1) buf[n++] = a.data[i];
+    for (isize i = 0; i < b.len && n < FMT_PFX_MAX; i += 1) buf[n++] = b.data[i];
     return (String){buf, n};
 }
 
+static String fmt_rtrim(String s) {
+    while (s.len > 0 && s.data[s.len - 1] == ' ') s.len -= 1;
+    return s;
+}
+
+static isize fmt_cols(const u8 *s, isize n) {
+    isize c = 0;
+    for (isize i = 0; i < n; i += 1) c += (s[i] & 0xC0) != 0x80;
+    return c;
+}
+
+// End the current block's last line; a blank separator line is the enclosing
+// prefix with its trailing spaces cut (">" inside a quote, empty elsewhere).
+static void fmt_sep(Buf *b, String cont, int blank) {
+    buf_byte(b, '\n');
+    if (blank) {
+        buf_write(b, fmt_rtrim(cont));
+        buf_byte(b, '\n');
+    }
+}
+
+static void fmt_uint(Buf *b, int v) {
+    u8 tmp[12];
+    int n = 0;
+    if (v == 0) tmp[n++] = '0';
+    while (v > 0) {
+        tmp[n++] = (u8)('0' + v % 10);
+        v /= 10;
+    }
+    while (n > 0) buf_byte(b, tmp[--n]);
+}
+
+static void fmt_title(Buf *b, String title) {
+    u8 open = '"', close = '"';
+    if (str_find_char(title, '"') >= 0) { open = '\''; close = '\''; }
+    if (str_find_char(title, '"') >= 0 && str_find_char(title, '\'') >= 0) { open = '('; close = ')'; }
+    if (close == ')' && str_find_char(title, ')') >= 0) { b->overflow = 1; return; }
+    buf_byte(b, ' '); buf_byte(b, open); buf_write(b, title); buf_byte(b, close);
+}
+
+// A bare destination runs to a space and needs balanced parentheses, and a
+// trailing '\' would escape the closing ')'.
+static int fmt_url_needs_angle(String u) {
+    if (u.len == 0 || u.data[0] == '<' || u.data[u.len - 1] == '\\') return 1;
+    int depth = 0;
+    for (isize i = 0; i < u.len; i += 1) {
+        u8 c = u.data[i];
+        if (c == ' ' || c == '\t') return 1;
+        if (c == '\\' && i + 1 < u.len && is_escapee(u.data[i + 1])) { i += 1; continue; }
+        if (c == '(') depth += 1;
+        else if (c == ')' && --depth < 0) return 1;
+    }
+    return depth != 0;
+}
+
+static void fmt_url(Buf *b, String u) {
+    if (fmt_url_needs_angle(u)) { buf_byte(b, '<'); buf_write(b, u); buf_byte(b, '>'); }
+    else buf_write(b, u);
+}
+
+// =============================================================================
+// Paragraph builder: inline content rendered as one logical line, with the
+// offsets of the spaces a line may break at. '\n' in it is a forced break.
+// =============================================================================
+
+typedef struct {
+    Buf b;
+    u32 *brk;          // offsets in b of breakable spaces, ascending
+    isize nbrk, brk_cap;
+    int pending;       // a whitespace run waits to become one breakable space
+    int started;       // this line has content, so a whitespace run is not leading
+    isize open_at;     // start of the run of open markers just written, or -1
+    int open_ctx;      // content preceded that run
+    int line_state;    // 1 at a fixed line start, 2 in its leading digit run
+    int link_text;     // inside inline/full link text: ']' is escaped
+    int emph_depth;
+} Para;
+
+static void p_break_at(Para *p, isize at) {
+    if (p->nbrk >= p->brk_cap) { p->b.overflow = 1; return; }
+    p->brk[p->nbrk++] = (u32)at;
+}
+
+static void p_flush(Para *p) {
+    // A '\n' before it is a forced break; the space would lead the next line.
+    if (p->pending && p->b.len > 0 && p->b.data[p->b.len - 1] != '\n') {
+        p_break_at(p, p->b.len);
+        buf_byte(&p->b, ' ');
+    }
+    p->pending = 0;
+}
+
+static void p_ws(Para *p) {
+    if (p->open_at >= 0) {
+        // Whitespace just inside an opener belongs before it: "* a*" would not
+        // open. Only open markers follow open_at, so no break offset moves.
+        Buf *b = &p->b;
+        u8 before = p->open_ctx ? b->data[p->open_at - 1] : '\n';
+        if (before == ' ' || before == '\n') return;
+        if (b->len + 1 > b->cap) { b->overflow = 1; return; }
+        for (isize k = b->len; k > p->open_at; k -= 1) b->data[k] = b->data[k - 1];
+        b->data[p->open_at] = ' ';
+        b->len += 1;
+        p_break_at(p, p->open_at);
+        p->open_at += 1;
+        return;
+    }
+    if (p->started) p->pending = 1;
+}
+
+// Before an atom: code span, link tail, autolink, HTML, custom, image.
+static void p_atom(Para *p) {
+    p_flush(p);
+    p->started = 1;
+    p->open_at = -1;
+    p->line_state = 0;
+}
+
+static void p_open(Para *p, String marker) {
+    p_flush(p);
+    if (p->open_at < 0) {
+        p->open_at = p->b.len;
+        p->open_ctx = p->started;
+    }
+    buf_write(&p->b, marker);
+    p->started = 1;
+    p->line_state = 0;
+}
+
+static void p_close(Para *p) {
+    p->open_at = -1; // the caller writes the closer; a pending space moves after it
+}
+
+// Decoded TEXT. `bang_link`: a link follows, so a final '!' must not become an
+// image opener.
+static void p_text(Para *p, String s, int bang_link) {
+    for (isize i = 0; i < s.len; i += 1) {
+        u8 c = s.data[i];
+        if (char_is_space(c)) { p_ws(p); continue; }
+        p_flush(p);
+        p->started = 1;
+        p->open_at = -1;
+        int esc = c == '\\' || c == '`' || c == '*' || c == '_' || c == '[' || c == '{'
+               || (c == ']' && p->link_text)
+               || (c == '!' && bang_link && i + 1 == s.len);
+        if (p->line_state == 1) {
+            if (c == '#' || c == '-' || c == '+') esc = 1;
+            p->line_state = char_is_digit(c) ? 2 : 0;
+        } else if (p->line_state == 2) {
+            if (c == '.') {
+                // The period may end this chunk; the space after it would
+                // then open the next one, so escape either way.
+                if (i + 1 == s.len || char_is_space(s.data[i + 1])) esc = 1;
+                p->line_state = 0;
+            } else if (!char_is_digit(c)) {
+                p->line_state = 0;
+            }
+        }
+        if (esc) buf_byte(&p->b, '\\');
+        buf_byte(&p->b, c);
+    }
+}
+
+// Hard break: two spaces and a forced break. Whatever whitespace came before it
+// was the source's spelling of the break.
+static void p_hard_break(Para *p) {
+    p->pending = 0;
+    buf_write(&p->b, S("  \n"));
+    p->started = 0;
+    p->open_at = -1;
+    p->line_state = 1;
+}
+
+// Every text leaf in [first, end), with join bytes: a verbatim chunk run.
+static void p_chunks(const MmDoc *doc, isize first, isize end, Buf *b) {
+    for (isize j = first; j < end; j += 1) {
+        MmNode nd = ND(doc, j);
+        if (nd.type != MM_NODE_TEXT && nd.type != MM_NODE_LITERAL_TEXT) continue;
+        if (nd.level == MM_JOIN_SPACE) buf_byte(b, ' ');
+        else if (nd.level == MM_JOIN_NL) buf_byte(b, '\n');
+        buf_write(b, node_text(doc, j));
+    }
+}
+
 // Emit a code span, choosing a backtick fence longer than any internal run and
-// padding with a space when the content abuts a backtick (CommonMark). Content
-// is the concatenation of the node's chunk children, so the run counter carries
-// across a chunk boundary and the first/last byte come from the first and last
-// non-empty chunk.
-static void fmt_code_span(const MmDoc *doc, Buf *b, isize ni) {
+// padding when the parser's one-space strip would otherwise eat content or the
+// content would touch the fence. Content is the concatenation of the node's
+// chunk children, so the run counter carries across a chunk boundary.
+static void p_code_span(const MmDoc *doc, Buf *b, isize ni) {
     int maxrun = 0, cur = 0;
     u8 first = 0, last = 0;
     isize total = 0;
     KIDS(doc, ni, k) {
-        // A join contributes a real content byte (' ' or '\n') between chunks:
-        // it breaks a backtick run and can be the first or last byte overall.
+        // A join contributes a real content byte between chunks: it breaks a
+        // backtick run and can be the last byte overall.
         if (ND(doc, k).level != MM_JOIN_NONE) {
             u8 j = ND(doc, k).level == MM_JOIN_SPACE ? (u8)' ' : (u8)'\n';
             cur = 0;
@@ -78,8 +306,9 @@ static void fmt_code_span(const MmDoc *doc, Buf *b, isize ni) {
             if (s.data[i] == '`') {
                 cur += 1;
                 if (cur > maxrun) maxrun = cur;
+            } else {
+                cur = 0;
             }
-            else cur = 0;
         }
         if (s.len) {
             if (!total) first = s.data[0];
@@ -88,505 +317,601 @@ static void fmt_code_span(const MmDoc *doc, Buf *b, isize ni) {
         }
     }
     int fence = maxrun + 1;
-    int pad = total > 0 && (first == '`' || last == '`');
+    int pad = total == 0 || first == '`' || last == '`' || (first == ' ' && last == ' ');
     for (int i = 0; i < fence; i += 1) buf_byte(b, '`');
     if (pad) buf_byte(b, ' ');
     KIDS(doc, ni, k) {
-        if (ND(doc, k).level == MM_JOIN_SPACE) buf_byte(b, ' ');
-        else if (ND(doc, k).level == MM_JOIN_NL) buf_byte(b, '\n');
+        if (ND(doc, k).level != MM_JOIN_NONE) buf_byte(b, ' ');
         buf_write(b, node_text(doc, k));
     }
     if (pad) buf_byte(b, ' ');
     for (int i = 0; i < fence; i += 1) buf_byte(b, '`');
 }
 
-static isize fmt_ordered_period(String s) {
-    isize i = 0;
-    while (i < s.len && char_is_digit(s.data[i])) i += 1;
-    return i > 0 && i + 1 < s.len && s.data[i] == '.' &&
-           (s.data[i + 1] == ' ' || s.data[i + 1] == '\t') ? i : -1;
+// A link spelled with brackets: anything but an autolink.
+static int is_bracket_link(MmNode nd) {
+    return nd.type == MM_NODE_LINK && nd.level <= MM_REF_SHORTCUT;
 }
 
-static int fmt_needs_block_escape(String s) {
-    if (s.len == 0) return 0;
-    u8 c = s.data[0];
-    if (c == '#') {
-        isize i = 0;
-        while (i < s.len && s.data[i] == '#') i += 1;
-        return i <= 6 && (i == s.len || s.data[i] == ' ' || s.data[i] == '\t');
+// A shortcut reference is only safe bare when what follows cannot extend it:
+// '(' would make it an inline link, a '[' -- directly or after whitespace, which
+// a rewrap may turn into a space -- a full one, and ':' a definition at a line
+// start.
+static int fmt_short_needs_brackets(const MmDoc *doc, isize next, isize end) {
+    for (; next < end; next = ND(doc, next).skip) {
+        MmNode nd = ND(doc, next);
+        if (is_bracket_link(nd)) return 1;
+        if (nd.type != MM_NODE_TEXT) return 0;
+        String s = node_text(doc, next);
+        if (nd.level == MM_JOIN_NONE && s.len > 0 && (s.data[0] == '(' || s.data[0] == ':')) return 1;
+        for (isize i = 0; i < s.len; i += 1) if (!char_is_space(s.data[i])) return 0;
     }
-    if ((c == '+' || c == '-') &&
-        (s.len == 1 || s.data[1] == ' ' || s.data[1] == '\t')) return 1;
-    if (c == '-') {
-        isize marks = 0;
-        for (isize i = 0; i < s.len; i += 1) {
-            if (s.data[i] == '-') marks += 1;
-            else if (s.data[i] != ' ' && s.data[i] != '\t') return 0;
-        }
-        return marks >= 3;
-    }
-    return 0; // '*' and '_' are already escaped by md_escape.
+    return 0;
 }
 
-// line_state: 1 at content start, 2 after an all-digit text node at content
-// start (an escaped ordered-list period may be in the next text node), 0 after
-// ordinary content.
-static void fmt_text_part(Buf *b, String s, int *line_state) {
-    if (*line_state == 2) {
-        if (s.len > 1 && s.data[0] == '.' && (s.data[1] == ' ' || s.data[1] == '\t'))
-            buf_byte(b, '\\');
-        md_escape(b, s);
-        if (s.len > 0) *line_state = 0;
-        return;
-    }
-    if (*line_state == 1) {
-        isize period = fmt_ordered_period(s);
-        if (period >= 0) {
-            md_escape(b, (String){s.data, period});
-            buf_byte(b, '\\');
-            md_escape(b, (String){s.data + period, s.len - period});
-            *line_state = 0;
-            return;
-        }
-        if (fmt_needs_block_escape(s)) buf_byte(b, '\\');
-    }
-    md_escape(b, s);
-    if (s.len > 0) {
-        isize i = 0;
-        while (i < s.len && char_is_digit(s.data[i])) i += 1;
-        *line_state = (*line_state == 1 && i == s.len) ? 2 : 0;
-    }
+static void p_inlines(const MmDoc *doc, Para *p, isize first, isize end);
+
+static void p_emph(const MmDoc *doc, Para *p, isize j, int strong) {
+    p_flush(p);
+    u8 d = (p->emph_depth & 1) ? '_' : '*';
+    if (p->b.len > 0 && p->b.data[p->b.len - 1] == d) d = d == '*' ? '_' : '*';
+    u8 m[2] = {d, d};
+    String marker = {m, strong ? 2 : 1};
+    p_open(p, marker);
+    p->emph_depth += 1;
+    p_inlines(doc, p, j + 1, ND(doc, j).skip);
+    p->emph_depth -= 1;
+    p_close(p);
+    buf_write(&p->b, marker);
 }
 
-// A soft break in formatted output. line_state goes back to 1 so the new line
-// re-escapes a leading '#' or '1.' that would otherwise become a block marker --
-// losing that breaks the round trip, not just the layout.
-static void fmt_soft_break(Buf *b, String cont, int *line_state) {
-    buf_byte(b, '\n');
-    buf_write(b, cont);
-    *line_state = 1;
-}
-
-// Escaped inline text, translating soft-break '\n' into newline + continuation.
-static void fmt_text(Buf *b, String s, String cont, int *line_state) {
-    isize start = 0;
-    for (isize i = 0; i < s.len; i += 1) {
-        if (s.data[i] == '\n') {
-            String part = {s.data + start, i - start};
-            fmt_text_part(b, part, line_state);
-            buf_byte(b, '\n');
-            buf_write(b, cont);
-            *line_state = 1;
-            start = i + 1;
-        }
-    }
-    String part = {s.data + start, s.len - start};
-    fmt_text_part(b, part, line_state);
-}
-
-static void fmt_title(Buf *b, String title) {
-    u8 open = '"', close = '"';
-    if (str_find_char(title, '"') >= 0) { open = '\''; close = '\''; }
-    if (str_find_char(title, '"') >= 0 && str_find_char(title, '\'') >= 0) { open = '('; close = ')'; }
-    if (close == ')' && str_find_char(title, ')') >= 0) { b->overflow = 1; return; }
-    buf_byte(b, ' '); buf_byte(b, open); buf_write(b, title); buf_byte(b, close);
-}
-
-// Raw (unescaped) multi-line content, translating '\n' into newline + cont.
-static void fmt_raw_wrapped(Buf *b, String s, String cont) {
-    isize start = 0;
-    for (isize i = 0; i < s.len; i += 1) {
-        if (s.data[i] == '\n') {
-            buf_write(b, (String){s.data + start, i - start});
-            buf_byte(b, '\n');
-            buf_write(b, cont);
-            start = i + 1;
-        }
-    }
-    buf_write(b, (String){s.data + start, s.len - start});
-}
-
-static void fmt_inline(const MmDoc *doc, isize i, Buf *b, String cont, int *line_start);
-
-static void fmt_inline_children(const MmDoc *doc, isize i, Buf *b, String cont, int *line_start) {
-    KIDS(doc, i, j) fmt_inline(doc, j, b, cont, line_start);
-}
-
-// A LINK's content children: its link text. `first` is node_link's content_out.
-static void fmt_link_inline_children(const MmDoc *doc, isize i, isize first, Buf *b, String cont, int *line_start) {
-    KIDS_FROM(doc, i, j, first) fmt_inline(doc, j, b, cont, line_start);
-}
-
-// Emit the part of a link/image after the closing ']' for its reference style:
-// inline (url + optional title), full ([id]), collapsed ([]), shortcut (nothing).
-// MM_REF_AUTOLINK_EMAIL never reaches here: fmt_inline's MM_NODE_LINK case re-emits
-// the whole autolink as <email> (and images never carry that style).
-static void fmt_link_tail(Buf *b, int style, LinkData ld) {
-    switch (style) {
-        case MM_REF_FULL:
-            buf_byte(b, '[');
-            buf_write(b, ld.label);
-            buf_byte(b, ']');
-            break;
-        case MM_REF_COLLAPSED:
-            buf_write(b, S("[]"));
-            break;
-        case MM_REF_SHORTCUT:
-            break;
-        default: // MM_REF_INLINE
-            buf_byte(b, '(');
-            buf_write(b, ld.url);
-            if (ld.title.data) fmt_title(b, ld.title);
-            buf_byte(b, ')');
-            break;
-    }
-}
-
-static void fmt_inline(const MmDoc *doc, isize i, Buf *b, String cont, int *line_start) {
-    MmNode nd = ND(doc, i);
+static void p_inline(const MmDoc *doc, Para *p, isize j, isize end) {
+    MmNode nd = ND(doc, j);
+    isize next = nd.skip;
+    Buf *b = &p->b;
     switch (nd.type) {
         case MM_NODE_TEXT:
         case MM_NODE_LITERAL_TEXT:
-            // The soft break IS the join: the chunk that follows one carries
-            // MM_JOIN_NL, so the continuation indent is written from the tree
-            // rather than from a scan for '\n'.
-            if (nd.level == MM_JOIN_NL) fmt_soft_break(b, cont, line_start);
-            else if (nd.level == MM_JOIN_SPACE) buf_byte(b, ' ');
-            fmt_text(b, node_text(doc, i), cont, line_start);
+            if (nd.level != MM_JOIN_NONE) p_ws(p);
+            p_text(p, node_text(doc, j), next < end && is_bracket_link(ND(doc, next)));
             break;
-        case MM_NODE_STRONG: {
-            u8 d = nd.level ? (u8)nd.level : '*';
-            *line_start = 0;
-            buf_byte(b, d);
-            buf_byte(b, d);
-            fmt_inline_children(doc, i, b, cont, line_start);
-            buf_byte(b, d);
-            buf_byte(b, d);
+        case MM_NODE_EMPH:
+        case MM_NODE_STRONG:
+            p_emph(doc, p, j, nd.type == MM_NODE_STRONG);
             break;
-        }
-        case MM_NODE_EMPH: {
-            u8 d = nd.level ? (u8)nd.level : '*';
-            *line_start = 0;
-            buf_byte(b, d);
-            fmt_inline_children(doc, i, b, cont, line_start);
-            buf_byte(b, d);
-            break;
-        }
         case MM_NODE_CODE_SPAN:
-            *line_start = 0;
-            fmt_code_span(doc, b, i);
+            p_atom(p);
+            p_code_span(doc, b, j);
             break;
         case MM_NODE_LINK: {
-            isize content = 0;
-            LinkData ld = node_link(doc, i, &content);
-            // Autolink, either spelling: re-emit the source form <url>. ld.url
-            // is the exact input slice between the angle brackets (see
-            // angle_node), written raw -- routing it through fmt_text would
-            // escape bytes like '_' inside it. Re-parsing yields the identical
-            // AST (same MM_REF_AUTOLINK_* level, same url slice), which the
-            // "[text](url)" shape would not: that reparses as a plain inline
-            // link, losing the spelling the source chose. cmark's own Markdown
-            // renderer goes the other way and normalises `[u](u)` *into* `<u>`;
-            // this AST is meant to represent its input, so it keeps both.
-            if (nd.level == MM_REF_AUTOLINK_EMAIL || nd.level == MM_REF_AUTOLINK_URI) {
-                *line_start = 0;
+            isize content = j + 1;
+            LinkData ld = node_link(doc, j, &content);
+            if (nd.level == MM_REF_AUTOLINK_URI || nd.level == MM_REF_AUTOLINK_EMAIL) {
+                p_atom(p);
                 buf_byte(b, '<');
                 buf_write(b, ld.url);
                 buf_byte(b, '>');
                 break;
             }
-            *line_start = 0;
-            buf_byte(b, '[');
-            fmt_link_inline_children(doc, i, content, b, cont, line_start);
-            buf_byte(b, ']');
-            fmt_link_tail(b, nd.level, ld);
+            if ((nd.level == MM_REF_SHORTCUT || nd.level == MM_REF_COLLAPSED) && ld.label.data) {
+                // The text is the label, matched by its bytes: send it verbatim.
+                int brackets = str_find_char(ld.label, '[') >= 0 || str_find_char(ld.label, ']') >= 0
+                            || fmt_short_needs_brackets(doc, next, end);
+                p_atom(p);
+                buf_byte(b, '[');
+                buf_write(b, ld.label);
+                buf_write(b, brackets ? S("][]") : S("]"));
+                break;
+            }
+            p_open(p, S("["));
+            p->link_text += 1;
+            p_inlines(doc, p, content, nd.skip);
+            p->link_text -= 1;
+            p_close(p);
+            if (nd.level == MM_REF_INLINE) {
+                buf_write(b, S("]("));
+                if (ld.url.data) fmt_url(b, ld.url);
+                else if (ld.title.data) buf_write(b, S("<>"));
+                if (ld.title.data) fmt_title(b, ld.title);
+                buf_byte(b, ')');
+            } else if (nd.level == MM_REF_FULL) {
+                buf_write(b, S("]["));
+                buf_write(b, ld.label);
+                buf_byte(b, ']');
+            } else {
+                buf_write(b, fmt_short_needs_brackets(doc, next, end) ? S("][]") : S("]"));
+            }
             break;
         }
         case MM_NODE_IMAGE: {
-            isize content = 0;
-            LinkData ld = node_link(doc, i, &content);
-            *line_start = 0;
+            isize content = j + 1;
+            LinkData ld = node_link(doc, j, &content);
+            p_atom(p);
             buf_write(b, S("!["));
-            // alt: the concatenation of the chunk children (see set_image_alt).
-            KIDS_FROM(doc, i, j, content) {
-                if (ND(doc, j).level == MM_JOIN_SPACE) buf_byte(b, ' ');
-                else if (ND(doc, j).level == MM_JOIN_NL) buf_byte(b, '\n');
-                buf_write(b, node_text(doc, j));
-            }
+            p_chunks(doc, content, nd.skip, b);
             buf_byte(b, ']');
-            fmt_link_tail(b, nd.level, ld);
+            if (nd.level == MM_REF_INLINE) {
+                buf_byte(b, '(');
+                if (ld.url.data) fmt_url(b, ld.url);
+                else if (ld.title.data) buf_write(b, S("<>"));
+                if (ld.title.data) fmt_title(b, ld.title);
+                buf_byte(b, ')');
+            } else if (nd.level == MM_REF_FULL) {
+                buf_byte(b, '[');
+                buf_write(b, ld.label);
+                buf_byte(b, ']');
+            } else if (nd.level == MM_REF_COLLAPSED || fmt_short_needs_brackets(doc, next, end)) {
+                buf_write(b, S("[]"));
+            }
             break;
         }
         case MM_NODE_HARD_BREAK:
-            // Hard break: two trailing spaces. The newline after them comes from
-            // the following text node, as its MM_JOIN_NL, which lands in the arm
-            // above -- so there is nothing to write here.
-            buf_write(b, S("  "));
+            p_hard_break(p);
             break;
         case MM_NODE_HTML_INLINE:
-        case MM_NODE_HTML_BLOCK:
-            *line_start = 0;
-            fmt_raw_wrapped(b, node_text(doc, i), cont);
+            p_atom(p);
+            buf_write(b, node_text(doc, j));
             break;
         case MM_NODE_CUSTOM:
-            // Put back the braces the parser consumed, so the span survives the
-            // round trip. The content goes out raw: it is a verbatim source
-            // slice that re-lexes to this same node -- by construction it holds
-            // no '}' and no line seam -- and escaping would alter the bytes the
-            // node carries. No cont handling for the same reason: single line.
-            *line_start = 0;
+            p_atom(p);
             buf_byte(b, '{');
-            buf_write(b, node_text(doc, i));
+            buf_write(b, node_text(doc, j));
             buf_byte(b, '}');
             break;
-        case MM_NODE_SPAN:
-        default:
-            fmt_inline_children(doc, i, b, cont, line_start);
+        case MM_NODE_URL:
+        case MM_NODE_TITLE:
+        case MM_NODE_LABEL:
+            break;
+        default: // SPAN: never produced by the parser; its children only
+            p_inlines(doc, p, j + 1, nd.skip);
             break;
     }
 }
 
-// Width of the padded marker for an ordered item N (digits of N, '.', then
-// spaces to reach column 4 with at least one trailing space).
-static void fmt_uint(Buf *b, int v) {
-    u8 tmp[12];
-    int n = 0;
-    if (v == 0) tmp[n++] = '0';
-    while (v > 0) {
-        tmp[n++] = (u8)('0' + v % 10);
-        v /= 10;
-    }
-    while (n > 0) buf_byte(b, tmp[--n]);
+static void p_inlines(const MmDoc *doc, Para *p, isize first, isize end) {
+    for (isize j = first; j < end; j = ND(doc, j).skip) p_inline(doc, p, j, end);
 }
 
-// Stream a run of literal code bytes, prefixing each new line with cont+indent.
-// Newlines are buffered in `pending` (returned) so the block-terminating newline
-// — the final pending one with no content after it — is naturally dropped, and
-// blank lines (consecutive newlines) are preserved as indented blank lines.
-static int fmt_code_run(Buf *b, String s, String cont, String indent, int pending) {
-    for (isize i = 0; i < s.len; i += 1) {
-        u8 ch = s.data[i];
-        if (ch == '\n') {
-            pending += 1;
-            continue;
-        }
-        while (pending > 0) {
-            buf_byte(b, '\n');
-            buf_write(b, cont);
-            buf_write(b, indent);
-            pending -= 1;
-        }
-        buf_byte(b, ch);
-    }
-    return pending;
+// A line may not start where the parser would read a block opener. Escaping is
+// no help for '>' and '=', which this dialect cannot escape, so the fill avoids
+// these starts instead. ("[x]:" cannot occur: a shortcut before ':' is written
+// "[x][]".)
+static int fmt_unsafe_start(const u8 *s, isize n) {
+    if (n <= 0) return 0;
+    u8 c = s[0];
+    if (c == '>' || c == '#' || c == '=' || c == '-' || c == '+') return 1;
+    isize i = 0;
+    while (i < n && char_is_digit(s[i])) i += 1;
+    return i > 0 && i < n && s[i] == '.';
 }
 
-static void fmt_block(const MmDoc *doc, isize i, Buf *b, String first, String cont);
-
-// Render the block children of a list item. `mark` prefixes the item's first
-// block only (later blocks indent to `cont`). `blank_sep` inserts a blank line
-// between blocks (loose item) versus a single newline (tight item — e.g. a
-// paragraph immediately followed by a nested sublist). `outer_first` is the
-// item's first-line prefix (marker included); `cont` the continuation prefix.
-static void fmt_children(
-    const MmDoc *doc, isize parent, Buf *b,
-    String outer_first, String outer_cont, String cont, String mark, int blank_sep
-) {
-    u8 fb[FMT_PFX_MAX];
-    int i = 0;
-    KIDS(doc, parent, c) {
-        String base = i == 0 ? outer_first : outer_cont;
-        String cfirst = fmt_pfx(fb, base, i == 0 ? mark : S(""));
-        if (i > 0) {
-            buf_byte(b, '\n');                 // close previous block's last line
-            if (blank_sep) buf_byte(b, '\n');  // blank line between loose-item blocks
-        }
-        fmt_block(doc, c, b, cfirst, cont);
-        i += 1;
-    }
-}
-
-static void fmt_block(const MmDoc *doc, isize i, Buf *b, String first, String cont) {
-    MmNode nd = ND(doc, i);
-    switch (nd.type) {
-        case MM_NODE_PARAGRAPH:
-            buf_write(b, first);
-            { int line_start = 1; fmt_inline_children(doc, i, b, cont, &line_start); }
-            break;
-        case MM_NODE_REF_DEFS: {
-            // Each definition on its own line: [id]: url "title". Tight group.
-            int k = 0;
-            KIDS(doc, i, c) {
-                if (k > 0) buf_byte(b, '\n');
-                buf_write(b, k == 0 ? first : cont);
-                LinkData ld = node_refdef(doc, c);
-                buf_write(b, S("  ["));
-                buf_write(b, ld.label); // id
-                buf_write(b, S("]: "));
-                buf_write(b, ld.url);
-                if (ld.title.data) fmt_title(b, ld.title);
-                k += 1;
+// Greedy fill of the built paragraph. Atoms are the runs between break offsets
+// and forced '\n's. A line takes atoms while they fit; at the first that does
+// not, it breaks there if that atom may start a line, else at the last earlier
+// atom that may, else it runs long to the next one that may.
+static void fmt_fill(Buf *out, const Para *p, String first, String cont) {
+    const u8 *s = p->b.data;
+    isize n = p->b.len, bi = 0, pos = 0;
+    int line = 0;
+    for (;;) {
+        isize seg_end = pos;
+        while (seg_end < n && s[seg_end] != '\n') seg_end += 1;
+        isize be = bi;
+        while (be < p->nbrk && (isize)p->brk[be] < seg_end) be += 1;
+        isize m = be - bi; // breaks in this segment; atoms 0..m
+#define ATOM_START(k) ((k) == 0 ? pos : (isize)p->brk[bi + (k) - 1] + 1)
+#define ATOM_END(k) ((k) == m ? seg_end : (isize)p->brk[bi + (k)])
+#define ATOM_W(k) fmt_cols(s + ATOM_START(k), ATOM_END(k) - ATOM_START(k))
+#define ATOM_UNSAFE(k) fmt_unsafe_start(s + ATOM_START(k), seg_end - ATOM_START(k))
+        for (isize i = 0; i <= m;) {
+            String pf = line == 0 ? first : cont;
+            buf_write(out, pf);
+            isize col = fmt_cols(pf.data, pf.len), w = ATOM_W(i), j = i + 1;
+            while (j <= m) {
+                isize wj = ATOM_W(j);
+                if (col + w + 1 + wj <= FMT_WIDTH) { w += 1 + wj; j += 1; continue; }
+                if (!ATOM_UNSAFE(j)) break;
+                isize k = j - 1;
+                while (k > i && ATOM_UNSAFE(k)) k -= 1;
+                if (k > i) { j = k; break; }
+                w += 1 + wj;
+                j += 1;
             }
+            buf_write(out, (String){(u8 *)s + ATOM_START(i), ATOM_END(j - 1) - ATOM_START(i)});
+            line += 1;
+            if (j <= m) buf_byte(out, '\n');
+            i = j;
+        }
+#undef ATOM_START
+#undef ATOM_END
+#undef ATOM_W
+#undef ATOM_UNSAFE
+        if (seg_end >= n) break;
+        buf_byte(out, '\n');
+        pos = seg_end + 1;
+        bi = be;
+    }
+}
+
+// =============================================================================
+// Blocks
+// =============================================================================
+
+typedef struct {
+    const MmDoc *doc;
+    Buf *out;
+    Arena *a;
+} Fmt;
+
+// Render [first, end) into a paragraph builder whose scratch comes off the
+// arena tail, sized from the source extent the nodes cover: escaping at most
+// doubles a byte, and each node adds a few bytes of markers at most. The caller
+// rewinds the arena after using the result.
+static int fmt_build(Fmt *f, Para *p, isize first, isize end, int line_state) {
+    const MmDoc *doc = f->doc;
+    isize lo = doc->len, hi = 0;
+    for (isize j = first; j < end; j += 1) {
+        MmNode nd = ND(doc, j);
+        if (!nd.text_len) continue;
+        if ((isize)nd.text_off < lo) lo = nd.text_off;
+        if ((isize)nd.text_off + nd.text_len > hi) hi = (isize)nd.text_off + nd.text_len;
+    }
+    isize span = hi > lo ? hi - lo : 0, nodes = end - first;
+    isize cap = 2 * span + 16 * nodes + 64, brk_cap = span + nodes + 16;
+    u8 *mem = arena_alloc_tail_nozero(f->a, cap);
+    u32 *brk = arena_alloc_tail_nozero(f->a, brk_cap * (isize)sizeof(u32));
+    if (!mem || !brk) { f->out->overflow = 1; return 0; }
+    *p = (Para){0};
+    p->b = buf_make(mem, cap);
+    p->brk = brk;
+    p->brk_cap = brk_cap;
+    p->open_at = -1;
+    p->line_state = line_state;
+    p_inlines(doc, p, first, end);
+    if (p->b.overflow) { f->out->overflow = 1; return 0; }
+    return 1;
+}
+
+// A leaf block's content as one logical run: its chunk children with their
+// join bytes, or its own slice. Off the arena tail; the caller rewinds.
+static String fmt_logical(Fmt *f, isize i, isize first) {
+    const MmDoc *doc = f->doc;
+    if (ND(doc, i).skip == i + 1) return node_text(doc, i);
+    isize size = 0;
+    for (isize j = first; j < ND(doc, i).skip; j += 1) size += ND(doc, j).text_len + 1;
+    u8 *mem = arena_alloc_tail_nozero(f->a, size + 1);
+    if (!mem) { f->out->overflow = 1; return (String){0}; }
+    Buf b = buf_make(mem, size + 1);
+    p_chunks(doc, first, ND(doc, i).skip, &b);
+    return (String){mem, b.len};
+}
+
+// Lines of `s`, the first after `first`, the rest after '\n' + `cont`, each
+// line's text after `indent`. A blank line gets only the trimmed prefix. A final
+// '\n' ends the last line rather than opening an empty one.
+static void fmt_lines(Buf *out, String s, String first, String cont, String indent) {
+    isize start = 0;
+    int line = 0;
+    if (s.len > 0 && s.data[s.len - 1] == '\n') s.len -= 1;
+    for (isize i = 0; i <= s.len; i += 1) {
+        if (i < s.len && s.data[i] != '\n') continue;
+        String pf = line == 0 ? first : cont;
+        if (line > 0) buf_byte(out, '\n');
+        if (i == start) {
+            buf_write(out, fmt_rtrim(pf));
+        } else {
+            buf_write(out, pf);
+            buf_write(out, indent);
+            buf_write(out, (String){s.data + start, i - start});
+        }
+        line += 1;
+        start = i + 1;
+    }
+}
+
+static void fmt_block(Fmt *f, isize i, String first, String cont, int ldepth);
+
+static void fmt_item(Fmt *f, isize it, String base, String cont, String marker,
+                     String padded, int ldepth, int loose) {
+    const MmDoc *doc = f->doc;
+    u8 cb[FMT_PFX_MAX], fb[FMT_PFX_MAX];
+    String icont = fmt_pfx(cb, cont, S("    "));
+    int k = 0, prev = 0;
+    KIDS(doc, it, c) {
+        MmNode nd = ND(doc, c);
+        if (nd.type == MM_NODE_REF_DEFS) continue;
+        String cfirst = icont;
+        if (k == 0) {
+            // An indented opener would not be one: code's indent is its own,
+            // and a custom block's '{' must sit right after the prefix.
+            int tight = nd.type == MM_NODE_CODE_BLOCK || nd.type == MM_NODE_CUSTOM;
+            u8 mb[16];
+            String mk = marker;
+            if (tight) {
+                mem_copy(mb, marker.data, marker.len);
+                mb[marker.len] = ' ';
+                mk = (String){mb, marker.len + 1};
+            }
+            cfirst = fmt_pfx(fb, base, tight ? mk : padded);
+        } else {
+            // A line right after a nested list or quote would continue its last
+            // paragraph lazily; the blank line ends it without making this
+            // list loose.
+            fmt_sep(f->out, icont, loose || prev == MM_NODE_LIST || prev == MM_NODE_BLOCKQUOTE);
+        }
+        fmt_block(f, c, cfirst, icont, ldepth);
+        prev = nd.type;
+        k += 1;
+    }
+    if (k == 0) { // empty item: the marker needs its space to be one
+        buf_write(f->out, base);
+        buf_write(f->out, marker);
+        buf_byte(f->out, ' ');
+    }
+}
+
+static void fmt_list(Fmt *f, isize i, String first, String cont, int ldepth) {
+    const MmDoc *doc = f->doc;
+    MmNode nd = ND(doc, i);
+    int ordered = (nd.aux & MM_AUX_ORDERED) != 0, loose = (nd.aux & MM_AUX_LOOSE) != 0;
+    int num = 1, k = 0;
+    KIDS(doc, i, it) {
+        u8 mb[16], pb[16];
+        Buf mk = buf_make(mb, sizeof mb);
+        if (ordered) {
+            fmt_uint(&mk, num++);
+            buf_byte(&mk, '.');
+        } else {
+            buf_byte(&mk, (ldepth & 1) ? '*' : '-');
+        }
+        String marker = {mb, mk.len};
+        Buf pd = buf_make(pb, sizeof pb);
+        buf_write(&pd, marker);
+        do buf_byte(&pd, ' '); while (pd.len < 4);
+        if (k > 0) fmt_sep(f->out, cont, loose);
+        fmt_item(f, it, k == 0 ? first : cont, cont, marker, (String){pb, pd.len}, ldepth + 1, loose);
+        k += 1;
+    }
+}
+
+static void fmt_block(Fmt *f, isize i, String first, String cont, int ldepth) {
+    const MmDoc *doc = f->doc;
+    Buf *out = f->out;
+    MmNode nd = ND(doc, i);
+    u8 *mark = f->a->end;
+    switch (nd.type) {
+        case MM_NODE_PARAGRAPH: {
+            Para p;
+            if (fmt_build(f, &p, i + 1, nd.skip, 1)) fmt_fill(out, &p, first, cont);
             break;
         }
-        case MM_NODE_HEADING:
-            buf_write(b, first);
-            for (int k = 0; k < nd.level; k += 1) buf_byte(b, '#');
-            buf_byte(b, ' ');
-            { int line_start = 0; fmt_inline_children(doc, i, b, cont, &line_start); }
+        case MM_NODE_HEADING: {
+            Para p;
+            if (!fmt_build(f, &p, i + 1, nd.skip, 0)) break;
+            String text = {p.b.data, p.b.len};
+            if (nd.level <= 2 && text.len > 0 && text.data[text.len - 1] == '#') {
+                f->a->end = mark;
+                if (!fmt_build(f, &p, i + 1, nd.skip, 1)) break;
+                text = (String){p.b.data, p.b.len};
+                buf_write(out, first);
+                buf_write(out, text);
+                buf_byte(out, '\n');
+                buf_write(out, cont);
+                u8 u = nd.level == 1 ? '=' : '-';
+                for (isize k = fmt_cols(text.data, text.len); k > 0; k -= 1) buf_byte(out, u);
+                break;
+            }
+            buf_write(out, first);
+            for (int k = 0; k < nd.level; k += 1) buf_byte(out, '#');
+            if (text.len) buf_byte(out, ' ');
+            buf_write(out, text);
             break;
+        }
         case MM_NODE_THEMATIC_BREAK:
-            buf_write(b, first);
-            buf_write(b, S("- - -"));
+            buf_write(out, first);
+            buf_write(out, S("___"));
             break;
         case MM_NODE_CODE_BLOCK: {
-            // Always 4-space indented -- the output is the Markdown dialect,
-            // which has no fenced code, so a CommonMark source's fence and its
-            // info string are dropped here. That is the documented lossy
-            // direction; see mm_render_fmt. The info string is a leading
-            // MM_NODE_LABEL child, so content starts at node_link's content_out.
-            String indent = S("    ");
+            // Content starts after a fenced block's info string (CommonMark
+            // input), which Markdown cannot say and is dropped.
             isize content = i + 1;
             node_link(doc, i, &content);
-            buf_write(b, first);
-            buf_write(b, indent);
-            int pending = 0;
-            if (nd.skip > content) {
-                KIDS_FROM(doc, i, c, content) {
-                    // A MM_JOIN_NL chunk is the newline (blank interior line, or a
-                    // missing final one): it has no bytes of its own, so feed
-                    // the join straight into the pending-newline counter that
-                    // fmt_code_run would otherwise get from a '\n' in the slice.
-                    if (ND(doc, c).level == MM_JOIN_NL) pending += 1;
-                    pending = fmt_code_run(b, node_text(doc, c), cont, indent, pending);
-                }
-            } else {
-                pending = fmt_code_run(b, node_text(doc, i), cont, indent, pending);
-            }
+            fmt_lines(out, fmt_logical(f, i, content), first, cont, S("    "));
             break;
         }
-        case MM_NODE_HTML_INLINE:
-        case MM_NODE_HTML_BLOCK: {
-            buf_write(b, first);
-            if (nd.skip > i + 1) {
-                KIDS(doc, i, c) {
-                    String s = node_text(doc, c);
-                    // Last child: its skip closes the parent's subtree too.
-                    int last = ND(doc, c).skip == nd.skip;
-                    if (last && s.len > 0 && s.data[s.len - 1] == '\n') s.len -= 1;
-                    fmt_raw_wrapped(b, s, cont);
-                }
-            } else {
-                String s = node_text(doc, i);
-                if (s.len > 0 && s.data[s.len - 1] == '\n') s.len -= 1;
-                fmt_raw_wrapped(b, s, cont);
-            }
+        case MM_NODE_HTML_BLOCK:
+            fmt_lines(out, fmt_logical(f, i, i + 1), first, cont, S(""));
             break;
-        }
         case MM_NODE_CUSTOM: {
-            // Block form: the delimiter lines back, content raw between them.
-            // Each content chunk carries its own source '\n', which
-            // fmt_raw_wrapped turns into newline + cont -- so the last one
-            // leaves the cursor at a line start and '}' lands on its own line.
-            // A MM_JOIN_NL chunk is a blank interior line: the join IS the newline.
-            buf_write(b, first);
-            buf_write(b, S("{\n"));
-            buf_write(b, cont);
-            KIDS(doc, i, c) {
-                if (ND(doc, c).level == MM_JOIN_NL) { buf_byte(b, '\n'); buf_write(b, cont); }
-                fmt_raw_wrapped(b, node_text(doc, c), cont);
+            buf_write(out, first);
+            buf_byte(out, '{');
+            String s = fmt_logical(f, i, i + 1);
+            if (s.len) {
+                buf_byte(out, '\n');
+                fmt_lines(out, s, cont, cont, S(""));
             }
-            buf_byte(b, '}');
+            buf_byte(out, '\n');
+            buf_write(out, cont);
+            buf_byte(out, '}');
             break;
         }
         case MM_NODE_BLOCKQUOTE: {
             u8 fb[FMT_PFX_MAX], cb[FMT_PFX_MAX];
+            String qfirst = fmt_pfx(fb, first, S("> ")), qcont = fmt_pfx(cb, cont, S("> "));
             int k = 0;
             KIDS(doc, i, c) {
-                String base = k == 0 ? first : cont;
-                String cfirst = fmt_pfx(fb, base, S("> "));
-                // A wrapped paragraph uses bare 2-space lazy continuation; any
-                // other block keeps the quote marker on every line so it stays
-                // inside the quote on re-parse (lazy continuation is paragraph-only).
-                String ccont = ND(doc, c).type == MM_NODE_PARAGRAPH
-                    ? fmt_pfx(cb, cont, S("  "))
-                    : fmt_pfx(cb, cont, S("> "));
-                if (k > 0) {
-                    buf_byte(b, '\n');
-                    buf_write(b, cont); buf_byte(b, '>'); buf_byte(b, '\n');
-                }
-                fmt_block(doc, c, b, cfirst, ccont);
+                if (ND(doc, c).type == MM_NODE_REF_DEFS) continue;
+                if (k > 0) fmt_sep(out, qcont, 1);
+                fmt_block(f, c, k == 0 ? qfirst : qcont, qcont, ldepth);
                 k += 1;
             }
+            if (k == 0) buf_write(out, fmt_rtrim(qfirst));
             break;
         }
-        case MM_NODE_LIST: {
-            // MmDoc packs list flags bit0=ordered, bit1=loose (parser.h).
-            u8 cc[FMT_PFX_MAX];
-            u8 mb[16];
-            String ccont = fmt_pfx(cc, cont, S("    "));
-            int loose = (nd.aux & MM_AUX_LOOSE) != 0;
-            int ordered = (nd.aux & MM_AUX_ORDERED) != 0;
-            int num = 1;
-            int k = 0;
-            KIDS(doc, i, it) {
-                // Build this item's marker, padded so content starts at column 4
-                // with at least one trailing space.
-                Buf mk = buf_make(mb, sizeof(mb));
-                if (ordered) {
-                    fmt_uint(&mk, num++);
-                    buf_byte(&mk, '.');
-                } else {
-                    buf_byte(&mk, nd.level ? (u8)nd.level : '-');
-                }
-                while (mk.len < 4) buf_byte(&mk, ' ');
-                if (mk.len > 0 && mb[mk.len - 1] != ' ') buf_byte(&mk, ' ');
-                String marker = {mb, mk.len};
-                u8 fb[FMT_PFX_MAX];
-                String base = k == 0 ? first : cont;
-                String cfirst = fmt_pfx(fb, base, marker);
-                if (k > 0) {
-                    buf_byte(b, '\n');
-                    if (loose) { buf_write(b, cont); buf_byte(b, '\n'); }
-                }
-                // Render the item's block children: marker on the item's first
-                // line only, later blocks indent to ccont. Tight items keep their
-                // blocks adjacent; loose items separate them with a blank line.
-                fmt_children(doc, it, b, cfirst, ccont, ccont, S(""), loose);
-                k += 1;
-            }
+        case MM_NODE_LIST:
+            fmt_list(f, i, first, cont, ldepth);
+            break;
+        case MM_NODE_LIST_ITEM: // driven by its list; reached directly, a bullet item
+            fmt_item(f, i, first, cont, S("-"), S("-   "), ldepth + 1, (nd.aux & MM_AUX_LOOSE) != 0);
+            break;
+        case MM_NODE_REF_DEFS: // placed by mm_render_fmt, never in the tree walk
+            break;
+        default: {
+            Para p;
+            if (fmt_build(f, &p, i, nd.skip, 1)) fmt_fill(out, &p, first, cont);
             break;
         }
-        case MM_NODE_LIST_ITEM:
-            // Items are driven by MM_NODE_LIST; if reached directly, treat plainly.
-            fmt_children(doc, i, b, first, cont, cont, S(""), (nd.aux & MM_AUX_LOOSE) != 0);
-            break;
-        default:
-            buf_write(b, first);
-            { int line_start = 0; fmt_inline(doc, i, b, cont, &line_start); }
-            break;
     }
+    f->a->end = mark;
+}
+
+// =============================================================================
+// Reference-definition placement (see the header). Definitions are indexed by
+// ordinal 0..n-1 in document order.
+// =============================================================================
+
+typedef struct {
+    LinkData *ld;
+    isize *place;  // top-level ordinal the definition follows, -1 = start
+    isize *key;    // order within the group
+} DefPlan;
+
+static int def_label_cmp(const void *ctx, isize a, isize b) {
+    const DefPlan *d = ctx;
+    return mm_label_cmp(d->ld[a].label, d->ld[b].label);
+}
+
+static int def_place_cmp(const void *ctx, isize a, isize b) {
+    const DefPlan *d = ctx;
+    if (d->place[a] != d->place[b]) return d->place[a] < d->place[b] ? -1 : 1;
+    if (d->key[a] != d->key[b]) return d->key[a] < d->key[b] ? -1 : 1;
+    return a < b ? -1 : a > b;
+}
+
+// Top-level ordinal of node x: the last top-level block starting at or before x.
+static isize fmt_top_of(const isize *tstart, isize t, isize x) {
+    isize lo = 0, hi = t;
+    while (hi - lo > 1) {
+        isize mid = lo + (hi - lo) / 2;
+        if (tstart[mid] <= x) lo = mid;
+        else hi = mid;
+    }
+    return lo;
+}
+
+static void fmt_def(Buf *b, LinkData ld) {
+    buf_write(b, S("  ["));
+    buf_write(b, ld.label);
+    buf_write(b, S("]: "));
+    if (ld.url.data) fmt_url(b, ld.url);
+    else buf_write(b, S("<>"));
+    if (ld.title.data) fmt_title(b, ld.title);
 }
 
 isize mm_render_fmt(MmDoc *doc, char *output, isize output_len) {
     Buf b = buf_make(output, output_len);
     if (!doc || doc->node_count == 0) return b.overflow ? -1 : b.len;
-    if (doc->arena && doc->arena->oom) return -1;
+    if (!doc->arena || doc->arena->oom) return -1;
+    Arena *a = doc->arena;
+    u8 *scratch_mark = a->end;
 
-    u8 *scratch_mark = doc->arena ? doc->arena->end : NULL;
+    isize t = 0, n = 0;
+    KIDS(doc, 0, c) t += 1;
+    for (isize i = 0; i < doc->node_count; i += 1) n += doc->nodes[i].type == MM_NODE_REF_DEF;
+    isize *tstart = arena_alloc_tail_nozero(a, (t + 1) * (isize)sizeof(isize));
+    LinkData *ld = arena_alloc_tail_nozero(a, (n + 1) * (isize)sizeof(LinkData));
+    isize *dnode = arena_alloc_tail_nozero(a, (n + 1) * (isize)sizeof(isize));
+    isize *place = arena_alloc_tail_nozero(a, (n + 1) * (isize)sizeof(isize));
+    isize *key = arena_alloc_tail_nozero(a, (n + 1) * (isize)sizeof(isize));
+    isize *first_ref = arena_alloc_tail_nozero(a, (n + 1) * (isize)sizeof(isize));
+    isize *winner = arena_alloc_tail_nozero(a, (n + 1) * (isize)sizeof(isize));
+    isize *by_label = arena_alloc_tail_nozero(a, (n + 1) * (isize)sizeof(isize));
+    isize *order = arena_alloc_tail_nozero(a, (n + 1) * (isize)sizeof(isize));
+    isize *tmp = arena_alloc_tail_nozero(a, (n + 1) * (isize)sizeof(isize));
+    if (!tstart || !ld || !dnode || !place || !key || !first_ref || !winner || !by_label || !order || !tmp) {
+        a->end = scratch_mark;
+        a->oom = 0;
+        return -1;
+    }
+    t = 0;
+    KIDS(doc, 0, c) tstart[t++] = c;
+    isize d = 0;
+    for (isize i = 0; i < doc->node_count; i += 1) {
+        if (doc->nodes[i].type != MM_NODE_REF_DEF) continue;
+        dnode[d] = i;
+        ld[d] = node_refdef(doc, i);
+        first_ref[d] = -1;
+        by_label[d] = d;
+        d += 1;
+    }
+    DefPlan plan = {ld, place, key};
+    // Sorted by label, stably: the first of each equal run is the one that wins.
+    mm_sort_idx(by_label, tmp, n, def_label_cmp, &plan);
+    for (isize k = 0; k < n; k += 1) {
+        int same = k > 0 && mm_label_cmp(ld[by_label[k - 1]].label, ld[by_label[k]].label) == 0;
+        winner[by_label[k]] = same ? winner[by_label[k - 1]] : by_label[k];
+    }
+    // First reference per winner, in document order.
+    for (isize i = 0; i < doc->node_count && n > 0; i += 1) {
+        MmNode nd = doc->nodes[i];
+        int ref = (nd.type == MM_NODE_LINK && mm_ref_needs_lookup(nd.level))
+               || (nd.type == MM_NODE_IMAGE && nd.level != MM_REF_INLINE);
+        if (!ref) continue;
+        String label = node_link(doc, i, NULL).label;
+        isize lo = 0, hi = n;
+        while (lo < hi) {
+            isize mid = lo + (hi - lo) / 2;
+            if (mm_label_cmp(ld[by_label[mid]].label, label) < 0) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo < n && mm_label_cmp(ld[by_label[lo]].label, label) == 0) {
+            isize w = by_label[lo];
+            if (first_ref[w] < 0) first_ref[w] = i;
+        }
+    }
+    for (isize k = 0; k < n; k += 1) {
+        if (winner[k] != k) continue;
+        if (first_ref[k] >= 0) {
+            place[k] = fmt_top_of(tstart, t, first_ref[k]);
+            key[k] = first_ref[k];
+        } else {
+            isize top = fmt_top_of(tstart, t, dnode[k]);
+            while (top >= 0 && ND(doc, tstart[top]).type == MM_NODE_REF_DEFS) top -= 1;
+            place[k] = top;
+            key[k] = doc->node_count + dnode[k];
+        }
+    }
+    for (isize k = 0; k < n; k += 1) {
+        if (winner[k] == k) continue;
+        place[k] = place[winner[k]];
+        key[k] = key[winner[k]];
+    }
+    for (isize k = 0; k < n; k += 1) order[k] = k;
+    mm_sort_idx(order, tmp, n, def_place_cmp, &plan);
 
-    int i = 0;
-    KIDS(doc, 0, c) {
-        if (i > 0) buf_write(&b, S("\n\n"));
-        fmt_block(doc, c, &b, S(""), S(""));
-        i += 1;
+    Fmt f = {doc, &b, a};
+    isize next = 0;
+    int wrote = 0;
+    for (isize top = -1; top < t; top += 1) {
+        if (top >= 0) {
+            if (ND(doc, tstart[top]).type == MM_NODE_REF_DEFS) continue;
+            if (wrote) buf_write(&b, S("\n\n"));
+            fmt_block(&f, tstart[top], S(""), S(""), 0);
+            wrote = 1;
+        }
+        if (next < n && place[order[next]] == top) {
+            if (wrote) buf_write(&b, S("\n\n"));
+            for (int k = 0; next < n && place[order[next]] == top; next += 1, k += 1) {
+                if (k > 0) buf_byte(&b, '\n');
+                fmt_def(&b, ld[order[next]]);
+            }
+            wrote = 1;
+        }
     }
-    buf_byte(&b, '\n'); // final newline
-    int oom = doc->arena && doc->arena->oom;
-    if (doc->arena) {
-        doc->arena->end = scratch_mark;
-        doc->arena->oom = 0;
-    }
+    if (wrote) buf_byte(&b, '\n');
+    int oom = a->oom;
+    a->end = scratch_mark;
+    a->oom = 0;
     return b.overflow || oom ? -1 : b.len;
 }
 

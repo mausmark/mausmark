@@ -1766,6 +1766,9 @@ TEST(custom_block_not_in_open_paragraph) { // a depth-0 paragraph is blank-
 // =============================================================================
 
 static char g_fmt_out[1 << 16];
+static char g_fmt_again[1 << 16];
+static char g_dump_a[1 << 16];
+static char g_dump_b[1 << 16];
 static char g_fmt_arena_a[1 << 19];
 static char g_fmt_arena_b[1 << 19];
 
@@ -1787,7 +1790,8 @@ static int check_fmt(const char *in, const char *expected) {
     return 0;
 }
 
-// Parse, format, re-parse, and require an identical AST (mm_ast_equal).
+// Parse, format, re-parse: the meaning must survive (equal mm_ast_dump), and
+// formatting the output again must give the same bytes -- run_format's check.
 static int check_roundtrip(const char *in) {
     String input = str_from_cstr(in);
     MmDoc *a = mm_parse(input, g_fmt_arena_a, (isize)sizeof g_fmt_arena_a, MM_DIALECT_MARKDOWN);
@@ -1795,15 +1799,28 @@ static int check_roundtrip(const char *in) {
         eprint(S("rt: parse A failed for [")); eprint_cstr(in); eprint(S("]\n"));
         return 1;
     }
-    isize fn = mm_render_fmt(a, g_fmt_out, (isize)sizeof g_fmt_out);
+    isize fn = mm_render_fmt(a, g_fmt_out, (isize)sizeof g_fmt_out - 1);
     if (fn < 0) {
         eprint(S("rt: format overflow for [")); eprint_cstr(in); eprint(S("]\n"));
         return 1;
     }
+    g_fmt_out[fn] = '\0';
     String f = {(u8 *)g_fmt_out, fn};
     MmDoc *b = mm_parse(f, g_fmt_arena_b, (isize)sizeof g_fmt_arena_b, MM_DIALECT_MARKDOWN);
-    if (!b || !mm_ast_equal(a, b)) {
-        eprint(S("ROUNDTRIP mismatch\n  in : [")); eprint_cstr(in);
+    isize da = mm_ast_dump(a, g_dump_a, (isize)sizeof g_dump_a);
+    isize db = b ? mm_ast_dump(b, g_dump_b, (isize)sizeof g_dump_b) : -1;
+    if (da < 0 || db < 0 || !str_eq((String){(u8 *)g_dump_a, da}, (String){(u8 *)g_dump_b, db})) {
+        eprint(S("ROUNDTRIP meaning changed\n  in : [")); eprint_cstr(in);
+        eprint(S("]\n  fmt: [")); eprint_cstr(g_fmt_out); eprint(S("]\n"));
+        if (da >= 0 && db >= 0) {
+            eprint(S("  dump in:\n")); eprint((String){(u8 *)g_dump_a, da});
+            eprint(S("  dump fmt:\n")); eprint((String){(u8 *)g_dump_b, db});
+        }
+        return 1;
+    }
+    isize fn2 = mm_render_fmt(b, g_fmt_again, (isize)sizeof g_fmt_again);
+    if (fn2 < 0 || !str_eq(f, (String){(u8 *)g_fmt_again, fn2})) {
+        eprint(S("ROUNDTRIP not stable\n  in : [")); eprint_cstr(in);
         eprint(S("]\n  fmt: [")); eprint_cstr(g_fmt_out); eprint(S("]\n"));
         return 1;
     }
@@ -1811,18 +1828,124 @@ static int check_roundtrip(const char *in) {
 }
 
 TEST(fmt_bullet_padded)   { return check_fmt("- a", "-   a\n"); }
-TEST(fmt_bullet_star_kept){ return check_fmt("* a", "*   a\n"); }       // bullet char preserved
+TEST(fmt_bullet_canonical){ return check_fmt("* a", "-   a\n"); }       // one bullet per depth
 TEST(fmt_ordered_padded)  { return check_fmt("1. a\n2. b", "1.  a\n2.  b\n"); }
 TEST(fmt_quote_padded)    { return check_fmt(">    a", "> a\n"); }
-TEST(fmt_emph_underscore) { return check_fmt("a _b_ c", "a _b_ c\n"); } // delimiter preserved
+TEST(fmt_emph_underscore) { return check_fmt("a _b_ c", "a *b* c\n"); } // one delimiter
 TEST(fmt_emph_star)       { return check_fmt("a *b* c", "a *b* c\n"); }
 TEST(fmt_blocks_blank_separated) { return check_fmt("# H\n\np", "# H\n\np\n"); }
 
-TEST(fmt_list_continuation_indent) { // wrapped item line indents 4 spaces
-    return check_fmt("- a\nb", "-   a\n    b\n");
+TEST(fmt_list_continuation_indent) { // wrapped at 72, continuation indents 4 spaces
+    return check_fmt("- one two three four five six seven eight nine ten eleven twelve thirteen fourteen",
+                     "-   one two three four five six seven eight nine ten eleven twelve\n"
+                     "    thirteen fourteen\n");
 }
 TEST(fmt_quote_multi_para) { // bare '>' separates the two paragraphs
     return check_fmt("> a\n>\n> b", "> a\n>\n> b\n");
+}
+
+// One case per row of the formatter.c definition table.
+TEST(fmt_wrap_joins_source_lines) { return check_fmt("a\nb  c\n\td", "a b c d\n"); }
+TEST(fmt_wrap_avoids_block_start) { // "--" at a line start could open a list or rule
+    return check_fmt("abcde abcde abcde abcde abcde abcde abcde abcde abcde abcde abcde abcde -- tail",
+                     "abcde abcde abcde abcde abcde abcde abcde abcde abcde abcde abcde\n"
+                     "abcde -- tail\n");
+}
+TEST(fmt_wrap_runs_long) { // no break inside a code span or a url
+    return check_fmt("x `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb` y",
+                     "x\n`aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb`\ny\n");
+}
+TEST(fmt_wrap_in_quote) {
+    return check_fmt("> aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn oooo",
+                     "> aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm nnnn\n"
+                     "> oooo\n");
+}
+TEST(fmt_para_start_escapes) {
+    if (check_fmt("\\# a", "\\# a\n")) return 1;
+    if (check_fmt("\\- a", "\\- a\n")) return 1;
+    return check_fmt("1986\\. a", "1986\\. a\n");
+}
+TEST(fmt_heading_atx) {
+    if (check_fmt("H\n=", "# H\n")) return 1;
+    if (check_fmt("H\n---", "## H\n")) return 1;
+    return check_fmt("### H ###", "### H\n");
+}
+TEST(fmt_heading_setext_keeps_hash) { return check_fmt("C #\n=", "C #\n===\n"); }
+TEST(fmt_hard_break) { return check_fmt("a     \nb", "a  \nb\n"); }
+TEST(fmt_code_block_blank_lines) {
+    if (check_fmt("    x\n\n    y", "    x\n\n    y\n")) return 1;
+    return check_fmt(">     x\n>\n>     y", ">     x\n>\n>     y\n");
+}
+TEST(fmt_code_first_in_item) { return check_fmt("-     code\n\n    para", "-     code\n\n    para\n"); }
+TEST(fmt_custom_first_in_item) { return check_fmt("- {\n    x\n    }", "- {\n    x\n    }\n"); }
+TEST(fmt_quote_lazy_line) { return check_fmt("> a\nb", "> a b\n"); }
+TEST(fmt_quote_empty) { return check_fmt(">", ">\n"); }
+TEST(fmt_bullets_by_depth) {
+    return check_fmt("* a\n    + b\n        * c", "-   a\n    *   b\n        -   c\n");
+}
+TEST(fmt_ordered_renumbered) {
+    return check_fmt("3. a\n3. b\n9. c", "1.  a\n2.  b\n3.  c\n");
+}
+TEST(fmt_ordered_wide_marker) {
+    return check_fmt("1. a\n1. a\n1. a\n1. a\n1. a\n1. a\n1. a\n1. a\n1. a\n1. b",
+                     "1.  a\n2.  a\n3.  a\n4.  a\n5.  a\n6.  a\n7.  a\n8.  a\n9.  a\n10. b\n");
+}
+TEST(fmt_empty_item) { return check_fmt("- a\n- \n- b", "-   a\n- \n-   b\n"); }
+TEST(fmt_loose_list) { return check_fmt("- a\n\n- b", "-   a\n\n-   b\n"); }
+TEST(fmt_tight_item_after_sublist) { // the blank line ends the sublist, list stays tight
+    return check_fmt("- a\n  - b\n\n    c\n- d", "-   a\n    *   b\n\n    c\n-   d\n");
+}
+TEST(fmt_emphasis) {
+    if (check_fmt("__a__ _b_", "**a** *b*\n")) return 1;
+    if (check_fmt("**a *b* c**", "**a _b_ c**\n")) return 1;
+    if (check_fmt("*a **b** c*", "*a __b__ c*\n")) return 1;
+    return check_fmt("**a**_b_", "**a**_b_\n"); // would merge into a run of three
+}
+TEST(fmt_code_span_padding) {
+    if (check_fmt("`a`", "`a`\n")) return 1;
+    if (check_fmt("`` a`b ``", "``a`b``\n")) return 1;
+    if (check_fmt("`` `a ``", "`` `a ``\n")) return 1;  // touches the fence
+    if (check_fmt("`  `", "`  `\n")) return 1;     // empty content
+    return check_fmt("`   `", "`   `\n");           // one space of content
+}
+TEST(fmt_inline_link_url_forms) {
+    if (check_fmt("[a](b)", "[a](b)\n")) return 1;
+    if (check_fmt("[a](<b c>)", "[a](<b c>)\n")) return 1;
+    if (check_fmt("[a](<b)c>)", "[a](<b)c>)\n")) return 1;
+    if (check_fmt("[a](<b\\>)", "[a](<b\\>)\n")) return 1;
+    return check_fmt("[a](b 'say \"hi\"')", "[a](b 'say \"hi\"')\n");
+}
+TEST(fmt_link_text_brackets) { return check_fmt("[a \\[b\\]](/u)", "[a \\[b\\]](/u)\n"); }
+TEST(fmt_shortcut_verbatim) { // the text is the label: escaping it would change the label
+    return check_fmt("(\"[C:\\ONG.W95]\")", "(\"[C:\\ONG.W95]\")\n");
+}
+TEST(fmt_shortcut_brackets_when_needed) {
+    if (check_fmt("[a][](b)\n\n[a]: /u", "[a][](b)\n\n  [a]: /u\n")) return 1;
+    if (check_fmt("[foo] \n[]", "[foo][] []\n")) return 1;
+    return check_fmt("[a \\[b\\]][]", "[a \\[b\\]][]\n");
+}
+TEST(fmt_bang_before_link) { return check_fmt("\\![foo]\n\n[foo]: /u", "\\![foo]\n\n  [foo]: /u\n"); }
+TEST(fmt_image_alt_verbatim) { return check_fmt("![a *b*](u)", "![a *b*](u)\n"); }
+TEST(fmt_html_block_verbatim) { return check_fmt("<div>\n  x\n</div>", "<div>\n  x\n</div>\n"); }
+
+// Reference definitions: lifted to the top level, after the block holding the
+// first reference; unreferenced ones after the block before them.
+TEST(fmt_def_after_first_reference) {
+    return check_fmt("[1]: /u\n\np\n\nq [a][1]\n\nr [b][1]", "p\n\nq [a][1]\n\n  [1]: /u\n\nr [b][1]\n");
+}
+TEST(fmt_def_unreferenced_stays) {
+    if (check_fmt("p\n\n[x]: /u\n\nq", "p\n\n  [x]: /u\n\nq\n")) return 1;
+    return check_fmt("[x]: /u\n\np", "  [x]: /u\n\np\n");
+}
+TEST(fmt_def_duplicate_after_winner) { // [X] is first, so it wins; [x] must stay behind it
+    return check_fmt("[X]: /2\n\np\n\nq [a][x]\n\n[x]: /1", "p\n\nq [a][x]\n\n  [X]: /2\n  [x]: /1\n");
+}
+TEST(fmt_def_out_of_quote) {
+    return check_fmt("> q [a][r]\n>\n> [r]: /u", "> q [a][r]\n\n  [r]: /u\n");
+}
+TEST(fmt_def_fields) {
+    if (check_fmt("[a]: <my url> 'say \"hi\"'\n\n[a]", "[a]\n\n  [a]: <my url> 'say \"hi\"'\n")) return 1;
+    return check_fmt("[foo]: <>\n\n[foo]", "[foo]\n\n  [foo]: <>\n");
 }
 
 TEST(rt_tight_list)        { return check_roundtrip("- a\n- b\n- c"); }
@@ -1907,7 +2030,7 @@ TEST(rt_shortcut_ref)   { return check_roundtrip("see [1] here\n\n[1]: #fn1"); }
 TEST(rt_collapsed_ref)  { return check_roundtrip("[a][]\n\n[a]: /u"); }
 TEST(rt_shortcut_in_sup){ return check_roundtrip("x<sup id=\"a\">[1]</sup>\n\n[1]: #fn1"); }
 TEST(fmt_shortcut_ref)  { return check_fmt("[1]\n\n[1]: /u", "[1]\n\n  [1]: /u\n"); }
-TEST(fmt_collapsed_ref) { return check_fmt("[a][]\n\n[a]: /u", "[a][]\n\n  [a]: /u\n"); }
+TEST(fmt_collapsed_ref) { return check_fmt("[a][]\n\n[a]: /u", "[a]\n\n  [a]: /u\n"); }
 TEST(shortcut_ref_html) {
     return check_html("see [1]\n\n[1]: #f", "<p>see <a href=\"#f\">1</a></p>");
 }
@@ -2014,7 +2137,86 @@ TEST(ast_equal_shortcut_vs_full) { // shortcut [1] != full [1][1] (different sty
     return 0;
 }
 
-TEST(fmt_hr_spaced) { return check_fmt("a\n\n---\n\nb", "a\n\n- - -\n\nb\n"); }
+TEST(fmt_hr_canonical) { return check_fmt("a\n\n- - -\n\nb", "a\n\n___\n\nb\n"); }
+
+// Inputs the node-for-node formatter got wrong or the canonical one first did:
+// CommonMark spec examples read as Markdown, and two corpus lines (a
+// Daring Fireball article, curl's wcurl.md).
+TEST(rt_former_failures) {
+    static const char *const in[] = {
+        "-\t\tfoo\n", // #6
+        "- Foo\n- * * *\n", // #60
+        "   ```\n   aaa\n    aaa\n  aaa\n   ```\n", // #132
+        "   [foo]: \n      /url  \n           'the title'  \n\n[foo]\n", // #192
+        "[Foo bar]:\n<my url>\n'title'\n\n[Foo bar]\n", // #194
+        "[foo]: /url '\ntitle\nline1\nline2\n'\n\n[foo]\n", // #195
+        "[foo]:\n/url\n\n[foo]\n", // #197
+        "[foo]: <>\n\n[foo]\n", // #199
+        ">\n", // #238
+        ">\n>  \n> \n", // #239
+        "   > > 1.  one\n>>\n>>     two\n", // #258
+        "1.     indented code\n\n   paragraph\n\n       more code\n", // #272
+        "1.      indented code\n\n   paragraph\n\n       more code\n", // #273
+        "-\n  foo\n-\n  ```\n  bar\n  ```\n-\n      baz\n", // #277
+        "- foo\n-   \n- bar\n", // #281
+        "- a\n  - b\n\n    c\n- d\n", // #318
+        "* foo\n  * bar\n\n  baz\n", // #324
+        "`  ``  `\n", // #330
+        "` `\n`  `\n", // #333
+        "[link](</my uri>)\n", // #488
+        "[a](<b)c>)\n", // #491
+        "[link](<foo\\>)\n", // #492
+        "[link](<foo(and(bar)>)\n", // #498
+        "[link [foo [bar]]](/uri)\n", // #511
+        "[foo [bar](/uri)](/uri)\n", // #517
+        "[foo *[bar [baz](/uri)](/uri)*](/uri)\n", // #518
+        "*foo [bar* baz]\n", // #522
+        "[link [foo [bar]]][ref]\n\n[ref]: /uri\n", // #527
+        "[foo [bar](/uri)][ref]\n\n[ref]: /uri\n", // #531
+        "[foo] \n[]\n\n[foo]: /url \"title\"\n", // #555
+        "[foo*]: /url\n\n*[foo*]\n", // #563
+        "![foo] \n[]\n\n[foo]: /url \"title\"\n", // #586
+        "\\![foo]\n\n[foo]: /url \"title\"\n", // #592
+        "Windows (\"[C:\\ONGRTLNS.W95]\"), while", // df b9
+        "**wcurl [--curl-options \\<CURL_OPTIONS\\>]... [--dry-run] [--] \\<URL\\>...**", // curl wcurl.md
+    };
+    for (isize i = 0; i < countof(in); i += 1) if (check_roundtrip(in[i])) return 1;
+    return 0;
+}
+
+// The dump sees meaning, not spelling.
+static int check_dump(const char *x, const char *y, int same) {
+    MmDoc *a = mm_parse(str_from_cstr(x), g_fmt_arena_a, (isize)sizeof g_fmt_arena_a, MM_DIALECT_MARKDOWN);
+    MmDoc *b = mm_parse(str_from_cstr(y), g_fmt_arena_b, (isize)sizeof g_fmt_arena_b, MM_DIALECT_MARKDOWN);
+    isize da = a ? mm_ast_dump(a, g_dump_a, (isize)sizeof g_dump_a) : -1;
+    isize db = b ? mm_ast_dump(b, g_dump_b, (isize)sizeof g_dump_b) : -1;
+    if (da < 0 || db < 0) { eprint(S("dump failed\n")); return 1; }
+    if (str_eq((String){(u8 *)g_dump_a, da}, (String){(u8 *)g_dump_b, db}) == same) return 0;
+    eprint(same ? S("DUMP differs for [") : S("DUMP equal for ["));
+    eprint_cstr(x); eprint(S("] vs [")); eprint_cstr(y); eprint(S("]\n"));
+    eprint((String){(u8 *)g_dump_a, da});
+    return 1;
+}
+TEST(dump_ignores_spelling) {
+    if (check_dump("*a* __b__", "_a_ **b**", 1)) return 1;
+    if (check_dump("* a\n* b", "- a\n+ b", 1)) return 1;
+    if (check_dump("H\n=", "# H #", 1)) return 1;
+    if (check_dump("a\nb *c\nd*", "a b *c d*", 1)) return 1;
+    if (check_dump("a  \nb", "a     \nb", 1)) return 1;
+    if (check_dump("[a][]\n\n[a]: /u", "[a]\n\n[a]: /u", 1)) return 1;
+    if (check_dump("[r]: /u\n\np [a][r]", "p [a][r]\n\n  [r]: /u", 1)) return 1;
+    return check_dump("> a\nb", "> a\n> b", 1);
+}
+TEST(dump_sees_meaning) {
+    if (check_dump("- a\n- b", "- a\n\n- b", 0)) return 1;   // tight vs loose
+    if (check_dump("[a](/u)", "[a](/v)", 0)) return 1;
+    if (check_dump("# a", "## a", 0)) return 1;
+    if (check_dump("    x", "    y", 0)) return 1;
+    if (check_dump("*a*", "**a**", 0)) return 1;
+    if (check_dump("a\\*b", "a*b*", 0)) return 1;
+    if (check_dump("[x]: /1\n[x]: /2", "[x]: /2\n[x]: /1", 0)) return 1; // who wins
+    return check_dump("1. a", "- a", 0);
+}
 
 TEST(ast_equal_detects_change) { // a corrupted re-parse must be caught
     String ia = S("hello *world*");
@@ -2148,8 +2350,8 @@ TEST(link_title_empty_vs_absent) {
     return check_html("[g]: h \"\"\n\n[g]", "<p><a href=\"h\" title=\"\">g</a></p>");
 }
 
-// The formatter must round-trip it, or run_format's mm_ast_equal assertion fires
-// on any document with an empty title.
+// The formatter must keep it, or run_format's check fires on any document with
+// an empty title.
 TEST(fmt_link_title_empty) {
     return check_fmt("[a](b \"\") and [c](d)", "[a](b \"\") and [c](d)\n");
 }
@@ -3794,7 +3996,7 @@ int run_all_tests(void) {
 
     // Format renderer + round-trip
     failed += test_fmt_bullet_padded();
-    failed += test_fmt_bullet_star_kept();
+    failed += test_fmt_bullet_canonical();
     failed += test_fmt_ordered_padded();
     failed += test_fmt_quote_padded();
     failed += test_fmt_emph_underscore();
@@ -3802,6 +4004,39 @@ int run_all_tests(void) {
     failed += test_fmt_blocks_blank_separated();
     failed += test_fmt_list_continuation_indent();
     failed += test_fmt_quote_multi_para();
+    failed += test_fmt_wrap_joins_source_lines();
+    failed += test_fmt_wrap_avoids_block_start();
+    failed += test_fmt_wrap_runs_long();
+    failed += test_fmt_wrap_in_quote();
+    failed += test_fmt_para_start_escapes();
+    failed += test_fmt_heading_atx();
+    failed += test_fmt_heading_setext_keeps_hash();
+    failed += test_fmt_hard_break();
+    failed += test_fmt_code_block_blank_lines();
+    failed += test_fmt_code_first_in_item();
+    failed += test_fmt_custom_first_in_item();
+    failed += test_fmt_quote_lazy_line();
+    failed += test_fmt_quote_empty();
+    failed += test_fmt_bullets_by_depth();
+    failed += test_fmt_ordered_renumbered();
+    failed += test_fmt_ordered_wide_marker();
+    failed += test_fmt_empty_item();
+    failed += test_fmt_loose_list();
+    failed += test_fmt_tight_item_after_sublist();
+    failed += test_fmt_emphasis();
+    failed += test_fmt_code_span_padding();
+    failed += test_fmt_inline_link_url_forms();
+    failed += test_fmt_link_text_brackets();
+    failed += test_fmt_shortcut_verbatim();
+    failed += test_fmt_shortcut_brackets_when_needed();
+    failed += test_fmt_bang_before_link();
+    failed += test_fmt_image_alt_verbatim();
+    failed += test_fmt_html_block_verbatim();
+    failed += test_fmt_def_after_first_reference();
+    failed += test_fmt_def_unreferenced_stays();
+    failed += test_fmt_def_duplicate_after_winner();
+    failed += test_fmt_def_out_of_quote();
+    failed += test_fmt_def_fields();
     failed += test_rt_tight_list();
     failed += test_rt_loose_list();
     failed += test_rt_tight_list_sublist();
@@ -3859,7 +4094,10 @@ int run_all_tests(void) {
     failed += test_undef_full_ref_html();
     failed += test_undef_collapsed_ref_html();
     failed += test_ast_equal_shortcut_vs_full();
-    failed += test_fmt_hr_spaced();
+    failed += test_fmt_hr_canonical();
+    failed += test_rt_former_failures();
+    failed += test_dump_ignores_spelling();
+    failed += test_dump_sees_meaning();
     failed += test_ast_equal_detects_change();
 
     // Documented-rule gap tests (Gruber Markdown docs)

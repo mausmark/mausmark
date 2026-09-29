@@ -23,6 +23,7 @@ unit; WASM targets generate the shared ABI definitions first.
 ./build.sh test
 ./build.sh spec
 ./build.sh golden [--update]
+./build.sh fmt-check [file|dir ...]
 ./build.sh bench [input-file]
 ./build.sh cli
 ./build.sh wasm
