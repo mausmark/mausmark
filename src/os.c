@@ -2,6 +2,7 @@
 // resolve to libSystem's syscall wrappers (raw syscalls are unsupported on
 // darwin); no other libc functions are used anywhere in the project.
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <errno.h>
@@ -46,6 +47,17 @@ File os_open_read(String path) {
 
 File os_create(String path) {
     return os_open_flags(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+}
+
+String os_map_read(File f) {
+    String s = {0};
+    struct stat st;
+    if (fstat(file_fd(f), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) return s;
+    void *p = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, file_fd(f), 0);
+    if (p == MAP_FAILED) return s;
+    s.data = p;
+    s.len = (isize)st.st_size;
+    return s;
 }
 
 isize os_read(File f, u8 *buf, isize cap) {

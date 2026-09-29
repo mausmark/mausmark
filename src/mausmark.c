@@ -15,32 +15,21 @@ static void eprint(String s) { os_write(OS_STDERR, s); }
 // OS-layer decision (this is the syscall boundary; the core stays freestanding).
 // The arena is one anonymous mmap reservation sized for the worst-case AST
 // blowup: pages commit lazily on first touch, so physical memory tracks what
-// the parse actually allocates, not the reservation. The reservation is held
-// across calls and only grown (never unmapped mid-run); after each call its
-// pages are decommitted so RSS drops without giving up the address space. A
-// repeated caller therefore pays at most one mmap. Callers wanting a
+// the parse actually allocates, not the reservation. Callers wanting a
 // fixed/no-syscall buffer can use mm_parse + mm_render_html with their own
-// arena directly. Not reentrant (single reservation); the CLI is single-threaded.
+// arena directly. The CLI calls this once and exits, so the arena is neither
+// unmapped nor decommitted: a MADV_FREE over the reservation was ~10% of a
+// 1.2 MB run and does nothing process exit doesn't.
 isize mm_to_html(String input, char *output, isize output_len, MmHtmlMode mode, MmDialect dialect) {
-    static void *g_arena;
-    static isize g_arena_size;
     // Worst case is node-dense input (one ~3-node line per few bytes), well
     // above the ~5.4x blowup of prose; 128x covers it. Address space is cheap.
     isize floor_size = 64 * 1024 * 1024;
     isize need = input.len * 128 + (64 * 1024);
     if (need < floor_size) need = floor_size;
-
-    if (g_arena_size < need) {
-        if (g_arena) os_free(g_arena, g_arena_size); // grow: rare, at startup
-        g_arena = os_alloc(need);
-        g_arena_size = g_arena ? need : 0;
-    }
-    if (!g_arena) return -1;
-
-    MmDoc *doc = mm_parse(input, g_arena, g_arena_size, dialect);
-    isize len = doc ? mm_render_html(doc, output, output_len, mode) : -1;
-    os_decommit(g_arena, g_arena_size); // release pages, keep the reservation
-    return len;
+    void *arena = os_alloc(need);
+    if (!arena) return -1;
+    MmDoc *doc = mm_parse(input, arena, need, dialect);
+    return doc ? mm_render_html(doc, output, output_len, mode) : -1;
 }
 
 // Read an entire stream into one large reservation: pages commit lazily on
@@ -69,6 +58,23 @@ static isize read_all(File f, u8 **out) {
     return n;
 }
 
+// A named regular file is mapped rather than read: no copy into fresh pages and
+// no fault per page of them. An exact-size read-only mapping is enough because
+// the core never touches a byte outside [data, data + len) and never writes the
+// input. stdin keeps read(): a redirected file's offset need not be 0, and a
+// pipe cannot be mapped.
+static isize load_input(String path, File f, u8 **out) {
+    if (path.len) {
+        String m = os_map_read(f);
+        if (m.len > INPUT_CAP) return -1;
+        if (m.len > 0) {
+            *out = m.data;
+            return m.len;
+        }
+    }
+    return read_all(f, out);
+}
+
 // `format` subcommand: parse, re-emit as canonical Markdown, then re-parse the
 // output and require an identical AST. A mismatch is treated as a bug — nothing
 // is written and the process exits non-zero.
@@ -87,7 +93,7 @@ static int run_format(String prog, String path, MmDialect dialect) {
         return 1;
     }
     u8 *src = NULL;
-    isize n = read_all(f, &src);
+    isize n = load_input(path, f, &src);
     if (path.len) os_close(f);
     if (n < 0) {
         eprint(prog);
@@ -197,7 +203,7 @@ int main(int argc, char **argv) {
     }
 
     u8 *src = NULL;
-    isize n = read_all(f, &src);
+    isize n = load_input(path, f, &src);
     if (path.len) os_close(f);
     if (n < 0) {
         eprint(prog);

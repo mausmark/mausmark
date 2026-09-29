@@ -23,6 +23,9 @@ static inline b32 file_valid(File f) { return f.v != 0; }
 File  os_open_read(String path);           // invalid handle on failure
 File  os_create(String path);              // create/truncate for writing
 isize os_read(File f, u8 *buf, isize cap); // 0 = EOF, -1 = error
+// Whole regular file, mapped read-only; stays valid after os_close. {0} when f
+// is not a regular file, is empty, or the map fails -- fall back to os_read.
+String os_map_read(File f);
 b32   os_write(File f, String s);          // writes all of s or returns 0
 void  os_close(File f);
 

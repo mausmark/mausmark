@@ -72,7 +72,7 @@ WASM_WARN="-Wall -Wextra"
 # runtime. `nm -j` keeps the symbol list consistent between Mach-O and ELF.
 check_nolibc() {
     [ "${SANITIZE:-0}" = "1" ] && return 0 # sanitizer runtimes pull in libc
-    bad=$(nm -u -j "$1" | grep -vE '^(_?(read|write|open|close|mmap|munmap|madvise|memcpy|memset|bzero)|___error|__errno_location|_{2,3}stack_chk_(fail|guard)|_ITM_(deregister|register)TMCloneTable|__cxa_finalize|__gmon_start__|__libc_start_main)(@.*)?$') || true
+    bad=$(nm -u -j "$1" | grep -vE '^(_?(read|write|open|close|fstat|mmap|munmap|madvise|memcpy|memset|bzero)|___error|__errno_location|_{2,3}stack_chk_(fail|guard)|_ITM_(deregister|register)TMCloneTable|__cxa_finalize|__gmon_start__|__libc_start_main)(@.*)?$') || true
     if [ -n "$bad" ]; then
         echo "$1: unexpected libc symbols:" >&2
         echo "$bad" >&2
