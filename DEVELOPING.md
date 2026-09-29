@@ -299,6 +299,14 @@ second bitmap for every document to carry.
     Design their UTF-8 recognition, indentation/continuation, and formatter
     round-trip together; neither the Markdown nor CommonMark dialect accepts
     them as list markers today.
+-   Markdown dialect: a `"` inside a link title, escaped or bare, stops both
+    the inline link and the reference definition from parsing; the source
+    comes out as literal text. Markdown.pl 1.0.2b7 links all of them:
+    `[x](/a_b "t\"q")` and `[x]: /a_b "t\"q"` give `title="t\&quot;q"`
+    (backslash kept), `[x](/a_b "t"q")` gives `title="t&quot;q"` (the last
+    quote closes). `--cm` already matches cmark (`t&quot;q` for the escaped
+    form, literal text for the bare one). Decide whether to keep the backslash
+    as Markdown.pl does or drop it as cmark does.
 
 ### Performance
 

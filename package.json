@@ -1,6 +1,6 @@
 {
   "name": "mausmark",
-  "version": "0.1.0-alpha.2",
+  "version": "0.2.0",
   "description": "A fast, dependency-free Markdown parser compiled to WebAssembly",
   "type": "module",
   "exports": {
@@ -13,6 +13,7 @@
   },
   "files": [
     "dist",
+    "dom-example.js",
     "README.md",
     "LICENSE"
   ],
@@ -24,9 +25,7 @@
     "test:package": "node --test test/npm-package.test.mjs",
     "test:types": "tsc -p tsconfig.test.json --noEmit",
     "test": "npm run build && npm run test:package && npm run test:types",
-    "prepack": "npm test",
-    "prepublishOnly": "node -e \"if (process.env.npm_config_tag !== 'alpha') { console.error('Refusing to publish without the alpha dist-tag. Use npm run publish:alpha.'); process.exit(1) }\"",
-    "publish:alpha": "npm publish --tag alpha --access public"
+    "prepack": "npm test"
   },
   "engines": {
     "node": ">=22.14"

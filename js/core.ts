@@ -1,12 +1,17 @@
 import { ABI_VERSION, Dialect, Join, NODE_SIZE, NODE_TYPE_MAX, NodeLayout, NodeType } from './abi.js';
-import type { Dialect as DialectValue, NodeType as NodeKind, ReferenceStyle as RefStyle } from './abi.js';
+import type { ReferenceStyle } from './abi.js';
 export { ABI_VERSION, Dialect, HtmlMode, Join, ListFlags, NODE_SIZE, NODE_TYPE_MAX, NodeLayout, NodeType, ReferenceStyle } from './abi.js';
 
+/** The raw, unresolved fields of a LINK, IMAGE or REF_DEF. An absent field is `''`. */
 export interface LinkFields {
+  /** Destination as written: backslash escapes and entities are not processed. */
   readonly url: string;
+  /** Title as written, without its quotes. */
   readonly title: string;
+  /** Reference label as written; match it against REF_DEF labels yourself. */
   readonly label: string;
-  readonly style: RefStyle;
+  /** How the link was written, and whether `label` needs a definition lookup. */
+  readonly style: ReferenceStyle;
 }
 
 const PAGE_SIZE = 64 * 1024;
@@ -37,26 +42,43 @@ function checkedAdd(left: number, right: number, message: string): number {
 }
 
 function initialArenaSize(inputLength: number): number {
-  // Most documents need far less than the old fixed 64 MiB arena.
+  // Start small; parse() doubles the arena until the document fits.
   return Math.min(MAX_ARENA_BYTES, Math.max(PAGE_SIZE, inputLength * 8 + 4096));
 }
 
-function isField(type: NodeKind): boolean {
+function isField(type: NodeType): boolean {
   return type === NodeType.URL || type === NodeType.TITLE || type === NodeType.LABEL;
 }
 
-/** An immutable JS-owned snapshot of a parsed mausmark AST. */
+/**
+ * An immutable JS-owned snapshot of a parsed mausmark AST. Nodes are integer
+ * indexes into a preorder table; the root is node `0`.
+ */
 export interface MausmarkDocument {
+  /** Number of nodes; valid indexes are `0` to `nodeCount - 1`. */
   readonly nodeCount: number;
-  type(index: number): NodeKind;
+  /** The node's kind. */
+  type(index: number): NodeType;
+  /**
+   * Type-specific value: the heading level on HEADING, the `ReferenceStyle` on
+   * LINK and IMAGE, the `Join` code on TEXT, the marker character on LIST.
+   */
   level(index: number): number;
+  /** `ListFlags` bits on LIST and LIST_ITEM. Other bits and nodes are internal. */
   flags(index: number): number;
+  /** One past the node's last descendant, which is its next sibling's index. */
   subtreeEnd(index: number): number;
+  /** UTF-8 byte offset of the node's text slice in the parsed source. */
   offset(index: number): number;
+  /** UTF-8 byte length of the node's text slice. */
   length(index: number): number;
+  /** The node's own source slice, without its children's. */
   text(index: number): string;
+  /** Direct content children, skipping the leading URL, TITLE and LABEL fields. */
   children(index: number): Iterable<number>;
+  /** The node's text chunks joined with their `Join` codes; not recursive. */
   joinedText(index: number): string;
+  /** Raw link fields of a LINK, IMAGE or REF_DEF; throws for other nodes. */
   link(index: number): LinkFields;
 }
 
@@ -78,9 +100,9 @@ class PackedDocument implements MausmarkDocument {
     return this.#nodeCount;
   }
 
-  type(index: number): NodeKind {
+  type(index: number): NodeType {
     this.checkIndex(index);
-    return this.#view.getUint8(index * NODE_SIZE + NodeLayout.TYPE) as NodeKind;
+    return this.#view.getUint8(index * NODE_SIZE + NodeLayout.TYPE) as NodeType;
   }
 
   level(index: number): number {
@@ -157,7 +179,7 @@ class PackedDocument implements MausmarkDocument {
       else if (this.type(child) === NodeType.TITLE) title = this.joinedText(child);
       else label = this.joinedText(child);
     }
-    return { url, title, label, style: this.level(index) as RefStyle };
+    return { url, title, label, style: this.level(index) as ReferenceStyle };
   }
 
   private checkIndex(index: number): void {
@@ -194,7 +216,8 @@ class PackedDocument implements MausmarkDocument {
 
 /** A synchronously usable parser after its WASM module has initialized. */
 export interface MausmarkParser {
-  parse(markdown: string, dialect?: DialectValue): MausmarkDocument;
+  /** Parse `markdown`, written in `dialect` (default `Dialect.MARKDOWN`). */
+  parse(markdown: string, dialect?: Dialect): MausmarkDocument;
 }
 
 class WasmParser implements MausmarkParser {
@@ -204,7 +227,7 @@ class WasmParser implements MausmarkParser {
     this.#wasm = wasm;
   }
 
-  parse(markdown: string, dialect: DialectValue = Dialect.MARKDOWN): MausmarkDocument {
+  parse(markdown: string, dialect: Dialect = Dialect.MARKDOWN): MausmarkDocument {
     if (typeof markdown !== 'string') throw new TypeError('mausmark: markdown must be a string');
     const source = new TextEncoder().encode(markdown);
     if (source.byteLength > MAX_INPUT_BYTES) {
