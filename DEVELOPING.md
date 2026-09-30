@@ -364,7 +364,40 @@ Tried with no gain; don't retry without a new mechanism:
     generated from llvm-cov branch bias (≥98% one way in every run, both
     dialects) were −1% to −6%.
 -   `-O3`, `-mllvm -inline-threshold=500` or `=2000`, `-fno-jump-tables`.
+-   Retaining the first newline found by `resolve_segs` in `Parser`, then
+    branching in `emit_text_lines` to reuse it before falling back to
+    `bits_next`. Against the bitmap-cursor version of text emission, ten paired
+    layouts (alternating candidate/reference run order, full parse timing with
+    `bench_ast_batch`) gave Markdown AST throughput deltas of −0.46% prose,
+    −1.39% wrapped, −0.25% curl and −0.09% tldr; CommonMark was +0.23%, −1.38%,
+    −0.31% and −0.70%. None won 8/10 pairs. Duplicate work exists, but adding
+    this per-run branch and state did not produce a gain (2026-09-30).
 -   Folding a quoted line's soft break into the next line's chunk instead of a
     zero-length `MM_JOIN_NL` chunk. It had 27% fewer nodes on a quote-heavy
     article and was −0.4% to −1.9% to AST: the pending-join bookkeeping in every
     flush costs more than the node stores it removes.
+
+`STATS=1 ./build.sh bench-ast-batch --stats <files|--list=...>` also reports
+text-run shapes and first-newline lookups that repeat leaf classification.
+These are event counts, not timing attribution. In the Markdown dialect:
+
+| Input | Text runs | Single-line leaf | No cut | One cut | Multiple cuts | Repeated first newline |
+|---|---:|---:|---:|---:|---:|---:|
+| wrapped Moby-Dick | 3,820 | 1,477 | 342 | 373 | 1,628 | 1,867 |
+| curl | 53,728 | 20,264 | 17,058 | 9,726 | 6,673 | 11,250 |
+| tldr | 55,979 | 35,868 | 13,128 | 6,983 | 0 | 5,227 |
+
+The cut buckets describe the bounded zero-copy batching path only; seven curl
+runs use the general path. The repeat count is a subset of cut-bearing runs,
+not another run category. `BENCH_STATS` adds the classification offset and
+counters only to counting builds; normal builds carry neither.
+
+The zero-copy emitter now writes the optional pre-newline text node once, then
+writes every post-newline node unconditionally (including empty join nodes).
+For one cut it writes the second node directly, without setting up the bitmap
+cursor. Ten paired layouts against the preceding conditional-store emitter
+(full `bench_ast_batch` parse timing, alternating candidate/reference run
+order) gave +2.74% Markdown and +5.24% CommonMark on wrapped Moby-Dick
+(8/10 and 10/10 wins). Markdown prose was +0.68% (7/10); curl and tldr
+were near flat in both dialects. A version without the one-cut case slowed
+short-document workloads, where one-cut runs dominate (2026-09-30).

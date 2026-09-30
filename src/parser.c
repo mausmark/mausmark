@@ -823,6 +823,9 @@ typedef struct {
     // walking its bytes. Indexes `doc`, so it is usable only on the zero-copy
     // path -- see next_line_end.
     const u64 *nl;
+#ifdef BENCH_STATS
+    isize first_nl;        // first newline already found by leaf classification
+#endif
     int multiline;        // this leaf spans more than one source line
     int ws_at_nl;         // some line end in this leaf has whitespace before it
     int no_inner_link;    // resolving link text: images form, links do not
@@ -1960,10 +1963,11 @@ static inline isize next_line_end(const Parser *p, const u8 *D, isize s, isize e
 // boundary -- so the join gets a zero-length chunk of its own, the same shape a
 // code span's blank interior line takes.
 static void emit_text_lines(Parser *p, const u8 *D, isize ro, isize re) {
+    BSTAT(text_runs, 1);
     // A leaf on one source line has nothing to cut, and resolve_segs already
     // established that for the whole leaf. Answering it here would re-scan the
     // run for every construct boundary it contains.
-    if (!p->multiline) { (void)D; emit_slice(p, ro, re, MM_JOIN_NONE); return; }
+    if (!p->multiline) { BSTAT(text_single, 1); (void)D; emit_slice(p, ro, re, MM_JOIN_NONE); return; }
     // Batched emit. The node count is exact once the line ends are known -- one
     // per cut, plus the first piece when it is not empty -- so the whole run
     // comes from one arena reservation and one pass of plain stores instead of
@@ -1996,33 +2000,56 @@ static void emit_text_lines(Parser *p, const u8 *D, isize ro, isize re) {
         // the queries are where this loop's cost is -- but not in the sweep
         // specifically, and not in a way that collecting removes.
         isize first = bits_next(p->nl, ro, re);
-        if (first >= re) { emit_slice(p, ro, re, MM_JOIN_NONE); return; }
+        BSTAT(text_first_repeat, first < re && first == p->first_nl);
+        if (first >= re) { BSTAT(text_no_cut, 1); emit_slice(p, ro, re, MM_JOIN_NONE); return; }
         {
             Emit *e = p->e;
             isize cuts = bits_count(p->nl, ro, re);
+            BSTAT(text_one_cut, cuts == 1);
+            BSTAT(text_many_cuts, cuts > 1);
+            BSTAT(text_cuts, cuts);
+            BSTAT(text_cut_bytes, re - ro);
             isize count = cuts + (first > ro ? 1 : 0);
             MmNode *out = arena_alloc_nozero(e->a, count * (isize)sizeof(MmNode));
             if (out) {
-                isize at = 0, start = ro, i = first;
+                isize at = 0;
                 i32 index = (i32)e->n;
-                u8 join = MM_JOIN_NONE;
                 // This is the path every soft-wrapped paragraph takes, so the
                 // fact has to be stamped here too and not only in emit_one.
                 i16 fact = text_aux(p, (u8)MM_NODE_TEXT);
+                // Only the first piece can be omitted: if the run starts at a
+                // newline there is no pre-break text. Every later piece needs a
+                // node, even when empty, to carry its MM_JOIN_NL.
+                if (first > ro) {
+                    out[at++] = (MmNode){.type = (u8)MM_NODE_TEXT, .level = MM_JOIN_NONE,
+                                         .aux = fact, .skip = ++index,
+                                         .text_off = (u32)((p->gd + ro) - e->doc),
+                                         .text_len = (u16)(first - ro)};
+                }
+                if (cuts == 1) {
+                    out[at++] = (MmNode){.type = (u8)MM_NODE_TEXT, .level = MM_JOIN_NL,
+                                         .aux = fact, .skip = ++index,
+                                         .text_off = (u32)((p->gd + first + 1) - e->doc),
+                                         .text_len = (u16)(re - first - 1)};
+                    e->n += at;
+                    return;
+                }
+                // Walk set bits from the current word instead of restarting
+                // bits_next (mask, limit and word lookup) at every line end.
+                isize i = first, word = first >> 6, word_end = (re + 63) >> 6;
+                u64 pending = p->nl[word] & (~0ULL << (first & 63));
                 for (;;) {
-                    if (i > start || join != MM_JOIN_NONE) {
-                        // Same offset arithmetic as emit_one: a piece is a slice
-                        // of the inline run store, which the zero-copy path makes the
-                        // document itself.
-                        out[at++] = (MmNode){.type = (u8)MM_NODE_TEXT, .level = join,
-                                             .aux = fact, .skip = ++index,
-                                             .text_off = (u32)((p->gd + start) - e->doc),
-                                             .text_len = (u16)(i > start ? i - start : 0)};
-                    }
+                    isize start = i + 1;
+                    pending &= pending - 1;
+                    while (!pending && ++word < word_end) pending = p->nl[word];
+                    i = pending ? (word << 6) + __builtin_ctzll(pending) : re;
+                    if (i > re) i = re;
+                    // The zero-copy path's store is always the document itself.
+                    out[at++] = (MmNode){.type = (u8)MM_NODE_TEXT, .level = MM_JOIN_NL,
+                                         .aux = fact, .skip = ++index,
+                                         .text_off = (u32)((p->gd + start) - e->doc),
+                                         .text_len = (u16)(i - start)};
                     if (i >= re) break;
-                    join = MM_JOIN_NL;
-                    start = i + 1;
-                    i = bits_next(p->nl, start, re);
                 }
                 e->n += at;
                 return;
@@ -3571,6 +3598,9 @@ static void resolve_segs(Emit *e, MmNode *node, String input, const Seg *segs, i
             pp.arena = a;
             pp.nl = nl;
             pp.multiline = nl && bits_next(nl, lo, hi) < hi;
+#ifdef BENCH_STATS
+            pp.first_nl = nl ? bits_next(nl, lo, hi) : hi;
+#endif
             pp.ws_at_nl = ws_at_nl;
             pp.allow_break = allow_break && ws_at_nl &&
                              range_has_hard_break(input.data, wsnl, lo, hi);
@@ -3685,6 +3715,9 @@ static void resolve_segs(Emit *e, MmNode *node, String input, const Seg *segs, i
     pp.segs = copied ? segs + s0 : NULL;
     pp.nseg = copied ? nseg : 0;
     pp.nl = nl;
+#ifdef BENCH_STATS
+    pp.first_nl = nl ? bits_next(nl, lo, hi) : hi;
+#endif
     pp.multiline = multiline;
     pp.ws_at_nl = ws_at_nl;
     resolve_tokens(&pp, node, g, dl->inline_mask);

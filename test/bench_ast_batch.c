@@ -187,6 +187,17 @@ int main(int argc, char **argv) {
                (unsigned long long)g_bstat.link_labels,
                (unsigned long long)g_bstat.link_plain,
                (unsigned long long)g_bstat.link_plain_bytes);
+        printf("text runs: %llu total, %llu single-line leaf, %llu no cut, "
+               "%llu one cut, %llu multiple cuts; %llu cuts across %llu bytes; "
+               "%llu first-newline queries repeat leaf classification\n",
+               (unsigned long long)g_bstat.text_runs,
+               (unsigned long long)g_bstat.text_single,
+               (unsigned long long)g_bstat.text_no_cut,
+               (unsigned long long)g_bstat.text_one_cut,
+               (unsigned long long)g_bstat.text_many_cuts,
+               (unsigned long long)g_bstat.text_cuts,
+               (unsigned long long)g_bstat.text_cut_bytes,
+               (unsigned long long)g_bstat.text_first_repeat);
         return 0;
 #else
         fprintf(stderr, "--stats requires STATS=1\n");
