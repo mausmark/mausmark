@@ -93,7 +93,7 @@ function setup(mod, bytes) {
 // Node count for the bytes/node column: one parse, read outside any timing. The
 // MmDoc header is two i32 on wasm32 (nodes pointer, node count) and that is all.
 function nodeCount(mod, s) {
-    const h = mod.mm_parse_dom(s.inPtr, s.inLen, s.pPtr, s.pSize);
+    const h = mod.mm_parse_dom(s.inPtr, s.inLen, s.pPtr, s.pSize, 0);
     return h < 0 ? -1 : new Int32Array(mod.memory.buffer, h, 2)[1];
 }
 
@@ -101,7 +101,7 @@ const median = xs => { const a = [...xs].sort((x, y) => x - y); return a[a.lengt
 
 const runner = (mod, s) => n => {
     const t0 = performance.now();
-    for (let i = 0; i < n; i++) mod.mm_parse_dom(s.inPtr, s.inLen, s.pPtr, s.pSize);
+    for (let i = 0; i < n; i++) mod.mm_parse_dom(s.inPtr, s.inLen, s.pPtr, s.pSize, 0);
     return (performance.now() - t0) / 1000;
 };
 

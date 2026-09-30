@@ -29,6 +29,7 @@ unit; WASM targets generate the shared ABI definitions first.
 ./build.sh wasm
 ./build.sh wasm-core
 ./build.sh wasm-check
+./build.sh bench-wasm-build [file.md|dir ...]
 ./build.sh codegen
 npm test
 ```
@@ -53,6 +54,15 @@ always emits Markdown.
 
 `wasm` builds the browser demo artifact at `web/mausmark.wasm`.
 `wasm-core` builds the AST-only npm artifact at `dist/mausmark.wasm`.
+`bench-wasm-build` builds temporary SIMD AST-only WASM binaries at `-Oz`,
+`-O2`, and `-O3` and reports their byte sizes and Markdown/CommonMark parse
+throughput. It defaults to `mobydick.md` and `mobydick-hard.md`; directories
+expand to their immediate `.md` files. Node is required and Bun is measured
+too when installed. Each runtime/optimization/dialect combination gets a
+fresh process; timing covers only `mm_parse_dom` with input and arena already
+in WASM memory (not module startup or the JS package API). Ratios compare
+dialects and optimization levels within one runtime and fixture. The temporary
+binaries are removed on exit; this does not change `dist/` or `web/`.
 
 The full gate is what CI runs, and all five steps matter:
 

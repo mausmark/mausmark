@@ -26,13 +26,13 @@ setup_wasm_tools() {
     fi
 }
 
-# Every WASM target shares the same compiler and linker flags; only SIMD and
-# the AST-only define differ between variants.
+# Every WASM target shares the same compiler and linker flags; only SIMD, the
+# AST-only define, and (for the build benchmark) optimization differ.
 compile_wasm() {
     output=$1
     shift
     setup_wasm_tools
-    PATH="$WASM_LD_DIR:$PATH" "$WASM_CC" -O2 $WASM_WARN -Isrc \
+    PATH="$WASM_LD_DIR:$PATH" "$WASM_CC" "${WASM_OPT:--O2}" $WASM_WARN -Isrc \
         --target=wasm32 -nostdlib -ffreestanding -mbulk-memory \
         -Wl,--no-entry -Wl,--export=__heap_base -Wl,--strip-all \
         "$@" src/wasm.c -o "$output"
@@ -134,6 +134,17 @@ case "$cmd" in
         build_wasm_variants
         node test/bench_wasm.mjs "$@"
         ;;
+    bench-wasm-build)
+        # Compare the shipping AST-only SIMD build at three optimization levels.
+        # Keep transient binaries outside dist/ and web/; a trap removes them.
+        shift
+        bench_dir=$(mktemp -d "${TMPDIR:-/tmp}/mausmark-wasm-bench.XXXXXX")
+        trap 'rm -rf "$bench_dir"' EXIT
+        for opt in Oz O2 O3; do
+            WASM_OPT="-$opt" compile_wasm "$bench_dir/$opt.wasm" -msimd128 -DMAUSMARK_AST_ONLY
+        done
+        node benchmark/wasm-build.mjs "$bench_dir" "$@"
+        ;;
     bench-layout)
         shift
         CC="$CC" CFLAGS="$CFLAGS" ./benchmark/bench-layout.sh "$@"
@@ -215,7 +226,7 @@ case "$cmd" in
         node test/dom_equiv.mjs
         ;;
     *)
-        echo "usage: $0 [test|bench [--cm] [input-file]|bench-ast-batch [files|--list=file]|bench-wasm [--scalar|--simd|--both] [file|dir ...]|bench-layout <ref-dir> <fixture>...|spec [--failures] [--section=NAME]|golden [--update]|fmt-check [file|dir ...]|cli|debug|wasm|wasm-core|wasm-check|codegen|codegen-check]" >&2
+        echo "usage: $0 [test|bench [--cm] [input-file]|bench-ast-batch [files|--list=file]|bench-wasm [--scalar|--simd|--both] [file|dir ...]|bench-wasm-build [file|dir ...]|bench-layout <ref-dir> <fixture>...|spec [--failures] [--section=NAME]|golden [--update]|fmt-check [file|dir ...]|cli|debug|wasm|wasm-core|wasm-check|codegen|codegen-check]" >&2
         exit 2
         ;;
 esac
