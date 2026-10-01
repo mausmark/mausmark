@@ -320,6 +320,106 @@ second bitmap for every document to carry.
 
 ### Performance
 
+#### Non-PGO investigation ledger (2026-09-30)
+
+The remaining PGO gain is the target, not a promise that each source change
+must improve throughput. Preserve failed variants and use them to distinguish
+mechanisms. Current experiments use full source-to-AST batch timing and both
+dialects; ten-layout comparisons alternate candidate/reference run order.
+Experimental parsers, scripts and raw JSON results were kept outside the repo in
+the session's temporary directory; they were gone by 2026-10-01, so re-checks
+start from rebuilt prototypes. No experimental compiler flags are enabled in
+shipping builds.
+
+- [x] **Separate inlining from placement.** With the held-out Pro Git profile,
+  disable inliner cost-benefit analysis and set hot/local-hot thresholds to 225:
+  most PGO gains remain (+23%/+35% Markdown prose/wrapped in a three-pair screen).
+  Disable probability-driven machine block placement: the gains largely vanish.
+  Also measure the non-PGO no-placement control, which itself loses throughput.
+  This implicates placement and its interactions, not an exact additive cost
+  attribution. It does not isolate profile effects on earlier optimization passes.
+- [x] **Inline the whole resolver only at blank-line paragraph completion.**
+  An always-inline, flatten wrapper gives Markdown +0.48% prose, −1.97% wrapped,
+  −0.56% curl, +0.34% tldr; CommonMark +1.21%, −5.30%, −0.15%, −0.40%.
+  Flattening is broader than PGO's selective inlining; reject this variant,
+  not the entire call-site specialization hypothesis.
+- [x] **Inline only the plain-text resolver at that call site.** Keep token
+  resolution out of line: Markdown +0.96%, −0.36%, −0.28%, +0.40%; CommonMark
+  +0.24%, −3.27%, −0.59%, −1.75% (prose/wrapped/curl/tldr). Thus this simple
+  split alone is insufficient; moving plain code into the caller does not
+  reproduce the profile-driven layout.
+- [x] **Outline fence content processing.** Markdown −1.63%, −2.40%, +0.17%,
+  +0.11%; CommonMark −1.43%, −5.18%, −0.02%, −0.22%. A smaller line loop alone
+  is not sufficient.
+- [x] **Combine fence and HTML outlining.** Markdown −2.81%, −2.94%, −0.28%,
+  +0.32%; CommonMark −0.23%, −0.67%, −0.19%, −0.61%. No useful combination yet.
+- [x] **Try different placement/tail-duplication heuristics without a profile.**
+  Extended-TSP placement with `ext-tsp-apply-without-profile` hurts prose and
+  wrapped text in the three-pair screen. Raising `tail-dup-placement-threshold`
+  to 16 initially looked promising on CommonMark wrapped (+8.8%), but ten-layout
+  validation gives −0.17% (4/10): do not treat the screening result as established.
+  The same validation gives Markdown wrapped +3.38% (8/10), but Markdown tldr
+  −1.52% (2/10). Keep this as a clue about join-block duplication, not a build flag.
+- [x] **Shorten the ordinary-content route after indentation handling.** First
+  try an ASCII-letter gate, then a 256-byte block-initial classifier that skips
+  fence/HTML/reference/thematic/list recognizers on non-marker bytes. Preserve
+  setext lookahead, open block handling and container precedence. Retain the
+  classifier: Markdown prose +5.45% (10/10), wrapped +5.31% (8/10), curl +0.69%
+  (9/10), tldr +0.40% (6/10); CommonMark +3.43% (10/10), +3.49% (8/10), +0.38%
+  (6/10), +2.44% (8/10). Expanded tests find Pro Git +3.51%/+1.82% (8/10 each)
+  and short curl +2.20%/+1.43% (8/10, 9/10). Container/code subsets have no
+  established regression. Tldr varies between sweeps; do not claim its gain.
+  Node SIMD WASM five-pair checks show mostly neutral/small positive results:
+  Markdown prose +1.87% (5/5), wrapped approximately flat; CommonMark prose
+  +1.16% (5/5), wrapped +1.91% (4/5). The first Pro Git chapter regresses
+  −1.27% in CommonMark (0/5), while summed per-file times over all English
+  chapters have noisy positive medians (+1.40% Markdown, +1.25% CommonMark,
+  three pairs, 2/3 each). Keep this per-document caveat, not a universal WASM
+  speedup claim. Native/WASM/package/spec/golden gates pass; 2,048 generated
+  byte-prefix/context cases and real corpus AST hashes match in both dialects
+  (2026-10-01).
+  Follow-up on `~/projects/mausmark-corpora/df/b1.md` through
+  `b10.md`: Markdown batch +1.75% (10/10 layouts); nine individual articles
+  gain +1.38% to +4.03% with at least 8/10 wins, b9 is flat (+0.06%, 5/10).
+  CommonMark batch +0.83% (8/10); individual gains range +0.08% to +2.85%,
+  with b2/b3/b4/b7/b10 winning at least 8/10. All article AST hashes match.
+  Individual comparisons use the harness's higher-resolution us/doc output,
+  not its rounded ms/batch output. An initial article sweep had a recording
+  indentation error; its incomplete pairs were discarded and the entire sweep
+  rerun. Raw paired results are in `bench-ordinary-table-articles.json` in the
+  session temporary directory.
+- [ ] Identify which hot join blocks PGO duplicates/reorders; compare machine
+  code with default and raised tail-duplication thresholds before changing source.
+  Then duplicate in source only the blocks the wrapped path runs, leaving the
+  ones tldr runs at the default: the aim is the Markdown wrapped +3.38% without
+  the tldr −1.52%.
+- [ ] **Re-validate forcing `parse_html_block` out of line.** Ten paired layouts
+  gave Markdown +0.46% prose (5/10), +3.15% wrapped (7/10), +1.26% curl (7/10),
+  +1.09% tldr (8/10); CommonMark +0.93% (8/10), +0.80% (6/10), +1.26% (7/10),
+  +0.19% (5/10). AST hashes matched in both dialects. No cell lost; the
+  prototype was removed for falling short of PGO, not for a regression.
+  Moby-Dick contains no `<`, so the wrapped +3.15% is a `parse_doc` layout
+  effect, on the same fixture and of the same size as the tail-duplication
+  +3.38%: check whether both move the same blocks, and measure them together.
+  Add the article row; seven of its ten articles have line-initial HTML.
+- [ ] Extract or duplicate a compact paragraph continuation/completion path,
+  targeting those blocks rather than reducing total function size indiscriminately.
+- [ ] Outline reference-definition handling and test useful combinations.
+- [ ] Reprofile promising candidates, quantify the remaining PGO gap, and check
+  native/WASM correctness and performance before retaining production changes.
+
+The individual resolver and fence prototypes passed sanitizer tests. All source
+variants matched AST hashes on prose/wrapped/curl/tldr in both dialects.
+The resolver/fence prototypes are not retained; the ordinary-content classifier
+is retained. Three-pair screens are exploratory; promotion requires
+paired-layout validation and broader regression checks.
+
+Two gaps limit the rejections above. No variant was timed on the article row
+(df b1–b10), the input shape where the 2026-09-29 changes gained most. The
+resolver, fence and combined-outlining figures carry no win counts, and the
+tail-duplication row shows a screen moving from +8.8% to −0.17% under
+validation.
+
 Ordered by expected effect on source → AST. Figures are 10-layout paired
 measurements against `285869b` unless noted.
 
@@ -335,6 +435,15 @@ measurements against `285869b` unless noted.
         of it.
     -   Open: whether a native-trained profile applies to the wasm build, and
         where the profile lives and how it is refreshed.
+    -   Current-tree check (2026-09-30, Homebrew clang, three alternating pairs,
+        not a ten-layout comparison): training on Pro Git English plus README
+        and DEVELOPING in both dialects still gives Markdown AST +31.5% prose,
+        +30.4% wrapped, +6.7% curl and +15.4% tldr on held-out inputs;
+        CommonMark +28.8%, +34.5%, +9.5% and +15.3%. All AST hashes match.
+        Compiler remarks show selective `resolve_segs` inlining at the blank-line
+        paragraph flush; `parse_doc`'s stack frame grows from 1,232 to 1,360 bytes.
+        Thus smaller total function size alone does not explain this profile's
+        gains; investigate hot-path layout and selective paragraph inlining.
 -   **Line-offset array.** Newline offsets written during `scan_nl_stop`'s
     existing per-newline walk, one store and 4 bytes per line; keep the bitmap
     for short-line input.
@@ -359,6 +468,20 @@ measurements against `285869b` unless noted.
     the reference articles barely have any.
 
 Tried with no gain; don't retry without a new mechanism:
+
+-   Passing `aux` into `emit_one` to write the complete node instead of
+    patching `aux` afterward in `emit_slice_as` and `emit_chunk_cb`. Expanded
+    ten-layout paired full-parse timings (alternating run order, both dialects)
+    confirmed a small Markdown tldr gain (+0.66%, 8/10), but not a general win:
+    Pro Git −0.47%/−0.19%, container-heavy curl −0.99%/−1.28%, code-heavy curl
+    +1.04%/+1.37%, link-heavy curl +0.78%/+1.33% (Markdown/CommonMark).
+    The curl subsets overlap: 19 files with at least five Markdown links,
+    53 with at least ten quote/list lines, 413 with at least ten indented or
+    fence lines, and 225 under 1,000 decoded characters. All subset and Pro Git
+    AST hashes matched in both dialects. Three alternating Node SIMD WASM
+    pairs on prose, wrapped Moby-Dick and README were mixed (median deltas
+    −4.08% to +2.00%); all node signatures matched. Prototype removed rather
+    than trading container performance for a sub-percent tldr gain (2026-09-30).
 
 -   `__builtin_expect` hints. Eight by hand were neutral to −4%, and ~700
     generated from llvm-cov branch bias (≥98% one way in every run, both

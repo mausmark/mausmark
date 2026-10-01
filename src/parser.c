@@ -4503,6 +4503,19 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
         }
         close_indented(e, &indented);
 
+        // Skip recognizers unless this byte can begin a block marker. Setext
+        // lookahead still applies to every ordinary first line of a heading.
+        // Quotes, indentation and open code/HTML state are handled above;
+        // keep this set in sync with the block recognizers below.
+        static const u8 block_initial[256] = {
+            ['`'] = 1, ['~'] = 1, ['{'] = 1, ['<'] = 1, ['['] = 1,
+            ['='] = 1, ['-'] = 1, ['*'] = 1, ['_'] = 1, ['+'] = 1, ['#'] = 1,
+            ['0'] = 1, ['1'] = 1, ['2'] = 1, ['3'] = 1, ['4'] = 1,
+            ['5'] = 1, ['6'] = 1, ['7'] = 1, ['8'] = 1, ['9'] = 1,
+        };
+        u8 f0 = content.data[0];
+        if (!block_initial[f0]) goto ordinary_line;
+
         // ---- fenced block opener, or a custom `{` block -----------------------
         // A code fence is CommonMark's: fence_opener rejects every character in
         // the Markdown dialect, which has 4-space indented code and nothing
@@ -4774,7 +4787,6 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
     after_ref_defs:;
 
         // ---- thematic break ----------------------------------------------------
-        u8 f0 = content.data[0];
         if ((f0 == '=' || f0 == '-') && paragraph.node && depth > 0 &&
             dl->para_interrupt_cm && rcol < 4) {
             int lvl = setext_underline_cm(content);
@@ -4830,6 +4842,7 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
             }
         }
 
+    ordinary_line:
         // ---- setext underline: a fresh line plus its following underline -----
         // CommonMark's open paragraphs are converted by SETEXT_PARA instead.
         // First-byte gate: an underline line can only start with '=', '-', ws
