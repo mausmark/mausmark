@@ -320,6 +320,71 @@ second bitmap for every document to carry.
 
 ### Performance
 
+#### Direct release comparison: v0.2.0 → `5e7bbb0` (2026-10-01)
+
+README runtime comparison on updated fixtures: five alternating Node 26.3.1 /
+Bun 1.4.2 pairs, same SIMD WASM binary and batch harness, matching AST signatures
+across runtimes. Node/Bun medians in µs/document: prose Markdown 302.612/261.438,
+prose CommonMark 306.821/258.691; wrapped Markdown 425.947/304.000,
+wrapped CommonMark 432.113/305.849; Pro Git Markdown 35.396/30.809;
+tldr CommonMark 1.708/1.534. README combines the close Moby-Dick dialect
+results with rounded figures. Script and full samples are preserved as
+`readme-runtime-compare.py` and `readme-runtime-results.json` in the session
+temporary directory.
+
+Subsequent Moby-Dick fixture update: five alternating old/new input pairs on
+the same `5e7bbb0` SIMD WASM binary (Node 26.3.1, same harness) gave updated
+prose 303.618/310.395 µs (Markdown/CommonMark), 1,204,076 bytes,
+3.966/3.879 GB/s; updated wrapped text 425.259/430.309 µs, 1,193,235 bytes,
+2.806/2.773 GB/s. Same-session old-input medians were 345.594/361.541 µs for
+prose and 514.713/568.106 µs for wrapped text. Paired throughput changes were
++12.95%/+15.40% and +19.15%/+33.15%, respectively. These are fixture effects,
+not additional parser gains; the release comparison below still refers to the
+old fixtures. README absolute figures now use the updated inputs. Input hashes,
+binary hash, all samples and the rerun script are preserved in the session
+temporary directory as `moby-update-wasm-results.json` and
+`moby-update-compare.py`. Old/new AST signatures are not expected to match
+because the source content changed.
+
+Measured directly, not compounded from incremental deltas. Baseline is
+`9fe6cd3` (`v0.2.0`), candidate is committed `5e7bbb0`; neither includes the
+later experimental variants. Apple M3 Pro, Homebrew clang 22.1.7, `-O2`, no
+PGO/sanitizers/stat counters. Native comparisons use ten paired code layouts,
+alternating run order and the median of paired throughput ratios; each cell
+is the harness's five ~250-ms repetitions. Inputs and allocations are prepared
+outside timing and real documents are parsed separately.
+
+WASM is the AST-only SIMD build at the same optimization level, measured in
+Node v26.3.1 with five alternating pairs and a fresh process per binary/dialect/
+fixture combination. The batch harness preloads inputs, reuses one arena,
+calibrates to ~250 ms, warms for at least 300 ms and takes five repetitions.
+Timing includes the JS iteration/export-call overhead, but excludes module
+loading, input copying, AST reads/hashing and allocation. These are parse-to-AST
+figures, not HTML rendering or package-API latency. All native AST hashes and
+WASM node signatures match between revisions.
+
+| Input / dialect | Native throughput change (wins) | Node WASM throughput change (wins) |
+|---|---:|---:|
+| Moby-Dick prose / Markdown | +9.87% (10/10) | +5.48% (5/5) |
+| Moby-Dick prose / CommonMark | +8.68% (10/10) | +5.65% (5/5) |
+| Moby-Dick wrapped / Markdown | +17.22% (10/10) | +5.61% (5/5) |
+| Moby-Dick wrapped / CommonMark | +14.75% (10/10) | +5.09% (5/5) |
+| curl / Markdown | +4.37% (9/10) | +1.84% (5/5) |
+| curl / CommonMark | +3.53% (9/10) | +2.09% (4/5) |
+| Pro Git / Markdown | +11.33% (10/10) | +4.39% (5/5) |
+| Pro Git / CommonMark | +6.60% (10/10) | +1.48% (4/5) |
+| Daring Fireball b1–b10 batch / Markdown | +4.29% (9/10) | +2.98% (5/5) |
+| tldr / CommonMark | +1.91% (8/10) | −0.15% (2/5; effectively flat) |
+
+Stripped AST-only SIMD WASM size is 95,620 → 96,166 bytes: +546 bytes (+0.57%).
+ABI, 16-byte node layout and parsing semantics are unchanged. Native medians
+for Markdown prose/wrapped are 212.428/282.261 → 194.070/240.875 µs/document;
+the throughput deltas above are paired ratios, not ratios of these independent
+medians. Scripts and raw data are in the session temporary directory:
+`release-compare.py`, `release-native-results.json`, `release-wasm-batch.mjs`,
+`release-wasm-compare.py`, `release-wasm-results.json`. Source snapshots are
+rebuilt from the two git revisions; no working-tree experimental code is timed.
+
 #### Non-PGO investigation ledger (2026-09-30)
 
 The remaining PGO gain is the target, not a promise that each source change
@@ -431,6 +496,83 @@ shipping builds.
 - [ ] Outline reference-definition handling and test useful combinations.
 - [ ] Reprofile promising candidates, quantify the remaining PGO gap, and check
   native/WASM correctness and performance before retaining production changes.
+
+##### Follow-up against `5e7bbb0` (2026-10-01): rerun candidates
+
+**Timing caveat:** these sweeps were long and the machine was used for other
+work during them. Treat the numbers as exploratory observations, not firm
+rejections or isolated causal evidence. Alternating paired run order and ten
+code layouts do not eliminate workload/frequency interference. No variant from
+this follow-up is retained; all remain eligible for an idle-machine rerun.
+
+A three-pair held-out PGO remeasurement found Markdown prose +24.18%, wrapped
++23.19%, curl +6.00%, tldr +11.04%; CommonMark +24.20%, +18.70%, +9.67%,
++11.15%. Training still uses Pro Git English and repo documentation in both
+dialects. This suggests remaining headroom but does not precisely attribute
+the reduction from earlier PGO measurements.
+
+All eight variants below were compared independently to `5e7bbb0`, using
+Homebrew clang `-O2`, full source-to-AST batch timing, ten paired code layouts,
+alternating candidate/reference run order and matching AST hashes in both
+dialects. Article timings visit b1–b10 separately in one batch. Tldr's primary
+dialect is CommonMark; legacy-Markdown tldr remains a secondary stress test.
+
+| Variant | MD prose | MD wrapped | MD curl | MD articles | CM curl | CM tldr |
+|---|---:|---:|---:|---:|---:|---:|
+| Container route at redispatch | −1.45% | −1.57% | −0.17% | −0.08% | −0.70% | +0.34% |
+| Fully matched open-paragraph continuation | −0.42% | ~0% | −0.43% | +0.86% | ~0% | +0.17% |
+| Single quote, after prefix matching | +0.46% | +1.55% | −0.50% | +1.68% | −0.58% | +0.88% |
+| Single quote, direct prefix scan | −2.76% | −2.47% | −1.62% | +0.19% | −1.49% | −1.76% |
+| Post-prefix quote route, Markdown only | −1.14% | +0.53% | −0.78% | +0.91% | −0.76% | −0.04% |
+| Root paragraph, early blank completion | +2.44% | +1.34% | −1.55% | +0.86% | −0.80% | −2.64% |
+| Root blank, short exit at existing flush | −0.17% | −1.52% | −1.20% | −1.04% | −2.62% | −1.06% |
+| HTML outlining on updated baseline | −2.89% | −2.43% | −1.84% | +0.20% | −1.84% | −0.43% |
+
+Recipes for rebuilding the experiments if temporary snapshots are unavailable:
+
+1. **Redispatch route:** after prefix/lazy/list-blank handling, before opening
+   quotes, gate on `depth > 0`, letter-start `rest`, and no partial tab. Close
+   indented code, initialize ordinary-line offsets/content and jump to
+   `ordinary_line`. This also handles letter-start content of newly opened items.
+2. **Open paragraph:** instead put the gate immediately after prefix matching;
+   require `paragraph.node`, `matched == depth`, letter-start `rest` and no
+   partial tab. Reset `memo_pos` and initialize ordinary-line state. The proposed
+   invariant is that an open paragraph has already settled list blanks; any
+   later blank would flush it. Recheck this invariant when reconstructing.
+3. **Post-prefix quote:** restrict (2) to `depth == 1` and `stk[0].kind == C_QUOTE`.
+4. **Direct prefix:** for an open single-quote paragraph, call `quote_text_start`
+   before generic prefix matching. On success set matched depth to one, source
+   offsets and the space-only CommonMark cursor; jump to `ordinary_line`.
+5. **Markdown-only quote:** add `!indent_cm` to (3); leave CommonMark on its
+   original source path. Code-layout effects still affect both dialects.
+6. **Early root completion:** after the root letter-start fast path, before
+   prefix matching, test `depth == 0 && paragraph.node && is_blank(line)`;
+   reset the memo, flush, advance and continue.
+7. **Existing blank-site exit:** instead, immediately after `FLUSH_PARA()` in
+   the existing blank branch, advance/continue for `depth == 0 && !indented.node`.
+   Keep deferred indented-code blanks on the normal path.
+8. **HTML outlining:** add `__attribute__((noinline))` to `parse_html_block` only.
+
+Temporary artifacts live under
+`/private/var/folders/nb/9ytlckrd3d7cp72f4gpp7cq80000gn/T/opencode/`:
+
+| Variant | Parser snapshot | Raw JSON |
+|---|---|---|
+| 1 | `container-redispatch-parser.c` | `bench-container-letter-route.json` |
+| 2 | `container-open-para-parser.c` | `bench-container-open-para-route.json` |
+| 3 | `quote-post-prefix-parser.c` | `bench-quote-open-para-route.json` |
+| 4 | `quote-direct-prefix-parser.c` | `bench-quote-direct-prefix-route.json` |
+| 5 | `quote-markdown-only-parser.c` | `bench-quote-markdown-only-route.json` |
+| 6 | `root-blank-early-parser.c` | `bench-root-blank-completion.json` |
+| 7 | `root-blank-short-exit-parser.c` | `bench-root-blank-short-exit.json` |
+| 8 | `html-outline-after-root-parser.c` | `bench-html-outline-after-root.json` |
+
+The JSON retains both dialects, container-subset results and individual pairs
+for recomputing win counts. Temporary files are not durable project artifacts;
+the recipes above are the permanent rerun record. Rebuild against the desired
+baseline, verify AST hashes/correctness, then benchmark on an idle machine before
+accepting or rejecting these ideas. Avoid assuming that an early-exit branch
+must save cycles: check generated block layout and register lifetimes too.
 
 The individual resolver and fence prototypes passed sanitizer tests. All source
 variants matched AST hashes on prose/wrapped/curl/tldr in both dialects.

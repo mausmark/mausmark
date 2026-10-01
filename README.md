@@ -154,6 +154,26 @@ Things to decide when building a richer renderer:
     Escape output for your target format and apply an explicit policy
     for untrusted input.
 
+## Performance
+
+The SIMD WebAssembly parser build is **96,166 bytes (93.9 KiB)**, uncompressed.
+Source-to-AST measurements on an Apple M3 Pro, Node.js 26.3.1 and Bun 1.4.2,
+compiled with Clang 22.1.7 at `-O2`:
+
+| Input | Node (µs/doc) | Bun (µs/doc) | Node (GB/s) | Bun (GB/s) |
+|---|---:|---:|---:|---:|
+| Moby-Dick (1.20 MB) | ~310 | ~260 | ~3.9 | ~4.6 |
+| Line-wrapped Moby-Dick (1.19 MB) | ~430 | ~310 | ~2.8 | ~3.9 |
+| Pro Git chapters | 35.4 | 30.8 | 1.57 | 1.81 |
+| tldr pages | 1.7 | 1.5 | 0.33 | 0.37 |
+
+These are warmed parser-export timings with preloaded UTF-8 input and a reused
+arena, including JavaScript iteration and export-call overhead. They exclude
+initialization, input encoding/copying, AST snapshot copying, and rendering;
+they are not end-to-end timings of the package's `parse()` method. Corpus rows
+report average time per document; figures are medians across five paired runs.
+GB/s uses decimal bytes.
+
 ## Notes
 
 -   ESM-only.
