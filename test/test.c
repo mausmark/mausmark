@@ -1101,6 +1101,32 @@ static int check_html_cm(const char *in, const char *expected) {
     return check_dialect(in, expected, MM_DIALECT_COMMONMARK);
 }
 
+TEST(root_plain_dispatch_transitions) {
+    // The direct root-text route must close indented code, retain setext
+    // lookahead, and never steal content from an active raw block.
+    const struct { const char *source; MmNodeType first, second; b32 cm_only; } cases[] = {
+        {"    code\nAlpha\n---\n", MM_NODE_CODE_BLOCK, MM_NODE_HEADING, 0},
+        {"Alpha\n---\n\nBeta\n", MM_NODE_HEADING, MM_NODE_PARAGRAPH, 0},
+        {"```\nAlpha\n```\n\nBeta\n", MM_NODE_CODE_BLOCK, MM_NODE_PARAGRAPH, 1},
+        {"<script>\nAlpha\n</script>\n\nBeta\n", MM_NODE_HTML_BLOCK, MM_NODE_PARAGRAPH, 0},
+    };
+    u8 arena[65536];
+    for (int dialect = MM_DIALECT_MARKDOWN; dialect <= MM_DIALECT_COMMONMARK; dialect += 1) {
+        for (isize c = 0; c < countof(cases); c += 1) {
+            if (cases[c].cm_only && dialect != MM_DIALECT_COMMONMARK) continue;
+            MmDoc *doc = mm_parse(str_from_cstr(cases[c].source), arena, sizeof arena, (MmDialect)dialect);
+            ASSERT(doc != NULL);
+            ASSERT(doc->node_count > 1);
+            ASSERT(doc->nodes[1].type == cases[c].first);
+            i32 second = doc->nodes[1].skip;
+            ASSERT(second > 1 && second < doc->node_count);
+            ASSERT(doc->nodes[second].type == cases[c].second);
+            ASSERT(doc->nodes[second].skip == doc->node_count);
+        }
+    }
+    return 0;
+}
+
 // Full CommonMark mode: parser dialect and CommonMark HTML serialization together.
 static int check_commonmark(const char *in, const char *expected) {
     char output[4096];
@@ -3830,6 +3856,7 @@ int run_all_tests(void) {
     failed += test_html_full_document();
     failed += test_multiline_paragraph();
     failed += test_setext_header();
+    failed += test_root_plain_dispatch_transitions();
     failed += test_horizontal_rule();
     failed += test_blockquote();
     failed += test_blockquote_multiparagraph();

@@ -404,6 +404,30 @@ shipping builds.
   Add the article row; seven of its ten articles have line-initial HTML.
 - [ ] Extract or duplicate a compact paragraph continuation/completion path,
   targeting those blocks rather than reducing total function size indiscriminately.
+- [x] **Direct root-paragraph entry** (2026-10-01, against `48e2652`). When
+  depth is zero, no fence/HTML block is active, and the line starts with an
+  ASCII letter, skip prefix/blank/container/indent dispatch and go directly to
+  the ordinary-line path. Still close any indented block and run setext
+  lookahead. Compare baseline, narrow letter gate and a broader shared-table
+  gate in the same ten-layout sweep, rotating run order among all three.
+  Retain the narrow gate: Markdown prose +5.06% (10/10), wrapped +7.09% (10/10),
+  curl +1.74% (9/10), Pro Git +8.47% (10/10); CommonMark curl +2.16% (10/10),
+  Pro Git +4.51% (10/10), tldr +0.29% (6/10). The article batch is effectively
+  flat in this sweep (+0.06%, 5/10). A preceding two-way sweep also found
+  CommonMark prose +4.96% (9/10) and wrapped +4.31% (9/10).
+  The broader gate gives comparable gains but no consistent head-to-head
+  advantage; retain the narrower change without modifying the committed
+  classifier. Tldr's intended dialect is CommonMark; legacy-Markdown timings
+  there are stress tests, not primary product-performance evidence. Curl and
+  Pro Git are still reported in both dialects, not assigned an intended dialect.
+  Node SIMD WASM five-pair medians: prose +3.05%/+4.41%, wrapped +5.20%/+2.85%,
+  first Pro Git chapter +2.76%/+4.61% (Markdown/CommonMark). README and article
+  b3 are mixed: Markdown −2.63%/−1.26% (2/5 each), CommonMark −0.23%/+1.03%
+  (1/5, 4/5), so this is not a universal per-document WASM gain. All AST hashes
+  match; full correctness gates pass. `root_plain_dispatch_transitions` pins
+  code closure, setext lookahead and active raw-block precedence. Scripts,
+  parser variants and JSON results are preserved in the session temp directory
+  (`root-compare.py`, `root-head-to-head.json`, `root-narrow-wasm.json`).
 - [ ] Outline reference-definition handling and test useful combinations.
 - [ ] Reprofile promising candidates, quantify the remaining PGO gap, and check
   native/WASM correctness and performance before retaining production changes.

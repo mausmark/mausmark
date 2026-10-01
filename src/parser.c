@@ -4127,6 +4127,24 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
         IndentCursor cursor;
         b32 cursor_live = 0;
         int matched = 0;
+        String rest = line;
+        isize rbase, rcs, rcol, abs_cs;
+        b32 rcs_tab;
+        String content;
+        u8 f0;
+        // At the root an unindented letter-start line is neither blank nor a
+        // container/block opener. Preserve setext lookahead, but avoid the
+        // general prefix/blank/indent dispatch when no raw block is active.
+        if (depth == 0 && !fence.node && !html.node && line.len && char_is_alpha(line.data[0])) {
+            memo_pos = -1;
+            close_indented(e, &indented);
+            rbase = abs_cs = pos;
+            rcs = rcol = 0;
+            rcs_tab = 0;
+            content = line;
+            f0 = line.data[0];
+            goto ordinary_line;
+        }
         if (depth > 0) {
             if (pos == memo_pos) {
                 matched = memo_matched;
@@ -4142,7 +4160,7 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
             }
         }
         memo_pos = -1;
-        String rest = {line.data + off, line.len - off};
+        rest = (String){line.data + off, line.len - off};
 
         if (html.node && container_html_line(e, rest, matched, stk, &html)) {
             pos = adv;
@@ -4415,11 +4433,11 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
         //
         // rbase is rest's absolute offset — rest.data was advanced past any new
         // blockquote markers, so offsets must derive from it, not pos+off.
-        isize rbase = (isize)(rest.data - d);
-        isize rcs = 0;
+        rbase = (isize)(rest.data - d);
+        rcs = 0;
         while (rcs < rest.len && rest.data[rcs] == ' ') rcs += 1;
-        isize rcol = rcs;
-        b32 rcs_tab = 0;
+        rcol = rcs;
+        rcs_tab = 0;
         if (indent_cm && ((cursor_live && cursor.partial_tab) ||
                           (rcs < rest.len && rest.data[rcs] == '\t'))) {
             if (!cursor_live) { cursor = (IndentCursor){0}; cursor_live = 1; }
@@ -4444,8 +4462,8 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
         // Prefix-only quote line ("> " with nothing after). Stays ahead of the
         // unguarded content.data[0] reads further down, which rely on it.
         if (rcs >= rest.len) { FLUSH_PARA(); pos = adv; continue; }
-        isize abs_cs = rbase + rcs;                     // content start in input
-        String content = {rest.data + rcs, rest.len - rcs};
+        abs_cs = rbase + rcs;                     // content start in input
+        content = (String){rest.data + rcs, rest.len - rcs};
 
         // ---- indented code: >= 4 columns (tab-aware) with no open paragraph ---
         if (rcs > 0 && !paragraph.node) { // first-byte gate: only ws-led lines can qualify
@@ -4513,7 +4531,7 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
             ['0'] = 1, ['1'] = 1, ['2'] = 1, ['3'] = 1, ['4'] = 1,
             ['5'] = 1, ['6'] = 1, ['7'] = 1, ['8'] = 1, ['9'] = 1,
         };
-        u8 f0 = content.data[0];
+        f0 = content.data[0];
         if (!block_initial[f0]) goto ordinary_line;
 
         // ---- fenced block opener, or a custom `{` block -----------------------
