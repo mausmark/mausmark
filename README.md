@@ -4,6 +4,9 @@ A fast, renderer-agnostic Markdown parser.
 
 It aims to support and extend Markdown.
 It is also practical, so it parses CommonMark too.
+Distributed as a WASM build.
+
+Project page and demo: https://myshkin.eu/mausmark
 
 > Pre-1.0: minor versions may change the API.
 
@@ -156,27 +159,29 @@ Things to decide when building a richer renderer:
 
 ## Performance
 
-The SIMD WebAssembly parser build is **96,166 bytes (93.9 KiB)**, uncompressed.
-Source-to-AST measurements on an Apple M3 Pro, Node.js 26.3.1 and Bun 1.4.2,
-compiled with Clang 22.1.7 at `-O2`:
+The SIMD WebAssembly parser build is **75.3 KB**, uncompressed, or **25 KB with
+Brotli** (quality 11, offline precompression).  Source-to-AST measurements on
+an Apple M3 Pro, Node.js 26.3.1 and Bun 1.4.2, compiled with Clang 22.1.7 at
+`-Os` with LTO:
 
-| Input | Node (µs/doc) | Bun (µs/doc) | Node (GB/s) | Bun (GB/s) |
-|---|---:|---:|---:|---:|
-| Moby-Dick (1.20 MB) | ~310 | ~260 | ~3.9 | ~4.6 |
-| Line-wrapped Moby-Dick (1.19 MB) | ~430 | ~310 | ~2.8 | ~3.9 |
-| Pro Git chapters | 35.4 | 30.8 | 1.57 | 1.81 |
-| tldr pages | 1.7 | 1.5 | 0.33 | 0.37 |
+| Input                  | Node (µs) | Bun (µs) | Node (GB/s) | Bun (GB/s) |
+| ---------------------- | --------: | -------: | ----------: | ---------: |
+| Moby-Dick (1.2 MB)     |    ~303   |   ~255   |       ~4.0  |      ~4.7  |
+| Line-wrapped Moby-Dick |    ~414   |   ~291   |       ~2.9  |      ~4.1  |
+| Pro Git chapters       |      36.5 |     30.7 |        1.53 |       1.82 |
+| tldr pages             |       1.7 |      1.5 |        0.33 |       0.37 |
 
 These are warmed parser-export timings with preloaded UTF-8 input and a reused
 arena, including JavaScript iteration and export-call overhead. They exclude
 initialization, input encoding/copying, AST snapshot copying, and rendering;
-they are not end-to-end timings of the package's `parse()` method. Corpus rows
-report average time per document; figures are medians across five paired runs.
-GB/s uses decimal bytes.
+they are not end-to-end timings of the package’s `parse()` method. The last row
+(tldr) reports average time per document; figures are medians across three
+alternating passes, each with five timing samples. Pro Git uses Markdown, tldr
+uses CommonMark; Moby-Dick rounds the close results from both dialects. GB/s
+uses decimal bytes.
 
 ## Notes
 
--   ESM-only.
 -   Node.js 22.14+ or a modern browser with WebAssembly SIMD.
 -   Browser bundlers must emit the package-relative `.wasm` asset.
 -   Input is limited to 64 MiB; parser arena growth is limited to 512
@@ -193,8 +198,6 @@ The npm package contains ESM bindings, TypeScript declarations,
 precompiled WebAssembly, and the renderer example. The implementation
 source is currently private; the distributed package is licensed under
 MIT.
-
-Project page and demo: https://myshkin.eu/mausmark
 
 ## License
 

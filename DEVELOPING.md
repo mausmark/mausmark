@@ -54,15 +54,63 @@ always emits Markdown.
 
 `wasm` builds the browser demo artifact at `web/mausmark.wasm`.
 `wasm-core` builds the AST-only npm artifact at `dist/mausmark.wasm`.
-`bench-wasm-build` builds temporary SIMD AST-only WASM binaries at `-Oz`,
-`-O2`, and `-O3` and reports their byte sizes and Markdown/CommonMark parse
-throughput. It defaults to `mobydick.md` and `mobydick-hard.md`; directories
-expand to their immediate `.md` files. Node is required and Bun is measured
-too when installed. Each runtime/optimization/dialect combination gets a
-fresh process; timing covers only `mm_parse_dom` with input and arena already
-in WASM memory (not module startup or the JS package API). Ratios compare
-dialects and optimization levels within one runtime and fixture. The temporary
-binaries are removed on exit; this does not change `dist/` or `web/`.
+`bench-wasm-build` builds temporary SIMD AST-only WASM binaries at `-O2`,
+`-Os`, `-Oz`, and `-O3`, plus LTO versions of `-O2`, `-Os`, and `-Oz`.
+When Binaryen's `wasm-opt` is available, it also post-processes the `-O2`
+binary at `-O2`, `-Os`, and `-Oz`. Set `WASM_OPT_BIN` to use a specific
+executable. Missing Binaryen is reported and those candidates are skipped.
+Normal WASM builds default to `-Os` + LTO. `WASM_OPT` overrides optimization
+and `WASM_LTO=0` disables LTO; for example,
+`WASM_OPT=-O2 WASM_LTO=0 ./build.sh wasm-core` reproduces the former default.
+Native builds remain `-O2`. Benchmark configurations explicitly set both
+options, so their `O2` reference remains the non-LTO former default.
+
+`npm run check:wasm-size` validates `dist/mausmark.wasm` and checks its raw,
+gzip level 9 and Brotli quality 11 sizes against `test/wasm-size-budget.json`:
+80,000 / 32,000 / 27,000 bytes respectively. A missing/invalid artifact or any
+exceeded budget fails the check. `npm test` runs it immediately after rebuilding,
+so CI and the existing `prepack` hook gate `npm pack` / publish as well.
+Budgets include modest growth headroom; change them only after reviewing a
+size increase, not to automatically bless a regression. Sizes refer to the WASM
+file, not the npm tarball; HTTP compression still depends on the serving setup.
+
+The comparison reports raw, gzip level 9, and Brotli quality 11 sizes; these
+compression settings represent offline precompression, not a server's default
+dynamic compression. Byte-identical candidates are measured once and labelled
+as aliases. Both dialects are checked for identical node signatures across
+all measured builds and runtimes. Node is required; Bun is included when installed.
+
+It defaults to `mobydick.md` and `mobydick-hard.md`; directory arguments expand
+to immediate `.md` files measured separately. `--batch=dir` instead measures
+all those documents in a single batch, parsing each separately;
+`--list=file` does the same with a newline-separated file list (paths relative
+to the working directory, or absolute). These batch modes make small-document
+corpora practical without concatenating them or hiding export-call overhead.
+
+Each runtime/build/dialect/pass gets a fresh process. Inputs are uploaded
+before timing and one arena is reused; timing includes only parse/export calls
+and JS iteration, not module startup, memory growth, copying, AST reads, or the
+JS package API. Each cell warms for at least 300 ms after calibration and takes
+five ~250-ms samples. Three passes rotate/reverse build order and alternate
+runtime/dialect order. The report shows median document latency, median paired
+throughput changes versus `-O2`, and winning pass counts. Small changes still
+need idle-machine validation; Node/Bun are not substitutes for browser tests.
+
+Use `WASM_BENCH_PASSES=1` for screening or increase it for validation.
+`WASM_BENCH_JSON=path` saves sizes, binary hashes, AST signatures and every
+timing sample, toolchain versions and input hashes for later analysis.
+The temporary binaries are removed on exit;
+the benchmark does not change `dist/` or `web/`.
+
+```sh
+WASM_BENCH_JSON=wasm-results.json ./build.sh bench-wasm-build \
+  test/cases/mobydick.md test/cases/mobydick-hard.md README.md \
+  --list=.benchmark-cache/corpora/progit/english-files.txt \
+  --list=.benchmark-cache/corpora/tldr/files.txt
+```
+
+The [2026-10-02 size/speed comparison](benchmark/wasm-build-2026-10-02.md)
+records the initial options and the choice of `-Os` + LTO as the WASM default.
 
 The full gate is what CI runs, and all five steps matter:
 
@@ -453,6 +501,11 @@ shipping builds.
   indentation error; its incomplete pairs were discarded and the entire sweep
   rerun. Raw paired results are in `bench-ordinary-table-articles.json` in the
   session temporary directory.
+- [ ] **Next candidate: isolate blank-completion/root-continuation placement
+  while keeping helper inlining fixed.** Compare baseline and PGO ordering of
+  these edges, controlling for selective resolver inlining and fallback-helper
+  outlining. Only then prototype targeted source reordering/duplication. Root
+  likelihood hints are not an isolated placement test (see 2026-10-02 results).
 - [ ] Identify which hot join blocks PGO duplicates/reorders; compare machine
   code with default and raised tail-duplication thresholds before changing source.
   Then duplicate in source only the blocks the wrapped path runs, leaving the
@@ -496,6 +549,151 @@ shipping builds.
 - [ ] Outline reference-definition handling and test useful combinations.
 - [ ] Reprofile promising candidates, quantify the remaining PGO gap, and check
   native/WASM correctness and performance before retaining production changes.
+
+##### Reference outlining and root layout follow-up (2026-10-02)
+
+Seven independent source candidates screened against `72c96ab`, with the
+updated Moby-Dick fixtures, Homebrew clang 22.1.7 `-O2 -ffreestanding`, three
+code layouts (default, 32-byte function alignment, 16-byte non-fallthrough
+block alignment), rotating run order, paired throughput ratios. These are
+screening observations, not ten-layout validated gains or universal rejections.
+All seven candidates pass ASan/UBSan unit tests and both-dialect corpus AST
+hash checks. No production source change is retained; no candidate advanced
+to WASM/package/spec/golden validation because each has material native
+regressions. Corpus weights remain Markdown articles and CommonMark tldr;
+curl/Pro Git are checked in both dialects.
+
+- [x] **Inspect reference scanner inlining first.** Compiler remarks show
+  `parse_link_def`, `scan_ref_def_cm`, and `scan_ref_def_contained` are already
+  not inlined at their `parse_doc` call sites. Adding scanner `noinline`
+  annotations was therefore skipped rather than counted as an optimization.
+- [x] **Outline legacy reference-group emission/continuation.** Keep the first
+  scan and `FLUSH_PARA()` at their existing sites, then call a noinline helper
+  returning the first unconsumed source position. Move group creation, field
+  emission, subsequent-definition scans and group closure into that helper.
+- [x] **Outline CommonMark reference groups only.** Separate helpers for root
+  and contained definitions, receiving the already-scanned first definition.
+  Recognition filters and paragraph-flush call sites remain unchanged.
+- [x] **Combine the legacy and CommonMark group helpers.** Tested independently
+  against baseline, not inferred by adding the separate percentages.
+- [x] **Review current PGO assembly/remarks.** PGO still selectively inlines
+  `resolve_segs` at blank-line paragraph completion (source line 4238); baseline
+  does not. Other completion sites remain out of line. This does not overturn
+  the earlier placement ablation or prove that inlining alone explains PGO.
+- [x] **Duplicate the root append/continuation join.** In the existing root
+  ASCII-letter gate, preserve the original `ordinary_line` route whenever
+  setext lookahead is eligible; otherwise duplicate paragraph creation/append,
+  root stop-map hopping and the root continuation loop, then continue the
+  document loop. This keeps container/ATX state off the specialized route.
+  It is a source-duplication candidate, not a claim that PGO duplicates exactly
+  this region. Broad screening regressions; no production duplication retained.
+- [x] **Root-entry default likely hint.** `__builtin_expect(condition, 1)` on
+  the existing gate changes more than placement: remarks show fallback calls
+  to list/fence/HTML helpers stop being inlined as thresholds drop to 45.
+  Wrapped CommonMark gains, but tldr/Pro Git lose. Do not characterize this
+  candidate as an isolated block-placement experiment.
+- [x] **Milder root-entry probabilities, 60% and 75%.** Independently replace
+  the hint with `__builtin_expect_with_probability(condition, 1, p)`. These
+  are experimental compiler weights, not measured document-independent hit
+  rates. 60% improves articles but still loses on CommonMark real corpora;
+  75% has no compelling broad win. Neither advances.
+
+| Candidate | MD wrapped | MD Pro Git | MD articles | CM wrapped | CM Pro Git | CM tldr |
+|---|---:|---:|---:|---:|---:|---:|
+| Legacy reference group outlining | −5.38% | −4.68% | −0.90% | −1.44% | −1.99% | −1.02% |
+| CommonMark reference group outlining | −2.84% | −3.08% | +0.50% | +1.42% | +0.63% | +0.95% |
+| Both reference group helpers | −1.52% | −3.29% | +0.08% | −0.45% | +0.56% | −0.26% |
+| Root join duplication | −2.47% | −1.39% | −0.38% | −2.09% | −0.66% | −2.26% |
+| Default root likely hint | +0.90% | −5.60% | −1.30% | +4.10% | −4.13% | −3.95% |
+| Root probability 60% | −0.21% | +0.80% | +3.56% | −3.27% | −3.95% | −0.26% |
+| Root probability 75% | −0.80% | −3.94% | −0.03% | −0.92% | −0.59% | −0.53% |
+
+Artifacts under the session temporary directory:
+
+- `reference-outline-oct02.py`, `reference-oct02/`: reference/legacy/cm/both
+  source/test snapshots, unified diffs, binaries and `screen.json`.
+- `root-layout-oct02.py`, `root-layout-oct02/`: reference/likely/duplicate
+  snapshots, diffs, binaries, assembly, `screen.json`, and likely-hint inline
+  remarks. `assembly-summary.json` is a rough assembly-line inventory, not
+  measured code size or a performance attribution.
+- `root-probability-oct02.py`, `root-probability-oct02/`: reference/p60/p75
+  snapshots, diffs, binaries and `screen.json`.
+- `rerun-oct02/ref-layout.s`, `pgo-layout.s`, and their `*-remarks.txt` files:
+  baseline/PGO machine-code and inlining comparison on the current training
+  profile. Raw JSON includes prose/curl rows and each layout's individual times,
+  beyond the selected columns above. Scripts reconstruct all seven candidates.
+
+Next mechanism to isolate: placement of the blank-completion/root-continuation
+edges while keeping helper inlining fixed. The root hint's collateral fallback
+outlining means it is not a substitute for controlled placement changes; do
+not repeat arbitrary probability sweeps expecting them to reproduce PGO.
+
+##### Idle-machine rerun against `72c96ab` (2026-10-02)
+
+Revisited the three most promising/contradictory candidates after the
+Moby-Dick fixture update. Parser source is byte-identical to the prior
+`5e7bbb0` baseline. All work used isolated source/test snapshots; no production
+parser edits are retained. Homebrew clang 22.1.7, native `-O2 -ffreestanding`;
+AST-only SIMD WASM `-O2`, Node 26.3.1 and Bun 1.4.2. Preserve dialects in the
+internal results even though README combines the close book measurements.
+
+- [x] **PGO headroom on updated inputs:** three alternating native pairs,
+  trained on Pro Git plus current README/DEVELOPING in both dialects. Updated
+  Markdown prose/wrapped +17.19%/+13.71%; CommonMark +16.40%/+14.04%.
+  Curl +7.27%/+7.67%; CommonMark tldr +13.13%. All 3/3 wins and AST hashes
+  match. This is screening on one code layout, not a precise comparison of
+  historical PGO gaps: the fixture and documentation training inputs changed.
+- [x] **HTML outlining:** three-layout screen. Markdown prose/wrapped
+  −1.33%/−2.73%, curl +0.25%, Pro Git −2.33%, articles +1.27% (3/3);
+  CommonMark prose/wrapped −1.62%/−3.80%, curl −3.83%, Pro Git −2.69%,
+  tldr +0.51%. Does not advance to full validation on this baseline. Earlier
+  favorable results remain in the log; an article win alone does not establish
+  a general gain.
+- [x] **Early root blank completion:** three-layout screen. Markdown
+  prose/wrapped +2.36%/+1.61%, curl −0.67%, Pro Git −2.64%, articles +0.47%;
+  CommonMark prose/wrapped −0.18%/+3.03%, curl −3.75%, Pro Git −1.76%,
+  tldr −1.15%. Does not advance: book gains still trade against real corpora.
+- [x] **Post-prefix single-quote continuation:** screened, then independently
+  validated in ten alternating paired layouts. Native results below. Small
+  stable wrapped/article gains survive validation, but CommonMark Pro Git
+  regresses. Keep the prototype, not the production change.
+- [x] **Correctness:** each of the three candidates passes ASan/UBSan unit
+  tests; screening corpus AST hashes match in both dialects. Quote validation
+  also checks the old book inputs; Node/Bun candidate/reference node signatures
+  match. Full package/spec/golden release gates were not rerun because no
+  candidate is being adopted.
+- [x] **Quote WASM check:** three alternating candidate/reference pairs per
+  runtime. Node articles +2.09% (3/3), but Bun articles effectively flat;
+  Bun wrapped Markdown −1.76%. No general portable WASM gain is established.
+  Do not claim that the native wrapped improvement benefits package users.
+
+| Quote route input / dialect | Native (wins / 10) | Node WASM (wins / 3) | Bun WASM (wins / 3) |
+|---|---:|---:|---:|
+| Updated prose / Markdown | +0.36% (6) | +0.50% (2) | +0.12% (2) |
+| Updated wrapped / Markdown | +1.52% (10) | −0.72% (0) | −1.76% (1) |
+| curl / Markdown | −0.10% (4) | not measured | not measured |
+| Pro Git / Markdown | −0.27% (2) | −0.58% (1) | +0.80% (2) |
+| Updated prose / CommonMark | +0.56% (8) | −0.84% (0) | −0.14% (1) |
+| Updated wrapped / CommonMark | +1.18% (9) | +0.38% (2) | −0.79% (1) |
+| curl / CommonMark | −0.03% (3) | not measured | not measured |
+| Pro Git / CommonMark | −1.29% (2) | −0.49% (1) | +1.11% (2) |
+| Articles / Markdown | +1.88% (10) | +2.09% (3) | +0.18% (2) |
+| tldr / CommonMark | ~0% (5) | −0.21% (1) | +1.06% (2) |
+
+Old book fixtures are secondary native regression checks: quote route Markdown
+prose/wrapped +0.66% (8/10)/+1.78% (8/10); CommonMark +0.46% (7/10)/−0.50%
+(4/10). Updated fixtures are the primary book measurements. Intended dialect
+still controls evidence weighting: articles in Markdown, tldr in CommonMark.
+
+Scripts are `rerun-oct02.py` and `validate-quote-oct02.py` under the session
+temporary directory. Its `rerun-oct02/` subdirectory preserves reference and
+three candidate source/test snapshots, binaries, training profiles,
+`metadata.json`, `pgo.json`, `screen.json`, `quote-native.json`, and
+`quote-wasm.json` (including all WASM samples). Existing reconstruction recipes
+below still apply. Useful next investigations are reference-definition
+outlining and targeted hot-block placement/duplication, rather than another
+unmodified sweep of these same early-exit gates. A quote-route refinement
+should target the Pro Git/native and wrapped/WASM regressions specifically.
 
 ##### Follow-up against `5e7bbb0` (2026-10-01): rerun candidates
 

@@ -27,12 +27,18 @@ setup_wasm_tools() {
 }
 
 # Every WASM target shares the same compiler and linker flags; only SIMD, the
-# AST-only define, and (for the build benchmark) optimization differ.
+# AST-only define, and (for the build benchmark) optimization/LTO differ.
 compile_wasm() {
     output=$1
     shift
     setup_wasm_tools
-    PATH="$WASM_LD_DIR:$PATH" "$WASM_CC" "${WASM_OPT:--O2}" $WASM_WARN -Isrc \
+    wasm_lto_flag=
+    case "${WASM_LTO:-1}" in
+        1) wasm_lto_flag=-flto ;;
+        0) ;;
+        *) echo 'WASM_LTO must be 0 or 1' >&2; exit 2 ;;
+    esac
+    PATH="$WASM_LD_DIR:$PATH" "$WASM_CC" "${WASM_OPT:--Os}" $wasm_lto_flag $WASM_WARN -Isrc \
         --target=wasm32 -nostdlib -ffreestanding -mbulk-memory \
         -Wl,--no-entry -Wl,--export=__heap_base -Wl,--strip-all \
         "$@" src/wasm.c -o "$output"
@@ -135,15 +141,28 @@ case "$cmd" in
         node test/bench_wasm.mjs "$@"
         ;;
     bench-wasm-build)
-        # Compare the shipping AST-only SIMD build at three optimization levels.
+        # Compare shipping AST-only SIMD compiler and optional Binaryen settings.
         # Keep transient binaries outside dist/ and web/; a trap removes them.
         shift
         bench_dir=$(mktemp -d "${TMPDIR:-/tmp}/mausmark-wasm-bench.XXXXXX")
         trap 'rm -rf "$bench_dir"' EXIT
-        for opt in Oz O2 O3; do
-            WASM_OPT="-$opt" compile_wasm "$bench_dir/$opt.wasm" -msimd128 -DMAUSMARK_AST_ONLY
+        for opt in O2 Os Oz O3; do
+            WASM_OPT="-$opt" WASM_LTO=0 compile_wasm "$bench_dir/$opt.wasm" -msimd128 -DMAUSMARK_AST_ONLY
         done
-        node benchmark/wasm-build.mjs "$bench_dir" "$@"
+        for opt in O2 Os Oz; do
+            WASM_OPT="-$opt" WASM_LTO=1 compile_wasm "$bench_dir/$opt-lto.wasm" -msimd128 -DMAUSMARK_AST_ONLY
+        done
+        if command -v "${WASM_OPT_BIN:-wasm-opt}" >/dev/null 2>&1; then
+            for opt in O2 Os Oz; do
+                "${WASM_OPT_BIN:-wasm-opt}" --enable-simd --enable-bulk-memory "-$opt" \
+                    "$bench_dir/O2.wasm" -o "$bench_dir/O2-binaryen-$opt.wasm"
+            done
+        else
+            echo 'wasm-opt not found; skipping Binaryen candidates' >&2
+        fi
+        WASM_BENCH_CC="$WASM_CC" WASM_BENCH_LD="$WASM_LD_DIR/wasm-ld" \
+            WASM_BENCH_OPT_BIN="${WASM_OPT_BIN:-wasm-opt}" \
+            node benchmark/wasm-build.mjs "$bench_dir" "$@"
         ;;
     bench-layout)
         shift
@@ -199,8 +218,8 @@ case "$cmd" in
         # mirroring the NEON substrate. Supported by all current browsers.
         # Exports: mm_parse_dom + mm_abi_version (via export_name) + __heap_base
         # (end of static data, so JS knows where free linear memory starts).
-        # -O2: ~1.3x the throughput of -Oz for ~13 KB more (40 KB vs 27 KB);
-        # worth it over download size at this binary size. --strip-all still
+        # -Os + LTO is the shipping default; bench-wasm-build measures the current
+        # speed/download-size tradeoff (including gzip/Brotli). --strip-all still
         # drops the name section, so wasm frames in devtools show indices,
         # not function names.
         compile_wasm web/mausmark.wasm -msimd128

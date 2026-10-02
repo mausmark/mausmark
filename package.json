@@ -22,9 +22,10 @@
     "build:wasm": "./build.sh wasm-core",
     "build:js": "./build.sh codegen && tsc -p tsconfig.json",
     "build": "npm run clean && npm run build:wasm && npm run build:js",
-    "test:package": "node --test test/npm-package.test.mjs",
+    "check:wasm-size": "node test/wasm_size.mjs",
+    "test:package": "node --test test/npm-package.test.mjs test/wasm-size.test.mjs",
     "test:types": "tsc -p tsconfig.test.json --noEmit",
-    "test": "npm run build && npm run test:package && npm run test:types",
+    "test": "npm run build && npm run check:wasm-size && npm run test:package && npm run test:types",
     "prepack": "npm test"
   },
   "engines": {
