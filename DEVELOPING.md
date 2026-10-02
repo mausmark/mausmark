@@ -109,8 +109,8 @@ WASM_BENCH_JSON=wasm-results.json ./build.sh bench-wasm-build \
   --list=.benchmark-cache/corpora/tldr/files.txt
 ```
 
-The [2026-10-02 size/speed comparison](benchmark/wasm-build-2026-10-02.md)
-records the initial options and the choice of `-Os` + LTO as the WASM default.
+The WASM default is `-Os` + LTO; the [README performance section](README.md#performance)
+records the shipping build's size and measured parser throughput.
 
 The full gate is what CI runs, and all five steps matter:
 
