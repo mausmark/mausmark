@@ -133,6 +133,11 @@ is an explicit exception. Prefer the implementation over its documentation:
 mausmark's wrong `>= 3` setext underline and its wrong 4-space list nesting both
 came from reading the docs' examples instead of the regexes.
 
+The original [Markdown syntax-page claim map](test/markdown-syntax.md) documents
+the default-dialect behavioral coverage and known documentation/oracle differences.
+Its named HTML and AST cases in `test/markdown-syntax.h` run with the native
+`test` target; unlike `golden`, they have explicit expectations, not snapshots.
+
 When comparing against `cmark` by hand, always pass `--unsafe`. Its CLI defaults
 to safe mode and replaces raw HTML with `<!-- raw HTML omitted -->`, so plain
 `cmark` silently agrees with almost any output on HTML-bearing input: a corpus

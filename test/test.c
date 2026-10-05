@@ -1078,7 +1078,7 @@ static int check_dialect(const char *in, const char *expected, MmDialect dialect
     char output[4096];
     String input = str_from_cstr(in);
     isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, dialect);
-    if (len <= 0) {
+    if (len < 0) {
         eprint(S("mm_to_html failed for: ")); eprint_cstr(in); eprint(S("\n"));
         return 1;
     }
@@ -3960,6 +3960,8 @@ TEST(da_long_link_fields) {
     return 0;
 }
 
+#include "markdown-syntax.h"
+
 int run_all_tests(void) {
     int failed = 0;
     
@@ -4254,6 +4256,8 @@ int run_all_tests(void) {
     failed += test_ast_equal_detects_change();
 
     // Documented-rule gap tests (Gruber Markdown docs)
+    failed += test_markdown_syntax();
+    failed += test_markdown_syntax_raw_fields();
     failed += test_atx_h6();
     failed += test_atx_close_mismatch();
     failed += test_bq_lazy_continuation();
