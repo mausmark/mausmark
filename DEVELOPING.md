@@ -425,6 +425,65 @@ the shape that works: query the wide bitmap, then settle the question precisely
 on the few positions it flagged, rather than widening the gate or building a
 second bitmap for every document to carry.
 
+### tldr Node client replacement experiment (2026-10-05)
+
+Exploratory application-level comparison against
+[`tldr-node-client`](https://github.com/tldr-pages/tldr-node-client) revision
+`0270f4b23d20ddaad0833277896583e6a30c7fea`, using its locked dependencies
+(marked 18.0.14), Node 26.3.1, and an Apple M3 Pro. The corpus was all 5,519
+English pages from tldr v2.3, revision
+`3b17800dbd75c5e19287e2f955c5886c446d2ec3`, verified against
+`benchmark/manifests/tldr.txt` (CC BY 4.0).
+
+The adapter replaced only `lib/parser.js`'s Markdown-to-page extraction, keeping
+the upstream page-object contract, index, configuration, CLI and ANSI renderer.
+Mausmark initialized asynchronously once, then exposed synchronous parsing in
+the CommonMark dialect. This was a narrow corpus-tested adapter, not a general
+marked compatibility layer. Its experiment code was removed after recording
+these findings; no tldr integration is shipped.
+
+**Compatibility:** the default client configuration produced three different
+page objects: `common/gpg.md`, `common/sendmail.md`, and `linux/dnstracer.md`.
+Although tldr's content is mostly a small Markdown subset, marked enables GFM
+bare-email and `www.` autolinks by default. Mausmark does not. The default check
+refused to time incompatible output. With marked explicitly configured with
+`gfm: false`, all 5,519 page objects and ANSI outputs matched, and the upstream
+`test/parser.spec.js` tests passed against the replacement. These timings are
+therefore **not evidence of a drop-in replacement for the default client**.
+Newer pages, translations and arbitrary user-authored Markdown were not checked.
+
+Two runs, medians in milliseconds; batch rows cover the entire corpus, while
+the CLI row renders one local `common/tar.md`:
+
+| Boundary | marked, run 1 / 2 | Mausmark, run 1 / 2 | Speed ratio, run 1 / 2 |
+|---|---:|---:|---:|
+| Source string → complete page object | 160.77 / 163.14 | 42.64 / 45.33 | 3.77× / 3.60× |
+| Extraction + upstream ANSI rendering | 199.61 / 204.55 | 82.33 / 82.53 | 2.42× / 2.48× |
+| Fresh-process offline CLI | 381.85 / 389.67 | 362.58 / 382.74 | 1.05× / 1.02× |
+
+Batch measurements used preloaded JavaScript strings, a reused parser, three
+warmup passes and 15 alternating measured passes per variant. They included
+input encoding/copying, AST snapshot copying and validation, traversal, text
+decoding and index lookups, but excluded one-time initialization and file reads.
+Outputs were consumed; correctness checks happened outside timing, and no pages
+were omitted. CLI measurements used two warmup pairs and 20 alternating measured
+pairs, including process/module startup, WASM initialization, local file/index
+reads and rendering through upstream `tldr --render`. A dedicated HOME/cache
+avoided touching the user's tldr data. Stdout matched byte-for-byte, colors were
+disabled, and randomized dotenv startup tips were silenced for both variants.
+This was process-cold, **not filesystem-cache-cold**, with no network updates.
+
+**Conclusion:** substantial warm batch improvement survives real extraction and
+rendering costs. The 2–5% fresh-CLI difference is inconclusive, with startup
+dominating; no meaningful user-visible CLI speedup is established. Default GFM
+autolink behavior remains a compatibility blocker.
+
+Local raw samples and mismatch details were retained under ignored
+`benchmark/results/tldr-client*.json`. The measured WASM SHA-256 was
+`a9c2b7994686d04fcbf812e53f772a7c1a7e47ea3cfdf73a0784e7e7eb909b02`;
+client lockfile SHA-256:
+`163be7400870726ea590129c1eff47ceadc04e98a4f313382f4c36cb549b423b`.
+
 ## Future work
 
 -   Consider opt-in Unicode unordered-list markers `•` (bullet) and `·` (middle
