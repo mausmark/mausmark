@@ -3442,7 +3442,8 @@ static int da_check_range(MmDoc *da, isize doc_len, isize lo, isize hi, int pare
     // body of a code block, HTML block or custom block is one verbatim slice,
     // not inline content, and nothing downstream wants it cut per line.
     int inline_text = parent_type != MM_NODE_CODE_BLOCK && parent_type != MM_NODE_HTML_BLOCK
-                   && parent_type != MM_NODE_HTML_INLINE && parent_type != MM_NODE_CUSTOM;
+                   && parent_type != MM_NODE_HTML_INLINE && parent_type != MM_NODE_CUSTOM
+                   && parent_type != MM_NODE_URL && parent_type != MM_NODE_TITLE && parent_type != MM_NODE_LABEL;
     while (i < hi) {
         MmNode *nd = &da->nodes[i];
         ASSERT(nd->skip > i);
@@ -3452,9 +3453,15 @@ static int da_check_range(MmDoc *da, isize doc_len, isize lo, isize hi, int pare
         switch (nd->type) {
             case MM_NODE_URL: case MM_NODE_TITLE: case MM_NODE_LABEL:
                 ASSERT(parent_type == MM_NODE_LINK || parent_type == MM_NODE_IMAGE ||
-                       parent_type == MM_NODE_REF_DEF);
+                       parent_type == MM_NODE_REF_DEF || (parent_type == MM_NODE_CODE_BLOCK && nd->type == MM_NODE_LABEL));
                 ASSERT(!seen_content);       // fields lead; link_fields_end relies on it
-                ASSERT(nd->skip == i + 1);   // and are leaves
+                if (nd->skip != i + 1) {
+                    ASSERT(nd->text_len == 0);
+                    for (isize child = i + 1; child < nd->skip; child += 1) {
+                        ASSERT(ND(da, child).type == MM_NODE_TEXT);
+                        ASSERT(ND(da, child).skip == child + 1);
+                    }
+                }
                 ASSERT(nd->aux == 0);
                 break;
             case MM_NODE_LIST: case MM_NODE_LIST_ITEM:
@@ -3895,6 +3902,64 @@ TEST(da_utf8_chunk_split) {
 // Test Runner
 // =============================================================================
 
+TEST(da_long_link_fields) {
+    static u8 arena_a[32 << 20], arena_b[32 << 20], expected[1 << 20];
+    Buf source = buf_make(g_big_in, sizeof g_big_in);
+    buf_write(&source, S("[x]("));
+    isize url_start = source.len;
+    buf_byte(&source, '/');
+    for (isize i = 0; i < 70000; i += 1) buf_byte(&source, 'a');
+    String url = {source.data + url_start, source.len - url_start};
+    buf_write(&source, S(" \""));
+    isize title_start = source.len;
+    for (isize i = 0; i < CHUNK_MAX - 1; i += 1) buf_byte(&source, 'b');
+    buf_write(&source, S("\xF0\x9F\x98\x80"));
+    String title = {source.data + title_start, source.len - title_start};
+    buf_write(&source, S("\")"));
+    ASSERT(!source.overflow);
+
+    for (int dialect = MM_DIALECT_MARKDOWN; dialect <= MM_DIALECT_COMMONMARK; dialect += 1) {
+        MmDoc *doc = mm_parse((String){source.data, source.len}, arena_a, sizeof arena_a, (MmDialect)dialect);
+        ASSERT(doc != NULL);
+        ASSERT(check_arena_invariants(doc, source.len) == 0 && skip_check(doc, 0));
+        isize link = 0;
+        while (link < doc->node_count && ND(doc, link).type != MM_NODE_LINK) link += 1;
+        ASSERT(link < doc->node_count);
+        u8 *arena_end = doc->arena->end;
+        isize content;
+        LinkData fields = node_link(doc, link, &content);
+        ASSERT(str_eq(fields.url, url) && str_eq(fields.title, title));
+        ASSERT(fields.url.data == url.data && fields.title.data == title.data);
+        ASSERT(doc->arena->end == arena_end); // contiguous fields need no copy
+        ASSERT(str_eq(node_text(doc, content), S("x")));
+        ASSERT(ND(doc, link + 1).type == MM_NODE_URL && ND(doc, link + 1).text_len == 0);
+        isize title_field = ND(doc, link + 1).skip;
+        ASSERT(ND(doc, title_field).type == MM_NODE_TITLE && ND(doc, title_field).text_len == 0);
+
+        Buf want = buf_make(expected, sizeof expected);
+        buf_write(&want, S("<p><a href=\"")); buf_write(&want, url);
+        buf_write(&want, S("\" title=\"")); buf_write(&want, title);
+        buf_write(&want, S("\">x</a></p>"));
+        MmHtmlMode mode = dialect == MM_DIALECT_COMMONMARK
+            ? MM_HTML_FRAGMENT | MM_HTML_COMMONMARK : MM_HTML_FRAGMENT;
+        if (dialect == MM_DIALECT_COMMONMARK) buf_byte(&want, '\n');
+        isize rendered = mm_render_html(doc, g_big_out, sizeof g_big_out, mode);
+        ASSERT(!want.overflow && rendered == want.len);
+        ASSERT(str_eq((String){(u8 *)g_big_out, rendered}, (String){want.data, want.len}));
+
+        isize formatted = mm_render_fmt(doc, g_big_out, sizeof g_big_out);
+        ASSERT(formatted > 0);
+        MmDoc *again = mm_parse((String){(u8 *)g_big_out, formatted}, arena_b, sizeof arena_b, MM_DIALECT_MARKDOWN);
+        ASSERT(again != NULL);
+        link = 0;
+        while (link < again->node_count && ND(again, link).type != MM_NODE_LINK) link += 1;
+        ASSERT(link < again->node_count);
+        fields = node_link(again, link, NULL);
+        ASSERT(str_eq(fields.url, url) && str_eq(fields.title, title));
+    }
+    return 0;
+}
+
 int run_all_tests(void) {
     int failed = 0;
     
@@ -4304,6 +4369,7 @@ int run_all_tests(void) {
     failed += test_da_fixture_mobydick_hard();
     failed += test_da_long_text_split();
     failed += test_da_utf8_chunk_split();
+    failed += test_da_long_link_fields();
 
     return failed;
 }

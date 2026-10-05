@@ -138,6 +138,44 @@ test('multi-line reference fields retain their logical text and source chunks', 
   assert.equal([...document.children(label)].length, 2);
 });
 
+test('oversized link and image metadata is complete and UTF-8-safe', () => {
+  const title = 'b'.repeat(65534) + '😀tail';
+  for (const dialect of [Dialect.MARKDOWN, Dialect.COMMONMARK]) {
+    for (const url of ['/' + 'a'.repeat(65533) + '😀tail', 'data:image/png;base64,' + 'A'.repeat(100000)]) {
+      for (const [marker, type] of [['', NodeType.LINK], ['!', NodeType.IMAGE]]) {
+        const doc = parser.parse(`${marker}[x](${url} "${title}")`, dialect);
+        const index = first(doc, type);
+        const fields = doc.link(index);
+        assert.ok(fields.url === url, `complete URL, dialect=${dialect}, type=${type}`);
+        assert.ok(fields.title === title, `complete title, dialect=${dialect}, type=${type}`);
+        assert.equal([...doc.children(index)].map(i => doc.text(i)).join(''), 'x');
+        const urlField = index + 1;
+        const titleField = doc.subtreeEnd(urlField);
+        assert.equal(doc.type(urlField), NodeType.URL);
+        assert.equal(doc.type(titleField), NodeType.TITLE);
+        for (const field of [urlField, titleField]) {
+          assert.equal(doc.text(field), '');
+          assert.ok([...doc.children(field)].length > 1);
+          for (const chunk of doc.children(field)) {
+            assert.ok(doc.length(chunk) <= 65535);
+            assert.ok(!doc.text(chunk).includes('\uFFFD'));
+          }
+        }
+      }
+      const reference = parser.parse(`[long]: ${url} "${title}"\n\n[x][long]`, dialect);
+      const fields = reference.link(first(reference, NodeType.REF_DEF));
+      assert.ok(fields.url === url && fields.title === title, `complete reference fields, dialect=${dialect}`);
+      for (const suffix of ['', ' ""']) {
+        const empty = parser.parse(`[x](${url}${suffix})`, dialect);
+        const link = first(empty, NodeType.LINK);
+        const next = empty.subtreeEnd(link + 1);
+        assert.equal(empty.type(next) === NodeType.TITLE, suffix !== '');
+        assert.equal(empty.link(link).title, '');
+      }
+    }
+  }
+});
+
 test('escaped CommonMark ampersands keep source-backed text provenance', () => {
   const document = parser.parse('\\&ouml; &ouml;', Dialect.COMMONMARK);
   const raw = first(document, NodeType.LITERAL_TEXT);

@@ -767,10 +767,19 @@ static MmNode *node_create_join(Emit *e, String text, u8 join) {
 // empty one" -- because str_slice returns a pointer into the document even for a
 // zero length. The node's existence is then the whole signal, which is what
 // makes this representable at all.
+static void emit_capped(Emit *e, String s, u8 type, u8 join);
+
 static void emit_link_field(Emit *e, MmNodeType type, String s, int keep_empty) {
     if (!s.data || (s.len <= 0 && !keep_empty)) return;
     MmNode *n = node_create(e, type);
-    node_set_text(e, n, s);
+    if (!n) return;
+    if (s.len <= CHUNK_MAX) {
+        node_set_text(e, n, s);
+    } else {
+        // One field, not sibling URL/TITLE nodes: consumers join its chunks.
+        emit_capped(e, s, MM_NODE_TEXT, MM_JOIN_NONE);
+        node_close(e, n);
+    }
 }
 
 // A link's parts, in the fixed order MM_NODE_URL, MM_NODE_TITLE, MM_NODE_LABEL. Callers

@@ -82,6 +82,11 @@ for (const character of ['é', '世', '😀']) {
     }
 }
 inputs.push({ name: 'repeated UTF-8 chunks', bytes: enc.encode('😀'.repeat(50000)) });
+const longUrl = '/' + 'a'.repeat(65533) + '😀tail';
+const longTitle = 'b'.repeat(65534) + '😀tail';
+for (const source of [`[x](${longUrl} "${longTitle}")`, `![x](${longUrl} "${longTitle}")`, `[long]: ${longUrl} "${longTitle}"\n\n[x][long]`]) {
+    inputs.push({ name: 'oversized link metadata', bytes: enc.encode(source) });
+}
 inputs.push({ name: 'malformed UTF-8 chunk seam', bytes: Uint8Array.from([...enc.encode('a'.repeat(65534)), 0xF0, 0x80, 0x80, 0x80, 42]) });
 const specPath = resolve(__dirname, 'spec-0.31.2.json');
 if (existsSync(specPath)) {

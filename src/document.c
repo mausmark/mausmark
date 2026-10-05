@@ -113,6 +113,22 @@ static inline String node_text(const MmDoc *doc, isize index) {
                          (MmSlice){ND(doc, index).text_off, ND(doc, index).text_len});
 }
 
+// Oversized inline fields have contiguous, join-free TEXT chunks. Recover the
+// whole source slice without allocating. Multi-line/container-prefixed fields
+// may have joins or gaps; node_refdef assembles those separately as before.
+static __attribute__((noinline, cold)) String node_contiguous_field(const MmDoc *doc, isize field) {
+    isize first = field + 1, end = ND(doc, field).skip;
+    if (first >= end) return (String){0};
+    isize offset = ND(doc, first).text_off, at = offset;
+    KIDS(doc, field, child) {
+        MmNode n = ND(doc, child);
+        if (n.type != MM_NODE_TEXT || n.level != MM_JOIN_NONE || (isize)n.text_off != at) return (String){0};
+        at += n.text_len;
+    }
+    if (offset > doc->len || at > doc->len) return (String){0};
+    return (String){(u8 *)doc->base + offset, at - offset};
+}
+
 // A link's url/title/label, read off its leading children. A part the source did
 // not have has no child, and comes back as the empty String the renderers
 // already test for. Reference-definition fields that span source lines are
@@ -130,6 +146,10 @@ static LinkData node_link(const MmDoc *da, isize i, isize *content_out) {
     for (; j < end; j = ND(da, j).skip) {
         MmNode nd = ND(da, j);
         String s = mm_slice_text(da->base, da->len, (MmSlice){nd.text_off, nd.text_len});
+        if (!nd.text_len && nd.skip > j + 1 &&
+            (nd.type == MM_NODE_URL || nd.type == MM_NODE_TITLE || nd.type == MM_NODE_LABEL)) {
+            s = node_contiguous_field(da, j);
+        }
         if (nd.type == MM_NODE_URL)        ld.url = s;
         else if (nd.type == MM_NODE_TITLE) ld.title = s;
         else if (nd.type == MM_NODE_LABEL) ld.label = s;
@@ -139,8 +159,8 @@ static LinkData node_link(const MmDoc *da, isize i, isize *content_out) {
     return ld;
 }
 
-// Only a multi-line definition field reaches this slow path; ordinary link
-// fields stay on the single-slice path in node_link.
+// Reference definitions materialize chunked fields here. Ordinary oversized
+// LINK/IMAGE fields stay source-backed through node_contiguous_field instead.
 static __attribute__((noinline, cold)) String node_field_chunks(
         const MmDoc *da, isize field) {
     isize size = 0;
@@ -159,8 +179,7 @@ static __attribute__((noinline, cold)) String node_field_chunks(
     return (String){dst, at};
 }
 
-// Only reference definitions can have multi-line fields. Keep node_link's
-// ordinary LINK/IMAGE path unchanged and materialize exceptional fields while
+// Reference definitions can have multi-line fields. Materialize their chunks while
 // building the render-side definition table or writing the formatter output.
 static __attribute__((noinline, cold)) LinkData node_refdef(const MmDoc *da, isize i) {
     LinkData ld = node_link(da, i, NULL);

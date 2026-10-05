@@ -134,7 +134,9 @@ Things to decide when building a richer renderer:
     render arbitrary inline markup. In CommonMark, a `LITERAL_TEXT` leaf
     must not be entity-decoded with its neighboring `TEXT`.
 -   `link(index)` works on `LINK`, `IMAGE`, and `REF_DEF` and returns
-    **raw** URL, title, label, and `ReferenceStyle`. Inline links and
+    **raw** URL, title, label, and `ReferenceStyle`. Destinations and titles
+    over 65,535 bytes are kept as field-child
+    text chunks; `link()` joins them without truncation. Inline links and
     autolinks already have destinations; `FULL`, `COLLAPSED`, and
     `SHORTCUT` need a definition lookup. Scan all node indexes for
     `REF_DEF` (including definitions in containers), store the first
@@ -159,7 +161,7 @@ Things to decide when building a richer renderer:
 
 ## Performance
 
-The SIMD WebAssembly parser build is **73.7 KB**, uncompressed, or **24.6 KB with
+The SIMD WebAssembly parser build is **73.7 KB**, uncompressed, or **24.5 KB with
 Brotli** (quality 11, offline precompression).  Source-to-AST measurements on
 an Apple M3 Pro, Node.js 26.3.1 and Bun 1.4.2, compiled with Clang 22.1.7 at
 `-Os` with LTO:

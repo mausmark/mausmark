@@ -115,6 +115,8 @@ typedef struct {
 // Every slice emitted by the parser points into the caller's document bytes.
 // Synthetic spaces/newlines are encoded as MM_JOIN_* on chunk children. This
 // also covers reference-definition fields spanning container-prefixed lines.
+// Oversized URL/title/label fields have no own slice and carry UTF-8-safe TEXT
+// children instead; the enclosing field node remains a single leading child.
 // An absent field has no node; an empty title is a zero-length MM_NODE_TITLE
 // leaf, distinguishing `[a](b "")` from `[a](b)`.
 
