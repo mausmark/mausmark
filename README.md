@@ -159,7 +159,7 @@ Things to decide when building a richer renderer:
 
 ## Performance
 
-The SIMD WebAssembly parser build is **73.5 KB**, uncompressed, or **24.5 KB with
+The SIMD WebAssembly parser build is **73.7 KB**, uncompressed, or **24.6 KB with
 Brotli** (quality 11, offline precompression).  Source-to-AST measurements on
 an Apple M3 Pro, Node.js 26.3.1 and Bun 1.4.2, compiled with Clang 22.1.7 at
 `-Os` with LTO:

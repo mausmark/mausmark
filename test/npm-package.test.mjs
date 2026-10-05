@@ -61,6 +61,40 @@ test('parses and traverses a Unicode document', () => {
   assert.ok([...Array(document.nodeCount).keys()].some(index => document.text(index).includes('世界')));
 });
 
+test('oversized text and code chunks preserve UTF-8 characters at every cap seam', () => {
+  for (const dialect of [Dialect.MARKDOWN, Dialect.COMMONMARK]) {
+    for (const character of ['é', '世', '😀']) {
+      const width = new TextEncoder().encode(character).length;
+      for (let before = 65535 - width; before <= 65535; before++) {
+        const text = 'a'.repeat(before) + character + 'tail';
+        for (const [source, type, expected] of [
+          [text, NodeType.PARAGRAPH, text],
+          ['`' + text + '`', NodeType.CODE_SPAN, text],
+          ['    ' + text + '\n', NodeType.CODE_BLOCK, text + '\n'],
+        ]) {
+          const doc = parser.parse(source, dialect);
+          const index = first(doc, type);
+          assert.ok(doc.joinedText(index) === expected, `dialect=${dialect}, type=${type}, width=${width}, before=${before}`);
+          for (const child of doc.children(index)) {
+            assert.ok(doc.length(child) <= 65535);
+            assert.ok(!doc.text(child).includes('\uFFFD'));
+          }
+        }
+      }
+    }
+    // Several consecutive splits, rather than only the first chunk boundary.
+    const text = '😀'.repeat(50000);
+    const doc = parser.parse(text, dialect);
+    assert.ok(doc.joinedText(first(doc, NodeType.PARAGRAPH)) === text, `repeated paragraph splits, dialect=${dialect}`);
+    assert.ok([...doc.children(1)].length > 2);
+    const fenced = parser.parse('```\n' + text + '\n```', Dialect.COMMONMARK);
+    assert.ok(fenced.joinedText(first(fenced, NodeType.CODE_BLOCK)) === text + '\n', 'repeated fenced-code splits');
+    const html = '<div>' + text + '</div>';
+    const raw = parser.parse(html, dialect);
+    assert.ok(raw.joinedText(first(raw, NodeType.HTML_BLOCK)) === html, `repeated HTML splits, dialect=${dialect}`);
+  }
+});
+
 test('exposes current list flags', () => {
   const document = parser.parse('1. one\n2. two');
   const list = first(document, NodeType.LIST);

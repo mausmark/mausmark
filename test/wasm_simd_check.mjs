@@ -74,6 +74,15 @@ for (const neighbor of neighbors) {
 for (const invalid of [[0x80], [0xC2], [0xC0, 0xAF], [0xED, 0xA0, 0x80], [0xF4, 0x90, 0x80, 0x80], [0xF0, 0x9F, 0x98]]) {
     inputs.push({ name: `invalid UTF-8 ${invalid}`, bytes: Uint8Array.from([42, ...invalid, 42]) });
 }
+for (const character of ['é', '世', '😀']) {
+    for (let before = 65531; before <= 65536; before++) {
+        const text = 'a'.repeat(before) + character + 'tail';
+        inputs.push({ name: `UTF-8 chunk seam ${character}/${before}`, bytes: enc.encode(text) });
+        inputs.push({ name: `UTF-8 code seam ${character}/${before}`, bytes: enc.encode('`' + text + '`') });
+    }
+}
+inputs.push({ name: 'repeated UTF-8 chunks', bytes: enc.encode('😀'.repeat(50000)) });
+inputs.push({ name: 'malformed UTF-8 chunk seam', bytes: Uint8Array.from([...enc.encode('a'.repeat(65534)), 0xF0, 0x80, 0x80, 0x80, 42]) });
 const specPath = resolve(__dirname, 'spec-0.31.2.json');
 if (existsSync(specPath)) {
     for (const example of JSON.parse(readFileSync(specPath, 'utf8'))) {

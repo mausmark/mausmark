@@ -109,7 +109,7 @@ isize mm_ast_dump(MmDoc *doc, char *output, isize output_len);
 
 typedef struct {
     u32 off;   // offset into the *document's own* byte buffer (not a copy)
-    u16 len;   // max 65535 bytes; the parser splits a longer run into chunks
+    u16 len;   // max 65535 bytes; split-eligible runs keep valid UTF-8 whole
 } MmSlice;
 
 // Every slice emitted by the parser points into the caller's document bytes.

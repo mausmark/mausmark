@@ -3845,6 +3845,52 @@ TEST(da_long_text_split) {
     return 0;
 }
 
+TEST(da_utf8_chunk_split) {
+    static u8 input[CHUNK_MAX * 3 + 16];
+    static u8 exact_cap[CHUNK_MAX];
+    static u8 arena_buf[4096];
+    const String characters[] = {S("\xC3\xA9"), S("\xE4\xB8\x96"), S("\xF0\x9F\x98\x80")};
+    for (isize c = 0; c < countof(characters); c += 1) {
+        String character = characters[c];
+        for (isize split = 0; split <= character.len; split += 1) {
+            isize before = CHUNK_MAX - split;
+            for (isize i = 0; i < before; i += 1) input[i] = 'a';
+            for (isize i = 0; i < character.len; i += 1) input[before + i] = character.data[i];
+            input[before + character.len] = 'z';
+            String source = {input, before + character.len + 1};
+            isize expected = split > 0 && split < character.len ? before : CHUNK_MAX;
+            ASSERT(capped_chunk_size(source) == expected);
+            Emit e = {.a = arena_init(arena_buf, sizeof arena_buf), .doc = input, .doc_len = source.len};
+            emit_capped(&e, source, MM_NODE_TEXT, MM_JOIN_NL);
+            ASSERT(e.n == 2 && !e.a->oom);
+            MmNode *nodes = (MmNode *)e.a->base;
+            ASSERT(nodes[0].text_len == expected && nodes[0].level == MM_JOIN_NL);
+            ASSERT(nodes[1].text_off == (u32)expected && nodes[1].level == MM_JOIN_NONE);
+            ASSERT((isize)nodes[1].text_len + expected == source.len);
+        }
+    }
+    // Malformed continuation runs must not cause an unbounded backward walk,
+    // repair bytes, or stop the emitter making progress.
+    for (isize i = 0; i < CHUNK_MAX + 8; i += 1) input[i] = 0x80;
+    ASSERT(capped_chunk_size((String){input, CHUNK_MAX + 8}) == CHUNK_MAX);
+    for (isize i = 0; i < CHUNK_MAX; i += 1) input[i] = 'a';
+    const String invalid[] = {S("\xF0\x80\x80\x80"), S("\xED\xA0\x80"), S("\xF4\x90\x80\x80"), S("\xF0\x9F\x98")};
+    for (isize c = 0; c < countof(invalid); c += 1) {
+        for (isize i = 0; i < invalid[c].len; i += 1) input[CHUNK_MAX - 1 + i] = invalid[c].data[i];
+        String source = {input, CHUNK_MAX - 1 + invalid[c].len};
+        ASSERT(capped_chunk_size(source) == CHUNK_MAX);
+        Emit e = {.a = arena_init(arena_buf, sizeof arena_buf), .doc = input, .doc_len = source.len};
+        emit_capped(&e, source, MM_NODE_TEXT, MM_JOIN_NONE);
+        MmNode *nodes = (MmNode *)e.a->base;
+        ASSERT(e.n == 2 && nodes[0].text_len == CHUNK_MAX);
+        ASSERT(nodes[1].text_off == CHUNK_MAX);
+        ASSERT((isize)nodes[0].text_len + nodes[1].text_len == source.len);
+    }
+    // Exact-cap input may end at an allocation boundary: do not peek past it.
+    ASSERT(capped_chunk_size((String){exact_cap, sizeof exact_cap}) == CHUNK_MAX);
+    return 0;
+}
+
 // =============================================================================
 // Test Runner
 // =============================================================================
@@ -4257,6 +4303,7 @@ int run_all_tests(void) {
     failed += test_da_fixture_mobydick();
     failed += test_da_fixture_mobydick_hard();
     failed += test_da_long_text_split();
+    failed += test_da_utf8_chunk_split();
 
     return failed;
 }

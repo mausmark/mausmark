@@ -144,7 +144,8 @@ static inline b32 is_ascii_punct(u8 c) {
 static inline b32 cm_flank_space(u32 uc);
 static inline b32 cm_flank_punct(u32 uc);
 
-// Parser-only UTF-8 step for emphasis neighbors. The renderer keeps its own
+// Parser-only UTF-8 step for emphasis neighbors and oversized chunk boundaries.
+// The renderer keeps its own
 // byte-preserving decoder for reference labels; malformed input here is a
 // replacement character, never a spurious Latin-1 punctuation mark.
 static int cm_flank_utf8_next(String s, isize pos, u32 *cp) {
@@ -1189,12 +1190,25 @@ static inline __attribute__((always_inline)) MmNode *emit_one(Emit *e, String s,
     return n;
 }
 
+// Only oversized runs reach this check. If the cap bisects a valid UTF-8
+// sequence, move it back to the lead byte (at most three bytes). Malformed
+// sequences keep the byte cap: never scan an unbounded continuation run or
+// drop/repair source bytes. There is at least CHUNK_MAX - 3 bytes of progress.
+static isize capped_chunk_size(String s) {
+    if (s.len <= CHUNK_MAX) return s.len;
+    isize lead = CHUNK_MAX;
+    if ((s.data[lead] & 0xC0) != 0x80) return CHUNK_MAX;
+    while (lead > CHUNK_MAX - 3 && (s.data[lead] & 0xC0) == 0x80) lead -= 1;
+    u32 cp;
+    int used = cm_flank_utf8_next(s, lead, &cp);
+    return used > 0 && lead + used > CHUNK_MAX ? lead : CHUNK_MAX;
+}
+
 static void emit_capped(Emit *e, String s, u8 type, u8 join) {
     if (s.len <= CHUNK_MAX) { emit_one(e, s, type, join); return; } // the common case
     isize off = 0;
     do {
-        isize take = s.len - off;
-        if (take > CHUNK_MAX) take = CHUNK_MAX;
+        isize take = capped_chunk_size((String){s.data + off, s.len - off});
         MmNode *n = node_create(e, type);
         if (!n) return;
         n->level = off == 0 ? join : (u8)MM_JOIN_NONE;
