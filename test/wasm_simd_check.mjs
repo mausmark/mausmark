@@ -6,7 +6,8 @@
 // and stringifies the whole node array to hash it, which dominates any timing
 // taken around it, and it warmed up for only three iterations -- far short of
 // V8's optimizing tier, which reads 40-70% low.
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import { ABI_VERSION, Dialect, NODE_SIZE } from '../web/abi.js';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 
@@ -16,10 +17,11 @@ const enc = new TextEncoder();
 
 async function load(p) {
     const { instance } = await WebAssembly.instantiate(readFileSync(p), {});
+    if (instance.exports.mm_abi_version() !== ABI_VERSION) throw new Error('unsupported WASM ABI');
     return instance.exports;
 }
 
-function parse(ex, bytes) {
+function parse(ex, bytes, dialect) {
     const inLen = bytes.length;
     const inPtr = align(ex.__heap_base.value);
     const pSize = Math.max(inLen * 128 + 65536, 64 * 1024 * 1024);
@@ -27,7 +29,7 @@ function parse(ex, bytes) {
     const need = pPtr + pSize, have = ex.memory.buffer.byteLength;
     if (need > have) ex.memory.grow(Math.ceil((need - have) / 65536));
     new Uint8Array(ex.memory.buffer, inPtr, inLen).set(bytes);
-    const h = ex.mm_parse_dom(inPtr, inLen, pPtr, pSize);
+    const h = ex.mm_parse_dom(inPtr, inLen, pPtr, pSize, dialect);
     if (h < 0) throw new Error('parse failed');
     const buf = ex.memory.buffer;
     // MmDoc header: nodes ptr, node count (i32 each on wasm32), and that is all JS
@@ -43,7 +45,7 @@ function parse(ex, bytes) {
     // unpacking per column.
     const hdr = new Int32Array(buf, h, 2);
     const nodesPtr = hdr[0], n = hdr[1];
-    const nodeBytes = Buffer.from(new Uint8Array(buf, nodesPtr, n * 16));
+    const nodeBytes = Buffer.from(new Uint8Array(buf, nodesPtr, n * NODE_SIZE));
     return { n, nodeBytes: nodeBytes.toString('latin1') };
 }
 
@@ -60,11 +62,33 @@ if (files.length === 0) {
 }
 
 let allOk = true;
-for (const f of files) {
-    const bytes = enc.encode(readFileSync(resolve(__dirname, '..', f), 'utf8'));
-    const a = parse(scalar, bytes), b = parse(simd, bytes);
-    const ok = sig(a) === sig(b);
-    allOk &&= ok;
-    console.log(`${f.padEnd(30)} n=${a.n}  nodes ${ok ? 'MATCH' : 'MISMATCH'}`);
+const inputs = files.map(f => ({ name: f, bytes: enc.encode(readFileSync(resolve(__dirname, '..', f), 'utf8')) }));
+const neighbors = ['é', '界', '٣', '—', '€', '😀', '\u{1FAE8}', '\u{1FAE9}', '\u00A0', '\u2003', '\u202F', '\u000B', '\uD800'];
+for (const neighbor of neighbors) {
+    for (const marker of ['*', '_']) {
+        for (const source of [`a${marker}${neighbor}${marker}b`, `${neighbor}${marker}word${marker}${neighbor}`, `${marker}${neighbor}word${neighbor}${marker}`]) {
+            inputs.push({ name: `Unicode ${JSON.stringify(source)}`, bytes: enc.encode(source) });
+        }
+    }
+}
+for (const invalid of [[0x80], [0xC2], [0xC0, 0xAF], [0xED, 0xA0, 0x80], [0xF4, 0x90, 0x80, 0x80], [0xF0, 0x9F, 0x98]]) {
+    inputs.push({ name: `invalid UTF-8 ${invalid}`, bytes: Uint8Array.from([42, ...invalid, 42]) });
+}
+const specPath = resolve(__dirname, 'spec-0.31.2.json');
+if (existsSync(specPath)) {
+    for (const example of JSON.parse(readFileSync(specPath, 'utf8'))) {
+        inputs.push({ name: `spec #${example.example}`, bytes: enc.encode(example.markdown) });
+    }
+}
+for (const dialect of [Dialect.MARKDOWN, Dialect.COMMONMARK]) {
+    let matched = 0;
+    for (const { name, bytes } of inputs) {
+        const a = parse(scalar, bytes, dialect), b = parse(simd, bytes, dialect);
+        const ok = sig(a) === sig(b);
+        allOk &&= ok;
+        if (ok) matched++;
+        else console.error(`${name}: dialect=${dialect} MISMATCH`);
+    }
+    console.log(`dialect=${dialect}: ${matched}/${inputs.length} scalar/SIMD ASTs match`);
 }
 process.exit(allOk ? 0 : 1);

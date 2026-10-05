@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
+import { execFileSync } from 'node:child_process';
 import {
   ABI_VERSION, Dialect, Join, ListFlags, NODE_SIZE, NodeLayout, NodeType, ReferenceStyle, createParser,
 } from '../dist/node.js';
@@ -8,6 +9,18 @@ import * as demoABI from '../web/abi.js';
 import { referenceTable } from '../web/refs.js';
 
 const parser = await createParser();
+
+test('packed package includes the Unicode data notice', async () => {
+  const report = JSON.parse(execFileSync('npm', ['pack', '--dry-run', '--ignore-scripts', '--json'], {
+    cwd: new URL('../', import.meta.url), encoding: 'utf8',
+  }));
+  // npm <=11 reports an array; npm 12 reports an object keyed by package name.
+  const [artifact] = Array.isArray(report) ? report : Object.values(report);
+  assert.ok(artifact.files.some(file => file.path === 'UNICODE-LICENSE.txt'));
+  const notice = await readFile(new URL('../UNICODE-LICENSE.txt', import.meta.url), 'utf8');
+  assert.match(notice, /UNICODE LICENSE V3/);
+  assert.match(notice, /Copyright © 1991-2026 Unicode, Inc\./);
+});
 
 function first(document, type) {
   for (let index = 0; index < document.nodeCount; index += 1) {

@@ -575,12 +575,10 @@ static const TagName g_cm_rawtext_tags[] = {
     {"pre", 3}, {"script", 6}, {"style", 5}, {"textarea", 8},
 };
 
-// CommonMark type 6: the spec's fixed list of 62 names, which ends at the first
-// blank line and ignores close tags entirely. Enumerated from cmark rather than
-// transcribed from the spec text -- the two lists mausmark had were wrong in
-// both directions, carrying `pre`/`script` (type 1) and `del`/`ins`/`math`/
-// `noscript` (type 7 only) while missing 44 real names, `<details>` and `<tr>`
-// among them.
+// CommonMark 0.31.2 section 4.6, start condition 6: the fixed list of 62
+// tag names, checked directly against the specification. The block ends at
+// the first blank line and ignores close tags. pre/script/style/textarea
+// belong to type 1; del/ins/math/noscript are not in this list.
 static const TagName g_cm_block_tags[] = {
     {"address", 7}, {"article", 7}, {"aside", 5}, {"base", 4}, {"basefont", 8},
     {"blockquote", 10}, {"body", 4}, {"caption", 7}, {"center", 6}, {"col", 3},
@@ -5108,6 +5106,6 @@ MmDoc *mm_parse(String input, void *arena_buf, isize arena_size, MmDialect diale
     return doc;
 }
 
-#include "commonmark_punct.inc"
+#include "unicode_classification.inc"
 
 #endif // MM_PARSER_C

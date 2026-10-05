@@ -19,6 +19,8 @@ jobs:
       - run: sudo apt-get update
       - run: sudo apt-get install --yes clang lld
       - run: npm ci
+      - run: node tools/unicode.mjs --fetch --check
+      - run: npm run test:unicode
       - run: npm test
       - run: git diff --exit-code -- js/abi.ts web/abi.js
       - run: CC=clang SANITIZE=1 WERROR=1 ./build.sh test

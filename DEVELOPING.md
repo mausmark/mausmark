@@ -208,6 +208,79 @@ reference lookup and render caches belong to `src/render.c`.
 The core is freestanding: it uses no C standard library or OS calls, and all
 memory comes from a caller-provided arena.
 
+## Parser Unicode data and provenance
+
+The AST-only build's source closure is `base.h`, `abi.h`, `parser.h`,
+`document.c`, `parser.c`, `wasm.c`, and `unicode_classification.inc`.
+An audit of these files, their attribution comments and available Git history
+identified the former `commonmark_punct.inc` as the explicitly cmark-derived
+parser implementation. It is replaced by a project-owned generator and lookup.
+No other cmark-derived implementation was identified in that closure; this is
+a source/history audit, not a legal certification or a claim about the renderer.
+
+CommonMark's type-6 HTML tag names were originally enumerated from cmark.
+The complete 62-name list has now been verified directly against CommonMark
+0.31.2 section 4.6, start condition 6; it is a syntax vocabulary, not an imported
+parser algorithm. Other cmark mentions in the parser document behavioral
+comparisons, rather than included source or generated implementation.
+
+`tools/unicode.mjs` reads authoritative Unicode 15.0.0 `UnicodeData.txt`, pinned
+by URL and SHA-256. Its project-owned implementation generates whitespace from
+`Zs` plus TAB/LF/FF/CR, and punctuation from `P*`/`S*` plus CommonMark's ASCII
+punctuation rule (section 2.1). The version is explicit: CommonMark does not pin
+a Unicode release. Exhaustive comparison of all 1,114,112 code points found
+these classifications identical to the former table. Upgrading Unicode is a
+separate semantic change, not part of this provenance cleanup.
+
+```sh
+# Explicit network setup, with checksum verification; cached under .unicode-cache/.
+node tools/unicode.mjs --fetch --check
+npm run check:unicode
+npm run test:unicode
+# Regenerate after an intentional generator change:
+node tools/unicode.mjs
+```
+
+Normal native/npm builds use the committed include and need no data download or
+Unicode runtime dependency. CI checks reproducibility and compiles both lookup
+representations, comparing every code point with a separately interpreted UCD
+oracle. Native tests cover UTF-8 boundaries; scalar/SIMD checks run both dialects
+over targeted Unicode/malformed-byte cases, book fixtures, and the spec fixture
+when present. The full CI gate runs `spec` before `wasm-check`, so it includes it.
+
+The shipping representation indexes 4096-code-point blocks into compact `u16`
+range endpoints, binary-searching only the relevant block. ASCII stays on its
+existing fast path; the non-ASCII predicate stays out of line. A deduplicated
+256-code-point bitmap is available for comparison, not enabled in production:
+
+```sh
+# Reference tree must contain the pre-change src/ (e.g. a git archive of b59f8f7).
+UNICODE_BENCH_JSON=benchmark/results/unicode-wasm.json \
+  node benchmark/unicode.mjs /path/to/reference
+CC=clang UNICODE_BENCH_JSON=benchmark/results/unicode-native.json \
+  node benchmark/unicode.mjs /path/to/reference --native
+# Follow up a native screen with ten paired code layouts:
+CC=clang UNICODE_BENCH_JSON=benchmark/results/unicode-native-validation.json \
+  node benchmark/unicode.mjs /path/to/reference --native --validate
+```
+
+The screen checks AST agreement in both dialects and includes a clearly marked
+synthetic Unicode-emphasis input. WASM uses the shipping `-Os`/LTO/SIMD flags,
+three alternating passes and five samples per cell; native uses three paired
+code layouts (ten with `--validate`) and the existing five-sample AST batch
+harness. Without `--validate` these are screens, not ten-layout validation.
+Neither mode measures end-to-end package latency. Preserve JSON reports when
+drawing conclusions; do not infer ordinary-document gains from the synthetic
+workload.
+
+The initial representation comparison and native follow-up are recorded in
+[`benchmark/unicode-results.md`](benchmark/unicode-results.md).
+
+Unicode data attribution is in `UNICODE-LICENSE.txt`, included and tested in
+the npm artifact. `commonmark_data.LICENSE` remains applicable to the unchanged
+renderer entity/case-fold tables; AST-only WASM excludes `render.c` and both
+of those includes. This change does not remove all third-party data.
+
 ## Renderer development
 
 The npm-facing traversal guide is in [README.md](README.md#writing-a-renderer).

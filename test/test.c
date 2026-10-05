@@ -2706,6 +2706,12 @@ TEST(cm_unicode_flanking) {
     if (check_commonmark("*\xF0\x9F\x98\x80*bravo.", "<p>*\xF0\x9F\x98\x80*bravo.</p>\n")) return 1;
     if (check_commonmark("a_\xE2\x82\xAC_b", "<p>a_\xE2\x82\xAC_b</p>\n")) return 1;
     if (check_commonmark("a*\xC3\xA9*b", "<p>a<em>\xC3\xA9</em>b</p>\n")) return 1;
+    // The Unicode version affects flanking: U+1FAE8 is So in 15.0, while
+    // U+1FAE9 was still unassigned and therefore is not punctuation.
+    if (check_commonmark("*\xF0\x9F\xAB\xA8*bravo.",
+                         "<p>*\xF0\x9F\xAB\xA8*bravo.</p>\n")) return 1;
+    if (check_commonmark("*\xF0\x9F\xAB\xA9*bravo.",
+                         "<p><em>\xF0\x9F\xAB\xA9</em>bravo.</p>\n")) return 1;
     // The original Markdown flanking branch remains byte-wise.
     if (check_html("*\xC2\xA0" "a\xC2\xA0*", "<p><em>\xC2\xA0" "a\xC2\xA0</em></p>")) return 1;
     return check_html("*\xC2\xA3*bravo.", "<p><em>\xC2\xA3</em>bravo.</p>");
@@ -2713,7 +2719,8 @@ TEST(cm_unicode_flanking) {
 
 TEST(cm_unicode_flanking_boundaries) {
     ASSERT(cm_flank_space(0xA0) && cm_flank_space(0x202F));
-    ASSERT(!cm_flank_space(0x0B)); // VT is not in cmark's whitespace class
+    ASSERT(!cm_flank_space(0x0B)); // VT is not CommonMark Unicode whitespace
+    ASSERT(!cm_flank_space(0x85) && !cm_flank_space(0x2028) && !cm_flank_space(0x2029));
     ASSERT(cm_flank_punct(0xA3) && cm_flank_punct(0x20AC) && cm_flank_punct(0x1F600));
     ASSERT(!cm_flank_punct(0xE9));
     ASSERT(cm_flank_before(S("\xF0\x9F\x98\x80*"), 4) == 0x1F600);
@@ -2722,6 +2729,14 @@ TEST(cm_unicode_flanking_boundaries) {
     ASSERT(cm_flank_after(S("*\xC2"), 1) == 0xFFFD);
     ASSERT(cm_flank_before(S("\x80*"), 1) == 0xFFFD); // stray continuation
     ASSERT(cm_flank_after(S("*\x80"), 1) == 0xFFFD);
+    ASSERT(cm_flank_after(S("*\xC0\xAF"), 1) == 0xFFFD); // overlong
+    ASSERT(cm_flank_after(S("*\xED\xA0\x80"), 1) == 0xFFFD); // surrogate
+    ASSERT(cm_flank_after(S("*\xF4\x90\x80\x80"), 1) == 0xFFFD); // past Unicode
+    ASSERT(cm_flank_after(S("*\xF0\x9F\x98"), 1) == 0xFFFD); // truncated four-byte
+    ASSERT(cm_flank_punct(0x1FAE8)); // Unicode 15 shaking face
+    ASSERT(!cm_flank_punct(0x1FAE9)); // unassigned in the pinned version
+    ASSERT(!cm_flank_punct(0xD800) && !cm_flank_punct(0x10FFFF));
+    ASSERT(!cm_flank_punct(0x110000) && !cm_flank_punct(UINT32_MAX));
     // Reference-label folding's byte-preserving decoder must not read past an
     // invalid lead byte either (the sanitizer caught this during P8).
     u32 cp = 0;

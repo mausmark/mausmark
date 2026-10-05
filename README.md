@@ -159,7 +159,7 @@ Things to decide when building a richer renderer:
 
 ## Performance
 
-The SIMD WebAssembly parser build is **75.3 KB**, uncompressed, or **25 KB with
+The SIMD WebAssembly parser build is **73.5 KB**, uncompressed, or **24.5 KB with
 Brotli** (quality 11, offline precompression).  Source-to-AST measurements on
 an Apple M3 Pro, Node.js 26.3.1 and Bun 1.4.2, compiled with Clang 22.1.7 at
 `-Os` with LTO:
@@ -201,4 +201,5 @@ MIT.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE). Unicode classification data carries the notice
+in [UNICODE-LICENSE.txt](UNICODE-LICENSE.txt).

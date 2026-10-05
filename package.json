@@ -15,7 +15,8 @@
     "dist",
     "dom-example.js",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "UNICODE-LICENSE.txt"
   ],
   "scripts": {
     "clean": "rm -rf dist",
@@ -25,6 +26,8 @@
     "check:wasm-size": "node test/wasm_size.mjs",
     "test:package": "node --test test/npm-package.test.mjs test/wasm-size.test.mjs",
     "test:types": "tsc -p tsconfig.test.json --noEmit",
+    "check:unicode": "node tools/unicode.mjs --check",
+    "test:unicode": "node --test test/unicode.test.mjs",
     "test": "npm run build && npm run check:wasm-size && npm run test:package && npm run test:types",
     "prepack": "npm test"
   },
