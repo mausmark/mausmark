@@ -60,7 +60,7 @@ async function buildNative(setup) {
   const binary = join(buildDir, "native-runner");
   await execute(cc, [...manifest.build.cFlags, ...objects, "-o", binary]);
   const archive = join(buildDir, "libbenchcmark.a");
-  // pulldown-cmark links this: cmark itself, plus the stream writers and cmark's
+  // The Rust runners link this: cmark itself, plus the stream writers and cmark's
   // stream producer, so the Rust side writes the same records through the same
   // code and can byte-compare against cmark.
   const rustLinked = new Set(["stream.o", "cmark_adapter.o"]);
@@ -69,9 +69,9 @@ async function buildNative(setup) {
   return { binary, archive, cc, flags: common };
 }
 
-async function buildPulldown(build) {
+async function buildRust(implementation) {
   try { await execute(process.env.CARGO || "cargo", ["--version"], { capture: true }); }
-  catch { throw new Error("Rust 1.71.1 or newer is required by benchmark/ only (cargo was not found)"); }
+  catch { throw new Error("Rust 1.85 or newer is required by benchmark/ only (cargo was not found)"); }
   const cargo = process.env.CARGO || "cargo";
   const cargoHome = join(cache, "cargo");
   const targetDir = join(buildDir, "cargo-target");
@@ -79,10 +79,10 @@ async function buildPulldown(build) {
   // LTO through RUSTFLAGS also applies it to build scripts, where Cargo sets
   // embed-bitcode=no and rustc correctly rejects the incompatible pair.
   const rustFlags = ["-C", "target-cpu=native", "-L", `native=${buildDir}`, "-l", "static=benchcmark"].join(" ");
-  await execute(cargo, ["build", "--release", "--locked", "--offline", "--manifest-path", join(benchmarkDir, "native/pulldown/Cargo.toml"), "--target-dir", targetDir], {
+  await execute(cargo, ["build", "--release", "--locked", "--offline", "--manifest-path", join(benchmarkDir, `native/${implementation}/Cargo.toml`), "--target-dir", targetDir], {
     env: { ...process.env, CARGO_HOME: cargoHome, RUSTFLAGS: rustFlags },
   });
-  return join(targetDir, "release/mausmark-pulldown-benchmark");
+  return join(targetDir, `release/mausmark-${implementation}-benchmark`);
 }
 
 function selectedCorpora(args, includeBuckets = false) {
@@ -110,9 +110,10 @@ async function ensureBulkList() {
 }
 
 async function runImplementation(binaries, implementation, mode, list, targetMs) {
-  const args = implementation === "pulldown-cmark" ? [mode, list] : [implementation, mode, list];
+  const rust = implementation === "pulldown-cmark" || implementation === "comrak";
+  const args = rust ? [mode, list] : [implementation, mode, list];
   if (targetMs !== undefined) args.push(String(targetMs));
-  return execute(implementation === "pulldown-cmark" ? binaries.pulldown : binaries.native, args, { capture: true });
+  return execute(rust ? binaries[implementation] : binaries.native, args, { capture: true });
 }
 
 async function checkAll(binaries, corpora, implementations) {
@@ -161,7 +162,8 @@ async function gitMetadata() {
     "benchmark/native/stream.h", "benchmark/native/stream.c",
     "benchmark/native/cmark_adapter.c", "benchmark/native/md4c_adapter.c", "benchmark/native/mausmark_adapter.c",
     "benchmark/native/runner.c", "benchmark/native/pulldown/Cargo.toml", "benchmark/native/pulldown/Cargo.lock",
-    "benchmark/native/pulldown/src/main.rs"];
+    "benchmark/native/pulldown/src/main.rs", "benchmark/native/comrak/Cargo.toml",
+    "benchmark/native/comrak/Cargo.lock", "benchmark/native/comrak/src/main.rs"];
   const sourceHashes = Object.fromEntries(await Promise.all(sourceFiles.map(async (path) => [path, await sha256File(join(root, path))])));
   return { revision, dirty: Boolean(status), status, contentHash: sha256(diff + JSON.stringify(sourceHashes)), sourceHashes };
 }
@@ -214,7 +216,7 @@ async function runBenchmarks(binaries, corpora, implementations) {
         // the rest rather than the headline under another name.
         const nativeResult = await runImplementation(binaries, implementation, "native", corpusList(corpus), manifest.build.sampleTargetMs);
         nativeRaw[corpus][implementation].push({ ...JSON.parse(nativeResult.stdout),
-          boundary: implementation === "mausmark" || implementation === "cmark" ? "retained-native-ast" : "event-floor" });
+          boundary: ["mausmark", "cmark", "comrak"].includes(implementation) ? "retained-native-ast" : "event-floor" });
       }
     }
   }
@@ -234,7 +236,7 @@ async function runBenchmarks(binaries, corpora, implementations) {
 function humanReport(report) {
   const lines = ["Mausmark render stream benchmark", "",
     "The timed result is the retained render stream (stream.h): flat records, text already decoded, enough to",
-    "render the document without knowing Markdown. No implementation builds a cmark tree to get there, so no",
+    "render the document without knowing Markdown. No implementation converts into another parser's tree, so no",
     "implementation is measured on its home ground -- every one pays for its own representation plus the write.",
     "Mausmark reuses its arena; sample-end decommit is reported separately. Differences below 8.5% are inconclusive.",
     "A row marked DIFFERS produced a different buffer, so its rate is not a like-for-like ranking.",
@@ -243,7 +245,8 @@ function humanReport(report) {
     "",
     "Every parser runs on its most CommonMark-favourable setting: MD4C on MD_DIALECT_COMMONMARK (which is 0 --",
     "each of its flags either adds an extension or removes CommonMark behaviour), pulldown-cmark on",
-    "Options::empty(), Mausmark on MD_DIALECT_COMMONMARK. No extension, dialect or permissive mode is enabled",
+    "Options::empty(), Comrak on Options::default() with default Cargo features disabled, and Mausmark on",
+    "MD_DIALECT_COMMONMARK. No extension, dialect or permissive mode is enabled",
     "for any of them, so no row is handicapped by a setting this harness chose.",
     "", "Correctness (byte-exact cmark HTML rendered from each implementation's own stream)"];
   for (const [suite, implementations] of Object.entries(report.correctness)) {
@@ -264,6 +267,7 @@ function humanReport(report) {
   lines.push("",
     "Known causes of a buffer difference, by implementation, so the number is not read as a conformance score:",
     "  pulldown-cmark  its public events do not expose a list's ')' vs '.' delimiter (3 spec examples)",
+    "  comrak          its public AST conflates absent and explicitly empty link titles",
     "  md4c            it delivers a raw HTML tag spanning a newline as fragments; this harness emits each as its",
     "                  own record where cmark has one node. That is the adapter's gap, not MD4C's (6 of its 11)",
     "  mausmark        remaining parse gaps, chiefly list content-column arithmetic and looseness");
@@ -293,8 +297,8 @@ function humanReport(report) {
   }
   lines.push("Native-output diagnostics (not a cross-parser ranking)", "");
   for (const [corpus, implementations] of Object.entries(report.nativeSummary)) {
-    lines.push(corpus, "retained native representation: Mausmark's packed AST and cmark's node tree");
-    for (const name of ["mausmark", "cmark"]) lines.push(`${name.padEnd(18)} ${implementations[name].medianMiBPerSecond.toFixed(1).padStart(12)} MiB/s`);
+    lines.push(corpus, "retained native representation: Mausmark's packed AST, cmark's and Comrak's node trees");
+    for (const name of ["mausmark", "cmark", "comrak"]) lines.push(`${name.padEnd(18)} ${implementations[name].medianMiBPerSecond.toFixed(1).padStart(12)} MiB/s`);
     lines.push("event floor: MD4C callbacks and exhausted pulldown-cmark events");
     for (const name of ["md4c", "pulldown-cmark"]) lines.push(`${name.padEnd(18)} ${implementations[name].medianMiBPerSecond.toFixed(1).padStart(12)} MiB/s`);
     lines.push("");
@@ -337,9 +341,10 @@ if (command === "setup") {
   const needsProgit = checkCorpora.some((name) => name.startsWith("progit"));
   const setup = await verifySetup({ download: false, progit: needsProgit });
   const build = await buildNative(setup);
-  const pulldown = await buildPulldown(build);
-  const binaries = { native: build.binary, pulldown };
-  const implementations = ["mausmark", "cmark", "md4c", "pulldown-cmark"];
+  const pulldown = await buildRust("pulldown");
+  const comrak = await buildRust("comrak");
+  const binaries = { native: build.binary, "pulldown-cmark": pulldown, comrak };
+  const implementations = ["mausmark", "cmark", "md4c", "pulldown-cmark", "comrak"];
   const correctness = await checkAll(binaries, checkCorpora, implementations);
   if (command === "run") {
     const benchmark = await runBenchmarks(binaries, corpora, implementations);
@@ -348,7 +353,9 @@ if (command === "setup") {
       methodology: manifest.build,
       dependencies: manifest.dependencies,
       corpusManifest: Object.fromEntries(corpora.map((name) => [name, manifest.corpora[name.split("-")[0]]])),
-      environment: await environment(build), corpora, implementations, correctness,
+      environment: { ...await environment(build), rustBinarySha256: {
+        "pulldown-cmark": await sha256File(pulldown), comrak: await sha256File(comrak),
+      } }, corpora, implementations, correctness,
       knownGaps: manifest.knownGaps,
       agreementGroups: agreementGroups(benchmark.raw),
       ...benchmark,

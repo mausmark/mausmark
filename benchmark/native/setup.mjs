@@ -176,6 +176,7 @@ async function prepareRustCrates(download) {
   await mkdir(vendor, { recursive: true });
   const crates = {
     [`pulldown-cmark-${manifest.dependencies["pulldown-cmark"].version}`]: manifest.dependencies["pulldown-cmark"],
+    [`comrak-${manifest.dependencies.comrak.version}`]: manifest.dependencies.comrak,
     ...manifest.rustCrates,
   };
   for (const [name, item] of Object.entries(crates)) {

@@ -70,6 +70,22 @@ the document so that you could reproduce it exactly (minus whitespace).
 Raw HTML is returned as `NodeType.HTML_BLOCK` or `NodeType.HTML_INLINE`;
 sanitize it when parsing untrusted input.
 
+In the default Markdown dialect, `{text **bold** text}` is a
+`NodeType.BRACE_SPAN` with parsed inline children. `text(index)` returns
+the exact original interior, `my **dudes** and`, excluding its outer
+braces; `offset()` and `length()` locate that interior in the UTF-8 source.
+Choose raw interpretation or child traversal, rather than emitting both.
+The example renderer shows braces around the rendered children; remove
+the delimiter output to make the container transparent.
+
+Brace spans nest, support escaped braces, and keep code, HTML tokens,
+and link metadata intact. Markdown delimiters cannot pair across span
+boundaries. Unclosed spans stay literal. Spans are single-line, with a
+maximum interior of 65,535 UTF-8 bytes and 32 levels of brace nesting;
+beyond these limits braces stay literal. The Markdown formatter preserves
+interiors verbatim. Multiline `NodeType.CUSTOM` blocks remain raw, and
+CommonMark treats braces as ordinary text.
+
 Compare node types against the exported constants: their numeric values
 can change between versions.
 

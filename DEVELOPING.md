@@ -484,6 +484,36 @@ Local raw samples and mismatch details were retained under ignored
 client lockfile SHA-256:
 `163be7400870726ea590129c1eff47ceadc04e98a4f313382f4c36cb549b423b`.
 
+### MDN experiment: retired after profiling (2026-10-06)
+
+MDN was rejected as the first content-transformation replacement candidate.
+Its 14,705-page en-US build took ~7.4 seconds, but Markdown parse/walk/render
+accounted for only ~1.6% of instrumented, tracked CPU. Sidebars accounted for
+~55%; sidebar HTML was ~75% of page JSON. A CORS preview edit triggered 3,909
+source reads. Most promising speedups concern navigation, dependency tracking
+and caching, not authored Markdown transformation. CPU shares are not wall-time
+fractions. No replacement, dependency removal, CI saving or 10× result was proven.
+
+The separate native/Node-API/WASM probe did preserve public AST fields and JS
+span handlers. Node/native was only ~8% faster than Node/WASM on its warm workload;
+it did not establish a large WASM penalty or require C-written extensions.
+
+The 15-file harness and complete former findings were checksum-verified and
+archived outside the checkout at
+`~/Library/Caches/mausmark-mdn/archives/retired-2026-10-06-qw4QDk/`.
+Original pinned sources, data, reference outputs and raw results remain under
+`~/Library/Caches/mausmark-mdn/`. No parser/formatter changes or published fork
+resulted; existing benchmark work was untouched. The archived harness passed
+17 Node tests, two Rust tests and retained-output checks on 36 non-sink runs.
+
+Next-candidate selection is recorded in [`research/candidates.md`](research/candidates.md).
+The scale gate is now at least 10,000 real Markdown files, not a small docs site
+or synthetic replication. FreeCodeCamp and several Microsoft documentation
+corpora qualify by source count; actual build coverage and transformation costs
+remain to be established.
+Profile the authored-content path first; distinguish removed transformation
+stages from retained framework/build costs and equally achievable caching gains.
+
 ## Future work
 
 -   Consider opt-in Unicode unordered-list markers `•` (bullet) and `·` (middle
@@ -1025,3 +1055,66 @@ order) gave +2.74% Markdown and +5.24% CommonMark on wrapped Moby-Dick
 (8/10 and 10/10 wins). Markdown prose was +0.68% (7/10); curl and tldr
 were near flat in both dialects. A version without the one-cut case slowed
 short-document workloads, where one-cut runs dominate (2026-09-30).
+
+## Rich inline brace-span change ledger (2026-10-07)
+
+This deliberately replaces the default dialect's broken opaque/first-close
+inline behavior; it is not a CommonMark or multiline-custom-block change.
+
+- [x] **Parser:** nested, single-line brace containers own complete inline
+  subtrees. Escapes, code, HTML tokens and link metadata protect their bytes;
+  unmatched openers remain literal. Link-label restrictions are inherited.
+  Source interiors over 65,535 bytes and nesting beyond 32 brace levels stay
+  literal rather than truncating slices or overflowing the resolver stack.
+- [x] **Representation/API:** `BRACE_SPAN` has parsed children and an overlapping
+  exact source slice excluding its delimiters, including the correct offset
+  for empty interiors on copied inline runs. `CUSTOM` remains a raw block.
+  ABI 5 adds the node kind without changing the 16-byte record layout. JS
+  consumers choose child traversal or `text()`; reparsing Markdown is unnecessary.
+- [x] **Formatter:** emit braces around the original interior bytes. Do not
+  canonicalize children, normalize interior whitespace, or wrap inside spans.
+- [x] **Renderers:** native HTML, DOM examples and the normalized-stream adapter
+  render braces around inline children; JS consumers can omit delimiters or
+  instead interpret the raw slice. No core role/attribute grammar is introduced.
+- [x] **Correctness gates:** native sanitizers, JS/types/package/size,
+  CommonMark specification (649/652, unchanged), reviewed golden changes,
+  scalar/SIMD and DOM equivalence, editing-prefix/source-range checks, and
+  2,000 generated malformed-input round trips. WASM remains within all size
+  budgets. The only existing golden outputs moved are the brace-span fallback
+  and default-dialect examples 172/176, whose inline CSS braces now render.
+  The generated copied-run prefix check exposed an unrelated incomplete
+  multiline-reference formatter limitation, reproduced on the pre-change
+  snapshot; source ranges are still checked for those prefixes.
+- [x] **Performance gate:** `./build.sh bench-layout` against the pre-change
+  source snapshot, with ten paired layouts and a two-sided sign test. Report
+  AST, source-to-HTML and render separately; no freeCodeCamp corpus runs.
+
+Final comparison uses Homebrew clang 22.1.7, `-O2 -ffreestanding`, against a
+source/test snapshot taken before this change at `a42729e`. Both Moby-Dick
+fixtures are brace-free regression checks, not a rich-span throughput study.
+Values below are medians of paired throughput ratios (not ratios of independent
+medians), candidate wins out of ten layouts, and exact two-sided sign-test p.
+Ties are excluded from the sign test. The existing harness runs candidate then
+reference in each pair; this is not randomized run-order evidence.
+
+| Input / dialect | AST: delta; wins; p | Source → HTML: delta; wins; p | Render: delta; wins; p |
+|---|---|---|---|
+| Prose / Markdown | +0.18%; 5/10; 1.000 | +0.22%; 5/10; 1.000 | +0.24%; 7/10; 0.344 |
+| Wrapped / Markdown | −0.60%; 4/10; 0.754 | +0.22%; 6/10; 0.754 | −0.13%; 5/10; 1.000 |
+| Prose / CommonMark | +0.10%; 6/10; 0.754 | +0.62%; 6/10; 0.754 | −2.09%; 4/10; 0.754 |
+| Wrapped / CommonMark | −0.41%; 4/10; 0.754 | −2.49%; 3/10; 0.344 | −0.46%; 3/10 (one tie); 0.508 |
+
+No statistically established gain or regression on these fixtures; do not
+claim equivalence or extrapolate to rich-span documents or other corpora.
+The earlier comparison was interrupted for a link-label nesting-limit fix;
+only the final sweep is acceptance evidence. All final correctness gates pass,
+including 999 scalar/SIMD cases per dialect and the full 32-level boundary
+inside link labels. Shipping AST-only WASM is 75,756 bytes raw, 29,790 gzip,
+25,245 Brotli, within the existing budgets.
+
+Raw logs, TSV pairs, compiler/input/source hashes and recomputable sign-test
+results are in `rich-spans-performance-final.json`,
+`bench-layout-{markdown,commonmark}-final.{log,tsv}` under the session snapshot:
+`/private/var/folders/nb/9ytlckrd3d7cp72f4gpp7cq80000gn/T/opencode/rich-spans-baseline-mnse2l__/`.
+Rerun with `CC="$(brew --prefix llvm)/bin/clang" WERROR=1 ./build.sh bench-layout
+<pre-change-source-tree> [--cm] test/cases/mobydick.md test/cases/mobydick-hard.md`.
