@@ -88,6 +88,29 @@ for (const source of [`[x](${longUrl} "${longTitle}")`, `![x](${longUrl} "${long
     inputs.push({ name: 'oversized link metadata', bytes: enc.encode(source) });
 }
 inputs.push({ name: 'malformed UTF-8 chunk seam', bytes: Uint8Array.from([...enc.encode('a'.repeat(65534)), 0xF0, 0x80, 0x80, 0x80, 42]) });
+for (const source of [
+    'hello {my **dudes** and} buy',
+    '{a {**b**} c} {}',
+    '{a \\} `}` &amp; {nested} b}',
+    '{<span title="}">hello</span>}',
+    '{[hello](/u/{id} "}")}',
+    '[hello {my **dudes**}](/u)',
+    '{[hello {**world**}](/u)}',
+    '> [a\n> b](/u) {**世界**} {} tail',
+]) {
+    const bytes = enc.encode(source);
+    for (let n = 0; n <= bytes.length; n++) {
+        inputs.push({ name: `brace prefix ${JSON.stringify(source)}/${n}`, bytes: bytes.subarray(0, n) });
+    }
+}
+for (const source of [
+    '{' + 'a'.repeat(65535) + '}',
+    '{' + 'a'.repeat(65536) + '}',
+    '[a {x] y' + '{'.repeat(31) + 'z' + '}'.repeat(31) + '}](/u)',
+    '{'.repeat(1000),
+]) {
+    inputs.push({ name: 'brace resource limit', bytes: enc.encode(source) });
+}
 const specPath = resolve(__dirname, 'spec-0.31.2.json');
 if (existsSync(specPath)) {
     for (const example of JSON.parse(readFileSync(specPath, 'utf8'))) {

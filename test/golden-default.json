@@ -687,7 +687,7 @@
       "cm": "4768a7e1e1f63875"
     },
     "172": {
-      "default": "bc437c97cd70ff78",
+      "default": "bb3eafb95fabd6cb",
       "cm": "54f82f40575cff87"
     },
     "173": {
@@ -703,7 +703,7 @@
       "cm": "ee7e2fcb52c31e7c"
     },
     "176": {
-      "default": "524b3ec8aa6c6b77",
+      "default": "2380cd89088e1086",
       "cm": "ba091903f26bc56d"
     },
     "177": {
@@ -2733,10 +2733,28 @@
       "cm": "<ul>\n<li>a\n<ul>\n<li>b\n<ul>\n<li>c</li>\n</ul>\n</li>\n</ul>\n</li>\n</ul>\n"
     },
     "custom-span": {
-      "note": "Markdown only: mausmark's own extension point, nothing inside parsed. CommonMark has no {} construct, so there the braces are plain text",
+      "note": "Markdown only: rich brace container with verbatim interior and parsed children. CommonMark treats braces as text",
       "markdown": "a {b} c\n",
-      "default": "<p>a b c</p>",
+      "default": "<p>a {b} c</p>",
       "cm": "<p>a {b} c</p>\n"
+    },
+    "rich-brace-span": {
+      "note": "Brace fallback retains delimiters and renders Markdown children",
+      "markdown": "hello {my **dudes** and} buy\n",
+      "default": "<p>hello {my <strong>dudes</strong> and} buy</p>",
+      "cm": "<p>hello {my <strong>dudes</strong> and} buy</p>\n"
+    },
+    "nested-brace-spans": {
+      "note": "Nested and empty containers own their inline subtrees",
+      "markdown": "{a {**b**} c} {}\n",
+      "default": "<p>{a {<strong>b</strong>} c} {}</p>",
+      "cm": "<p>{a {<strong>b</strong>} c} {}</p>\n"
+    },
+    "brace-boundaries": {
+      "note": "Formatting can wrap a whole container but cannot pair across its boundary",
+      "markdown": "**a {b} c** {a **b} c**\n",
+      "default": "<p><strong>a {b} c</strong> {a **b} c**</p>",
+      "cm": "<p><strong>a {b} c</strong> {a <strong>b} c</strong></p>\n"
     },
     "custom-block": {
       "note": "block form of the same extension; likewise Markdown only",

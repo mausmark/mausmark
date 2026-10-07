@@ -452,7 +452,7 @@ static void p_inline(const MmDoc *doc, Para *p, isize j, isize end) {
             p_atom(p);
             buf_write(b, node_text(doc, j));
             break;
-        case MM_NODE_CUSTOM:
+        case MM_NODE_BRACE_SPAN:
             p_atom(p);
             buf_byte(b, '{');
             buf_write(b, node_text(doc, j));
@@ -462,7 +462,7 @@ static void p_inline(const MmDoc *doc, Para *p, isize j, isize end) {
         case MM_NODE_TITLE:
         case MM_NODE_LABEL:
             break;
-        default: // SPAN: never produced by the parser; its children only
+        default: // Generic SPAN: its children only
             p_inlines(doc, p, j + 1, nd.skip);
             break;
     }

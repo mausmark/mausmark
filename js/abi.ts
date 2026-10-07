@@ -26,6 +26,7 @@ export const NodeType = Object.freeze({
   URL: 22,
   TITLE: 23,
   LABEL: 24,
+  BRACE_SPAN: 25,
 } as const);
 export type NodeType = (typeof NodeType)[keyof typeof NodeType];
 
@@ -65,10 +66,10 @@ export const HtmlMode = Object.freeze({
 } as const);
 export type HtmlMode = (typeof HtmlMode)[keyof typeof HtmlMode];
 
-export const NODE_TYPE_MAX = NodeType.LABEL;
+export const NODE_TYPE_MAX = NodeType.BRACE_SPAN;
 export const NODE_SIZE = 16;
 export const NodeLayout = Object.freeze({
   TYPE: 0, LEVEL: 1, FLAGS: 2, SUBTREE_END: 4,
   OFFSET: 8, LENGTH: 12,
 });
-export const ABI_VERSION = 4;
+export const ABI_VERSION = 5;

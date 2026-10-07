@@ -238,6 +238,11 @@ function build(d, i, parent) {
     case T.SPAN: // inline container: no wrapper element
       children(d, i, parent);
       return;
+    case T.BRACE_SPAN:
+      parent.appendChild(document.createTextNode('{'));
+      children(d, i, parent);
+      parent.appendChild(document.createTextNode('}'));
+      return;
     case T.TEXT:
       // A soft line break is JOIN_NL on the chunk that follows it, so the
       // newline comes from the tree rather than from a '\n' inside the slice.

@@ -1237,11 +1237,14 @@ static void render_node(const MmDoc *da, isize i, Buf *hb, MmHtmlMode mode, cons
             render_children(da, i, hb, mode, src, depth);
             break;
 
+        case MM_NODE_BRACE_SPAN:
+            buf_byte(hb, '{');
+            render_children(da, i, hb, mode, src, depth);
+            buf_byte(hb, '}');
+            break;
+
         case MM_NODE_CUSTOM:
-            // Custom nodes: for now, just output raw text. The block form (a
-            // lone '{' / '}' pair) carries its lines as chunk children like a
-            // code block; the inline form is a leaf holding its own slice. Raw
-            // in both cases, so no chunk_run -- that escapes.
+            // Raw multiline custom blocks retain their chunk-based payload.
             render_raw(da, i, hb);
             break;
 

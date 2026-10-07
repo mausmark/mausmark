@@ -494,10 +494,7 @@ static int maus_stream_one(StreamConvert *convert, isize index, int block_contex
   // inside a container.
   case MM_NODE_HTML_BLOCK: return maus_stream_leaf_literal(convert, index, STREAM_HTML_BLOCK);
   case MM_NODE_HTML_INLINE: return maus_stream_leaf_literal(convert, index, STREAM_HTML_INLINE);
-  // mausmark's `{...}` extension has no record of its own; cmark renders a
-  // custom node's literal raw, which is what a raw-HTML record does here. It
-  // has both a block and an inline form and no type distinction, so it keeps
-  // using parentage.
+  // Raw custom blocks have no dedicated stream record.
   case MM_NODE_CUSTOM:
     return maus_stream_leaf_literal(convert, index, block_context ? STREAM_HTML_BLOCK : STREAM_HTML_INLINE);
   case MM_NODE_HARD_BREAK:
@@ -510,6 +507,10 @@ static int maus_stream_one(StreamConvert *convert, isize index, int block_contex
     return stream_text_append(convert->stream, text.data, (size_t)text.len) ? 1 : (convert->failed = 1, 0);
   }
   case MM_NODE_SPAN: return maus_stream_walk(convert, index + 1, source.skip, block_context);
+  case MM_NODE_BRACE_SPAN:
+    if (!stream_text_append(convert->stream, "{", 1)) return convert->failed = 1, 0;
+    if (!maus_stream_walk(convert, index + 1, source.skip, 0)) return 0;
+    return stream_text_append(convert->stream, "}", 1) ? 1 : (convert->failed = 1, 0);
   case MM_NODE_REF_DEFS:
   case MM_NODE_REF_DEF: return 1;
   default: convert->failed = 1; return 0;

@@ -41,8 +41,8 @@ typedef enum {
     TOK_HTML_INLINE,// `<tag ...>` / `</tag>` / `<!-- -->` inline span
     TOK_ANGLE_OPEN,// tag-shaped `<` not self-delimited within its line: the
                    // span may close on a later line — parser retries inline run-wide
-    TOK_CURLY_OPEN, // `{` a matched pair becomes MM_NODE_CUSTOM, holding the bytes
-    TOK_CURLY_CLOSE,// `}` between them verbatim (see custom_span_at)
+    TOK_CURLY_OPEN, // `{` a matched pair becomes a rich MM_NODE_BRACE_SPAN
+    TOK_CURLY_CLOSE,// `}` its own slice excludes these delimiters
     TOK_BREAK,      // a bare `\` at a line ending: CommonMark's second hard-break
                     // spelling. A token rather than a byte scan in emit_text_run
                     // because only the tokenizer knows the escape structure --
@@ -837,6 +837,7 @@ typedef struct {
     int multiline;        // this leaf spans more than one source line
     int ws_at_nl;         // some line end in this leaf has whitespace before it
     int no_inner_link;    // resolving link text: images form, links do not
+    int brace_depth;      // bounded resolver recursion for rich brace containers
 } Parser;
 
 static int is_blank(String s) {
@@ -2127,48 +2128,131 @@ static inline __attribute__((always_inline)) void emit_text_run(Parser *p, const
     emit_text_lines(p, D, start, re);
 }
 
-// A custom span `{...}` opened by token `i`. Braces are mausmark's own extension
-// point -- original Markdown reserved them -- so a matched pair becomes a CUSTOM
-// node holding the bytes between them, and nothing inside is parsed as Markdown.
-// First '}' closes and there is no nesting: an inner '{' is content.
-//
-// Returns 1 with *close_tok (the '}' token) and *inner (the span's bytes, in
-// document coordinates) set, or 0 to leave the '{' literal. The node is a leaf
-// carrying ONE slice, so a span lives on one line and an unclosed one stays
-// literal. Three ways it stays literal: the closer sits past the inline run's next
-// line seam (a zero-copy slice would swallow the next line's container prefix);
-// on the copy path p_doc reports a range covering several document runs by
-// returning nothing; and a '\n' inside the span, which the first two do not
-// catch for a plain paragraph whose lines happen to be contiguous document bytes
-// -- representable there, but then the same source would mean different things
-// inside a blockquote and out of one. Over CHUNK_MAX stays literal too, since
-// node_set_text would silently truncate it.
-//
-// Out of line, like emit_slice_runs: folded into resolve_tokens' switch this
-// costs a few percent of AST throughput on brace-free prose, which is nearly all
-// input. It stops there, though -- also moving the caller's text-run flush in
-// here, so the switch case is one call, measured WORSE (mobydick-hard AST -3.6%,
-// 2/10): the flush needs `ro`/`re` by pointer, and taking the address of two
-// locals the hot loop carries in registers costs more than the case size saves.
-// `seam` is the caller's monotonic seam cursor, advanced in place.
-static int custom_span_at(Parser *p, const u8 *D, const Token *tk, isize n, isize i,
-                          isize gend, isize *seam, isize *close_tok, String *inner) {
+// Rich brace spans and link labels are ownership boundaries. Matching brackets
+// skips complete brace spans; matching braces skips complete links, but a link
+// label may not steal an unmatched '}' from its enclosing brace span. Code and
+// angle tokens protect their bytes in either scan. Lookahead allocates no nodes.
+enum { BRACE_DEPTH_MAX = 32 };
+
+static isize brace_close_match(Parser *p, const u8 *D, const Token *tk, isize n,
+                               isize i, isize end, u32 mask, int budget);
+
+static isize brace_link_close_match(Parser *p, const u8 *D, const Token *tk, isize n,
+                                    isize i, isize end, u32 mask, int budget, int in_brace) {
+    isize j = tk[i].kind == (u8)TOK_BANG ? i + 2 : i + 1;
+    int depth = 0;
+    for (; j < n && (isize)tk[j].off < end; j += 1) {
+        Token t = tk[j];
+        if (t.kind == (u8)TOK_CODE && !(t.flags & TOKF_ESCAPED)) {
+            isize c = code_span_match(tk, n, j);
+            if (c < n && (isize)tk[c].off < end) j = c;
+        } else if (t.kind == (u8)TOK_AUTOLINK || t.kind == (u8)TOK_HTML_INLINE) {
+            isize e = (isize)t.off + (isize)t.len;
+            while (j + 1 < n && (isize)tk[j + 1].off < e) j += 1;
+        } else if (t.kind == (u8)TOK_CURLY_OPEN && budget > 0) {
+            isize line_end = next_line_end(p, D, t.off, end);
+            int saved_no_link = p->no_inner_link;
+            p->no_inner_link = 1; // the brace would be inside this link's label
+            isize c = brace_close_match(p, D, tk, n, j, line_end, mask, budget);
+            p->no_inner_link = saved_no_link;
+            if (c < n) j = c;
+        } else if (t.kind == (u8)TOK_CURLY_CLOSE && in_brace) {
+            return n;
+        } else if (t.kind == (u8)TOK_LINK_OPEN) {
+            depth += 1;
+        } else if (t.kind == (u8)TOK_LINK_CLOSE) {
+            if (depth == 0) return j;
+            depth -= 1;
+        }
+    }
+    return n;
+}
+
+// Probe the same suffix grammar as parse_link_slice, without constructing a
+// link. A shortcut protects only its label; an explicit suffix also protects
+// braces in the destination, title or reference label.
+static isize brace_link_end(Parser *p, const u8 *D, const Token *tk, isize i,
+                            isize close, isize end) {
+    isize a = (isize)tk[close].off + 1;
+    isize after = a;
+    while (after < end && D[after] == ' ') after += 1;
+    if (after < end && D[after] == '[') {
+        String label = {(u8 *)D + after + 1, end - after - 1};
+        int c = ref_label_end(label, 0, p->dl);
+        return c < label.len && label.data[c] == ']' ? after + c + 2 : -1;
+    }
+    if (a < end && D[a] == '(') {
+        String body = {(u8 *)D + a + 1, end - a - 1};
+        String url, title;
+        int used = 0;
+        return scan_destination(body, 0, 1, &url, &title, &used, p->dl) ? a + used + 2 : -1;
+    }
+    if (tk[i].kind != (u8)TOK_BANG) {
+        isize start = (isize)tk[i].off + 1;
+        if (find_any4(D, start, (isize)tk[close].off, '[', ']', '[', ']') < (isize)tk[close].off) return -1;
+    }
+    return a;
+}
+
+static isize brace_close_match(Parser *p, const u8 *D, const Token *tk, isize n,
+                               isize i, isize end, u32 mask, int budget) {
+    isize cap = (isize)tk[i].off + CHUNK_MAX + 2;
+    if (end > cap) end = cap;
+    int depth = 1;
+    for (isize j = i + 1; j < n && (isize)tk[j].off < end; j += 1) {
+        Token t = tk[j];
+        if (t.kind == (u8)TOK_CODE && !(t.flags & TOKF_ESCAPED)) {
+            isize c = code_span_match(tk, n, j);
+            if (c < n && (isize)tk[c].off < end) j = c;
+        } else if (t.kind == (u8)TOK_AUTOLINK || t.kind == (u8)TOK_HTML_INLINE) {
+            isize e = (isize)t.off + (isize)t.len;
+            if (e > end) return n;
+            while (j + 1 < n && (isize)tk[j + 1].off < e) j += 1;
+        } else if ((mask & IM_LINK) && budget > 0 &&
+                   (t.kind == (u8)TOK_BANG || (t.kind == (u8)TOK_LINK_OPEN && !p->no_inner_link))) {
+            isize c = brace_link_close_match(p, D, tk, n, j, end, mask, budget - depth, 1);
+            if (c < n) {
+                isize e = brace_link_end(p, D, tk, j, c, end);
+                if (e >= 0) {
+                    while (j + 1 < n && (isize)tk[j + 1].off < e) j += 1;
+                }
+            }
+        } else if (t.kind == (u8)TOK_CURLY_OPEN) {
+            depth += 1;
+            if (depth > budget) return n;
+        } else if (t.kind == (u8)TOK_CURLY_CLOSE) {
+            depth -= 1;
+            if (depth == 0) return j;
+        }
+    }
+    return n;
+}
+
+// A rich span has one exact source slice, so it cannot cross a physical line
+// or exceed the wire slice limit. Empty interiors retain their actual offset,
+// including on the joined-copy path. Keep this cold work out of the resolver.
+static int brace_span_at(Parser *p, InlineTokens g, isize i, u32 mask,
+                         isize *seam, isize *close_tok, String *inner) {
+    const u8 *D = g.D;
+    const Token *tk = g.t;
+    isize n = g.n;
+    if (p->brace_depth >= BRACE_DEPTH_MAX) return 0;
     isize s = *seam;
     while (s < n && (s <= i || !(tk[s].flags & TOKF_SEAM))) s += 1;
     *seam = s;
-    isize lend = s < n ? (isize)tk[s].off : gend;
-
-    isize j = i + 1;
-    while (j < n && (isize)tk[j].off < lend && tk[j].kind != (u8)TOK_CURLY_CLOSE) j += 1;
-    // Exiting with a token still before the cap means it is the closer.
-    if (j >= n || (isize)tk[j].off >= lend) return 0;
+    isize lend = s < n ? (isize)tk[s].off : g.end;
+    isize cap = (isize)tk[i].off + CHUNK_MAX + 2;
+    if (lend > cap) lend = cap;
+    lend = next_line_end(p, D, tk[i].off, lend);
+    isize j = brace_close_match(p, D, tk, n, i, lend, mask, BRACE_DEPTH_MAX - p->brace_depth);
+    if (j >= n) return 0;
 
     isize istart = (isize)tk[i].off + 1;   // the '{' token is 1 byte wide
     isize ilen = (isize)tk[j].off - istart;
     if (ilen > CHUNK_MAX) return 0;
-    if (find_any4(D, istart, istart + ilen, '\n', '\n', '\n', '\n') < istart + ilen) return 0;
-
-    String s_doc = p_doc(p, (String){(u8 *)D + istart, ilen});
+    String s_doc = ilen ? p_doc(p, (String){(u8 *)D + istart, ilen})
+                       : p_doc(p, (String){(u8 *)D + tk[i].off, 1});
+    if (!ilen && s_doc.data) { s_doc.data += 1; s_doc.len = 0; }
     if (s_doc.len != ilen) return 0;       // empty span: both 0, still a node
     *close_tok = j;
     *inner = s_doc;
@@ -2414,7 +2498,9 @@ static void resolve_tokens(Parser *p, MmNode *out, InlineTokens g, u32 mask) {
             // only when the link parse then fails, and adjacent TEXT nodes are
             // concatenation-equivalent everywhere.
             FLUSH();
-            isize close_tok = link_close_match(tk, n, i, lend);
+            isize close_tok = (mask & IM_CURLY)
+                ? brace_link_close_match(p, D, tk, n, i, lend, mask, BRACE_DEPTH_MAX - p->brace_depth, 0)
+                : link_close_match(tk, n, i, lend);
             if (t.kind == (u8)TOK_LINK_OPEN && close_tok < n) {
                 int inner_inline = p->dl->link_cm &&
                     has_inner_inline_link(D, tk, n, i, close_tok, p->dl);
@@ -2744,9 +2830,16 @@ static void resolve_tokens(Parser *p, MmNode *out, InlineTokens g, u32 mask) {
         case TOK_CURLY_OPEN: {
             isize j = 0;
             String inner = {0};
-            if (custom_span_at(p, D, tk, n, i, g.end, &seam, &j, &inner)) {
+            if (brace_span_at(p, g, i, mask, &seam, &j, &inner)) {
                 FLUSH();
-                node_set_text(p->e, node_create(p->e, MM_NODE_CUSTOM), inner);
+                MmNode *span = node_create(p->e, MM_NODE_BRACE_SPAN);
+                node_set_text(p->e, span, inner);
+                if (span && !inner.len) span->text_off = (u32)(inner.data - p->doc);
+                InlineTokens child = {D, (isize)tk[j].off, g.t + i + 1, j - i - 1, g.dlen, g.sp};
+                p->brace_depth += 1;
+                resolve_tokens(p, span, child, mask);
+                p->brace_depth -= 1;
+                node_close(p->e, span);
                 i = j + 1;
             } else {
                 ADD(t.off, t.len);   // opened nothing: the '{' is text

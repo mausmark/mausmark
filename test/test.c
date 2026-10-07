@@ -1710,26 +1710,45 @@ TEST(fenced_code_closer_indent_cap) {
 }
 
 // =============================================================================
-// Custom spans: `{...}`. Braces are mausmark's extension point, not CommonMark
-// text. The HTML here is the placeholder MM_NODE_CUSTOM render (raw content, no
-// braces) -- these pin the parse, not that output shape.
+// Rich brace spans: parsed children and an exact raw interior slice. The default
+// HTML fallback shows braces around the rendered children.
 // =============================================================================
 
 TEST(custom_span) {
-    return check_html("a {b} c", "<p>a b c</p>");
+    return check_html("a {b} c", "<p>a {b} c</p>");
 }
 
 TEST(custom_span_empty) { // still a node, just an empty slice
-    return check_html("{}", "<p></p>");
+    return check_html("{}", "<p>{}</p>");
 }
 
-TEST(custom_span_first_close_wins) { // no nesting: inner '{' is content, and the
-    // trailing "c}" is left over as literal text
-    return check_html("{a{b}c}", "<p>a{bc}</p>");
+TEST(custom_span_nested) {
+    return check_html("{a{**b**}c}", "<p>{a{<strong>b</strong>}c}</p>");
 }
 
-TEST(custom_span_content_not_parsed) { // the span holds bytes, not Markdown
-    return check_html("{*x* `y`}", "<p>*x* `y`</p>");
+TEST(custom_span_content_parsed) {
+    return check_html("{*x* `y`}", "<p>{<em>x</em> <code>y</code>}</p>");
+}
+
+TEST(custom_span_boundaries) {
+    if (check_html("hello {my **dudes** and} buy", "<p>hello {my <strong>dudes</strong> and} buy</p>")) return 1;
+    if (check_html("**a {b} c**", "<p><strong>a {b} c</strong></p>")) return 1;
+    if (check_html("{a **b} c**", "<p>{a **b} c**</p>")) return 1;
+    if (check_html("**a {b** c}", "<p>**a {b** c}</p>")) return 1;
+    if (check_html("{a {b}", "<p>{a {b}</p>")) return 1;
+    return check_html("hello {my **dudes**", "<p>hello {my <strong>dudes</strong></p>");
+}
+
+TEST(custom_span_protected_content) {
+    if (check_html("{a \\} b}", "<p>{a } b}</p>")) return 1;
+    if (check_html("{a `}` b}", "<p>{a <code>}</code> b}</p>")) return 1;
+    if (check_html("`{x}`", "<p><code>{x}</code></p>")) return 1;
+    if (check_html("{[hello](https://example.com/{id})}", "<p>{<a href=\"https://example.com/%7Bid%7D\">hello</a>}</p>")) return 1;
+    if (check_html("{[hello](/u \"}\")}", "<p>{<a href=\"/u\" title=\"}\">hello</a>}</p>")) return 1;
+    if (check_html("[hello {my **dudes**}](/u)", "<p><a href=\"/u\">hello {my <strong>dudes</strong>}</a></p>")) return 1;
+    if (check_html("{<span title=\"}\">hello</span>}", "<p>{<span title=\"}\">hello</span>}</p>")) return 1;
+    if (check_html("{[a} b](/u)", "<p>{[a} b](/u)</p>")) return 1;
+    return check_html("{[hello {**world**}](/u)}", "<p>{<a href=\"/u\">hello {<strong>world</strong>}</a>}</p>");
 }
 
 TEST(custom_span_unclosed) {
@@ -2008,6 +2027,16 @@ TEST(rt_literal_backslash) { return check_roundtrip("a\\b and x\\1y"); }
 // back as itself. A '{' that opened nothing goes out escaped instead, or the
 // re-parse would find a span the first parse did not.
 TEST(fmt_custom_span)         { return check_fmt("a {b} c", "a {b} c\n"); }
+TEST(fmt_custom_span_verbatim) {
+    const char *in = "before {  my   **dudes** \\} &amp; `}` {nested}  } after";
+    if (check_fmt(in, "before {  my   **dudes** \\} &amp; `}` {nested}  } after\n")) return 1;
+    if (check_roundtrip(in)) return 1;
+    if (check_roundtrip("**before {  my **dudes**  } after**")) return 1;
+    if (check_roundtrip("{[a} b](/u)")) return 1;
+    if (check_roundtrip("{[hello {**world**}](/u)}")) return 1;
+    return check_fmt("{aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa first  **x** second}",
+                     "{aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa first  **x** second}\n");
+}
 TEST(fmt_custom_brace_escaped){ return check_fmt("x {unclosed", "x \\{unclosed\n"); }
 TEST(rt_custom_span)          { return check_roundtrip("a {b} c"); }
 TEST(rt_custom_span_empty)    { return check_roundtrip("{}"); }
@@ -3451,6 +3480,19 @@ static int da_check_range(MmDoc *da, isize doc_len, isize lo, isize hi, int pare
         ASSERT(nd->type <= MM_NODE_TYPE_MAX);
         ASSERT((isize)nd->text_off + nd->text_len <= doc_len);
         switch (nd->type) {
+            case MM_NODE_BRACE_SPAN:
+                ASSERT(nd->text_off > 0);
+                ASSERT((isize)nd->text_off + nd->text_len < doc_len);
+                ASSERT(da->base[nd->text_off - 1] == '{');
+                ASSERT(da->base[nd->text_off + nd->text_len] == '}');
+                for (isize child = i + 1; child < nd->skip; child += 1) {
+                    MmNode ch = da->nodes[child];
+                    if (!ch.text_len) continue;
+                    ASSERT(ch.text_off >= nd->text_off);
+                    ASSERT((isize)ch.text_off + ch.text_len <= (isize)nd->text_off + nd->text_len);
+                }
+                seen_content = 1;
+                break;
             case MM_NODE_URL: case MM_NODE_TITLE: case MM_NODE_LABEL:
                 ASSERT(parent_type == MM_NODE_LINK || parent_type == MM_NODE_IMAGE ||
                        parent_type == MM_NODE_REF_DEF || (parent_type == MM_NODE_CODE_BLOCK && nd->type == MM_NODE_LABEL));
@@ -3646,21 +3688,52 @@ TEST(da_custom_block) { // block form: content in chunk children, like a code
     return 0;
 }
 
-TEST(da_custom_span) { // the node carries the inner span itself, as one slice
+TEST(da_custom_span) { // raw slice overlaps parsed children
     MmDoc *da;
     const char *in = "a {b c} d";
     if (da_check(in, &da)) return 1;
 
     isize cn = -1;
     for (isize i = 0; i < da->node_count; i += 1) {
-        if (da->nodes[i].type == MM_NODE_CUSTOM) { ASSERT(cn < 0); cn = i; }
+        if (da->nodes[i].type == MM_NODE_BRACE_SPAN) { ASSERT(cn < 0); cn = i; }
     }
     ASSERT(cn >= 0);
-    ASSERT(da->nodes[cn].skip == cn + 1);   // a leaf: no children to concatenate
+    ASSERT(da->nodes[cn].skip == cn + 2);
+    ASSERT(da->nodes[cn + 1].type == MM_NODE_TEXT);
+    ASSERT(str_eq(node_text(da, cn + 1), S("b c")));
     // Exactly the bytes between the braces -- "a {" is 3 long, "b c" is 3.
     ASSERT(da->nodes[cn].text_off == 3);
     ASSERT(da->nodes[cn].text_len == 3);
     ASSERT(str_eq(node_text(da, cn), S("b c")));
+    return 0;
+}
+
+TEST(da_rich_brace_prefixes) {
+    const char *cases[] = {
+        "hello {my **dudes** and} buy",
+        "{a {**b**} c} {}",
+        "{a \\} `}` &amp; {nested} b}",
+        "{<span title=\"}\">hello</span>}",
+        "{[hello](/u/{id} \"}\")}",
+        "[hello {my **dudes**}](/u)",
+        "{[hello {**world**}](/u)}",
+        "> [a\n> b](/u) {**world**} {} tail",
+    };
+    char input[256];
+    for (isize k = 0; k < countof(cases); k += 1) {
+        isize len = str_from_cstr(cases[k]).len;
+        int multiline = str_find_char(str_from_cstr(cases[k]), '\n') >= 0;
+        for (isize n = 0; n <= len; n += 1) {
+            mem_copy(input, cases[k], n);
+            input[n] = 0;
+            MmDoc *da;
+            if (da_check(input, &da)) return 1;
+            // Incomplete multiline reference fields have a pre-existing
+            // formatter limitation; still check every copied-path source range.
+            if ((!multiline || str_find_char(str_from_cstr(input), ')') >= 0) && check_roundtrip(input)) return 1;
+        }
+        if (check_roundtrip(cases[k])) return 1;
+    }
     return 0;
 }
 
@@ -4133,8 +4206,10 @@ int run_all_tests(void) {
     // Custom spans
     failed += test_custom_span();
     failed += test_custom_span_empty();
-    failed += test_custom_span_first_close_wins();
-    failed += test_custom_span_content_not_parsed();
+    failed += test_custom_span_nested();
+    failed += test_custom_span_content_parsed();
+    failed += test_custom_span_boundaries();
+    failed += test_custom_span_protected_content();
     failed += test_custom_span_unclosed();
     failed += test_custom_span_one_line_only();
     failed += test_custom_span_one_line_only_in_quote();
@@ -4213,6 +4288,7 @@ int run_all_tests(void) {
     failed += test_backslash_before_digit_literal();
     failed += test_rt_literal_backslash();
     failed += test_fmt_custom_span();
+    failed += test_fmt_custom_span_verbatim();
     failed += test_fmt_custom_brace_escaped();
     failed += test_rt_custom_span();
     failed += test_rt_custom_span_empty();
@@ -4362,6 +4438,7 @@ int run_all_tests(void) {
     failed += test_da_simple_doc();
     failed += test_da_links();
     failed += test_da_custom_span();
+    failed += test_da_rich_brace_prefixes();
     failed += test_da_custom_block();
     failed += test_da_copy_path_seam_link();
     failed += test_da_code_span_seam_is_chunked();

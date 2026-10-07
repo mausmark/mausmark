@@ -3,10 +3,11 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { execFileSync } from 'node:child_process';
 import {
-  ABI_VERSION, Dialect, Join, ListFlags, NODE_SIZE, NodeLayout, NodeType, ReferenceStyle, createParser,
+  ABI_VERSION, Dialect, Join, ListFlags, NODE_SIZE, NODE_TYPE_MAX, NodeLayout, NodeType, ReferenceStyle, createParser,
 } from '../dist/node.js';
 import * as demoABI from '../web/abi.js';
 import { referenceTable } from '../web/refs.js';
+import { renderToDom } from '../dom-example.js';
 
 const parser = await createParser();
 
@@ -37,7 +38,9 @@ test('public constants expose the C wire values', () => {
   assert.equal(NodeType.HEADING, 2);
   assert.equal(NODE_SIZE, 16);
   assert.deepEqual(NodeLayout, { TYPE: 0, LEVEL: 1, FLAGS: 2, SUBTREE_END: 4, OFFSET: 8, LENGTH: 12 });
-  assert.equal(ABI_VERSION, 4);
+  assert.equal(NodeType.BRACE_SPAN, 25);
+  assert.equal(NODE_TYPE_MAX, NodeType.BRACE_SPAN);
+  assert.equal(ABI_VERSION, 5);
   assert.equal(ReferenceStyle.AUTOLINK_EMAIL, 4);
   assert.equal(ReferenceStyle.AUTOLINK_URI, 5);
   assert.equal(Join.NL, 2);
@@ -59,6 +62,121 @@ test('parses and traverses a Unicode document', () => {
   assert.equal(document.level(first(document, NodeType.HEADING)), 1);
   assert.ok([...document.children(0)].every(index => document.subtreeEnd(index) > index));
   assert.ok([...Array(document.nodeCount).keys()].some(index => document.text(index).includes('世界')));
+});
+
+test('rich brace spans expose both owned inline children and exact raw interiors', () => {
+  const source = 'hello {my **dudes** and} buy';
+  const doc = parser.parse(source);
+  const span = first(doc, NodeType.BRACE_SPAN);
+  assert.equal(doc.text(span), 'my **dudes** and');
+  assert.equal(doc.offset(span), 7);
+  assert.equal(doc.length(span), 16);
+  const children = [...doc.children(span)];
+  assert.deepEqual(children.map(i => doc.type(i)), [NodeType.TEXT, NodeType.STRONG, NodeType.TEXT]);
+  assert.equal(doc.text(children[0]), 'my ');
+  assert.equal(doc.text([...doc.children(children[1])][0]), 'dudes');
+  assert.equal(doc.text(children[2]), ' and');
+  assert.deepEqual([...doc.children(1)].map(i => doc.type(i)), [NodeType.TEXT, NodeType.BRACE_SPAN, NodeType.TEXT]);
+
+  const nested = parser.parse('{a {**b**} c}');
+  const outer = first(nested, NodeType.BRACE_SPAN);
+  const inner = [...nested.children(outer)].find(i => nested.type(i) === NodeType.BRACE_SPAN);
+  assert.equal(nested.text(outer), 'a {**b**} c');
+  assert.equal(nested.text(inner), '**b**');
+  assert.deepEqual([...nested.children(inner)].map(i => nested.type(i)), [NodeType.STRONG]);
+});
+
+test('the DOM example renders brace delimiters around rich children without a wrapper element', () => {
+  function element(tag) {
+    return {tag, parts: [], append(...parts) { this.parts.push(...parts); }};
+  }
+  function snapshot(node) {
+    return typeof node === 'string' ? node : [node.tag, ...node.parts.map(snapshot)];
+  }
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  Object.defineProperty(globalThis, 'document', {value: {createElement: element}, configurable: true});
+  try {
+    const parent = element('root');
+    renderToDom(parser.parse('hello {my **dudes** and {`x`}} buy {}'), parent);
+    assert.deepEqual(snapshot(parent), ['root', ['p', 'hello ', '{', 'my ', ['strong', 'dudes'],
+      ' and ', '{', ['code', 'x'], '}', '}', ' buy ', '{', '}']]);
+  } finally {
+    if (original) Object.defineProperty(globalThis, 'document', original);
+    else delete globalThis.document;
+  }
+});
+
+test('brace slices retain whitespace, escapes, entities, UTF-8 offsets and empty positions on copied runs', () => {
+  // The multiline link forces the joined-copy path inside a blockquote.
+  const source = '> [a\n> b](/u) {  世界 **é** \\} &amp; `}` {n}  } {} tail\n';
+  const doc = parser.parse(source);
+  const bytes = Buffer.from(source);
+  const spans = Array.from({length: doc.nodeCount}, (_, i) => i).filter(i => doc.type(i) === NodeType.BRACE_SPAN);
+  assert.equal(spans.length, 3);
+  assert.equal(doc.text(spans[0]), '  世界 **é** \\} &amp; `}` {n}  ');
+  assert.equal(doc.text(spans[1]), 'n');
+  assert.equal(doc.text(spans[2]), '');
+  assert.equal(doc.offset(spans[2]), bytes.indexOf('{}') + 1);
+  assert.equal(doc.length(spans[2]), 0);
+  assert.deepEqual([...doc.children(spans[2])], []);
+  for (const span of spans) {
+    const start = doc.offset(span), end = start + doc.length(span);
+    assert.equal(bytes[start - 1], 123);
+    assert.equal(bytes[end], 125);
+    assert.equal(bytes.subarray(start, end).toString(), doc.text(span));
+    for (let child = span + 1; child < doc.subtreeEnd(span); child++) {
+      if (!doc.length(child)) continue;
+      assert.ok(doc.offset(child) >= start);
+      assert.ok(doc.offset(child) + doc.length(child) <= end);
+    }
+  }
+  assert.equal([...doc.children(spans[0])].map(i => doc.type(i)).includes(NodeType.CODE_SPAN), true);
+});
+
+test('brace ownership contains formatting and inherits link restrictions', () => {
+  for (const source of ['{a **b} c**', '**a {b** c}']) {
+    assert.throws(() => first(parser.parse(source), NodeType.STRONG), /missing node type/);
+  }
+  const wrapped = parser.parse('**a {b} c**');
+  assert.ok([...wrapped.children(first(wrapped, NodeType.STRONG))].some(i => wrapped.type(i) === NodeType.BRACE_SPAN));
+  const unfinished = parser.parse('{a {**b**}');
+  assert.equal(unfinished.text(first(unfinished, NodeType.BRACE_SPAN)), '**b**');
+  for (const source of ['[a {[b](/v)}](/u)', '[a {![x](/v)}](/u)']) {
+    const doc = parser.parse(source);
+    const links = Array.from({length: doc.nodeCount}, (_, i) => i).filter(i => doc.type(i) === NodeType.LINK);
+    assert.equal(links.length, 1);
+    assert.equal(doc.link(links[0]).url, '/u');
+    if (source.includes('!')) assert.equal(doc.link(first(doc, NodeType.IMAGE)).url, '/v');
+  }
+});
+
+test('brace recognition respects inline tokens, dialect, line and slice limits', () => {
+  for (const source of ['\\{x\\}', '`{x}`', '{a\nb}', '> {a\n> b}', '{' + 'a'.repeat(65536) + '}']) {
+    assert.throws(() => first(parser.parse(source), NodeType.BRACE_SPAN), /missing node type/);
+  }
+  const atCap = parser.parse('{' + 'a'.repeat(65535) + '}');
+  assert.equal(atCap.length(first(atCap, NodeType.BRACE_SPAN)), 65535);
+  const capInLink = parser.parse('[a {x] y' + 'a'.repeat(65531) + '}](/u)');
+  assert.equal(capInLink.link(first(capInLink, NodeType.LINK)).url, '/u');
+  assert.equal(capInLink.length(first(capInLink, NodeType.BRACE_SPAN)), 65535);
+  for (let enclosing = 0; enclosing < 32; enclosing++) {
+    const atDepth = parser.parse('{'.repeat(enclosing) + '[a {x] y' + '{'.repeat(31 - enclosing) + 'z' +
+      '}'.repeat(31 - enclosing) + '}](/u)' + '}'.repeat(enclosing));
+    assert.equal(atDepth.link(first(atDepth, NodeType.LINK)).url, '/u');
+    assert.equal(Array.from({length: atDepth.nodeCount}, (_, i) => i).filter(i => atDepth.type(i) === NodeType.BRACE_SPAN).length, 32);
+  }
+  assert.throws(() => first(parser.parse('{**x**}', Dialect.COMMONMARK), NodeType.BRACE_SPAN), /missing node type/);
+  for (const source of ['{a `}` b}', '{<span title="}">x</span>}', '{[x](/u/{id} "}")}', '{[x][a}b]}']) {
+    const doc = parser.parse(source);
+    assert.equal(doc.text(first(doc, NodeType.BRACE_SPAN)), source.slice(1, -1));
+  }
+  const raw = parser.parse('{\nraw **x**\n}');
+  assert.equal(raw.joinedText(first(raw, NodeType.CUSTOM)), 'raw **x**\n');
+  assert.throws(() => first(raw, NodeType.STRONG), /missing node type/);
+  // Resource bounds: deep or unfinished input must remain safe in WASM.
+  for (const source of ['{'.repeat(1000) + '**x**' + '}'.repeat(1000), '{'.repeat(10000)]) {
+    assert.ok(parser.parse(source).nodeCount > 0);
+  }
 });
 
 test('oversized text and code chunks preserve UTF-8 characters at every cap seam', () => {

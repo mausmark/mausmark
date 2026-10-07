@@ -72,11 +72,18 @@ export interface MausmarkDocument {
   offset(index: number): number;
   /** UTF-8 byte length of the node's text slice. */
   length(index: number): number;
-  /** The node's own source slice, without its children's. */
+  /**
+   * The node's own source slice. On BRACE_SPAN this is the exact raw interior,
+   * excluding its braces and overlapping its parsed children's source ranges.
+   * Choose either this raw view or children(); do not concatenate both.
+   */
   text(index: number): string;
   /** Direct content children, skipping the leading URL, TITLE and LABEL fields. */
   children(index: number): Iterable<number>;
-  /** The node's text chunks joined with their `Join` codes; not recursive. */
+  /**
+   * The node's text chunks joined with their `Join` codes; not recursive.
+   * Use text() for a BRACE_SPAN's raw interior.
+   */
   joinedText(index: number): string;
   /** Raw link fields of a LINK, IMAGE or REF_DEF; throws for other nodes. */
   link(index: number): LinkFields;

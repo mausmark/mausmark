@@ -63,6 +63,13 @@ export function renderToDom(doc, parent) {
         case NodeType.SPAN:
             children(index, into);
             return;
+        case NodeType.BRACE_SPAN:
+            // Remove these two append calls to omit delimiters. Alternatively,
+            // interpret doc.text(index) yourself and skip children entirely.
+            into.append("{");
+            children(index, into);
+            into.append("}");
+            return;
         case NodeType.PARAGRAPH:
             element("p", index, into);
             return;
@@ -162,7 +169,7 @@ export function renderToDom(doc, parent) {
             into.append(doc.joinedText(index));
             return;
         case NodeType.CUSTOM:
-            // A `{...}` span, its content verbatim: yours to interpret.
+            // A raw multiline custom block: yours to interpret.
             into.append(doc.joinedText(index));
             return;
         case NodeType.TEXT:

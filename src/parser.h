@@ -123,7 +123,9 @@ typedef struct {
 // Block kinds precede inline kinds, followed by content leaves and leading
 // metadata fields. HTML_BLOCK is distinct from HTML_INLINE even in containers;
 // LITERAL_TEXT is source-backed text which must not be entity-decoded.
-// CUSTOM can occur as an inline leaf or as a block with raw chunk children.
+// CUSTOM is a raw block with chunk children. BRACE_SPAN is a single-line inline
+// container: its own slice is the exact interior (excluding braces), overlapping
+// its parsed inline descendants. Interiors over 65535 bytes stay literal.
 typedef enum {
 #define MM_NODE_ENTRY(name, value) MM_NODE_##name = value,
     MM_NODE_KINDS(MM_NODE_ENTRY)
@@ -131,7 +133,7 @@ typedef enum {
 } MmNodeType;
 
 // Highest MmNodeType value for consumers validating a node's type.
-#define MM_NODE_TYPE_MAX MM_NODE_LABEL
+#define MM_NODE_TYPE_MAX MM_NODE_BRACE_SPAN
 
 // Reference style of a LINK/IMAGE, in the node's `level`. FULL, COLLAPSED and
 // SHORTCUT require matching the label child against the document's

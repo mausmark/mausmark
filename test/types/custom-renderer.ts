@@ -20,6 +20,9 @@ export function renderNode(document: MausmarkDocument, index: number): string {
     case NodeType.DOC:
     case NodeType.SPAN:
       return children();
+    case NodeType.BRACE_SPAN:
+      // Or interpret document.text(index) and skip children entirely.
+      return `{${children()}}`;
     case NodeType.PARAGRAPH:
       return `<p>${children()}</p>`;
     case NodeType.TEXT:

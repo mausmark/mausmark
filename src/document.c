@@ -402,11 +402,12 @@ static void dump_inlines(const MmDoc *doc, isize first, isize end, DumpInl *d) {
                 buf_byte(b, '"');
                 continue;
             }
-            case MM_NODE_CUSTOM:
-                di_content(d);
-                buf_write(b, S("\\U\""));
+            case MM_NODE_BRACE_SPAN:
+                di_open(d, S("\\U\""));
                 dump_quoted(b, node_text(doc, j));
-                buf_byte(b, '"');
+                buf_write(b, S("\"("));
+                dump_inlines(doc, j + 1, nd.skip, d);
+                di_close(d, S("\\)"));
                 break;
             case MM_NODE_HARD_BREAK:
                 d->pending = 0;

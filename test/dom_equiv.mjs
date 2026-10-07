@@ -243,6 +243,7 @@ function emit(d, i, out, refs, depth = 0) {
       else out.push(d.txt(i)); return; }
     case T.HARD_BREAK: out.push('<br />'); return;
     case T.SPAN: kids(out); return;
+    case T.BRACE_SPAN: out.push('{'); kids(out); out.push('}'); return;
     case T.CUSTOM: if (d.len(i) > 0) out.push(d.txt(i)); return;
     case T.REF_DEFS: case T.REF_DEF: return; // produce no HTML
   }
@@ -275,6 +276,11 @@ for (const [name, md] of [
   ['code-span-seam-quoted', '> a `code\n> b` end'],
   ['image-alt-seam', 'x ![alt\ntext](/u) y'],
   ['entity-seam', 'a &amp;\n&amp;amp; b'],
+  ['rich-brace-span', 'hello {my **dudes** and} buy'],
+  ['nested-brace-spans', '{a {**b**} c} {}'],
+  ['brace-protected-content', '{a \\} `}` [x](/u/{id} "}") <span title="}">x</span>}'],
+  ['brace-copy-path', '> [a\n> b](/u) {**世界**} {} tail'],
+  ['brace-boundaries', '**a {b} c** {a **b} c** {a {b}'],
 ]) {
   const want = mmConvert(md);          // reference HTML string
   const d = dom(md);                   // SoA columns (separate call, fresh layout)
