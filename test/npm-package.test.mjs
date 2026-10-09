@@ -338,3 +338,44 @@ test('published WASM is AST-only and browser loading uses the same ABI', async (
     globalThis.fetch = originalFetch;
   }
 });
+
+test('Node and browser text decoding agree for ASCII, Unicode and per-range BOMs', async () => {
+  const bytes = await readFile(new URL('../dist/mausmark.wasm', import.meta.url));
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(bytes, {
+    headers: {'content-type': 'application/wasm'},
+  });
+  try {
+    const {createParser: createBrowserParser} = await import('../dist/browser.js');
+    const browserParser = await createBrowserParser();
+    const decoder = new TextDecoder();
+    const sources = [
+      '', 'plain ASCII', '\0embedded\0NUL', 'Grüße, 世界 😀', '\uD800 lone \uDC00',
+      '\uFEFFheading', '# \uFEFFheading\n\n`\uFEFFcode` and **\uFEFFbold**',
+      '[label](\uFEFF/url "\uFEFFtitle")\n\n[\uFEFFref]: /url\n\n[x][\uFEFFref]',
+      '{} {\uFEFF} {\uFEFF\uFEFFtext}', '`one\ntwo`',
+      'a'.repeat(65534) + '😀tail',
+    ];
+    for (const source of sources) {
+      const sourceBytes = new TextEncoder().encode(source);
+      for (const dialect of [Dialect.MARKDOWN, Dialect.COMMONMARK]) {
+        const nodeDoc = parser.parse(source, dialect);
+        const browserDoc = browserParser.parse(source, dialect);
+        assert.equal(nodeDoc.nodeCount, browserDoc.nodeCount);
+        for (let index = 0; index < nodeDoc.nodeCount; index++) {
+          const offset = nodeDoc.offset(index), length = nodeDoc.length(index);
+          assert.equal(nodeDoc.text(index), decoder.decode(sourceBytes.subarray(offset, offset + length)));
+          for (const method of ['type', 'level', 'flags', 'subtreeEnd', 'offset', 'length', 'text', 'joinedText']) {
+            assert.equal(nodeDoc[method](index), browserDoc[method](index), `${method} on node ${index}`);
+          }
+          assert.deepEqual([...nodeDoc.children(index)], [...browserDoc.children(index)]);
+          if ([NodeType.LINK, NodeType.IMAGE, NodeType.REF_DEF].includes(nodeDoc.type(index))) {
+            assert.deepEqual(nodeDoc.link(index), browserDoc.link(index));
+          }
+        }
+      }
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

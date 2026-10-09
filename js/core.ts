@@ -21,6 +21,9 @@ const MAX_ARENA_BYTES = 512 * 1024 * 1024;
 const MAX_WASM_ADDRESS = 0x7fffffff;
 const decoder = new TextDecoder();
 
+type SourceDecoder = (offset: number, length: number) => string;
+type SourceDecoderFactory = (source: Uint8Array) => SourceDecoder;
+
 interface MausmarkWasm {
   readonly memory: WebAssembly.Memory;
   readonly heapBase: number;
@@ -91,12 +94,14 @@ export interface MausmarkDocument {
 
 class PackedDocument implements MausmarkDocument {
   readonly #source: Uint8Array;
+  readonly #decodeSource: SourceDecoder | undefined;
   readonly #nodes: Uint8Array;
   readonly #view: DataView;
   readonly #nodeCount: number;
 
-  constructor(source: Uint8Array, nodes: Uint8Array, nodeCount: number) {
+  constructor(source: Uint8Array, nodes: Uint8Array, nodeCount: number, decodeSource: SourceDecoder | undefined) {
     this.#source = source;
+    this.#decodeSource = decodeSource;
     this.#nodes = nodes;
     this.#view = new DataView(nodes.buffer, nodes.byteOffset, nodes.byteLength);
     this.#nodeCount = nodeCount;
@@ -199,6 +204,9 @@ class PackedDocument implements MausmarkDocument {
     if (offset > this.#source.byteLength || length > this.#source.byteLength - offset) {
       throw new Error('mausmark: malformed AST text range');
     }
+    // Decode the owned bytes: slicing a cached source string can keep that
+    // entire string (or its larger parent) alive through a small text result.
+    if (this.#decodeSource !== undefined) return this.#decodeSource(offset, length);
     return decoder.decode(this.#source.subarray(offset, offset + length));
   }
 
@@ -229,9 +237,11 @@ export interface MausmarkParser {
 
 class WasmParser implements MausmarkParser {
   readonly #wasm: MausmarkWasm;
+  readonly #createSourceDecoder: SourceDecoderFactory | undefined;
 
-  constructor(wasm: MausmarkWasm) {
+  constructor(wasm: MausmarkWasm, createDecoder: SourceDecoderFactory | undefined) {
     this.#wasm = wasm;
+    this.#createSourceDecoder = createDecoder;
   }
 
   parse(markdown: string, dialect: Dialect = Dialect.MARKDOWN): MausmarkDocument {
@@ -280,12 +290,13 @@ class WasmParser implements MausmarkParser {
       throw new Error('mausmark: malformed AST header');
     }
     const nodeBytes = nodeCount * NODE_SIZE;
-    return new PackedDocument(source, new Uint8Array(memory, nodesPointer, nodeBytes).slice(), nodeCount);
+    return new PackedDocument(source, new Uint8Array(memory, nodesPointer, nodeBytes).slice(), nodeCount,
+      this.#createSourceDecoder?.(source));
   }
 }
 
 /** @internal Shared loader validation used by the Node and browser entry points. */
-export function parserFromInstance(instance: WebAssembly.Instance): MausmarkParser {
+export function parserFromInstance(instance: WebAssembly.Instance, createDecoder?: SourceDecoderFactory): MausmarkParser {
   const exports = instance.exports as Record<string, unknown>;
   const memory = exports.memory;
   const heapBase = exports.__heap_base;
@@ -303,5 +314,5 @@ export function parserFromInstance(instance: WebAssembly.Instance): MausmarkPars
     memory,
     heapBase: heapBase.value,
     parseDom: parseDom as MausmarkWasm['parseDom'],
-  });
+  }, createDecoder);
 }
