@@ -2,9 +2,8 @@
 
 A fast, renderer-agnostic Markdown parser.
 
-It aims to support and extend Markdown.
-It is also practical, so it parses CommonMark too.
-Distributed as a WASM build.
+It aims to support and extend Markdown. It is also practical, so it
+parses CommonMark too. Distributed as a WASM build.
 
 Project page and demo: https://myshkin.eu/mausmark
 
@@ -30,8 +29,8 @@ Project page and demo: https://myshkin.eu/mausmark
     }
 
 The document is a flat array of nodes, so finding every node of one type
-is a single loop; [Writing a renderer](#writing-a-renderer) walks it as a
-tree. Initialize the parser once and reuse it. Initialization is
+is a single loop; [Writing a renderer](#writing-a-renderer) walks it as
+a tree. Initialize the parser once and reuse it. Initialization is
 asynchronous; `parse()` is synchronous. Returned documents are
 independent snapshots and remain valid after later parses.
 
@@ -72,22 +71,36 @@ sanitize it when parsing untrusted input.
 
 In the default Markdown dialect, `{text **bold** text}` is a
 `NodeType.BRACE_SPAN` with parsed inline children. `text(index)` returns
-the exact original interior, `my **dudes** and`, excluding its outer
-braces; `offset()` and `length()` locate that interior in the UTF-8 source.
-Choose raw interpretation or child traversal, rather than emitting both.
-The example renderer shows braces around the rendered children; remove
-the delimiter output to make the container transparent.
+the exact original interior, `text **bold** text`, excluding its outer
+braces; `offset()` and `length()` locate that interior in the UTF-8
+source. Choose raw interpretation or child traversal, rather than
+emitting both. The example renderer shows braces around the rendered
+children; remove the delimiter output to make the container transparent.
 
 Brace spans nest, support escaped braces, and keep code, HTML tokens,
 and link metadata intact. Markdown delimiters cannot pair across span
 boundaries. Unclosed spans stay literal. Spans are single-line, with a
 maximum interior of 65,535 UTF-8 bytes and 32 levels of brace nesting;
-beyond these limits braces stay literal. The Markdown formatter preserves
-interiors verbatim. Multiline `NodeType.CUSTOM` blocks remain raw, and
-CommonMark treats braces as ordinary text.
+beyond these limits braces stay literal. The Markdown formatter
+preserves interiors verbatim. Multiline `NodeType.CUSTOM` blocks remain
+raw, and CommonMark treats braces as ordinary text.
 
 Compare node types against the exported constants: their numeric values
 can change between versions.
+
+### Upgrading from 0.2.x
+
+Version 0.3.0 changes inline brace spans from raw `NodeType.CUSTOM` leaf
+nodes to `NodeType.BRACE_SPAN` containers. To preserve visible braces,
+wrap their rendered children in curly braces. Alternatively if you use
+curly braces for custom functionality you can either traverse span’s
+inline children or read the raw interior with `text(index)`. Multiline
+`CUSTOM` blocks are unchanged, and CommonMark still treats braces as
+ordinary text.
+
+The WASM ABI version is now **5**. Keep the WASM binary and bindings
+from the same release. The node record remains 16 bytes, and existing
+node-type numeric values are unchanged.
 
 ## Writing a renderer
 
@@ -150,19 +163,18 @@ Things to decide when building a richer renderer:
     render arbitrary inline markup. In CommonMark, a `LITERAL_TEXT` leaf
     must not be entity-decoded with its neighboring `TEXT`.
 -   `link(index)` works on `LINK`, `IMAGE`, and `REF_DEF` and returns
-    **raw** URL, title, label, and `ReferenceStyle`. Destinations and titles
-    over 65,535 bytes are kept as field-child
-    text chunks; `link()` joins them without truncation. Inline links and
-    autolinks already have destinations; `FULL`, `COLLAPSED`, and
-    `SHORTCUT` need a definition lookup. Scan all node indexes for
-    `REF_DEF` (including definitions in containers), store the first
-    definition for each normalized label, and decide how to render
-    unresolved references. CommonMark label matching uses Unicode case
-    folding and whitespace collapse, not just `toLowerCase()`. An
-    `AUTOLINK_EMAIL` URL is the bare address; add `mailto:` when
-    emitting it. `title === ""` alone does not distinguish an absent
-    title from an explicit empty title; inspect the leading `TITLE`
-    field if that matters to your output.
+    **raw** URL, title, label, and `ReferenceStyle`. Destinations and
+    titles over 65,535 bytes are kept as field-child text chunks;
+    `link()` joins them without truncation. Inline links and autolinks
+    already have destinations; `FULL`, `COLLAPSED`, and `SHORTCUT` need
+    a definition lookup. Scan all node indexes for `REF_DEF` (including
+    definitions in containers), store the first definition for each
+    normalized label, and decide how to render unresolved references.
+    CommonMark label matching uses Unicode case folding and whitespace
+    collapse, not just `toLowerCase()`. An `AUTOLINK_EMAIL` URL is the
+    bare address; add `mailto:` when emitting it. `title === ""` alone
+    does not distinguish an absent title from an explicit empty title;
+    inspect the leading `TITLE` field if that matters to your output.
 -   For lists, `flags(index)` has `ListFlags.ORDERED` and
     `ListFlags.LOOSE` on `LIST` / `LIST_ITEM`. `level()` on a list
     records its marker character; `text()` on a CommonMark ordered list
@@ -177,10 +189,10 @@ Things to decide when building a richer renderer:
 
 ## Performance
 
-The SIMD WebAssembly parser build is **73.7 KB**, uncompressed, or **24.5 KB with
-Brotli** (quality 11, offline precompression).  Source-to-AST measurements on
-an Apple M3 Pro, Node.js 26.3.1 and Bun 1.4.2, compiled with Clang 22.1.7 at
-`-Os` with LTO:
+The SIMD WebAssembly parser build is **75.8 KB**, uncompressed, or
+**25.2 KB with Brotli** (quality 11, offline precompression).
+Source-to-AST measurements on an Apple M3 Pro, Node.js 26.3.1 and
+Bun 1.4.2, compiled with Clang 22.1.7 at `-Os` with LTO:
 
 | Input                  | Node (µs) | Bun (µs) | Node (GB/s) | Bun (GB/s) |
 | ---------------------- | --------: | -------: | ----------: | ---------: |
@@ -189,14 +201,14 @@ an Apple M3 Pro, Node.js 26.3.1 and Bun 1.4.2, compiled with Clang 22.1.7 at
 | Pro Git chapters       |      36.5 |     30.7 |        1.53 |       1.82 |
 | tldr pages             |       1.7 |      1.5 |        0.33 |       0.37 |
 
-These are warmed parser-export timings with preloaded UTF-8 input and a reused
-arena, including JavaScript iteration and export-call overhead. They exclude
-initialization, input encoding/copying, AST snapshot copying, and rendering;
-they are not end-to-end timings of the package’s `parse()` method. The last row
-(tldr) reports average time per document; figures are medians across three
-alternating passes, each with five timing samples. Pro Git uses Markdown, tldr
-uses CommonMark; Moby-Dick rounds the close results from both dialects. GB/s
-uses decimal bytes.
+These are warmed parser-export timings with preloaded UTF-8 input and a
+reused arena, including JavaScript iteration and export-call overhead.
+They exclude initialization, input encoding/copying, AST snapshot
+copying, and rendering; they are not end-to-end timings of the package’s
+`parse()` method. The last row (tldr) reports average time per document;
+figures are medians across three alternating passes, each with five
+timing samples. Pro Git uses Markdown, tldr uses CommonMark; Moby-Dick
+rounds the close results from both dialects. GB/s uses decimal bytes.
 
 ## Notes
 
@@ -219,5 +231,5 @@ MIT.
 
 ## License
 
-MIT. See [LICENSE](LICENSE). Unicode classification data carries the notice
-in [UNICODE-LICENSE.txt](UNICODE-LICENSE.txt).
+MIT. See [LICENSE](LICENSE). Unicode classification data carries the
+notice in [UNICODE-LICENSE.txt](UNICODE-LICENSE.txt).
