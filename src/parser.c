@@ -3471,8 +3471,14 @@ static isize scan_inline(String input, isize off, isize len, const u64 *sp,
     if (first) { _t.flags |= (u8)TOKF_AT_LINE_START; first = 0; } t[count++] = _t; } while (0)
 #define NLR_FLUSH() do { if (p > text_start) \
     NLR_PUSH(((Token){(u32)text_start, (u32)(p - text_start), (u8)TOK_TEXT, 0, {0}})); } while (0)
+    // Runs and recognized spans leave p on their last consumed byte, so the
+    // next bitmap search starts beyond them. text_start never needs a separate
+    // skip guard: it is either that next position or the start of pending text.
+    // Escapes retain their one-byte inert target (except backticks, which may
+    // close a code span); visiting and filtering it is cheaper on V8 than
+    // advancing the cursor in the escape arm.
     for (isize p = bits_next(sp, off, hi); p < hi; p = bits_next(sp, p + 1, hi)) {
-        if (p < text_start || p < inert_until) continue;
+        if (p < inert_until) continue;
         u8 ch = d[p];
         switch (ch) {
         case '\\':
@@ -3526,6 +3532,7 @@ static isize scan_inline(String input, isize off, isize len, const u64 *sp,
             u8 fl = (p == escaped_tick) ? (u8)TOKF_ESCAPED : 0;
             NLR_PUSH(((Token){(u32)p, (u32)(j - p), (u8)TOK_CODE, fl, {0}}));
             text_start = j;
+            p = j - 1;
             break;
         }
         case '*': case '_': {
@@ -3577,9 +3584,10 @@ static isize scan_inline(String input, isize off, isize len, const u64 *sp,
                 u8 kind = ((j - p) % 2 == 0) ? (u8)TOK_STRONG : (u8)TOK_EMPH;
                 NLR_PUSH(((Token){(u32)p, (u32)(j - p), kind, fl, {0}}));
                 text_start = j;
-            } else {
-                inert_until = j;
             }
+            // Ineligible runs stay in pending text, but their remaining bytes
+            // cannot introduce another construct either.
+            p = j - 1;
             break;
         }
         case '!':
@@ -3615,9 +3623,13 @@ static isize scan_inline(String input, isize off, isize len, const u64 *sp,
                 // span is open is future information (an opener that never
                 // closes must give the tag back), which is exactly why the
                 // tokenizer refuses to decide.
-                text_start = ((mask & IM_CODE) &&
-                              find_any4(d, p + 1, p + alen, '`', '`', '`', '`') < p + alen)
-                                 ? p + 1 : p + alen;
+                if ((mask & IM_CODE) &&
+                    find_any4(d, p + 1, p + alen, '`', '`', '`', '`') < p + alen) {
+                    text_start = p + 1;
+                } else {
+                    text_start = p + alen;
+                    p += alen - 1;
+                }
             } else if (dl->angle_cm
                            ? alen < 0
                            : (p + 1 < hi && d[p + 1] != ' ' && d[p + 1] != '\t' &&

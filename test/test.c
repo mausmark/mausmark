@@ -3450,6 +3450,57 @@ TEST(special_set_consistency) {
     return 0;
 }
 
+// Consumed-range advancement must not lose literal runs, escaped code
+// delimiters, or the interior tokens of HTML that contains backticks.
+TEST(inline_consumed_ranges) {
+    static const struct {
+        const char *input;
+        u32 mask;
+        Token tokens[8];
+        isize count;
+    } cases[] = {
+        {"***a***", IM_ALL,
+         {{0, 3, TOK_EMPH, TOKF_CAN_OPEN | TOKF_AT_LINE_START, {0}},
+          {3, 1, TOK_TEXT, 0, {0}}, {4, 3, TOK_EMPH, TOKF_CAN_CLOSE, {0}}}, 3},
+        {"a *** b", IM_ALL, {{0, 7, TOK_TEXT, TOKF_AT_LINE_START, {0}}}, 1},
+        {"\\*x", IM_ALL, {{1, 2, TOK_TEXT, TOKF_AT_LINE_START, {0}}}, 1},
+        {"\\``x`", IM_ALL,
+         {{1, 2, TOK_CODE, TOKF_ESCAPED | TOKF_AT_LINE_START, {0}},
+          {3, 1, TOK_TEXT, 0, {0}}, {4, 1, TOK_CODE, 0, {0}}}, 3},
+        {"<a x='*[]'>t", IM_ALL,
+         {{0, 11, TOK_HTML_INLINE, TOKF_AT_LINE_START, {0}}, {11, 1, TOK_TEXT, 0, {0}}}, 2},
+        {"<a x='`*[]'>t", IM_ALL,
+         {{0, 12, TOK_HTML_INLINE, TOKF_AT_LINE_START, {0}},
+          {1, 5, TOK_TEXT, 0, {0}}, {6, 1, TOK_CODE, 0, {0}},
+          {7, 1, TOK_EMPH, TOKF_CAN_OPEN | TOKF_CAN_CLOSE, {0}},
+          {8, 1, TOK_LINK_OPEN, 0, {0}}, {9, 1, TOK_LINK_CLOSE, 0, {0}},
+          {10, 3, TOK_TEXT, 0, {0}}}, 7},
+        {"<a x='`*[]'>t", IM_ANGLE,
+         {{0, 12, TOK_HTML_INLINE, TOKF_AT_LINE_START, {0}}, {12, 1, TOK_TEXT, 0, {0}}}, 2},
+        {"***a***", 0, {{0, 7, TOK_TEXT, TOKF_AT_LINE_START, {0}}}, 1},
+    };
+    u8 memory[4096];
+    for (isize c = 0; c < countof(cases); c += 1) {
+        String input = str_from_cstr(cases[c].input);
+        NlStop ns = scan_nl_stop(input, arena_init(memory, (isize)sizeof(memory)));
+        ASSERT(ns.nl != NULL);
+        for (int cm = 0; cm < 2; cm += 1) {
+            Token tokens[32];
+            isize n = scan_inline(input, 0, input.len, ns.sp, tokens, 0, 1, cases[c].mask,
+                                 cm ? &g_cm_rules : &g_md_rules, 0);
+            ASSERT(n == cases[c].count);
+            for (isize i = 0; i < n; i += 1) {
+                const Token *expected = &cases[c].tokens[i];
+                ASSERT(tokens[i].off == expected->off);
+                ASSERT(tokens[i].len == expected->len);
+                ASSERT(tokens[i].kind == expected->kind);
+                ASSERT(tokens[i].flags == expected->flags);
+            }
+        }
+    }
+    return 0;
+}
+
 // =============================================================================
 // MmDoc (index-based AST, parser.h/render.c) tests.
 //
@@ -4039,6 +4090,7 @@ int run_all_tests(void) {
     int failed = 0;
     
     failed += test_special_set_consistency();
+    failed += test_inline_consumed_ranges();
     failed += test_string_eq();
     failed += test_string_slice();
     failed += test_string_trim();
