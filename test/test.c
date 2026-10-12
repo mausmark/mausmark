@@ -3154,6 +3154,22 @@ TEST(cm_link_field_backslash_unescape) {
                     "<p><a href=\"foo):\">link</a></p>\n");
 }
 
+TEST(cm_ascii_reference_case_fold) {
+    for (u32 cp = 0; cp < 128; ++cp) {
+        u8 raw = (u8)cp;
+        FoldIter it = {0};
+        fold_piece(&it, cp, &raw, 1);
+        u8 expected = cp >= 'A' && cp <= 'Z' ? (u8)(cp + 'a' - 'A') : raw;
+        ASSERT(it.piece_len == 1 && it.piece_pos == 0);
+        ASSERT(it.piece[0] == expected);
+    }
+    // This is what makes bypassing the table sound for non-uppercase ASCII.
+    for (isize i = 0; i < CF_TABLE_SIZE; ++i)
+        ASSERT(CF_CODE_POINT(cf_table[i]) >= 128);
+    return check_cm("[Ab_09-!]: /first\n[aB_09-!]: /second\n\n[ab_09-!]\n",
+                    "<p><a href=\"/first\">ab_09-!</a></p>\n");
+}
+
 TEST(cm_unicode_reference_case_fold) {
     if (check_cm("[\xCE\x91\xCE\x93\xCE\xA9]: /u\n\n[\xCE\xB1\xCE\xB3\xCF\x89]\n",
                  "<p><a href=\"/u\">\xCE\xB1\xCE\xB3\xCF\x89</a></p>\n")) return 1;
@@ -4548,6 +4564,7 @@ int run_all_tests(void) {
     failed += test_cm_trailing_whitespace();
     failed += test_cm_link_field_backslash_unescape();
     failed += test_cm_unicode_reference_case_fold();
+    failed += test_cm_ascii_reference_case_fold();
 
     // Destination percent-encoding
     failed += test_href_safe_untouched();

@@ -124,7 +124,9 @@ static void fold_piece(FoldIter *it, u32 cp, const u8 *raw, int raw_len) {
         it->piece_pos = 0;
         return;
     }
-    if (cp < CF_MAX) {
+    // ASCII uppercase was handled above; all other ASCII bytes fold to
+    // themselves and cannot match the Unicode replacement table.
+    if (cp >= 128 && cp < CF_MAX) {
         int lo = 0, hi = CF_TABLE_SIZE;
         while (lo < hi) {
             int mid = lo + (hi - lo) / 2;

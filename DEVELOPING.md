@@ -278,6 +278,70 @@ sanitizer-backed scanner comparisons passed. Shipping WASM was byte-identical.
 Experimental scripts and results are retained in the ignored
 `benchmark/results/ref-url-experiments.tar.gz` archive.
 
+### Newline bitmap packing gate (not retained)
+
+AArch64 screening on 2026-10-12 tested checking whether any of a 64-byte
+chunk's four newline-compare vectors were nonzero before calling `bits64()`.
+This skips packing on newline-free chunks; it does not change newline-neighbor
+classification. Exact native AST benchmark flags and eight alternating pairs
+per input gave these median throughput changes:
+
+| Input | Change | Winning pairs |
+| --- | ---: | ---: |
+| curl | -0.35% | 4/8 |
+| tldr | +0.10% | 4/8 |
+| `README.md` | -3.08% | 1/8 |
+| `grubs.text` | +1.65% | 6/8 |
+| Moby Dick | -1.06% | 3/8 |
+| Hard-wrapped Moby Dick | -9.44% | 0/8 |
+
+Unwrapped Moby Dick had 86.7% newline-free full chunks, versus 8.2% for the
+hard-wrapped version, yet neither benefited. The extra reduction/branch did not
+pay off in this implementation. Corpus AST signatures matched; the experiment
+was not retained and no full suite was run. Include both book layouts in future
+screens rather than inferring prose gains from newline density alone.
+
+### CommonMark reference folding: ASCII table bypass
+
+`fold_piece()` already handles ASCII uppercase directly. All other ASCII bytes
+fold to themselves, and the Unicode replacement table has no ASCII entries.
+The renderer now bypasses that table for ASCII rather than binary-searching
+1,559 entries to find no replacement. Reference matching policy, allocation,
+and cache state are unchanged. This affects rendering/conversion, not parsing.
+
+Conversion-only profiling on 2026-10-12 identified reference folding as roughly
+73% of `grubs.text` samples. Its 41 definitions and 28 lookups caused 772 list
+comparisons; the bypass reduced table searches from 2,257 to 49. Curl had just
+28 comparisons across its corpus; the other screened inputs had none.
+
+Ten native code layouts, three alternating pairs per layout/input, and the
+exact benchmark flags above gave these source-to-render-stream results:
+
+| Input | Median layout change | Winning layouts |
+| --- | ---: | ---: |
+| curl | -0.24% | 4/10 |
+| tldr | +0.01% | 5/10 |
+| `README.md` | +0.43% | 8/10 |
+| `grubs.text` | +30.41% | 10/10 |
+| Moby Dick | +0.22% | 6/10 |
+| Hard-wrapped Moby Dick | +2.18% | 8/10 |
+
+The broad corpus changes are small/noisy, not established speedups. Separate
+four-pair AST-to-HTML screening on grubs showed +44.72% CommonMark throughput
+including first-render cache setup and +50.56% on repeated renders; Markdown
+output was effectively neutral. HTML output hashes and stream checksums matched.
+Full correctness gates, all-ASCII folding tests, and sanitizer-backed comparison
+of folding results for all 1,114,112 code points passed. AST-only shipping WASM
+was byte-identical, since it excludes the renderer.
+
+A cached folded-hash prefilter was also screened, but is not enabled. It added
+grubs conversion gains over the ASCII-fixed baseline; eager setup hurt first
+Markdown rendering, while lazy hashes avoided that setup regression. Keeping
+the smaller table bypass avoids new per-reference state and cache policy.
+These hash experiments are potential future work, not validated production
+changes. Scripts, profiles, and results are retained in the ignored
+`benchmark/results/reference-fold-experiments.tar.gz` archive.
+
 ## Embedding
 
 The native API is declared in `src/parser.h`. Consumer roots in
