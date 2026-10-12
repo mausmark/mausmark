@@ -1073,6 +1073,24 @@ static int scan_ref_def_cm(String doc, isize start, CmRefDef *out, const ParseRu
     } else {
         int depth = 0;
         for (; i < n; i += 1) {
+#if defined(__aarch64__)
+            // Short destinations stay scalar. On longer ones, skip ordinary
+            // bytes in bounded chunks; escapes, nesting, and line endings
+            // still use the rules below.
+            while (i - ds >= 16 && n - i >= 16) {
+                uint8x16_t bytes = vld1q_u8(doc.data + i);
+                uint8x16_t special = vorrq_u8(vceqq_u8(bytes, vdupq_n_u8('\\')),
+                                             vceqq_u8(bytes, vdupq_n_u8('(')));
+                special = vorrq_u8(special, vceqq_u8(bytes, vdupq_n_u8(')')));
+                special = vorrq_u8(special, vceqq_u8(bytes, vdupq_n_u8(' ')));
+                special = vorrq_u8(special, vceqq_u8(bytes, vdupq_n_u8('\t')));
+                special = vorrq_u8(special, vceqq_u8(bytes, vdupq_n_u8('\n')));
+                u64 mask = neon_nonzero_mask(special);
+                if (mask) { i += __builtin_ctzll(mask) >> 2; break; }
+                i += 16;
+            }
+            if (i >= n) break;
+#endif
             u8 c = doc.data[i];
             if (c == '\\' && i + 1 < n && dl->escapee[doc.data[i + 1]]) { i += 1; continue; }
             if (c == '(') { depth += 1; continue; }

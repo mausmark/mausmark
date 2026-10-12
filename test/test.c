@@ -650,6 +650,38 @@ TEST(quotes_not_escaped) {
     return 0;
 }
 
+TEST(cm_ref_long_destinations) {
+    u8 data[160];
+    for (isize len = 1; len <= 96; ++len) {
+        mem_copy(data, "[x]: ", 5);
+        for (isize i = 0; i < len; ++i) data[5 + i] = 'a';
+        for (int newline = 0; newline < 2; ++newline) {
+            data[5 + len] = '\n';
+            String input = {data, 5 + len + newline};
+            CmRefDef ref = {0};
+            ASSERT(scan_ref_def_cm(input, 0, &ref, &g_cm_rules));
+            ASSERT(ref.url.data == data + 5 && ref.url.len == len);
+            ASSERT(ref.end == input.len);
+        }
+    }
+    for (isize at = 15; at <= 65; ++at) {
+        mem_copy(data, "[x]: ", 5);
+        for (isize i = 5; i < 105; ++i) data[i] = 'a';
+        data[105] = '\n';
+        String input = {data, 106};
+        CmRefDef ref = {0};
+        data[5 + at] = '('; data[6 + at] = ')';
+        ASSERT(scan_ref_def_cm(input, 0, &ref, &g_cm_rules));
+        ASSERT(ref.url.len == 100);
+        data[5 + at] = '\\'; data[6 + at] = '(';
+        ASSERT(scan_ref_def_cm(input, 0, &ref, &g_cm_rules));
+        ASSERT(ref.url.len == 100);
+        data[5 + at] = '('; data[6 + at] = '\n';
+        ASSERT(!scan_ref_def_cm(input, 0, &ref, &g_cm_rules));
+    }
+    return 0;
+}
+
 TEST(reference_link) {
     char output[1024];
     String input = S("see [a][1] now\n\n[1]: /u");
@@ -4177,6 +4209,7 @@ int run_all_tests(void) {
     failed += test_multiline_code_block();
     failed += test_quotes_not_escaped();
     failed += test_reference_link();
+    failed += test_cm_ref_long_destinations();
     failed += test_link_text_emphasis();
     failed += test_link_text_inline_html();
     failed += test_block_setext_levels();

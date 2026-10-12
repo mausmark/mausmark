@@ -202,6 +202,82 @@ Strict native test mode:
 CC=clang SANITIZE=1 WERROR=1 ./build.sh test
 ```
 
+## Potential parser optimizations
+
+### Plain-text bitmap iteration (deferred)
+
+`leaf_is_plain()` repeatedly calls `bits_next()` to rule out live inline
+specials. After the AArch64 tokenizer cursor optimization, this walk accounted
+for approximately 3.5% of curl and 2.4% of tldr source-to-AST profile samples.
+Two AArch64-only experiments reused the cursor or walked bitmap words directly,
+clearing each word's set bits locally. Neither is enabled in production.
+
+Focused screening on 2026-10-12 used the native AST runner with
+`-O3 -DNDEBUG -flto -ffreestanding -march=native`, eight alternating pairs per
+input. The simpler word-local variant's median throughput changes were:
+
+| Input | Change | Winning pairs |
+| --- | ---: | ---: |
+| curl | +1.20% | 6/8 |
+| tldr | +1.03% | 7/8 |
+| `README.md` | -0.10% | 4/8 |
+| `grubs.text` (local article fixture) | +0.29% | 5/8 |
+
+Corpus AST signatures matched, but these small, noisy changes do not establish
+a broad gain. The cursor-reuse variant was similarly inconclusive (+0.4–1.2%
+medians). No full correctness suite or ten-layout validation was run for these
+experiments. Revisit only with focused idle-machine measurements; require
+reproducible gains before broader validation or landing a change. Keep WASM
+separate: extending live cursor state previously regressed Node/V8.
+
+### Block line-end cache (not retained)
+
+A one-entry `(line start, line end)` cache was tested in `parse_doc()`'s main
+loop, setext lookahead, and root paragraph continuation loop. Counters found
+reusable queries in 17.7% of curl and 15.6% of tldr calls across these paths.
+Avoiding the bitmap search still adds a comparison and live state.
+
+Focused native source-to-AST screening on 2026-10-12 used the same exact flags
+and eight alternating pairs per input as above:
+
+| Input | Change | Winning pairs |
+| --- | ---: | ---: |
+| curl | +1.67% | 6/8 |
+| tldr | +0.19% | 4/8 |
+| `README.md` | -1.60% | 0/8 |
+| `grubs.text` | +0.12% | 4/8 |
+
+Corpus AST signatures matched, but no broad gain was demonstrated and
+`README.md` consistently regressed. The cache was not retained; no full suite
+or ten-layout validation was run. A narrower reuse mechanism would need fresh
+focused evidence, rather than assuming that fewer searches means faster parsing.
+
+### Long reference destinations (AArch64 fast path)
+
+`scan_ref_def_cm()` scans the first 16 bare-destination bytes normally, then
+uses bounded 16-byte NEON loads to skip bytes other than backslash, parentheses,
+space, tab, or newline. Those special bytes retain the scalar escape/nesting
+rules. Other architectures, including WASM, keep the original path.
+
+Native source-to-AST validation on 2026-10-12 used the exact benchmark flags
+above, ten paired code layouts and three alternating pairs per input/layout:
+
+| Input | Median layout change | Winning layouts |
+| --- | ---: | ---: |
+| curl | +0.25% | 6/10 |
+| tldr | -0.10% | 5/10 |
+| `README.md` | +0.55% | 8/10 |
+| `grubs.text` | +7.72% | 10/10 |
+
+This is a reference-heavy document gain, not a general corpus speedup.
+`README.md` never calls this scanner; its initial screening regression did not
+reproduce across layouts. Adding the fast path moved later parser functions,
+so unrelated small changes are susceptible to layout effects and timing noise.
+The full correctness gates, destination-boundary tests, and 200,000
+sanitizer-backed scanner comparisons passed. Shipping WASM was byte-identical.
+Experimental scripts and results are retained in the ignored
+`benchmark/results/ref-url-experiments.tar.gz` archive.
+
 ## Embedding
 
 The native API is declared in `src/parser.h`. Consumer roots in
