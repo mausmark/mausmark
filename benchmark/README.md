@@ -1,5 +1,13 @@
 # Native Parser Benchmark
 
+For Bun's built-in Markdown API, see [the separate HTML-string comparison](bun-results.md).
+Run it with `bun benchmark/bun.mjs` after corpus setup. It rebuilds the SIMD WASM
+C renderer and measures Markdown string → HTML string in Bun, including WASM
+input encoding and output decoding. It does **not** measure the npm AST API or
+join the native render-stream leaderboard below. Bun's GFM extensions are disabled.
+The CommonMark fixture `test/spec-0.31.2.json` must be cached (run `./build.sh spec`
+once); `--corpus=curl` or `--corpus=tldr` selects a single workload.
+
 This benchmark compares the time from Markdown source bytes to a retained render
 stream: the flat, byte-comparable record encoding in `native/stream.h`, with text
 already decoded and references resolved, carrying enough structure to render the

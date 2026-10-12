@@ -508,9 +508,9 @@ static int maus_stream_one(StreamConvert *convert, isize index, int block_contex
   }
   case MM_NODE_SPAN: return maus_stream_walk(convert, index + 1, source.skip, block_context);
   case MM_NODE_BRACE_SPAN:
-    if (!stream_text_append(convert->stream, "{", 1)) return convert->failed = 1, 0;
+    if (!stream_text_append(convert->stream, (const unsigned char *)"{", 1)) return convert->failed = 1, 0;
     if (!maus_stream_walk(convert, index + 1, source.skip, 0)) return 0;
-    return stream_text_append(convert->stream, "}", 1) ? 1 : (convert->failed = 1, 0);
+    return stream_text_append(convert->stream, (const unsigned char *)"}", 1) ? 1 : (convert->failed = 1, 0);
   case MM_NODE_REF_DEFS:
   case MM_NODE_REF_DEF: return 1;
   default: convert->failed = 1; return 0;
