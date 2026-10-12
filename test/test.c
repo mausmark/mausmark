@@ -3501,6 +3501,45 @@ TEST(inline_consumed_ranges) {
     return 0;
 }
 
+// A run/span may consume several bitmap words, while the segment ends before
+// the rest of the document's special bytes in its final word.
+TEST(inline_bitmap_boundaries) {
+    u8 data[192], memory[4096];
+    for (int cm = 0; cm < 2; cm += 1) {
+        const ParseRules *rules = cm ? &g_cm_rules : &g_md_rules;
+        for (isize i = 0; i < (isize)sizeof(data); i += 1) data[i] = '`';
+        data[82] = 'a';
+        String input = {data, (isize)sizeof(data)};
+        NlStop ns = scan_nl_stop(input, arena_init(memory, (isize)sizeof(memory)));
+        ASSERT(ns.nl != NULL);
+        Token tokens[32];
+        isize n = scan_inline(input, 17, 131, ns.sp, tokens, 0, 1, IM_ALL, rules, 0);
+        ASSERT(n == 3);
+        ASSERT(tokens[0].kind == TOK_CODE && tokens[0].off == 17 && tokens[0].len == 65);
+        ASSERT(tokens[0].flags == TOKF_AT_LINE_START);
+        ASSERT(tokens[1].kind == TOK_TEXT && tokens[1].off == 82 && tokens[1].len == 1);
+        ASSERT(tokens[2].kind == TOK_CODE && tokens[2].off == 83 && tokens[2].len == 65);
+        ASSERT(tokens[1].flags == 0 && tokens[2].flags == 0);
+
+        for (isize i = 0; i < (isize)sizeof(data); i += 1) data[i] = '*';
+        mem_copy(data, "a <i x=\"", 8);
+        data[140] = '"'; data[141] = '>'; data[142] = 't'; data[143] = ' ';
+        ns = scan_nl_stop(input, arena_init(memory, (isize)sizeof(memory)));
+        ASSERT(ns.nl != NULL);
+        n = scan_inline(input, 0, 144, ns.sp, tokens, 0, 1, IM_ALL, rules, 0);
+        ASSERT(n == 3);
+        ASSERT(tokens[0].kind == TOK_TEXT && tokens[0].off == 0 && tokens[0].len == 2);
+        ASSERT(tokens[0].flags == TOKF_AT_LINE_START);
+        ASSERT(tokens[1].kind == TOK_HTML_INLINE && tokens[1].off == 2 && tokens[1].len == 140);
+        ASSERT(tokens[2].kind == TOK_TEXT && tokens[2].off == 142 && tokens[2].len == 2);
+        ASSERT(tokens[1].flags == 0 && tokens[2].flags == 0);
+
+        n = scan_inline(input, 64, 0, ns.sp, tokens, 0, 1, IM_ALL, rules, 0);
+        ASSERT(n == 0);
+    }
+    return 0;
+}
+
 // =============================================================================
 // MmDoc (index-based AST, parser.h/render.c) tests.
 //
@@ -4091,6 +4130,7 @@ int run_all_tests(void) {
     
     failed += test_special_set_consistency();
     failed += test_inline_consumed_ranges();
+    failed += test_inline_bitmap_boundaries();
     failed += test_string_eq();
     failed += test_string_slice();
     failed += test_string_trim();

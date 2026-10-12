@@ -3449,6 +3449,50 @@ static isize find_any4(const u8 *d, isize i, isize e, u8 c0, u8 c1, u8 c2, u8 c3
     return e;
 }
 
+#if defined(__aarch64__)
+// Keep the unconsumed bits of a word across inline-token visits. The native
+// AArch64 path benefits from avoiding repeated bitmap loads and shifts; WASM
+// keeps bits_next because the extra live state costs more on V8.
+typedef struct {
+    const u64 *bitmap;
+    isize word, end, limit; // current/exclusive-end word indexes, byte limit
+    u64 pending;
+} InlineBitmapCursor;
+
+static inline __attribute__((always_inline)) InlineBitmapCursor inline_bits_init(const u64 *bitmap, isize lo, isize hi) {
+    InlineBitmapCursor c = {0};
+    c.bitmap = bitmap;
+    c.word = lo >> 6;
+    c.end = (hi + 63) >> 6;
+    c.limit = hi;
+    if (lo < hi) c.pending = bitmap[c.word] & (~0ULL << (lo & 63));
+    else c.word = c.end;
+    return c;
+}
+
+// The final word may contain bits beyond limit. The tokenizer's p < hi loop
+// filters them, avoiding a second byte-bound check or a persistent tail mask.
+static inline __attribute__((always_inline)) isize inline_bits_next(InlineBitmapCursor *c) {
+    while (!c->pending) {
+        if (++c->word >= c->end) return c->limit;
+        c->pending = c->bitmap[c->word];
+    }
+    isize pos = (c->word << 6) + __builtin_ctzll(c->pending);
+    c->pending &= c->pending - 1;
+    return pos;
+}
+
+static inline __attribute__((always_inline)) void inline_bits_skip(InlineBitmapCursor *c, isize pos) {
+    if (pos >= c->limit) { c->word = c->end; c->pending = 0; return; }
+    isize word = pos >> 6;
+    if (word != c->word) {
+        c->word = word;
+        c->pending = c->bitmap[word];
+    }
+    c->pending &= ~0ULL << (pos & 63);
+}
+#endif
+
 // Inline tokenizer over one segment's input range [off, off+len), appending to
 // t[count..] (input-absolute offsets) and returning the new count. Jumps between
 // specials via the shared doc bitmap `sp` — no per-leaf classify, no copy. The
@@ -3471,13 +3515,18 @@ static isize scan_inline(String input, isize off, isize len, const u64 *sp,
     if (first) { _t.flags |= (u8)TOKF_AT_LINE_START; first = 0; } t[count++] = _t; } while (0)
 #define NLR_FLUSH() do { if (p > text_start) \
     NLR_PUSH(((Token){(u32)text_start, (u32)(p - text_start), (u8)TOK_TEXT, 0, {0}})); } while (0)
-    // Runs and recognized spans leave p on their last consumed byte, so the
+    // Runs and recognized spans advance past their consumed bytes, so the
     // next bitmap search starts beyond them. text_start never needs a separate
     // skip guard: it is either that next position or the start of pending text.
     // Escapes retain their one-byte inert target (except backticks, which may
     // close a code span); visiting and filtering it is cheaper on V8 than
     // advancing the cursor in the escape arm.
+#if defined(__aarch64__)
+    InlineBitmapCursor cursor = inline_bits_init(sp, off, hi);
+    for (isize p = inline_bits_next(&cursor); p < hi; p = inline_bits_next(&cursor)) {
+#else
     for (isize p = bits_next(sp, off, hi); p < hi; p = bits_next(sp, p + 1, hi)) {
+#endif
         if (p < inert_until) continue;
         u8 ch = d[p];
         switch (ch) {
@@ -3532,7 +3581,11 @@ static isize scan_inline(String input, isize off, isize len, const u64 *sp,
             u8 fl = (p == escaped_tick) ? (u8)TOKF_ESCAPED : 0;
             NLR_PUSH(((Token){(u32)p, (u32)(j - p), (u8)TOK_CODE, fl, {0}}));
             text_start = j;
+#if defined(__aarch64__)
+            if (j > p + 1) inline_bits_skip(&cursor, j);
+#else
             p = j - 1;
+#endif
             break;
         }
         case '*': case '_': {
@@ -3587,7 +3640,11 @@ static isize scan_inline(String input, isize off, isize len, const u64 *sp,
             }
             // Ineligible runs stay in pending text, but their remaining bytes
             // cannot introduce another construct either.
+#if defined(__aarch64__)
+            if (j > p + 1) inline_bits_skip(&cursor, j);
+#else
             p = j - 1;
+#endif
             break;
         }
         case '!':
@@ -3628,7 +3685,11 @@ static isize scan_inline(String input, isize off, isize len, const u64 *sp,
                     text_start = p + 1;
                 } else {
                     text_start = p + alen;
+#if defined(__aarch64__)
+                    inline_bits_skip(&cursor, p + alen);
+#else
                     p += alen - 1;
+#endif
                 }
             } else if (dl->angle_cm
                            ? alen < 0
