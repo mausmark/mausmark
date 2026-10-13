@@ -4410,13 +4410,22 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                     pos = adv;
                     continue;
                 }
-                // An indented opener dedents its content by its own indent, but
-                // only as far as each line actually goes: `   ```` over a line
-                // indented 4 keeps one space (#131-#133). A tab stops the scan
-                // rather than being split -- the spec's column rule would need
-                // the partial-tab cursor, and no fence example exercises it.
+                // Remove up to the opener's indentation in logical columns.
+                // Keep the space-only path cheap; tabs reuse the container
+                // cursor, including any tab already split by its prefix.
                 isize ded = 0;
                 while (ded < fence.indent && ded < rest.len && rest.data[ded] == ' ') ded += 1;
+                if (fence.count && indent_cm &&
+                    ((cursor_live && cursor.partial_tab) ||
+                     (ded < fence.indent && ded < rest.len && rest.data[ded] == '\t'))) {
+                    IndentCursor code = cursor_live ? cursor : (IndentCursor){0};
+                    for (isize col = 0; col < fence.indent; col += 1)
+                        if (!cm_cursor_columns(&code, line.data, line.len, 1)) break;
+                    int residual = code.partial_tab;
+                    ded = code.off - (isize)(rest.data - line.data) + (residual ? 1 : 0);
+                    while (residual-- > 0)
+                        node_create_join(e, (String){0}, MM_JOIN_SPACE);
+                }
                 String chunk = {rest.data + ded, rest.len - ded};
                 if (le < n) chunk.len += 1; // adopt the source '\n'
                 emit_capped(e, chunk, (u8)MM_NODE_TEXT, (u8)MM_JOIN_NONE);

@@ -1791,6 +1791,17 @@ TEST(fenced_code_content_dedent) {
     // indented more keeps the excess.
     if (check_html_cm("   ```\n   aaa\n    aaa\n  aaa\n   ```",
                       "<pre><code>aaa\n aaa\naaa\n</code></pre>")) return 1;
+    const struct { const char *source, *html; } tabs[] = {
+        {"  ```\n\tx\n  ```\n", "<pre><code>  x\n</code></pre>\n"},
+        {"   ~~~\n \tx\n   ~~~\n", "<pre><code> x\n</code></pre>\n"},
+        {">   ```\n>\tx\n>   ```\n", "<blockquote>\n<pre><code>x\n</code></pre>\n</blockquote>\n"},
+        {"-   ```\n\t\tx\n    ```\n", "<ul>\n<li>\n<pre><code>\tx\n</code></pre>\n</li>\n</ul>\n"},
+        {"- ```\n\tx\n  ```\n", "<ul>\n<li>\n<pre><code>  x\n</code></pre>\n</li>\n</ul>\n"},
+        {"  ```\n\t\tx\n  ```\n", "<pre><code>  \tx\n</code></pre>\n"},
+        {"  ```\n\tx", "<pre><code>  x\n</code></pre>\n"},
+    };
+    for (isize i = 0; i < countof(tabs); i += 1)
+        if (check_commonmark(tabs[i].source, tabs[i].html)) return 1;
     return check_html_cm(" ```\n aaa\naaa\n```", "<pre><code>aaa\naaa\n</code></pre>");
 }
 
