@@ -1447,6 +1447,9 @@ TEST(para_interrupt_cm) {
 TEST(para_interrupt_markdown) {
     if (check_html("foo\n# h", "<p>foo\n# h</p>")) return 1;
     if (check_html("foo\n***", "<p>foo\n***</p>")) return 1;
+    // The CommonMark indentation guard must not change the existing Markdown
+    // dialect: its root paragraph loop allows this list to interrupt.
+    if (check_html("foo\n    - x", "<p>foo</p>\n\n<ul>\n  <li>x</li>\n</ul>")) return 1;
     return check_html("foo\n> q", "<p>foo\n&gt; q</p>");
 }
 
@@ -1457,6 +1460,34 @@ TEST(para_interrupt_cm_excludes) {
     // Indented code, and a tab that is 4 columns however few bytes it is.
     if (check_html_cm("foo\n    bar", "<p>foo\nbar</p>")) return 1;
     if (check_html_cm("foo\n\t# h", "<p>foo\n# h</p>")) return 1;
+    // List interruption also uses indentation, not just the stripped marker.
+    // Up to three spaces may interrupt; four columns (including tabs) may not.
+    const char *list_indents[] = {"", " ", "  ", "   ", "    ", "\t", " \t", "  \t", "   \t"};
+    const char *markers[] = {"-", "+", "*", "1."};
+    for (isize m = 0; m < countof(markers); m += 1) {
+        for (isize i = 0; i < countof(list_indents); i += 1) {
+            char source[64], expected[128];
+            Buf s = buf_make(source, sizeof(source) - 1);
+            buf_write(&s, S("foo\n"));
+            buf_write(&s, str_from_cstr(list_indents[i]));
+            buf_write(&s, str_from_cstr(markers[m]));
+            buf_write(&s, S(" x"));
+            source[s.len] = '\0';
+            if (i < 4) {
+                const char *html = m == 3
+                    ? "<p>foo</p>\n<ol>\n<li>x</li>\n</ol>\n"
+                    : "<p>foo</p>\n<ul>\n<li>x</li>\n</ul>\n";
+                if (check_commonmark(source, html)) return 1;
+            } else {
+                Buf b = buf_make(expected, sizeof(expected) - 1);
+                buf_write(&b, S("<p>foo\n"));
+                buf_write(&b, str_from_cstr(markers[m]));
+                buf_write(&b, S(" x</p>\n"));
+                expected[b.len] = '\0';
+                if (check_commonmark(source, expected)) return 1;
+            }
+        }
+    }
     // A link reference definition.
     if (check_html_cm("foo\n[id]: /u", "<p>foo\n[id]: /u</p>")) return 1;
     // HTML block type 7 -- any complete tag alone on a line. mausmark has no

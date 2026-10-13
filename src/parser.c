@@ -5212,7 +5212,11 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                         break;
                     }
                 }
-                if (list_interrupts(c2, dl)) break; // bullet / "1." with content
+                // Stripping indentation for recognition must not make an
+                // indented marker interrupt a CommonMark paragraph. Markdown's
+                // existing interruption behavior is independent of this rule.
+                if ((!dl->indent_cm || (cs <= 3 && !lead_tab)) &&
+                    list_interrupts(c2, dl)) break; // bullet / "1." with content
                 if (dl->para_interrupt_cm &&
                     para_interrupts_cm(c2, cs, lead_tab, d, s0, le2, dl)) break;
                 // `cs` is only a classification view. Once a paragraph is open,
