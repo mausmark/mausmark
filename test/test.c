@@ -1404,13 +1404,40 @@ TEST(quote_breakout_hr_and_fence) {
     if (check_html("> Foo\n___", q)) return 1;
     // The fence arm is CommonMark-only: Markdown has no fence for a lazily
     // continued paragraph to break out of.
-    return check_html_cm("> a\n```\nc\n```",
-        "<blockquote>\n  <p>a</p>\n</blockquote>\n\n<pre><code>c\n</code></pre>");
+    if (check_html_cm("> a\n```\nc\n```",
+        "<blockquote>\n  <p>a</p>\n</blockquote>\n\n<pre><code>c\n</code></pre>")) return 1;
+    // CommonMark HTML block types 1-6 interrupt a lazy paragraph when its
+    // container prefix is missing, just as they interrupt a root paragraph.
+    const char *html[] = {
+        "<script>\nb\n</script>", "<!-- comment -->", "<?pi?>",
+        "<!DOCTYPE html>", "<![CDATA[x]]>", "<div>\nb",
+    };
+    for (isize i = 0; i < countof(html); i += 1) {
+        char source[128], expected[256];
+        Buf s = buf_make(source, sizeof(source) - 1);
+        buf_write(&s, S("> a\n"));
+        buf_write(&s, str_from_cstr(html[i]));
+        buf_byte(&s, '\n');
+        source[s.len] = '\0';
+        Buf b = buf_make(expected, sizeof(expected) - 1);
+        buf_write(&b, S("<blockquote>\n<p>a</p>\n</blockquote>\n"));
+        buf_write(&b, str_from_cstr(html[i]));
+        buf_byte(&b, '\n');
+        expected[b.len] = '\0';
+        if (check_commonmark(source, expected)) return 1;
+    }
+    return 0;
 }
 
 // The other half of the rule, and the more fragile half: these must NOT break out.
 // Each is a shape mausmark already got right, so they guard against over-reach.
 TEST(quote_breakout_excludes) {
+    // Type 7 HTML cannot interrupt, nor can a four-column-indented opener.
+    if (check_commonmark("> a\n<span>\n", "<blockquote>\n<p>a\n<span></p>\n</blockquote>\n")) return 1;
+    if (check_commonmark("> a\n    <div>\nb\n", "<blockquote>\n<p>a\n<div>\nb</p>\n</blockquote>\n")) return 1;
+    if (check_commonmark("> a\n\t<div>\nb\n", "<blockquote>\n<p>a\n<div>\nb</p>\n</blockquote>\n")) return 1;
+    // Markdown retains its narrower breakout policy.
+    if (check_html("> a\n<div>\nb", "<blockquote>\n  <p>a\n<div>\nb</p>\n</blockquote>")) return 1;
     // '===' is a lazy continuation in cmark; only .pl breaks out, via the same
     // marker-leaking bug. An underline arm here would import it.
     if (check_html("> Foo\n===", "<blockquote>\n  <p>Foo\n===</p>\n</blockquote>")) return 1;

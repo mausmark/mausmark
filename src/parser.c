@@ -4129,6 +4129,9 @@ static int block_starter(String content, isize rcs, const u8 *d, isize abs_cs, i
     if ((f == '-' || f == '*' || f == '_') && is_hr(d, abs_cs, le)) return 1; // TOK_HR
     { int lvl; isize hs, he; if (f == '#' && atx(content, &lvl, &hs, &he, dl)) return 1; } // TOK_ATX
     if (list_marker(content, dl).len) return 1;           // BULLET / ORDERED
+    // Missing container prefixes cannot turn an interrupting CommonMark HTML
+    // block into lazy paragraph text. Type 7 still cannot interrupt.
+    if (dl->html_block_cm && f == '<' && html_block_type_cm(content, 1)) return 1;
     return fence_opener(content, dl) != 0;          // TOK_FENCE
 }
 
