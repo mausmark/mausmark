@@ -639,7 +639,7 @@ typedef struct {
     u8 angle_cm;          // `<...>` follows CommonMark's tag/autolink grammar
                           // (scan_angle_cm) rather than Markdown's loose rule
     u8 para_interrupt_cm; // a block start on the next line ends an open depth-0
-                          // paragraph (para_interrupts_cm). Markdown's paragraph
+                          // paragraph (paragraph_interrupts). Markdown's paragraph
                           // is blank-delimited and swallows it as literal text
     u8 html_block_cm;     // CommonMark's 7 block types (html_block_type_cm)
                           // rather than Markdown's close-tag-seeking whitelist
@@ -3968,8 +3968,8 @@ typedef struct {
     u8 empty;     // CM: marker with no content after its optional padding
 } ListMarker;
 
-// First-byte reject up front: this runs on every line through three call sites
-// (the list opener, block_starter, list_interrupts), and no marker can begin with
+// First-byte reject up front: this serves list opening, sibling matching and
+// paragraph interruption, and no marker can begin with
 // anything but a bullet char or a digit. Without it a letter-start line -- 64-80%
 // of prose lines -- pays the bullet compares, the digit loop and its exit test to
 // reach the same answer.
@@ -4081,7 +4081,7 @@ static CmListStart cm_list_start(String line, IndentCursor base,
 // A fence opener: 3+ of the fence character. A backtick fence's info string may
 // not contain a backtick (CommonMark's rule, and what lets the opener be
 // recognized in one pass); a tilde fence's may contain anything. Shared by
-// block_starter and quote_breakout. Returns the fence character, or 0 for none,
+// block opening and paragraph interruption. Returns the fence character, or 0 for none,
 // so the caller can require the closer to match it.
 static u8 fence_opener(String content, const ParseRules *d) {
     if (!d->fenced_code || content.len == 0) return 0;
@@ -4098,83 +4098,44 @@ static u8 fence_opener(String content, const ParseRules *d) {
     return c;
 }
 
-// Lines that end a lazily-continued paragraph whose blockquote prefix is gone.
-// Deliberately narrower than block_starter: only a line that CANNOT be prose. A
-// thematic break and a fence opener qualify -- cmark and Markdown.pl agree on
-// `> a\n***`, and mausmark alone leaks the marker into the paragraph as text.
-//
-// Excluded on purpose, each verified three ways (cmark / Markdown.pl / mausmark):
-//   - list markers: `> a\n- b` keeps the literal `- b`, which is what .pl does
-//     (its _DoLists needs a blank line before a list, so the stripped `a\n- b` is
-//     one paragraph). Matching .pl here is the point.
-//   - ATX: Markdown keeps `> a\n# h` literal, as .pl does. CommonMark uses
-//     block_starter instead and ejects the heading.
-//   - setext underlines: `> Foo\n===` is a lazy continuation in cmark and mausmark
-//     already agrees. Only .pl breaks out, via _DoHeaders running before
-//     _DoBlockQuotes, which underlines the raw `> Foo` line -- marker included.
-//     Adding an arm here would import that bug.
-static int quote_breakout(String content, isize rcs, const u8 *d, isize abs_cs, isize le,
-                          const ParseRules *dl) {
-    if (content.len == 0 || rcs >= 4) return 0;
+// Recognition is shared, but interruption policy depends on where the open
+// paragraph lives. This is not the new-block dispatcher: definitions, indented
+// code, type-7 HTML and setext underlines do not interrupt here. Setext conversion
+// stays with the caller, which owns the paragraph node.
+typedef enum {
+    PARA_ROOT,       // MD: only nonempty bullets / "1."; CM: other starters too
+    PARA_LAZY,       // missing container prefix: retain existing any-list policy
+    PARA_MD_QUOTE,   // MD dropped '>': only thematic breaks (fences are disabled)
+} ParagraphContext;
+
+// `indent` is in columns. Root callers may pass bytes plus `lead_tab`: a root
+// tab always reaches at least column four. Container callers already measure
+// columns, including partially consumed tabs. Every recognized first byte is
+// nonalphabetic, preserving the paragraph stop-map's continuation shortcut.
+static int paragraph_interrupts(String content, isize indent, b32 lead_tab,
+                                const u8 *d, isize abs_cs, isize le,
+                                const ParseRules *dl, ParagraphContext context) {
+    if (!content.len) return 0;
+    // Preserve Markdown's indentation-independent root list behavior.
+    b32 markdown_root = context == PARA_ROOT && !dl->para_interrupt_cm;
+    if (!markdown_root && (indent >= 4 || (context == PARA_ROOT && lead_tab))) return 0;
+
     u8 f = content.data[0];
+    if (context != PARA_MD_QUOTE) {
+        ListMarker m = list_marker(content, dl);
+        if (m.len) {
+            if (context == PARA_LAZY) return 1;
+            isize i = m.len;
+            while (i < content.len && (content.data[i] == ' ' || content.data[i] == '\t')) i += 1;
+            if (i < content.len && (!m.ordered || m.is_one)) return 1;
+        }
+        if (markdown_root) return 0;
+        if (f == '>') return 1;
+        if (f == '#') { int lvl; isize hs, he; if (atx(content, &lvl, &hs, &he, dl)) return 1; }
+        // Type 7 cannot interrupt; types 1-6 must agree at root and in containers.
+        if (dl->html_block_cm && f == '<' && html_block_type_cm(content, 1)) return 1;
+    }
     if ((f == '-' || f == '*' || f == '_') && is_hr(d, abs_cs, le)) return 1;
-    return fence_opener(content, dl) != 0;
-}
-
-static int block_starter(String content, isize rcs, const u8 *d, isize abs_cs, isize le,
-                         const ParseRules *dl) {
-    if (content.len == 0 || rcs >= 4) return 0;
-    u8 f = content.data[0];
-    if (f == '>') return 1;                              // TOK_QUOTE
-    if ((f == '-' || f == '*' || f == '_') && is_hr(d, abs_cs, le)) return 1; // TOK_HR
-    { int lvl; isize hs, he; if (f == '#' && atx(content, &lvl, &hs, &he, dl)) return 1; } // TOK_ATX
-    if (list_marker(content, dl).len) return 1;           // BULLET / ORDERED
-    // Missing container prefixes cannot turn an interrupting CommonMark HTML
-    // block into lazy paragraph text. Type 7 still cannot interrupt.
-    if (dl->html_block_cm && f == '<' && html_block_type_cm(content, 1)) return 1;
-    return fence_opener(content, dl) != 0;          // TOK_FENCE
-}
-
-static int list_interrupts(String content, const ParseRules *dl) {
-    ListMarker m = list_marker(content, dl);
-    if (!m.len) return 0;
-    isize i = m.len;
-    while (i < content.len && (content.data[i] == ' ' || content.data[i] == '\t')) i += 1;
-    if (i >= content.len) return 0;       // empty item does not interrupt
-    if (m.ordered && !m.is_one) return 0; // only "1." interrupts
-    return 1;
-}
-
-// CommonMark's paragraph-interruption set: a block start on the line after an
-// open paragraph ends that paragraph instead of continuing it. Original Markdown
-// has no such rule -- a depth-0 paragraph is blank-delimited and swallows glued
-// block starters as literal text, which is Markdown.pl's behaviour -- so this is
-// CommonMark-only. Lists interrupt in *both* dialects and are tested separately
-// by the caller (list_interrupts), which already carries CommonMark's two
-// restrictions on them.
-//
-// Deliberately absent, because CommonMark excludes them too:
-//   - an indented code block, which is why rcs >= 4 rejects. A tab in the
-//     leading run is 4 columns however few bytes it is, hence lead_tab.
-//   - an HTML block of type 7 (any complete tag alone on a line).
-//   - a link reference definition.
-//   - a setext underline, handled before the ordinary interruption checks both
-//     on fresh lines and within an open CommonMark paragraph.
-//
-// Every member's first byte is a non-letter, which is what keeps the caller's
-// soft-wrap hop sound: `stop` marks each newline whose next byte is not an ASCII
-// letter, so a hopped run can never contain one of these lines.
-static int para_interrupts_cm(String content, isize rcs, b32 lead_tab, const u8 *d,
-                              isize abs_cs, isize le, const ParseRules *dl) {
-    if (content.len == 0 || rcs >= 4 || lead_tab) return 0;
-    u8 f = content.data[0];
-    if (f == '>') return 1;
-    if ((f == '-' || f == '*' || f == '_') && is_hr(d, abs_cs, le)) return 1;
-    { int lvl; isize hs, he; if (f == '#' && atx(content, &lvl, &hs, &he, dl)) return 1; }
-    // Use the same seven-type classifier as the block opener, with the open
-    // paragraph supplied so type 7 cannot interrupt. The older Markdown-only
-    // tag list misses </td> (#148), leaving it inside the preceding paragraph.
-    if (f == '<' && html_block_type_cm(content, 1)) return 1;
     return fence_opener(content, dl) != 0;
 }
 
@@ -4300,7 +4261,6 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
     b32 indent_cm = dl->indent_cm;
     void *sb = scratch->ptr;
 
-#define CUR      (depth > 0 ? stk[depth - 1].node : doc)
 // Reuse the open paragraph's position in the flat preorder AST. Its inline
 // children have not been emitted yet, so a multi-line source range can become
 // one heading without splicing any nodes.
@@ -4561,13 +4521,12 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                                  : (String){c0.data + mk.len, c0.len - mk.len};
                 goto redispatch;
             }
-            // Does this prefix-less line end the open paragraph? Markdown keeps
-            // the narrower quote_breakout rule; CommonMark and under-indented
-            // items use block_starter (including lists and ATX headings).
+            // A dropped Markdown quote prefix has narrower interruption rules
+            // than other missing container prefixes.
             isize c0_abs = (isize)(c0.data - d);
-            int ends_para = uc->kind == C_QUOTE && !dl->para_interrupt_cm
-                ? quote_breakout(c0, cs0col, d, c0_abs, le, dl)
-                : block_starter(c0, cs0col, d, c0_abs, le, dl);
+            ParagraphContext context = uc->kind == C_QUOTE && !dl->para_interrupt_cm
+                ? PARA_MD_QUOTE : PARA_LAZY;
+            int ends_para = paragraph_interrupts(c0, cs0col, cs0_tab, d, c0_abs, le, dl, context);
             if (paragraph.node && !ends_para) {
                 // Lazy continuation into the open paragraph.
                 isize s0 = (isize)(c0.data - d);
@@ -5224,13 +5183,7 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                         break;
                     }
                 }
-                // Stripping indentation for recognition must not make an
-                // indented marker interrupt a CommonMark paragraph. Markdown's
-                // existing interruption behavior is independent of this rule.
-                if ((!dl->indent_cm || (cs <= 3 && !lead_tab)) &&
-                    list_interrupts(c2, dl)) break; // bullet / "1." with content
-                if (dl->para_interrupt_cm &&
-                    para_interrupts_cm(c2, cs, lead_tab, d, s0, le2, dl)) break;
+                if (paragraph_interrupts(c2, cs, lead_tab, d, s0, le2, dl, PARA_ROOT)) break;
                 // `cs` is only a classification view. Once a paragraph is open,
                 // continuation indentation is content: Daring Fireball's live
                 // HTML preserves it in multiline <style>/<img> constructs. At
@@ -5266,7 +5219,6 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
     close_indented(e, &indented);
     node_close(e, fence.node);
     node_close(e, doc);   // close: the root spans every node emitted
-#undef CUR
 #undef FLUSH_PARA
 #undef SETEXT_PARA
 #undef FINISH_PARA
