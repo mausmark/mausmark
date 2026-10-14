@@ -1725,7 +1725,9 @@ static void seg_visit_runs(const Seg *segs, isize nseg, isize cs, isize ce,
     int have_pend = 0;
     for (isize i = 0; i < nseg && pos < ce; i += 1) {
         Seg sg = segs[i];
-        isize seg_cs = pos, seg_ce = pos + sg.len;
+        // The seam is the source newline immediately after this segment, so it
+        // belongs to the same mapped range. Only stripped prefixes create gaps.
+        isize seg_cs = pos, seg_ce = pos + sg.len + (i + 1 < nseg);
         isize a = seg_cs > cs ? seg_cs : cs;
         isize b = seg_ce < ce ? seg_ce : ce;
         if (b > a) {
@@ -1739,28 +1741,14 @@ static void seg_visit_runs(const Seg *segs, isize nseg, isize cs, isize ce,
             }
         }
         pos = seg_ce;
-        if (i + 1 < nseg) { // the seam '\n' between this segment and the next
-            isize sa = pos > cs ? pos : cs;
-            isize sb = (pos + 1) < ce ? (pos + 1) : ce;
-            if (sb > sa) {
-                u32 doc_off = sg.off + sg.len; // the real newline, see above
-                if (have_pend && pend_off + pend_len == doc_off) {
-                    pend_len += 1;
-                } else {
-                    if (have_pend) fn(ctx, pend_off, pend_len);
-                    pend_off = doc_off; pend_len = 1; have_pend = 1;
-                }
-            }
-            pos += 1;
-        }
     }
     if (have_pend) fn(ctx, pend_off, pend_len);
 }
 
 // Translate a String that slices the inline run's store into the document slice it
 // came from. Identity on the zero-copy path. For an *atomic* field (a link's
-// url/title/label, a ref-def id) a value that straddles a seam has no single
-// document range and comes back empty. Multiline reference-definition fields
+// url/title/label, a ref-def id) a value spanning a stripped-prefix gap has no
+// single document range and comes back absent. Multiline reference-definition fields
 // use separate source-backed children instead of passing through this helper.
 typedef struct { u32 off; u32 len; int n; } OneRun;
 static void one_run_cb(void *ctx_, u32 off, u32 len) {
@@ -1771,11 +1759,17 @@ static void one_run_cb(void *ctx_, u32 off, u32 len) {
 
 static String p_doc(const Parser *p, String s) {
     if (!p->segs || !s.data) return s;
-    // A zero-length field visits no runs, so it cannot go through the map --
-    // but it must stay non-NULL, because that is what tells emit_link_fields
-    // the source had an empty title rather than none. Any in-document offset
-    // will do: the slice has no bytes to point at.
-    if (s.len == 0) return (String){(u8 *)p->doc, 0};
+    // Empty fields visit no runs. Map their position separately, preserving both
+    // source provenance and the distinction between an empty and absent title.
+    if (s.len == 0) {
+        isize at = s.data - p->gd;
+        for (isize i = 0; i < p->nseg; i += 1) {
+            Seg sg = p->segs[i];
+            if (at <= (isize)sg.len) return (String){(u8 *)p->doc + sg.off + at, 0};
+            at -= (isize)sg.len + 1; // skip this segment and its newline seam
+        }
+        return (String){0}; // outside the joined store
+    }
     OneRun r = {0, 0, 0};
     seg_visit_runs(p->segs, p->nseg, s.data - p->gd, s.data - p->gd + s.len, one_run_cb, &r);
     if (r.n != 1) return (String){0};
@@ -1837,6 +1831,28 @@ static inline __attribute__((always_inline)) void emit_slice(Parser *p, isize ro
     emit_slice_as(p, ro, re, (u8)MM_NODE_TEXT, join);
 }
 
+// Inline fields use the same source-backed chunk shape as reference definitions
+// when a joined-store slice crosses stripped container prefixes.
+static void emit_inline_link_field(Parser *p, MmNodeType type, String s, int keep_empty) {
+    if (!s.data) return;
+    String source = p_doc(p, s);
+    if (source.data) {
+        emit_link_field(p->e, type, source, keep_empty);
+        return;
+    }
+    MmNode *field = node_create(p->e, type);
+    if (!field) return;
+    isize start = s.data - p->gd;
+    emit_slice_runs(p, start, start + s.len, MM_NODE_TEXT, MM_JOIN_NONE);
+    node_close(p->e, field);
+}
+
+static void emit_inline_link_fields(Parser *p, String url, String title, String label) {
+    emit_inline_link_field(p, MM_NODE_URL, url, 0);
+    emit_inline_link_field(p, MM_NODE_TITLE, title, 1);
+    emit_inline_link_field(p, MM_NODE_LABEL, label, 0);
+}
+
 // An image's alt text is held by TEXT children, the same shape as a code span's
 // content: one slice cannot represent alt text whose source wrapped across a
 // line seam, which the flat AST expresses as one chunk per document run. The
@@ -1896,7 +1912,7 @@ static MmNode *parse_link_slice(Parser *p, String text, int *consumed, int *txt_
                 // non-empty text. An image's alt becomes TEXT children instead.
                 // The field children go first, before any of that content.
                 link->level = collapsed ? MM_REF_COLLAPSED : MM_REF_FULL;
-                emit_link_fields(p->e, (String){0}, (String){0}, p_doc(p, ref_id));
+                emit_inline_link_fields(p, (String){0}, (String){0}, ref_id);
                 if (is_image && !alt_inline) set_image_alt(p, link_text);
                 *consumed = j + 1;
                 return link;
@@ -1915,7 +1931,7 @@ static MmNode *parse_link_slice(Parser *p, String text, int *consumed, int *txt_
             if (link) {
                 // See the note in the reference branch above: field children
                 // first, then the content children the caller resolves.
-                emit_link_fields(p->e, p_doc(p, url), p_doc(p, title), (String){0});
+                emit_inline_link_fields(p, url, title, (String){0});
                 if (is_image && !alt_inline) set_image_alt(p, link_text);
                 *consumed = k + 1;
                 return link;
@@ -1944,7 +1960,7 @@ static MmNode *parse_link_slice(Parser *p, String text, int *consumed, int *txt_
     MmNode *link = node_create(p->e, is_image ? MM_NODE_IMAGE : MM_NODE_LINK);
     if (link) {
         link->level = MM_REF_SHORTCUT;
-        emit_link_fields(p->e, (String){0}, (String){0}, p_doc(p, link_text));
+        emit_inline_link_fields(p, (String){0}, (String){0}, link_text);
         if (is_image && !alt_inline) set_image_alt(p, link_text); // see the note above
         *consumed = i;
         return link;
@@ -3177,6 +3193,36 @@ static void emit_ref_field_located(Emit *e, MmNodeType type, CmRefField field,
     node_close(e, parent);
 }
 
+// Give both CommonMark scanners the same source-coordinate result. Root fields
+// already slice the source; contained fields need the scratch view's line map.
+static inline CmRefField cm_ref_source_field(String doc, String field) {
+    if (!field.data) return (CmRefField){0};
+    isize start = (isize)(field.data - doc.data);
+    return (CmRefField){start, start + field.len, 1};
+}
+
+static inline int scan_ref_def_located(String doc, isize start, isize first_off,
+                                     const u64 *nl, const Container *stk, int depth,
+                                     Arena *scratch, const ParseRules *dl, CmRefLocated *out) {
+    if (depth) return scan_ref_def_contained(doc, start, first_off, nl, stk, depth, scratch, dl, out);
+    CmRefDef ref;
+    if (!scan_ref_def_cm(doc, start, &ref, dl)) return 0;
+    *out = (CmRefLocated){cm_ref_source_field(doc, ref.id),
+                         cm_ref_source_field(doc, ref.url),
+                         cm_ref_source_field(doc, ref.title), ref.end};
+    return 1;
+}
+
+static void emit_ref_def_located(Emit *e, CmRefLocated ref, String doc,
+                                 const u64 *nl, const Container *stk, int depth) {
+    MmNode *def = node_create(e, MM_NODE_REF_DEF);
+    if (!def) return;
+    emit_ref_field_located(e, MM_NODE_URL, ref.url, doc, nl, stk, depth);
+    emit_ref_field_located(e, MM_NODE_TITLE, ref.title, doc, nl, stk, depth);
+    emit_ref_field_located(e, MM_NODE_LABEL, ref.id, doc, nl, stk, depth);
+    node_close(e, def);
+}
+
 
 static void cont_pop(Emit *e, Container *stk, int *depth) {
     Arena *a = e->a;
@@ -3851,26 +3897,27 @@ static void resolve_segs(Emit *e, MmNode *node, String input, const Seg *segs, i
 
     int copied = 0;
     if (nseg > 1 && !inline_zero_copy_ok(input.data, input.len, t, count)) {
-        isize total = nseg - 1;
-        for (isize s = 0; s < nseg; s += 1) total += segs[s0 + s].len;
-        u8 *buf = arena_alloc_tail_nozero(a, total > 0 ? total : 1);
-        u64 *lsp = arena_alloc_nozero(sa, (((total > 0 ? total : 1) + 63) >> 6) * (isize)sizeof(u64));
-        if (buf && lsp) {
-            isize bn = 0;
-            for (isize s = 0; s < nseg; s += 1) {
-                if (s) buf[bn++] = '\n';
-                const Seg *sg = &segs[s0 + s];
-                __builtin_memcpy(buf + bn, input.data + sg->off, sg->len);
-                bn += sg->len;
-            }
-            leaf_sp(buf, bn, lsp);
-            String cb = {buf, bn};
-            isize c2 = scan_inline(cb, 0, bn, lsp, t, 0, 0, dl->inline_mask, dl, 0);
-            g = (InlineTokens){buf, 0, t, c2, bn, lsp};
-            copied = 1;
-            BSTAT(inline_copied, 1);
-            BSTAT(inline_copied_bytes, bn);
+        isize total = sum + nseg - 1;
+        // The joined store is only a scanner view: all emitted slices map back
+        // to input. Keep it with tokens/bitmap in reusable inline scratch.
+        u8 *buf = arena_alloc_nozero(sa, total);
+        if (!buf) return;
+        u64 *lsp = arena_alloc_nozero(sa, ((total + 63) >> 6) * (isize)sizeof(u64));
+        if (!lsp) return; // unsafe zero-copy tokens must never be resolved
+        isize bn = 0;
+        for (isize s = 0; s < nseg; s += 1) {
+            if (s) buf[bn++] = '\n';
+            const Seg *sg = &segs[s0 + s];
+            __builtin_memcpy(buf + bn, input.data + sg->off, sg->len);
+            bn += sg->len;
         }
+        leaf_sp(buf, bn, lsp);
+        String cb = {buf, bn};
+        isize c2 = scan_inline(cb, 0, bn, lsp, t, 0, 0, dl->inline_mask, dl, 0);
+        g = (InlineTokens){buf, 0, t, c2, bn, lsp};
+        copied = 1;
+        BSTAT(inline_copied, 1);
+        BSTAT(inline_copied_bytes, bn);
     }
     BSTAT(inline_zero_copy, nseg > 1 && !copied);
 
@@ -4835,71 +4882,34 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
             }
             if (!maybe_ref) goto after_ref_defs;
         }
-        if (dl->link_cm && depth > 0) {
+        if (dl->link_cm) {
             CmRefLocated ref;
-            if (scan_ref_def_contained(input, pos, abs_cs - pos, nl, stk, depth, scratch, dl, &ref)) {
+            if (scan_ref_def_located(input, pos, abs_cs - pos, nl, stk, depth, scratch, dl, &ref)) {
                 FLUSH_PARA();
                 e->has_refs = 1;
                 MmNode *refs = node_create(e, MM_NODE_REF_DEFS);
                 isize p2 = pos;
                 isize next_off = 0;
                 do {
-                    if (refs) {
-                        MmNode *def = node_create(e, MM_NODE_REF_DEF);
-                        if (def) {
-                            emit_ref_field_located(e, MM_NODE_URL, ref.url, input, nl, stk, depth);
-                            emit_ref_field_located(e, MM_NODE_TITLE, ref.title, input, nl, stk, depth);
-                            emit_ref_field_located(e, MM_NODE_LABEL, ref.id, input, nl, stk, depth);
-                            node_close(e, def);
-                        }
-                    }
+                    if (refs) emit_ref_def_located(e, ref, input, nl, stk, depth);
                     p2 = ref.end;
                     if (p2 >= n) break;
-                    isize e2 = bits_next(nl, p2, n);
-                    String next = {(u8 *)d + p2, e2 - p2};
-                    IndentCursor next_cur = {0};
-                    if (match_prefix_cm(stk, depth, next, &next_cur) != depth) break;
-                    isize q = next_cur.off;
-                    while (q < next.len && q - next_cur.off < 4 && next.data[q] == ' ') q += 1;
-                    if (q >= next.len || next.data[q] != '[') break;
-                    next_off = q;
-                } while (scan_ref_def_contained(input, p2, next_off, nl, stk, depth, scratch, dl, &ref));
-                node_close(e, refs);
-                pos = p2;
-                continue;
-            }
-        }
-        if (dl->link_cm && depth == 0) {
-            CmRefDef ref;
-            if (scan_ref_def_cm(input, pos, &ref, dl)) {
-                FLUSH_PARA();
-                e->has_refs = 1;
-                MmNode *refs = node_create(e, MM_NODE_REF_DEFS);
-                isize p2 = pos;
-                do {
-                    if (refs) {
-                        MmNode *def = node_create(e, MM_NODE_REF_DEF);
-                        if (def) {
-                            CmRefField url = {(isize)(ref.url.data - d),
-                                              (isize)(ref.url.data - d) + ref.url.len,
-                                              ref.url.data != NULL};
-                            CmRefField title = ref.title.data
-                                ? (CmRefField){(isize)(ref.title.data - d),
-                                               (isize)(ref.title.data - d) + ref.title.len, 1}
-                                : (CmRefField){0};
-                            CmRefField id = {(isize)(ref.id.data - d),
-                                             (isize)(ref.id.data - d) + ref.id.len, 1};
-                            emit_ref_field_located(e, MM_NODE_URL, url, input, nl, stk, 0);
-                            emit_ref_field_located(e, MM_NODE_TITLE, title, input, nl, stk, 0);
-                            emit_ref_field_located(e, MM_NODE_LABEL, id, input, nl, stk, 0);
-                            node_close(e, def);
-                        }
+                    if (depth) {
+                        isize e2 = bits_next(nl, p2, n);
+                        String next = {(u8 *)d + p2, e2 - p2};
+                        IndentCursor next_cur = {0};
+                        if (match_prefix_cm(stk, depth, next, &next_cur) != depth) break;
+                        isize q = next_cur.off;
+                        while (q < next.len && q - next_cur.off < 4 && next.data[q] == ' ') q += 1;
+                        if (q >= next.len || next.data[q] != '[') break;
+                        next_off = q;
+                    } else {
+                        // Root groups need no line view or container matching.
+                        isize q = p2;
+                        while (q < n && q - p2 < 4 && d[q] == ' ') q += 1;
+                        if (q >= n || d[q] != '[') break;
                     }
-                    p2 = ref.end;
-                    isize q = p2;
-                    while (q < n && q - p2 < 4 && d[q] == ' ') q += 1;
-                    if (q >= n || d[q] != '[') break;
-                } while (scan_ref_def_cm(input, p2, &ref, dl));
+                } while (scan_ref_def_located(input, p2, next_off, nl, stk, depth, scratch, dl, &ref));
                 node_close(e, refs);
                 pos = p2;
                 continue;

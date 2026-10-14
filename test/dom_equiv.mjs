@@ -346,4 +346,15 @@ for (const [name, md, want] of [
     console.log('cm-chunked-ref-fields: FAIL', got);
   }
 }
+for (const [md, title, label] of [
+  ['> [x](/u "a\n> b")\n', 'a\nb', ''],
+  ['> [x][a\n> b]\n>\n> [a b]: /u\n', '', 'a\nb'],
+]) {
+  const d = dom(md, 1);
+  let link = -1;
+  for (let i = 0; i < d.n; i += 1) if (d.type(i) === T.LINK) { link = i; break; }
+  const got = link >= 0 && d.link(link);
+  if (got && got.title === title && got.label === label) console.log('cm-chunked-inline-fields: PASS');
+  else { fail++; console.log('cm-chunked-inline-fields: FAIL', got); }
+}
 process.exit(fail ? 1 : 0);

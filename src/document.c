@@ -115,7 +115,7 @@ static inline String node_text(const MmDoc *doc, isize index) {
 
 // Oversized inline fields have contiguous, join-free TEXT chunks. Recover the
 // whole source slice without allocating. Multi-line/container-prefixed fields
-// may have joins or gaps; node_refdef assembles those separately as before.
+// may have joins or gaps; those need scratch reconstruction instead.
 static __attribute__((noinline, cold)) String node_contiguous_field(const MmDoc *doc, isize field) {
     isize first = field + 1, end = ND(doc, field).skip;
     if (first >= end) return (String){0};
@@ -131,8 +131,8 @@ static __attribute__((noinline, cold)) String node_contiguous_field(const MmDoc 
 
 // A link's url/title/label, read off its leading children. A part the source did
 // not have has no child, and comes back as the empty String the renderers
-// already test for. Reference-definition fields that span source lines are
-// assembled separately, off this ordinary LINK / IMAGE path.
+// already test for. Discontinuous fields are reconstructed in the consumer's
+// arena scope: persistent for a cached reference table, temporary otherwise.
 //
 // `content_out` (may be NULL) receives where the field run ended, so a caller
 // that goes on to render the link's text does not walk those children twice.
@@ -140,6 +140,8 @@ static __attribute__((noinline, cold)) String node_contiguous_field(const MmDoc 
 // child walk to skip them cost 5-11% of render, because it lands a type load on
 // every parent in the document to serve the few links. Every renderer path that
 // needs the boundary is already reading the url here and gets it for free.
+static String node_field_chunks(const MmDoc *da, isize field);
+
 static LinkData node_link(const MmDoc *da, isize i, isize *content_out) {
     LinkData ld = {0};
     isize end = ND(da, i).skip, j = i + 1;
@@ -149,6 +151,7 @@ static LinkData node_link(const MmDoc *da, isize i, isize *content_out) {
         if (!nd.text_len && nd.skip > j + 1 &&
             (nd.type == MM_NODE_URL || nd.type == MM_NODE_TITLE || nd.type == MM_NODE_LABEL)) {
             s = node_contiguous_field(da, j);
+            if (!s.data) s = node_field_chunks(da, j);
         }
         if (nd.type == MM_NODE_URL)        ld.url = s;
         else if (nd.type == MM_NODE_TITLE) ld.title = s;
@@ -159,8 +162,8 @@ static LinkData node_link(const MmDoc *da, isize i, isize *content_out) {
     return ld;
 }
 
-// Reference definitions materialize chunked fields here. Ordinary oversized
-// LINK/IMAGE fields stay source-backed through node_contiguous_field instead.
+// Materialize only discontinuous fields. Contiguous oversized fields still
+// borrow the source through node_contiguous_field.
 static __attribute__((noinline, cold)) String node_field_chunks(
         const MmDoc *da, isize field) {
     isize size = 0;
@@ -179,20 +182,10 @@ static __attribute__((noinline, cold)) String node_field_chunks(
     return (String){dst, at};
 }
 
-// Reference definitions can have multi-line fields. Materialize their chunks while
-// building the render-side definition table or writing the formatter output.
+// Reference definitions share the link-field reader; the caller determines
+// whether reconstructed bytes belong to persistent cache or temporary scratch.
 static __attribute__((noinline, cold)) LinkData node_refdef(const MmDoc *da, isize i) {
-    LinkData ld = node_link(da, i, NULL);
-    for (isize j = i + 1, end = ND(da, i).skip; j < end; j = ND(da, j).skip) {
-        u8 type = ND(da, j).type;
-        if (type != MM_NODE_URL && type != MM_NODE_TITLE && type != MM_NODE_LABEL) break;
-        if (ND(da, j).skip == j + 1) continue;
-        String s = node_field_chunks(da, j);
-        if (type == MM_NODE_URL) ld.url = s;
-        else if (type == MM_NODE_TITLE) ld.title = s;
-        else ld.label = s;
-    }
-    return ld;
+    return node_link(da, i, NULL);
 }
 
 // -----------------------------------------------------------------------------

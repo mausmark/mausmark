@@ -256,6 +256,36 @@ test('multi-line reference fields retain their logical text and source chunks', 
   assert.equal([...document.children(label)].length, 2);
 });
 
+test('copied inline fields retain multiline values and source chunks', () => {
+  for (const marker of ['', '!']) {
+    const source = `> ${marker}[x](/u "α\n> β")\n`;
+    const doc = parser.parse(source, Dialect.COMMONMARK);
+    const link = first(doc, marker ? NodeType.IMAGE : NodeType.LINK);
+    assert.deepEqual(doc.link(link), {
+      url: '/u', title: 'α\nβ', label: '', style: ReferenceStyle.INLINE,
+    });
+    const title = first(doc, NodeType.TITLE);
+    assert.equal(doc.text(title), '');
+    assert.deepEqual([...doc.children(title)].map(i => doc.text(i)), ['α\n', 'β']);
+    for (const chunk of doc.children(title)) {
+      assert.equal(doc.level(chunk), Join.NONE);
+      assert.equal(new TextDecoder().decode(new TextEncoder().encode(source).subarray(
+        doc.offset(chunk), doc.offset(chunk) + doc.length(chunk))), doc.text(chunk));
+    }
+  }
+  for (const [text, style] of [
+    ['[x][a\n> b]', ReferenceStyle.FULL],
+    ['[a\n> b][]', ReferenceStyle.COLLAPSED],
+    ['[a\n> b]', ReferenceStyle.SHORTCUT],
+  ]) {
+    const doc = parser.parse(`> ${text}\n>\n> [a b]: /u\n`, Dialect.COMMONMARK);
+    const link = first(doc, NodeType.LINK);
+    assert.equal(doc.link(link).label, 'a\nb');
+    assert.equal(doc.link(link).style, style);
+    assert.equal(doc.joinedText(first(doc, NodeType.LABEL)), 'a\nb');
+  }
+});
+
 test('oversized link and image metadata is complete and UTF-8-safe', () => {
   const title = 'b'.repeat(65534) + '😀tail';
   for (const dialect of [Dialect.MARKDOWN, Dialect.COMMONMARK]) {

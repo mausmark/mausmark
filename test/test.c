@@ -2767,7 +2767,167 @@ TEST(link_cm_reference_label_escapes) {
         "<p>[foo][ref[]</p>\n<p>[ref[]: /u</p>\n");
 }
 
+typedef struct {
+    u32 offsets[16];
+    isize count, runs;
+    u32 end;
+    int unmerged;
+} SegMapCheck;
+
+static void seg_map_check_cb(void *ctx, u32 off, u32 len) {
+    SegMapCheck *check = ctx;
+    if (check->runs && check->end == off) check->unmerged = 1;
+    check->runs += 1;
+    check->end = off + len;
+    for (u32 i = 0; i < len; i += 1) check->offsets[check->count++] = off + i;
+}
+
+TEST(inline_segment_source_mapping) {
+    // Exhaust all subranges of four small segments, including empty segments,
+    // newline-only ranges, contiguous lazy lines and stripped-prefix gaps.
+    for (int layout = 0; layout < 2187; layout += 1) { // 3^7 lengths/gaps
+        Seg segs[4];
+        u32 expected[16];
+        isize total = 0;
+        u32 choices = (u32)layout;
+        u32 off = 2;
+        for (isize i = 0; i < 4; i += 1) {
+            u32 len = choices % 3;
+            choices /= 3;
+            segs[i] = (Seg){off, len};
+            for (u32 j = 0; j < len; j += 1) expected[total++] = off + j;
+            off += len;
+            if (i < 3) {
+                expected[total++] = off++;
+                off += choices % 3;
+                choices /= 3;
+            }
+        }
+        for (isize start = 0; start <= total; start += 1) {
+            u8 doc[64], joined[16];
+            Parser parser = {0};
+            parser.doc = doc;
+            parser.gd = joined;
+            parser.segs = segs;
+            parser.nseg = 4;
+            String empty = p_doc(&parser, (String){joined + start, 0});
+            u32 point = start < total ? expected[start] : segs[3].off + segs[3].len;
+            ASSERT(empty.data == doc + point && empty.len == 0);
+            ASSERT(p_doc(&parser, (String){0}).data == NULL);
+            for (isize end = start; end <= total; end += 1) {
+                SegMapCheck check = {0};
+                seg_visit_runs(segs, 4, start, end, seg_map_check_cb, &check);
+                ASSERT(check.count == end - start && !check.unmerged);
+                for (isize i = 0; i < check.count; i += 1)
+                    ASSERT(check.offsets[i] == expected[start + i]);
+                if (end > start) {
+                    String field = p_doc(&parser, (String){joined + start, end - start});
+                    if (check.runs == 1) {
+                        ASSERT(field.data == doc + expected[start] && field.len == end - start);
+                    } else {
+                        ASSERT(field.data == NULL && field.len == 0);
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+TEST(copied_inline_empty_field_coordinates) {
+    // The cross-line code span forces a joined inline store. Empty link fields
+    // must still point inside their own source delimiters, not at document zero.
+    u8 arena[65536];
+    MmDoc *doc = mm_parse(S("> `a\n> b` [x](<> \"\")\n"), arena, sizeof(arena), MM_DIALECT_COMMONMARK);
+    ASSERT(doc != NULL && skip_check(doc, 0));
+    isize urls = 0, titles = 0;
+    for (isize i = 0; i < doc->node_count; i += 1) {
+        const MmNode *node = &doc->nodes[i];
+        if (node->type == MM_NODE_URL) {
+            ASSERT(node->text_off == 15 && node->text_len == 0);
+            urls += 1;
+        }
+        if (node->type == MM_NODE_TITLE) {
+            ASSERT(node->text_off == 18 && node->text_len == 0);
+            titles += 1;
+        }
+    }
+    ASSERT(urls == 1 && titles == 1);
+    return 0;
+}
+
+TEST(inline_copy_scratch_allocation_failures) {
+    String source = S("> `a\n> b`\n");
+    Seg segs[] = {{2, 2}, {7, 2}};
+    u64 specials[1], newlines[1] = {(1ULL << 4) | (1ULL << 9)}, whitespace[1] = {0};
+    leaf_sp(source.data, source.len, specials);
+    for (isize stage = 0; stage < 4; stage += 1) {
+        u8 main_buf[4096], scratch_buf[4096];
+        Arena *main = arena_init(main_buf, sizeof(main_buf));
+        Arena *scratch = arena_init(scratch_buf, sizeof(scratch_buf));
+        ASSERT(main != NULL && scratch != NULL);
+        // Exact capacities: fail tokens, joined bytes, bitmap, or allow all three.
+        Arena plan = *scratch;
+        u8 *limits[4] = {plan.ptr};
+        ASSERT(arena_alloc_nozero(&plan, 14 * (isize)sizeof(Token)) != NULL);
+        limits[1] = plan.ptr;
+        ASSERT(arena_alloc_nozero(&plan, 5) != NULL);
+        limits[2] = plan.ptr;
+        ASSERT(arena_alloc_nozero(&plan, (isize)sizeof(u64)) != NULL);
+        limits[3] = plan.ptr;
+        scratch->end = limits[stage];
+        Emit emit = {.a = main, .doc = source.data, .doc_len = source.len};
+        MmNode *paragraph = node_create(&emit, MM_NODE_PARAGRAPH);
+        u8 *tail = main->end;
+        resolve_segs(&emit, paragraph, source, segs, 0, 2, 1, main, scratch,
+                     specials, newlines, whitespace, &g_cm_rules);
+        ASSERT(main->end == tail && !main->oom);
+        if (stage < 3) {
+            ASSERT(scratch->oom && emit.n == 1); // no unsafe fallback emission
+        } else {
+            ASSERT(!scratch->oom && emit.n > 1);
+            const MmNode *nodes = (const MmNode *)main->base;
+            for (isize i = 0; i < emit.n; i += 1)
+                ASSERT((isize)nodes[i].text_off + nodes[i].text_len <= source.len);
+        }
+    }
+    return 0;
+}
+
 TEST(cm_reference_definitions_multiline) {
+    // Root and contained scanners must emit identical field ordering, preserve
+    // duplicates, and distinguish an empty title from an absent one.
+    const char *groups[] = {
+        "[a]: /u \"\"\n[b]: /v\n[a]: /ignored\n\n[a] [b]\n",
+        "> [a]: /u \"\"\n> [b]: /v\n> [a]: /ignored\n>\n> [a] [b]\n",
+        "- [a]: /u \"\"\n  [b]: /v\n  [a]: /ignored\n\n  [a] [b]\n",
+        "> - [a]: /u \"\"\n>   [b]: /v\n>   [a]: /ignored\n>\n>   [a] [b]\n",
+    };
+    for (isize c = 0; c < countof(groups); c += 1) {
+        u8 arena[65536];
+        MmDoc *doc = mm_parse(str_from_cstr(groups[c]), arena, sizeof(arena), MM_DIALECT_COMMONMARK);
+        ASSERT(doc != NULL && doc->has_refs);
+        ASSERT(skip_check(doc, 0));
+        isize group_count = 0, def_count = 0;
+        for (isize i = 0; i < doc->node_count; i += 1) {
+            if (doc->nodes[i].type == MM_NODE_REF_DEFS) group_count += 1;
+            if (doc->nodes[i].type != MM_NODE_REF_DEF) continue;
+            LinkData ref = node_refdef(doc, i);
+            ASSERT(doc->nodes[i + 1].type == MM_NODE_URL);
+            if (def_count == 0) {
+                ASSERT(str_eq(ref.url, S("/u")) && str_eq(ref.label, S("a")));
+                ASSERT(ref.title.data != NULL && ref.title.len == 0);
+                ASSERT(doc->nodes[i + 2].type == MM_NODE_TITLE);
+            } else {
+                ASSERT(ref.title.data == NULL);
+                ASSERT(doc->nodes[i + 2].type == MM_NODE_LABEL);
+                ASSERT(str_eq(ref.url, def_count == 1 ? S("/v") : S("/ignored")));
+                ASSERT(str_eq(ref.label, def_count == 1 ? S("b") : S("a")));
+            }
+            def_count += 1;
+        }
+        ASSERT(group_count == 1 && def_count == 3);
+    }
     if (check_commonmark("[foo]:\n/url\n\n[foo]\n",
         "<p><a href=\"/url\">foo</a></p>\n")) return 1;
     if (check_commonmark("[Foo\n  bar]: /url\n\n[Baz][Foo bar]\n",
@@ -2780,6 +2940,59 @@ TEST(cm_reference_definitions_multiline) {
         "<ul>\n<li><a href=\"/url\" title=\"title\">foo</a></li>\n</ul>\n")) return 1;
     return check_commonmark("> [foo]: /url \"a\n> b\"\n>\n> [foo]\n",
         "<blockquote>\n<p><a href=\"/url\" title=\"a\nb\">foo</a></p>\n</blockquote>\n");
+}
+
+TEST(cm_inline_fields_across_container_seams) {
+    if (check_commonmark("> [x](/u \"a\n> b\")\n",
+        "<blockquote>\n<p><a href=\"/u\" title=\"a\nb\">x</a></p>\n</blockquote>\n")) return 1;
+    if (check_commonmark("- [x](/u \"a\n  b\")\n",
+        "<ul>\n<li><a href=\"/u\" title=\"a\nb\">x</a></li>\n</ul>\n")) return 1;
+    if (check_commonmark("> [a\n> b]: /u\n>\n> [a\n> b]\n",
+        "<blockquote>\n<p><a href=\"/u\">a\nb</a></p>\n</blockquote>\n")) return 1;
+    if (check_commonmark("> [x][a\n> b]\n>\n> [a b]: /u\n",
+        "<blockquote>\n<p><a href=\"/u\">x</a></p>\n</blockquote>\n")) return 1;
+    return check_commonmark("> [a\n> b][]\n>\n> [a b]: /u\n",
+        "<blockquote>\n<p><a href=\"/u\">a\nb</a></p>\n</blockquote>\n");
+}
+
+TEST(repeated_render_chunked_inline_fields) {
+    u8 arena[65536];
+    char one[2048], two[2048];
+    MmDoc *doc = mm_parse(S("> [x](/u \"a\n> b\") [a\n> b]\n>\n> [a b]: /v\n"),
+                          arena, sizeof(arena), MM_DIALECT_COMMONMARK);
+    ASSERT(doc != NULL && skip_check(doc, 0));
+    isize len = mm_render_html(doc, one, sizeof(one), MM_HTML_COMMONMARK);
+    ASSERT(len > 0 && doc->refs != NULL);
+    u8 *end = doc->arena->end;
+    for (isize i = 0; i < 10; i += 1) {
+        isize again = mm_render_html(doc, two, sizeof(two), MM_HTML_COMMONMARK);
+        ASSERT(again == len && str_eq((String){(u8 *)one, len}, (String){(u8 *)two, again}));
+        ASSERT(doc->arena->end == end && !doc->arena->oom);
+    }
+    // Cached definitions survive a field-scratch failure; recovery must work.
+    doc->arena->end = doc->arena->ptr;
+    ASSERT(mm_render_html(doc, two, sizeof(two), MM_HTML_COMMONMARK) == -1);
+    ASSERT(doc->arena->end == doc->arena->ptr && !doc->arena->oom && doc->refs != NULL);
+    doc->arena->end = end;
+    ASSERT(mm_render_html(doc, two, sizeof(two), MM_HTML_COMMONMARK) == len);
+    ASSERT(doc->arena->end == end);
+    len = mm_render_fmt(doc, one, sizeof(one));
+    ASSERT(len > 0 && doc->arena->end == end);
+    ASSERT(mm_render_fmt(doc, two, sizeof(two)) == len && doc->arena->end == end);
+    ASSERT(str_eq((String){(u8 *)one, len}, (String){(u8 *)two, len}));
+    u8 formatted_arena[65536];
+    MmDoc *formatted = mm_parse((String){(u8 *)one, len}, formatted_arena, sizeof(formatted_arena),
+                                MM_DIALECT_COMMONMARK);
+    ASSERT(formatted != NULL);
+    len = mm_render_html(doc, one, sizeof(one), MM_HTML_COMMONMARK);
+    isize formatted_len = mm_render_html(formatted, two, sizeof(two), MM_HTML_COMMONMARK);
+    ASSERT(len > 0 && len == formatted_len &&
+           str_eq((String){(u8 *)one, len}, (String){(u8 *)two, formatted_len}));
+    len = mm_ast_dump(doc, one, sizeof(one));
+    ASSERT(len > 0 && doc->arena->end == end);
+    ASSERT(mm_ast_dump(doc, two, sizeof(two)) == len && doc->arena->end == end);
+    ASSERT(str_eq((String){(u8 *)one, len}, (String){(u8 *)two, len}));
+    return 0;
 }
 
 TEST(cm_reference_definitions_reject_invalid) {

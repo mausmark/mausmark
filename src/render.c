@@ -1292,8 +1292,16 @@ isize mm_render_html(MmDoc *doc, char *output, isize output_len, MmHtmlMode mode
     }
 
     RenderSrc src = {doc->base, doc->len, doc->esc_bits, doc->refs};
+    // Discontinuous inline fields are reconstructed only for this render. Keep
+    // persistent escape/reference caches above, but reclaim all field scratch.
+    u8 *scratch_mark = a ? a->end : NULL;
     render_node(doc, 0, &hb, mode, &src, 0);
-    return hb.overflow ? -1 : hb.len;
+    int oom = a && a->oom;
+    if (a) {
+        a->end = scratch_mark;
+        a->oom = 0;
+    }
+    return hb.overflow || oom ? -1 : hb.len;
 }
 
 
