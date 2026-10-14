@@ -87,6 +87,8 @@ isize mm_render_html(MmDoc *doc, char *output, isize output_len, MmHtmlMode mode
 //   MM_DIALECT_COMMONMARK -- conversion, and lossy where Markdown has no way to
 //                            say it: a fenced block becomes 4-space indented
 //                            code and its info string is dropped.
+// Formatter scratch is reclaimed on success and failure. Output overflow or
+// scratch exhaustion returns -1; an arena error predating the call is preserved.
 isize mm_render_fmt(MmDoc *doc, char *output, isize output_len);
 
 // Strict node-for-node equality of two documents, spelling included.
@@ -94,7 +96,8 @@ int mm_ast_equal(MmDoc *a, MmDoc *b);
 
 // Write what a document means, ignoring how it was spelled (see document.c).
 // Two documents mean the same iff their dumps are byte-equal. Returns the
-// number of bytes written, or -1 if the output did not fit.
+// number of bytes written, or -1 if output or scratch space did not fit.
+// Dump scratch is reclaimed; an arena error predating the call is preserved.
 isize mm_ast_dump(MmDoc *doc, char *output, isize output_len);
 
 // =============================================================================

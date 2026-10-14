@@ -718,7 +718,7 @@ static inline isize node_total(const Emit *e) { return e->n; }
 //
 // always_inline on this and the other small per-line helpers: see bits_next in
 // base.h.
-static inline MmNode *reserve_nodes(Emit *e, isize count) {
+static inline __attribute__((always_inline)) MmNode *reserve_nodes(Emit *e, isize count) {
     // skip is signed 32-bit, even when the caller's native arena is larger.
     if (count < 0 || e->n > INT32_MAX - count) { e->a->oom = 1; return NULL; }
     return arena_alloc_array_nozero(e->a, count, sizeof(MmNode));

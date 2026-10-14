@@ -557,9 +557,11 @@ static int fmt_build(Fmt *f, Para *p, isize first, isize end, int line_state) {
         if ((isize)nd.text_off + nd.text_len > hi) hi = (isize)nd.text_off + nd.text_len;
     }
     isize span = hi > lo ? hi - lo : 0, nodes = end - first;
-    isize cap = 2 * span + 16 * nodes + 64, brk_cap = span + nodes + 16;
+    isize cap = arena_size_sum(arena_size_sum(arena_array_size(span, 2),
+                                             arena_array_size(nodes, 16)), 64);
+    isize brk_cap = arena_size_sum(arena_size_sum(span, nodes), 16);
     u8 *mem = arena_alloc_tail_nozero(f->a, cap);
-    u32 *brk = arena_alloc_tail_nozero(f->a, brk_cap * (isize)sizeof(u32));
+    u32 *brk = arena_alloc_tail_array_nozero(f->a, brk_cap, sizeof(u32));
     if (!mem || !brk) { f->out->overflow = 1; return 0; }
     *p = (Para){0};
     p->b = buf_make(mem, cap);
@@ -578,10 +580,12 @@ static String fmt_logical(Fmt *f, isize i, isize first) {
     const MmDoc *doc = f->doc;
     if (ND(doc, i).skip == i + 1) return node_text(doc, i);
     isize size = 0;
-    for (isize j = first; j < ND(doc, i).skip; j += 1) size += ND(doc, j).text_len + 1;
-    u8 *mem = arena_alloc_tail_nozero(f->a, size + 1);
+    for (isize j = first; j < ND(doc, i).skip; j += 1)
+        size = arena_size_sum(size, (isize)ND(doc, j).text_len + 1);
+    size = arena_size_sum(size, 1);
+    u8 *mem = arena_alloc_tail_nozero(f->a, size);
     if (!mem) { f->out->overflow = 1; return (String){0}; }
-    Buf b = buf_make(mem, size + 1);
+    Buf b = buf_make(mem, size);
     p_chunks(doc, first, ND(doc, i).skip, &b);
     return (String){mem, b.len};
 }
@@ -818,21 +822,18 @@ isize mm_render_fmt(MmDoc *doc, char *output, isize output_len) {
     isize t = 0, n = 0;
     KIDS(doc, 0, c) t += 1;
     for (isize i = 0; i < doc->node_count; i += 1) n += doc->nodes[i].type == MM_NODE_REF_DEF;
-    isize *tstart = arena_alloc_tail_nozero(a, (t + 1) * (isize)sizeof(isize));
-    LinkData *ld = arena_alloc_tail_nozero(a, (n + 1) * (isize)sizeof(LinkData));
-    isize *dnode = arena_alloc_tail_nozero(a, (n + 1) * (isize)sizeof(isize));
-    isize *place = arena_alloc_tail_nozero(a, (n + 1) * (isize)sizeof(isize));
-    isize *key = arena_alloc_tail_nozero(a, (n + 1) * (isize)sizeof(isize));
-    isize *first_ref = arena_alloc_tail_nozero(a, (n + 1) * (isize)sizeof(isize));
-    isize *winner = arena_alloc_tail_nozero(a, (n + 1) * (isize)sizeof(isize));
-    isize *by_label = arena_alloc_tail_nozero(a, (n + 1) * (isize)sizeof(isize));
-    isize *order = arena_alloc_tail_nozero(a, (n + 1) * (isize)sizeof(isize));
-    isize *tmp = arena_alloc_tail_nozero(a, (n + 1) * (isize)sizeof(isize));
-    if (!tstart || !ld || !dnode || !place || !key || !first_ref || !winner || !by_label || !order || !tmp) {
-        a->end = scratch_mark;
-        a->oom = 0;
-        return -1;
-    }
+    isize *tstart = arena_alloc_tail_array_nozero(a, t + 1, sizeof(isize));
+    LinkData *ld = arena_alloc_tail_array_nozero(a, n + 1, sizeof(LinkData));
+    isize *dnode = arena_alloc_tail_array_nozero(a, n + 1, sizeof(isize));
+    isize *place = arena_alloc_tail_array_nozero(a, n + 1, sizeof(isize));
+    isize *key = arena_alloc_tail_array_nozero(a, n + 1, sizeof(isize));
+    isize *first_ref = arena_alloc_tail_array_nozero(a, n + 1, sizeof(isize));
+    isize *winner = arena_alloc_tail_array_nozero(a, n + 1, sizeof(isize));
+    isize *by_label = arena_alloc_tail_array_nozero(a, n + 1, sizeof(isize));
+    isize *order = arena_alloc_tail_array_nozero(a, n + 1, sizeof(isize));
+    isize *tmp = arena_alloc_tail_array_nozero(a, n + 1, sizeof(isize));
+    if (!tstart || !ld || !dnode || !place || !key || !first_ref || !winner || !by_label || !order || !tmp)
+        goto fmt_done;
     t = 0;
     KIDS(doc, 0, c) tstart[t++] = c;
     isize d = 0;
@@ -840,6 +841,7 @@ isize mm_render_fmt(MmDoc *doc, char *output, isize output_len) {
         if (doc->nodes[i].type != MM_NODE_REF_DEF) continue;
         dnode[d] = i;
         ld[d] = node_refdef(doc, i);
+        if (a->oom) goto fmt_done;
         first_ref[d] = -1;
         by_label[d] = d;
         d += 1;
@@ -858,6 +860,7 @@ isize mm_render_fmt(MmDoc *doc, char *output, isize output_len) {
                || (nd.type == MM_NODE_IMAGE && nd.level != MM_REF_INLINE);
         if (!ref) continue;
         String label = node_link(doc, i, NULL).label;
+        if (a->oom) goto fmt_done;
         isize lo = 0, hi = n;
         while (lo < hi) {
             isize mid = lo + (hi - lo) / 2;
@@ -897,6 +900,7 @@ isize mm_render_fmt(MmDoc *doc, char *output, isize output_len) {
             if (ND(doc, tstart[top]).type == MM_NODE_REF_DEFS) continue;
             if (wrote) buf_write(&b, S("\n\n"));
             fmt_block(&f, tstart[top], S(""), S(""), 0);
+            if (a->oom || b.overflow) goto fmt_done;
             wrote = 1;
         }
         if (next < n && place[order[next]] == top) {
@@ -909,10 +913,12 @@ isize mm_render_fmt(MmDoc *doc, char *output, isize output_len) {
         }
     }
     if (wrote) buf_byte(&b, '\n');
-    int oom = a->oom;
-    a->end = scratch_mark;
-    a->oom = 0;
-    return b.overflow || oom ? -1 : b.len;
+fmt_done: {
+        int oom = a->oom;
+        a->end = scratch_mark;
+        a->oom = 0;
+        return b.overflow || oom ? -1 : b.len;
+    }
 }
 
 #endif // MM_FORMAT_C

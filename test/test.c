@@ -221,6 +221,10 @@ TEST(arena_invalid_requests_preserve_bounds) {
 }
 
 TEST(arena_checked_array_sizes) {
+    ASSERT(arena_size_sum(PTRDIFF_MAX, 0) == PTRDIFF_MAX);
+    ASSERT(arena_size_sum(PTRDIFF_MAX - 1, 1) == PTRDIFF_MAX);
+    ASSERT(arena_size_sum(PTRDIFF_MAX, 1) == -1);
+    ASSERT(arena_size_sum(-1, 1) == -1 && arena_size_sum(1, -1) == -1);
     ASSERT(arena_array_size(PTRDIFF_MAX, 1) == PTRDIFF_MAX);
     ASSERT(arena_array_size(0, PTRDIFF_MAX) == 0);
     ASSERT(arena_array_size(PTRDIFF_MAX, 0) == 0);
@@ -1224,6 +1228,62 @@ TEST(render_reference_cache_partial_failure_rollback) {
         ASSERT(a->oom && a->end == end); // do not clear an error predating render
         a->oom = 0;
     }
+    return 0;
+}
+
+TEST(format_and_dump_failure_scopes_preserve_caches) {
+    u8 arena[65536];
+    char html[2048], fmt[2048], dump[2048], retry[2048];
+    MmDoc *doc = mm_parse(S("> [x](/u \"a\n> b\") [Foo\n> bar]\n>\n> [Foo bar]: /v \"t\n> s\"\n"),
+                          arena, sizeof(arena), MM_DIALECT_COMMONMARK);
+    ASSERT(doc != NULL);
+    isize html_len = mm_render_html(doc, html, sizeof(html), MM_HTML_FRAGMENT | MM_HTML_COMMONMARK);
+    isize fmt_len = mm_render_fmt(doc, fmt, sizeof(fmt));
+    isize dump_len = mm_ast_dump(doc, dump, sizeof(dump));
+    ASSERT(html_len > 0 && fmt_len > 0 && dump_len > 0);
+    Arena *a = doc->arena;
+    u8 *head = a->ptr, *end = a->end;
+    LinkRef *refs = doc->refs;
+    const u64 *esc = doc->esc_bits;
+    ASSERT(refs != NULL && esc != NULL);
+    for (isize room = 0; room <= 32; room += 16) {
+        a->ptr = end - room;
+        ASSERT(mm_render_fmt(doc, retry, sizeof(retry)) == -1);
+        ASSERT(a->end == end && a->ptr == end - room && !a->oom);
+        ASSERT(mm_ast_dump(doc, retry, sizeof(retry)) == -1);
+        ASSERT(a->end == end && a->ptr == end - room && !a->oom);
+        ASSERT(doc->refs == refs && doc->esc_bits == esc);
+    }
+    a->ptr = head;
+    a->oom = 1;
+    ASSERT(mm_render_fmt(doc, retry, sizeof(retry)) == -1 && a->oom && a->end == end);
+    ASSERT(mm_ast_dump(doc, retry, sizeof(retry)) == -1 && a->oom && a->end == end);
+    a->oom = 0;
+    ASSERT(mm_render_fmt(doc, retry, 1) == -1 && !a->oom && a->end == end);
+    ASSERT(mm_ast_dump(doc, retry, 1) == -1 && !a->oom && a->end == end);
+    ASSERT(mm_render_fmt(doc, retry, sizeof(retry)) == fmt_len);
+    ASSERT(str_eq((String){(u8 *)fmt, fmt_len}, (String){(u8 *)retry, fmt_len}));
+    ASSERT(mm_ast_dump(doc, retry, sizeof(retry)) == dump_len);
+    ASSERT(str_eq((String){(u8 *)dump, dump_len}, (String){(u8 *)retry, dump_len}));
+    ASSERT(mm_render_html(doc, retry, sizeof(retry), MM_HTML_FRAGMENT | MM_HTML_COMMONMARK) == html_len);
+    ASSERT(str_eq((String){(u8 *)html, html_len}, (String){(u8 *)retry, html_len}));
+    ASSERT(a->ptr == head && a->end == end && doc->refs == refs && doc->esc_bits == esc);
+    return 0;
+}
+
+TEST(dump_without_definitions_needs_no_sorting_scratch) {
+    u8 arena[4096];
+    char one[256], two[256];
+    MmDoc *doc = mm_parse(S("plain text\n"), arena, sizeof(arena), MM_DIALECT_MARKDOWN);
+    ASSERT(doc != NULL);
+    isize len = mm_ast_dump(doc, one, sizeof(one));
+    ASSERT(len > 0);
+    u8 *head = doc->arena->ptr, *end = doc->arena->end;
+    doc->arena->ptr = end;
+    ASSERT(mm_ast_dump(doc, two, sizeof(two)) == len);
+    ASSERT(str_eq((String){(u8 *)one, len}, (String){(u8 *)two, len}));
+    ASSERT(doc->arena->end == end && !doc->arena->oom);
+    doc->arena->ptr = head;
     return 0;
 }
 
@@ -5265,6 +5325,8 @@ int run_all_tests(void) {
     failed += test_repeated_render_chunked_ref_fields();
     failed += test_render_required_cache_precedes_optional_bitmap();
     failed += test_render_reference_cache_partial_failure_rollback();
+    failed += test_format_and_dump_failure_scopes_preserve_caches();
+    failed += test_dump_without_definitions_needs_no_sorting_scratch();
     failed += test_inner_explicit_ref_precedes_outer_ref();
     failed += test_inner_ref_inert_inside_code_html_or_image();
     failed += test_nested_shortcut_label();

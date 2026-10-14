@@ -329,6 +329,11 @@ static inline void *arena_alloc_tail(Arena *a, isize n) {
 
 // Return a sentinel negative size on overflow; the byte allocators reject it
 // and set sticky OOM without moving either bump pointer.
+static inline isize arena_size_sum(isize left, isize right) {
+    if (left < 0 || right < 0 || left > PTRDIFF_MAX - right) return -1;
+    return left + right;
+}
+
 static inline isize arena_array_size(isize count, isize item_size) {
     if (count < 0 || item_size < 0 || (item_size && count > PTRDIFF_MAX / item_size)) return -1;
     return count * item_size;

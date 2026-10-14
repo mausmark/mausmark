@@ -494,24 +494,24 @@ isize mm_ast_dump(MmDoc *doc, char *out, isize cap) {
     Buf b = buf_make(out, cap);
     if (!doc || doc->node_count == 0 || !doc->arena) return -1;
     Arena *a = doc->arena;
+    if (a->oom) return -1; // an error predating this scope belongs to the caller
     u8 *mark = a->end;
     dump_block(doc, 0, &b, 0);
+    if (a->oom || b.overflow) goto dump_done;
 
     isize n = 0;
     for (isize i = 0; i < doc->node_count; i += 1) n += doc->nodes[i].type == MM_NODE_REF_DEF;
-    isize *v = arena_alloc_tail_nozero(a, (n + 1) * (isize)sizeof(isize));
-    isize *tmp = arena_alloc_tail_nozero(a, (n + 1) * (isize)sizeof(isize));
-    String *labels = arena_alloc_tail_nozero(a, (n + 1) * (isize)sizeof(String));
-    LinkData *lds = arena_alloc_tail_nozero(a, (n + 1) * (isize)sizeof(LinkData));
-    if (!v || !tmp || !labels || !lds) {
-        a->end = mark;
-        a->oom = 0;
-        return -1;
-    }
+    if (!n) goto dump_done; // no definitions need sorting or reconstruction
+    isize *v = arena_alloc_tail_array_nozero(a, n, sizeof(isize));
+    isize *tmp = arena_alloc_tail_array_nozero(a, n, sizeof(isize));
+    String *labels = arena_alloc_tail_array_nozero(a, n, sizeof(String));
+    LinkData *lds = arena_alloc_tail_array_nozero(a, n, sizeof(LinkData));
+    if (!v || !tmp || !labels || !lds) goto dump_done;
     isize k = 0;
     for (isize i = 0; i < doc->node_count; i += 1) {
         if (doc->nodes[i].type != MM_NODE_REF_DEF) continue;
         lds[k] = node_refdef(doc, i);
+        if (a->oom) goto dump_done;
         labels[k] = lds[k].label;
         v[k] = k;
         k += 1;
@@ -525,10 +525,12 @@ isize mm_ast_dump(MmDoc *doc, char *out, isize cap) {
         dump_field(&b, S("title"), ld.title);
         buf_byte(&b, '\n');
     }
-    int oom = a->oom;
-    a->end = mark;
-    a->oom = 0;
-    return b.overflow || oom ? -1 : b.len;
+dump_done: {
+        int oom = a->oom;
+        a->end = mark;
+        a->oom = 0;
+        return b.overflow || oom ? -1 : b.len;
+    }
 }
 
 #endif // !MAUSMARK_AST_ONLY
