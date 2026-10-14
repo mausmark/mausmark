@@ -3,6 +3,12 @@ import {
   NodeType,
   type MausmarkDocument,
 } from 'mausmark';
+import { normalizeReferenceLabel, type ReferenceMatching } from 'mausmark/references';
+
+const matching: ReferenceMatching = 'commonmark';
+export const referenceKey: string | null = normalizeReferenceLabel('ẞ', matching);
+// @ts-expect-error lookup policies are explicit, not arbitrary strings
+normalizeReferenceLabel('x', 'implicit');
 
 // A consumer can keep rendering state outside the AST and dispatch by node index.
 export type IndexedRenderer<Output> = (

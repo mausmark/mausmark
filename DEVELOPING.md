@@ -47,6 +47,17 @@ Native tests declared with `TEST(name)` are explicitly registered in
 missing, duplicate or unknown registrations. Add any new test-bearing header
 to that invocation too. The audit uses POSIX awk, not Node or Python.
 
+The `mausmark/references` subpath and web consumers share our small lookup-key
+implementation, not renderer implementations or imported CommonMark tables.
+Markdown keys fold ASCII only. CommonMark keys collapse ASCII whitespace and
+use per-scalar upper/lower conversion with explicit dotless-i, capital-sharp-s
+and Cherokee corrections. Neither decodes entities, unescapes labels, or applies
+NFC. Runtime Unicode versions can affect new case mappings; tests compare every
+scalar with the existing native renderer's table as an oracle, not a production
+dependency. That older native data still needs its own provenance/reimplementation
+review. The DOM example and web demo default to Markdown matching; CommonMark
+lookup is explicit and does not switch the parser dialect.
+
 Names follow ownership: `mm_` / `Mm` / `MM_` for project-wide interfaces and
 types, `md_` for original Markdown-specific behavior, `cm_` for CommonMark
 behavior. The demo and equivalence tests import the generated wire vocabulary.

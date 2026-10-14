@@ -18,6 +18,7 @@ test('packed package includes the Unicode data notice', async () => {
   // npm <=11 reports an array; npm 12 reports an object keyed by package name.
   const [artifact] = Array.isArray(report) ? report : Object.values(report);
   assert.ok(artifact.files.some(file => file.path === 'UNICODE-LICENSE.txt'));
+  assert.ok(artifact.files.some(file => file.path === 'reference-matching.js'));
   const notice = await readFile(new URL('../UNICODE-LICENSE.txt', import.meta.url), 'utf8');
   assert.match(notice, /UNICODE LICENSE V3/);
   assert.match(notice, /Copyright © 1991-2026 Unicode, Inc\./);
@@ -146,6 +147,50 @@ test('DOM link and image titles distinguish empty from absent, including first-d
         if (source.includes('/later')) assert.equal(rendered[0].attrs.href, '/u');
       }
     }
+  } finally {
+    if (original) Object.defineProperty(globalThis, 'document', original);
+    else delete globalThis.document;
+  }
+});
+
+test('DOM reference matching is explicit and independent of the parser dialect', () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  function element(tag) {
+    const node = {tag, attrs:{}, parts:[], setAttribute(name,value){this.attrs[name]=value;},
+      append(...parts){this.parts.push(...parts);}};
+    // The missing-label fixture contains a raw ampersand, not a valid entity.
+    if (tag==='textarea') Object.defineProperty(node,'innerHTML',{set(value){this.value=value;}});
+    return node;
+  }
+  function links(node) {
+    return typeof node==='string' ? [] : [...(node.tag==='a' ? [node] : []), ...node.parts.flatMap(links)];
+  }
+  Object.defineProperty(globalThis, 'document', {value:{createElement:element}, configurable:true});
+  try {
+    const cases = [
+      ['[A  B]: /first ""\n[a b]: /second\n\n[a b]', '/second', '/first'],
+      ['[SS]: /u\n\n[ẞ]', null, '/u'],
+      ['[Σ]: /u\n\n[ς]', null, '/u'],
+      ['[a\u00a0b]: /u\n\n[a b]', null, null],
+      ['[a&amp;b]: /u\n\n[x][a&b]', null, null],
+      ['[a\\!b]: /u\n\n[x][a!b]', null, null],
+    ];
+    for (const dialect of [Dialect.MARKDOWN, Dialect.COMMONMARK]) {
+      for (const [source, md, cm] of cases) {
+        const doc = parser.parse(source,dialect);
+        for (const [referenceMatching, expected] of [['markdown',md],['commonmark',cm]]) {
+          // Re-use the same parsed document: selecting lookup does not reparse.
+          const parent = element('root');
+          renderToDom(doc,parent,{referenceMatching});
+          const rendered = links(parent);
+          assert.deepEqual(rendered.map(link=>link.attrs.href), expected ? [expected] : []);
+          if (expected==='/first') assert.equal(rendered[0].attrs.title,'');
+        }
+      }
+    }
+    const parent = element('root');
+    renderToDom(parser.parse('[a  b]: /u\n\n[a b]'),parent);
+    assert.equal(links(parent).length,0); // default is Markdown, not implicit CM
   } finally {
     if (original) Object.defineProperty(globalThis, 'document', original);
     else delete globalThis.document;

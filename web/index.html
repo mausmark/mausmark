@@ -20,6 +20,12 @@
 <header>
   <b>mausmark</b>
   <span>parse → tree → DOM</span>
+  <label title="Renderer lookup policy; does not change the parser's input dialect">References
+    <select id="reference-matching">
+      <option value="markdown">Markdown</option>
+      <option value="commonmark">CommonMark</option>
+    </select>
+  </label>
   <span id="stat"></span>
 </header>
 <main>
@@ -30,6 +36,7 @@
 <script type="module">
 import { ABI_VERSION, Join, ListFlags, NODE_SIZE, NodeLayout, NodeType as T, ReferenceStyle as REF } from './abi.js';
 import { referenceTable } from './refs.js';
+import { normalizeReferenceLabel } from '../reference-matching.js';
 // The wasm module parses to a flat index AST in linear memory (mm_parse_dom):
 // one packed 16-byte record per node, every text field a (offset, length) pair
 // into the input buffer rather than a pointer. JS reads the records with strided
@@ -67,7 +74,7 @@ const isField = t => t === T.URL || t === T.TITLE || t === T.LABEL;
 //   0 u8 type | 1 u8 level | 2 i16 aux | 4 i32 skip | 8 u32 text_off | 12 u16 text_len
 // Offsets are relative to the input buffer, so they survive any arena move and
 // need no base subtraction to become source positions.
-function parse(md) {
+function parse(md, referenceMatching = 'markdown') {
   const bytes = enc.encode(md);
   const inLen = bytes.length;
   const inPtr = align(heapBase);
@@ -78,7 +85,7 @@ function parse(md) {
   if (needed > have) ex.memory.grow(Math.ceil((needed - have) / 65536));
 
   new Uint8Array(ex.memory.buffer, inPtr, inLen).set(bytes);
-  const h = ex.mm_parse_dom(inPtr, inLen, pPtr, pSize);
+  const h = ex.mm_parse_dom(inPtr, inLen, pPtr, pSize, 0); // input dialect stays Markdown
   if (h < 0) return null;
 
   const buf = ex.memory.buffer;
@@ -91,7 +98,7 @@ function parse(md) {
   const u16 = new Uint16Array(buf, nodesPtr, n * NODE_SIZE / 2);
 
   const d = {
-    n, inPtr, inLen,
+    n, inPtr, inLen, referenceMatching,
     src: bytes,  // UTF-8 source bytes (JS-side copy), for line-start scans
     type: i => b8[i * NODE_SIZE + NodeLayout.TYPE],
     level: i => b8[i * NODE_SIZE + NodeLayout.LEVEL],
@@ -125,7 +132,7 @@ function parse(md) {
     }
     return r;
   };
-  d.refs = referenceTable(d);
+  d.refs = referenceTable(d, referenceMatching);
   return d;
 }
 
@@ -151,7 +158,8 @@ function resolveLink(d, i) {
   // Both autolink spellings carry their own url; only a reference style needs
   // the label lookup (mirrors mm_ref_needs_lookup in parser.h).
   if (style !== REF.INLINE && style !== REF.AUTOLINK_URI) {
-    const r = d.refs.get(l.label.toLowerCase());
+    const key = normalizeReferenceLabel(l.label, d.referenceMatching);
+    const r = key === null ? undefined : d.refs.get(key);
     if (!r) return null;
     url = r.url; title = r.title; titlePresent = r.titlePresent;
   }
@@ -358,6 +366,7 @@ A freestanding C markdown parser, compiled to **WebAssembly**.
 const inEl = document.getElementById('in');
 const outEl = document.getElementById('out');
 const statEl = document.getElementById('stat');
+const matchingEl = document.getElementById('reference-matching');
 
 // Block-level nodes whose range is extended left to the start of their first
 // line, so the line-leading marker/indent is highlighted too (header '# ',
@@ -487,7 +496,7 @@ let ranges = null;
 function render() {
   const src = inEl.innerText; // block-safe read: Enter/paste land as real newlines
   const t = performance.now();
-  const d = parse(src);
+  const d = parse(src, matchingEl.value);
   if (!d) { outEl.textContent = '(parse failed)'; statEl.textContent = ''; ranges = null; return; }
   ranges = buildRanges(d);
   const frag = document.createDocumentFragment();
@@ -509,6 +518,7 @@ outEl.addEventListener('mouseout', e => {
 });
 
 inEl.addEventListener('input', render);
+matchingEl.addEventListener('change', render);
 inEl.textContent = SEED;
 render();
 </script>

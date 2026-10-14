@@ -12,16 +12,21 @@
 // passes through as written) and what to do with raw HTML (shown as text here).
 
 import {Join, ListFlags, NodeType, ReferenceStyle} from "mausmark";
+import {normalizeReferenceLabel} from "mausmark/references";
 
 /** @import {MausmarkDocument} from "mausmark" */
+/** @import {ReferenceMatching} from "mausmark/references" */
 
 /**
  * Append the rendered document to `parent`.
  * @param {MausmarkDocument} doc
  * @param {ParentNode} parent
+ * @param {{referenceMatching?: ReferenceMatching}} options Renderer lookup policy,
+ * independent of the input dialect. Defaults to original Markdown matching.
  */
-export function renderToDom(doc, parent) {
-    const definitions = collectDefinitions(doc);
+export function renderToDom(doc, parent, {referenceMatching = "markdown"} = {}) {
+    normalizeReferenceLabel("", referenceMatching); // validate even a reference-free document
+    const definitions = collectDefinitions(doc, referenceMatching);
 
     /** @param {number} index @param {ParentNode} into */
     function children(index, into) {
@@ -133,7 +138,7 @@ export function renderToDom(doc, parent) {
             return;
         }
         case NodeType.LINK: {
-            const target = resolve(doc, index, definitions);
+            const target = resolve(doc, index, definitions, referenceMatching);
             if (!target) {
                 literalReference(index, into);
                 return;
@@ -148,7 +153,7 @@ export function renderToDom(doc, parent) {
             return;
         }
         case NodeType.IMAGE: {
-            const target = resolve(doc, index, definitions);
+            const target = resolve(doc, index, definitions, referenceMatching);
             if (!target) {
                 literalReference(index, into);
                 return;
@@ -227,15 +232,16 @@ function titlePresent(doc, index) {
 
 // Reference links arrive unresolved. Definitions can sit anywhere, including
 // inside lists and quotes, so scan every node; the first definition of a label wins.
-/** @param {MausmarkDocument} doc */
-function collectDefinitions(doc) {
+/** @param {MausmarkDocument} doc @param {ReferenceMatching} matching */
+function collectDefinitions(doc, matching) {
     /** @type {Map<string, {url: string, title: string, titlePresent: boolean}>} */
     const definitions = new Map();
     for (let index = 0; index < doc.nodeCount; index += 1) {
         if (doc.type(index) !== NodeType.REF_DEF) continue;
 
         const {label, url, title} = doc.link(index);
-        const key = normalizeLabel(label);
+        const key = normalizeReferenceLabel(label, matching);
+        if (key === null) continue;
         if (!definitions.has(key)) {
             definitions.set(key, {url, title, titlePresent: titlePresent(doc, index)});
         }
@@ -243,20 +249,14 @@ function collectDefinitions(doc) {
     return definitions;
 }
 
-// CommonMark matches labels under full Unicode case folding; toLowerCase() is
-// the approximation.
-/** @param {string} label */
-function normalizeLabel(label) {
-    return label.trim().replace(/\s+/g, " ").toLowerCase();
-}
-
 // Where a LINK or IMAGE points, or null for a reference with no definition.
 /**
  * @param {MausmarkDocument} doc
  * @param {number} index
  * @param {Map<string, {url: string, title: string, titlePresent: boolean}>} definitions
+ * @param {ReferenceMatching} matching
  */
-function resolve(doc, index, definitions) {
+function resolve(doc, index, definitions, matching) {
     const {url, title, label, style} = doc.link(index);
     // Autolinks take entities but no backslash escapes.
     if (style === ReferenceStyle.AUTOLINK_EMAIL) {
@@ -277,7 +277,8 @@ function resolve(doc, index, definitions) {
             title: unescapeLink(title), titlePresent: titlePresent(doc, index)
         };
     }
-    const definition = definitions.get(normalizeLabel(label));
+    const key = normalizeReferenceLabel(label, matching);
+    const definition = key === null ? undefined : definitions.get(key);
     if (!definition) return null;
 
     return {

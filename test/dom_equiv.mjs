@@ -6,7 +6,10 @@
 // Run: node test/dom_equiv.mjs
 import { readFileSync } from 'node:fs';
 import { ABI_VERSION, Join, NODE_SIZE, NodeLayout, NodeType as T, ReferenceStyle as REF } from '../web/abi.js';
-import { referenceTable } from '../web/refs.js';
+import { referenceTable as buildReferenceTable } from '../web/refs.js';
+import { normalizeReferenceLabel } from '../reference-matching.js';
+
+const referenceTable = d => buildReferenceTable(d, d.referenceMatching);
 
 const wasm = readFileSync(new URL('../web/mausmark-simd.wasm', import.meta.url));
 const ex = (await WebAssembly.instantiate(wasm, {})).instance.exports;
@@ -34,7 +37,7 @@ function layout(inLen) {
 // read each field with a strided typed-array view rather than unpacking into
 // columns.
 //   0 u8 type | 1 u8 level | 2 i16 aux | 4 i32 skip | 8 u32 text_off | 12 u16 text_len
-function dom(md, dialect = 0) {
+function dom(md, dialect = 0, referenceMatching = 'markdown') {
   const bytes = enc.encode(md), inLen = bytes.length;
   const L = layout(inLen);
   new Uint8Array(ex.memory.buffer, L.inPtr, inLen).set(bytes);
@@ -49,7 +52,7 @@ function dom(md, dialect = 0) {
   const u32 = new Uint32Array(buf, nodesPtr, n * NODE_SIZE / 4);
   const u16 = new Uint16Array(buf, nodesPtr, n * NODE_SIZE / 2);
   const d = {
-    n, inPtr: L.inPtr, inLen,
+    n, inPtr: L.inPtr, inLen, referenceMatching,
     type: i => b[i * NODE_SIZE + NodeLayout.TYPE], level: i => b[i * NODE_SIZE + NodeLayout.LEVEL],
     aux:  i => i16[i * NODE_SIZE / 2 + NodeLayout.FLAGS / 2], skip: i => i32[i * NODE_SIZE / 4 + NodeLayout.SUBTREE_END / 4],
     off:  i => u32[i * NODE_SIZE / 4 + NodeLayout.OFFSET / 4], len:  i => u16[i * NODE_SIZE / 2 + NodeLayout.LENGTH / 2],
@@ -138,7 +141,8 @@ function resolve(d, i, refs) {
   // Both autolink spellings carry their own url; only a reference style needs
   // the label lookup (mirrors mm_ref_needs_lookup in parser.h).
   if (style !== REF.INLINE && style !== REF.AUTOLINK_URI) {
-    const r = refs.get(l.label.toLowerCase());
+    const key = normalizeReferenceLabel(l.label, d.referenceMatching);
+    const r = key === null ? undefined : refs.get(key);
     if (!r) return null;
     url = r.url; title = r.title; titlePresent = r.titlePresent;
   }
@@ -377,4 +381,25 @@ for (const dialect of [0, 1]) {
     else { fail++; console.log(`unresolved-reference dialect=${dialect}: FAIL`, {native, dom: out.join(''), want}); }
   }
 }
+for (const referenceMatching of ['markdown','commonmark']) {
+  for (const dialect of [0,1]) {
+    for (const md of [
+      '[A  B]: /first ""\n[a b]: /second\n\n[a b]\n',
+      '[SS]: /u\n\n[ẞ]\n', '[Σ]: /u\n\n[ς]\n',
+      '[𐐀]: /u\n\n[𐐨]\n', '[a\u00a0b]: /u\n\n[a b]\n',
+      '[a&amp;b]: /u\n\n[x][a&b]\n', '[a\\!b]: /u\n\n[x][a!b]\n',
+    ]) {
+      const d = dom(md,dialect,referenceMatching), out = [];
+      emit(d,0,out,referenceTable(d));
+      const cm = referenceMatching==='commonmark';
+      const native = mmConvert(md,cm ? 3 : 1,dialect);
+      const rendered = out.join('') + (cm ? '\n' : '');
+      if (native!==rendered) {
+        fail++;
+        console.log('reference-policy: FAIL',{referenceMatching,dialect,md,native,rendered});
+      }
+    }
+  }
+}
+if (!fail) console.log('reference-policy cross-consumer matrix: PASS');
 process.exit(fail ? 1 : 0);

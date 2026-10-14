@@ -9,11 +9,17 @@
       "browser": "./dist/browser.js",
       "node": "./dist/node.js",
       "default": "./dist/browser.js"
+    },
+    "./references": {
+      "types": "./reference-matching.d.ts",
+      "default": "./reference-matching.js"
     }
   },
   "files": [
     "dist",
     "dom-example.js",
+    "reference-matching.js",
+    "reference-matching.d.ts",
     "README.md",
     "LICENSE",
     "UNICODE-LICENSE.txt"
@@ -24,8 +30,8 @@
     "build:js": "./build.sh codegen && tsc -p tsconfig.json",
     "build": "npm run clean && npm run build:wasm && npm run build:js",
     "check:wasm-size": "node test/wasm_size.mjs",
-    "test:package": "node --test test/npm-package.test.mjs test/wasm-size.test.mjs test/source-retention.test.mjs test/test-registration.test.mjs",
-    "test:types": "tsc -p tsconfig.test.json --noEmit",
+    "test:package": "node --test test/npm-package.test.mjs test/wasm-size.test.mjs test/source-retention.test.mjs test/test-registration.test.mjs test/reference-matching.test.mjs",
+    "test:types": "tsc -p tsconfig.test.json --noEmit && tsc -p tsconfig.references.json",
     "check:unicode": "node tools/unicode.mjs --check",
     "test:unicode": "node --test test/unicode.test.mjs",
     "test": "npm run build && npm run check:wasm-size && npm run test:package && npm run test:types",

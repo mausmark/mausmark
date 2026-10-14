@@ -212,6 +212,12 @@ rounds the close results from both dialects. GB/s uses decimal bytes.
 
 ## Notes
 
+-   The DOM example defaults to Markdown reference matching. Select CommonMark
+    lookup independently of the parser dialect with
+    `renderToDom(doc, parent, {referenceMatching: "commonmark"})`. Custom renderers
+    can import `normalizeReferenceLabel` from `mausmark/references`; it preserves
+    raw entity/escape spelling. Unicode folding uses our small implementation
+    over runtime case conversion, not an imported CommonMark table.
 -   Node.js 22.14+ or a modern browser with WebAssembly SIMD.
 -   Browser bundlers must emit the package-relative `.wasm` asset.
 -   Input is limited to 64 MiB; parser arena growth is limited to 512
