@@ -2423,6 +2423,12 @@ static void resolve_tokens(Parser *p, MmNode *out, InlineTokens g, u32 mask) {
         case TOK_CODE: {
             isize j = (t.flags & TOKF_ESCAPED) ? n : code_span_match(tk, n, i);
             if (j < n) {
+                BSTAT(code_spans, 1);
+                BSTAT(code_inner_tokens, j - i - 1);
+#ifdef BENCH_STATS
+                for (isize k = i + 1; k < j; ++k)
+                    BSTAT(code_inner_specials, tk[k].kind != TOK_TEXT);
+#endif
                 FLUSH();
                 isize cs = (isize)(t.off + t.len);
                 isize ce = (isize)tk[j].off;
@@ -3352,7 +3358,8 @@ static NlStop scan_nl_stop(String input, Arena *a) {
     if (!r.nl || !r.stop || !r.sp || !r.wsnl) { r.nl = NULL; return r; }
     r.words = words;
     const u8 *d = input.data;
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(__wasm_simd128__)
+    // SIMD overwrites every complete word; only the scalar tail needs zeroes.
     r.nl[words - 1] = 0;
     r.stop[words - 1] = 0;
     r.sp[words - 1] = 0;

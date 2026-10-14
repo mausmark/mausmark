@@ -1,5 +1,77 @@
 # Native Parser Benchmark
 
+## Parser investigation
+
+`investigate.mjs` measures the local article (`grubs.text`, not redistributed),
+both Moby Dick fixtures, and the complete cached curl/tldr manifests, preserving
+document boundaries and running both dialects. Run from the repository root;
+corpora must already be set up. Builds and measurements must run sequentially:
+
+```sh
+./build.sh bench-ast-batch --strict -- --hash grubs.text
+node benchmark/investigate.mjs --native > benchmark/results/investigation-native.json
+node benchmark/investigate.mjs --html > benchmark/results/investigation-html.json
+node benchmark/investigate.mjs --render-first > benchmark/results/investigation-render-first.json
+node benchmark/investigate.mjs --render-repeat > benchmark/results/investigation-render-repeat.json
+./build.sh bench-ast-batch --stats --strict -- --stats grubs.text
+node benchmark/investigate.mjs --stats > benchmark/results/investigation-counters.json
+npm run build
+node benchmark/investigate.mjs --wasm > benchmark/results/investigation-wasm-node.json
+bun benchmark/investigate.mjs --wasm > benchmark/results/investigation-wasm-bun.json
+```
+
+Native results include raw samples and an untimed logical AST hash. WASM results
+separate the public Node entry-point API (string to owned document) from resident
+input/export-call parsing, and report initialization, first batch, node counts,
+AST signatures, and a separate adapter-retry diagnostic pass. Component
+encoding/input-copy/snapshot-copy microbenchmarks are **not additive**: allocation,
+GC, memory layout, and arena sizes differ. Snapshot-copy tests measure byte volume
+and allocation, not access to a retained valid document. The API loop discards
+documents; it does not characterize retained-document memory usage or DOM work.
+Each workload/dialect uses a fresh process; repeated candidate comparisons still
+need alternating order and independent passes. The first batch is not per-file
+cold latency. Core WASM memory is deliberately pre-grown, not a package-memory
+footprint estimate. Source/binary hashes identify local modifications as well as
+the recorded Git revision. The driver requires the local article to be present.
+
+The render modes measure batches directly from independently retained native
+ASTs. First-render batches are reparsed outside the clock, so caches start empty;
+repeat-render batches reuse caches. First/repeat HTML must agree before timing.
+One clock interval is used per batch, not per document; its overhead matters for
+single-file microsecond results. These modes reserve an arena per document and
+are not measurements of the parser's single reused-arena footprint. Neither
+includes source parsing, output decoding, or DOM construction in its timing.
+
+For paired source experiments, preserve baseline/candidate artifacts separately:
+
+```sh
+node benchmark/compare-native.mjs /path/to/baseline /path/to/candidate
+node benchmark/compare-wasm.mjs /path/to/baseline.wasm /path/to/candidate.wasm
+bun benchmark/compare-wasm.mjs /path/to/baseline.wasm /path/to/candidate.wasm
+```
+
+Both drivers check AST agreement before accepting timings and default to three
+alternating passes (`PERF_PASSES=1` is a screen, not confirmation). Native results
+include raw samples and paired ratios; `PERF_WORKLOADS` optionally selects a
+comma-separated subset of its workload names. WASM uses the existing calibrated
+core-only worker, not the public API loop. Native layout checks remain necessary
+for promising small changes. For external sampling of a native batch, build with
+`--profile`, then set `MAUSMARK_PROF_BATCH=10000` when invoking
+`mausmark_bench_ast_batch --list=...`; it runs only parsing, without per-document
+timers or the memcpy benchmark. Do not report sampler-build throughput.
+`node benchmark/profile-native.mjs ./mausmark_bench_ast_batch /path/to/results`
+automates five-second macOS samples of the Markdown workload batches; profiling
+both dialects or instruction-level attribution requires additional runs.
+
+For runtime-tiering diagnostics, `WASM_BENCH_WARM_MS=2000` extends each workload's
+additional warmup (default 300 ms); `PERF_WORKLOADS=tldr` limits a paired WASM
+comparison. Keep these settings with results rather than mixing different warmup
+policies into one headline. `node benchmark/pgo.mjs` builds a separate native
+baseline/PGO pair and records compiler commands, remarks and training hashes in
+`.benchmark-cache/profiles/investigation-pgo/`. Training uses optional Pro Git
+English and repository documentation in both dialects, holding out all five
+investigation workloads. This does not change shipping build policy.
+
 ## WASM build experiments
 
 The build-matrix experiment is separate from the native comparison below:

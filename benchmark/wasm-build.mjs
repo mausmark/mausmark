@@ -8,7 +8,8 @@ import { fileURLToPath } from 'node:url';
 import { gzipSync, brotliCompressSync, constants } from 'node:zlib';
 
 const dialects = { md: 0, cm: 1 };
-const targetMs = 250, warmMs = 300, reps = 5;
+const targetMs = 250, warmMs = Number(process.env.WASM_BENCH_WARM_MS || 300), reps = 5;
+if (!Number.isFinite(warmMs) || warmMs < 0) throw new Error('invalid WASM_BENCH_WARM_MS');
 const align = n => (n + 15) & ~15;
 const median = values => {
     const sorted = [...values].sort((a, b) => a - b), mid = sorted.length >> 1;

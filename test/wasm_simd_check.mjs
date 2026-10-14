@@ -21,13 +21,16 @@ async function load(p) {
     return instance.exports;
 }
 
-function parse(ex, bytes, dialect) {
+function parse(ex, bytes, dialect, poison = false) {
     const inLen = bytes.length;
     const inPtr = align(ex.__heap_base.value);
     const pSize = Math.max(inLen * 128 + 65536, 64 * 1024 * 1024);
     const pPtr = align(inPtr + inLen);
     const need = pPtr + pSize, have = ex.memory.buffer.byteLength;
     if (need > have) ex.memory.grow(Math.ceil((need - have) / 65536));
+    // Scan bitmaps are tail allocations in the main three-quarter arena.
+    // Nonzero reused memory catches missing initialization of a partial word.
+    if (poison) new Uint8Array(ex.memory.buffer, pPtr + pSize * 3 / 4 - 4096, 4096).fill(0xff);
     new Uint8Array(ex.memory.buffer, inPtr, inLen).set(bytes);
     const h = ex.mm_parse_dom(inPtr, inLen, pPtr, pSize, dialect);
     if (h < 0) throw new Error('parse failed');
@@ -63,6 +66,12 @@ if (files.length === 0) {
 
 let allOk = true;
 const inputs = files.map(f => ({ name: f, bytes: enc.encode(readFileSync(resolve(__dirname, '..', f), 'utf8')) }));
+for (const pattern of ['a', '\n', 'a \n> *b* &x; [c](d)\n', '`x`\n\t_é_\n']) {
+    const bytes = enc.encode(pattern.repeat(200));
+    for (let n = 0; n <= 193; ++n) {
+        inputs.push({ name: `scan boundary ${JSON.stringify(pattern)}/${n}`, bytes: bytes.subarray(0, n), poison: true });
+    }
+}
 const neighbors = ['é', '界', '٣', '—', '€', '😀', '\u{1FAE8}', '\u{1FAE9}', '\u00A0', '\u2003', '\u202F', '\u000B', '\uD800'];
 for (const neighbor of neighbors) {
     for (const marker of ['*', '_']) {
@@ -119,8 +128,8 @@ if (existsSync(specPath)) {
 }
 for (const dialect of [Dialect.MARKDOWN, Dialect.COMMONMARK]) {
     let matched = 0;
-    for (const { name, bytes } of inputs) {
-        const a = parse(scalar, bytes, dialect), b = parse(simd, bytes, dialect);
+    for (const { name, bytes, poison } of inputs) {
+        const a = parse(scalar, bytes, dialect, poison), b = parse(simd, bytes, dialect, poison);
         const ok = sig(a) === sig(b);
         allOk &&= ok;
         if (ok) matched++;
