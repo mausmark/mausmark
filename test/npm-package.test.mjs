@@ -11,17 +11,21 @@ import { renderToDom } from '../dom-example.js';
 
 const parser = await createParser();
 
-test('packed package includes the Unicode data notice', async () => {
+test('packed package includes the Unicode and HTML data notices', async () => {
   const report = JSON.parse(execFileSync('npm', ['pack', '--dry-run', '--ignore-scripts', '--json'], {
     cwd: new URL('../', import.meta.url), encoding: 'utf8',
   }));
   // npm <=11 reports an array; npm 12 reports an object keyed by package name.
   const [artifact] = Array.isArray(report) ? report : Object.values(report);
   assert.ok(artifact.files.some(file => file.path === 'UNICODE-LICENSE.txt'));
+  assert.ok(artifact.files.some(file => file.path === 'HTML-LICENSE.txt'));
   assert.ok(artifact.files.some(file => file.path === 'reference-matching.js'));
   const notice = await readFile(new URL('../UNICODE-LICENSE.txt', import.meta.url), 'utf8');
   assert.match(notice, /UNICODE LICENSE V3/);
   assert.match(notice, /Copyright © 1991-2026 Unicode, Inc\./);
+  const htmlNotice = await readFile(new URL('../HTML-LICENSE.txt', import.meta.url), 'utf8');
+  assert.match(htmlNotice, /Copyright © WHATWG/);
+  assert.match(htmlNotice, /BSD 3-Clause License/);
 });
 
 function first(document, type) {

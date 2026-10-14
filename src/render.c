@@ -42,11 +42,12 @@ typedef struct {
     LinkRef *refs;  // link reference definitions, for resolving reference links
 } RenderSrc;
 
-// Generated lookup data from CommonMark 0.31.2. These are renderer data: the
+// Our lookup layouts, generated directly from HTML and Unicode standards.
+// These are renderer data: the
 // AST keeps entity spellings and reference labels as source slices, and the
 // selected output convention decides how to process them.
-#include "commonmark_entities.inc"
-#include "commonmark_case_fold.inc"
+#include "html_entities.inc"
+#include "unicode_fold.inc"
 
 // Collect the document's reference definitions into a lookup list. Definitions
 // live only in the tree, as MM_NODE_REF_DEF nodes wherever they were found; over the
@@ -83,6 +84,7 @@ typedef struct {
     isize piece_len;
     isize piece_pos;
     u8 ascii;
+    u8 encoded[4];
     int wrote;
     int pending_space;
 } FoldIter;
@@ -117,6 +119,8 @@ static int cm_label_space(u32 cp) {
     return cp == 9 || cp == 10 || cp == 11 || cp == 12 || cp == 13 || cp == 32;
 }
 
+static int utf8_encode(u32 cp, u8 out[4]);
+
 static void fold_piece(FoldIter *it, u32 cp, const u8 *raw, int raw_len) {
     if (cp >= 'A' && cp <= 'Z') {
         it->ascii = (u8)(cp + ('a' - 'A'));
@@ -127,19 +131,19 @@ static void fold_piece(FoldIter *it, u32 cp, const u8 *raw, int raw_len) {
     }
     // ASCII uppercase was handled above; all other ASCII bytes fold to
     // themselves and cannot match the Unicode replacement table.
-    if (cp >= 128 && cp < CF_MAX) {
-        int lo = 0, hi = CF_TABLE_SIZE;
-        while (lo < hi) {
-            int mid = lo + (hi - lo) / 2;
-            u32 value = cf_table[mid], key = CF_CODE_POINT(value);
-            if (cp < key) hi = mid;
-            else if (cp > key) lo = mid + 1;
-            else {
-                it->piece = cf_repl + CF_REPL_IDX(value);
-                it->piece_len = (isize)CF_REPL_SIZE(value);
-                it->piece_pos = 0;
-                return;
-            }
+    if (cp >= 128) {
+        u32 folded = unicode_fold_scalar(cp);
+        if (folded != cp) {
+            it->piece_len = utf8_encode(folded, it->encoded);
+            it->piece = it->encoded;
+            it->piece_pos = 0;
+            return;
+        }
+        const u8 *expanded = unicode_fold_expansion(cp, &it->piece_len);
+        if (expanded) {
+            it->piece = expanded;
+            it->piece_pos = 0;
+            return;
         }
     }
     it->piece = raw;
@@ -281,16 +285,16 @@ static int bytes_cmp(const u8 *a, isize an, const u8 *b, isize bn) {
 }
 
 static String named_entity(String name) {
-    int lo = 0, hi = ENT_TABLE_SIZE;
+    isize lo = 0, hi = (isize)(sizeof(html_entities) / sizeof(html_entities[0]));
     while (lo < hi) {
-        int mid = lo + (hi - lo) / 2;
-        u32 value = cmark_entities[mid];
-        const u8 *text = cmark_entity_text + ENT_TEXT_IDX(value);
-        isize name_len = (isize)ENT_NAME_SIZE(value);
+        isize mid = lo + (hi - lo) / 2;
+        const u8 *text = html_entity_names + html_entities[mid].name;
+        isize name_len = html_entities[mid].name_len;
         int cmp = bytes_cmp(name.data, name.len, text, name_len);
         if (cmp < 0) hi = mid;
         else if (cmp > 0) lo = mid + 1;
-        else return (String){(u8 *)text + name_len, (isize)ENT_REPL_SIZE(value)};
+        else return (String){(u8 *)html_entity_bytes + html_entities[mid].replacement,
+                             html_entities[mid].replacement_len};
     }
     return (String){0};
 }
@@ -344,10 +348,10 @@ static isize cm_entity_decode(String s, isize amp, String *replacement, u8 numer
         return i + 1 - amp;
     }
     isize first = i;
-    while (i < s.len && i - first <= ENT_MAX_LENGTH && char_is_alnum(s.data[i])) i += 1;
+    while (i < s.len && i - first <= HTML_ENTITY_MAX_LENGTH && char_is_alnum(s.data[i])) i += 1;
     if (i >= s.len || s.data[i] != ';') return 0;
     isize name_len = i - first;
-    if (name_len < ENT_MIN_LENGTH || name_len > ENT_MAX_LENGTH) return 0;
+    if (name_len < HTML_ENTITY_MIN_LENGTH || name_len > HTML_ENTITY_MAX_LENGTH) return 0;
     *replacement = named_entity((String){s.data + first, name_len});
     return replacement->data ? i + 1 - amp : 0;
 }

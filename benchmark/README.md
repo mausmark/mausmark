@@ -193,7 +193,7 @@ parser representation, and it is outside every timed path.
 
 Mausmark’s producer walks the packed AST directly. It decodes CommonMark
 entities, strips punctuation escapes, resolves references with Unicode case
-folding from `src/commonmark_case_fold.inc`, rebuilds explicit soft/hard-break
+folding from `src/unicode_fold.inc`, rebuilds explicit soft/hard-break
 records, joins chunked literals, and inserts the paragraph cmark keeps inside a
 tight list item. It intentionally reports the current packed AST’s missing
 ordered-list start, fence info string, and empty-versus-absent title rather than

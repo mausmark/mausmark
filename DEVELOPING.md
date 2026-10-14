@@ -53,9 +53,8 @@ Markdown keys fold ASCII only. CommonMark keys collapse ASCII whitespace and
 use per-scalar upper/lower conversion with explicit dotless-i, capital-sharp-s
 and Cherokee corrections. Neither decodes entities, unescapes labels, or applies
 NFC. Runtime Unicode versions can affect new case mappings; tests compare every
-scalar with the existing native renderer's table as an oracle, not a production
-dependency. That older native data still needs its own provenance/reimplementation
-review. The DOM example and web demo default to Markdown matching; CommonMark
+scalar with the native renderer's Unicode-derived lookup as an oracle, not a
+production dependency. The DOM example and web demo default to Markdown matching; CommonMark
 lookup is explicit and does not switch the parser dialect.
 
 Names follow ownership: `mm_` / `Mm` / `MM_` for project-wide interfaces and
@@ -392,6 +391,40 @@ The complete 62-name list has now been verified directly against CommonMark
 parser algorithm. Other cmark mentions in the parser document behavioral
 comparisons, rather than included source or generated implementation.
 
+`tools/case-fold.mjs` reads authoritative Unicode 17.0.0 `CaseFolding.txt`, pinned
+by SHA-256. It generates our constant-delta ranges and UTF-8 expansion exceptions
+in `src/unicode_fold.inc`, with no cmark input. Default full folding uses C/F
+records, not simple-only or Turkic rules. All 1,585 mappings match the removed
+cmark-derived table. Native rendering remains streaming and allocation-free.
+The Unicode notice ships as `UNICODE-LICENSE.txt`.
+
+```sh
+node tools/case-fold.mjs --fetch --check  # explicit download, pinned checksum
+node tools/case-fold.mjs                 # regenerate from cached data
+npm run test:unicode                    # exhaustive compiled C checks; offline
+```
+
+`tools/entities.mjs` reads WHATWG's authoritative `entities.json`, pinned by
+SHA-256, and generates `src/html_entities.inc`. The table uses explicit name and
+replacement offsets/lengths; aliases share replacement bytes. All 2,125 named
+entities match the removed cmark table. Only semicolon-terminated spellings are
+included. Numeric decoding, case sensitivity, and literal image descriptions
+remain Mausmark renderer policies; this is not the browser HTML tokenizer.
+The simpler representation adds 2,408 bytes of native data. Neither renderer
+table is in AST-only WASM. WHATWG attribution and its source-code BSD license are
+in `HTML-LICENSE.txt`, also shipped in the npm artifact.
+
+```sh
+node tools/entities.mjs --fetch --check  # explicit download, pinned checksum
+node tools/entities.mjs                 # regenerate from cached data
+npm run test:entities                   # compiled decoder vs source JSON; offline
+```
+
+Ordinary builds require neither cached standards files nor network access.
+Generator checks and exhaustive standards tests need their explicitly fetched
+inputs; CI fetches them before testing. A changed upstream HTML snapshot fails
+the checksum check and requires deliberate review, not an automatic update.
+
 `tools/unicode.mjs` reads authoritative Unicode 15.0.0 `UnicodeData.txt`, pinned
 by URL and SHA-256. Its project-owned implementation generates whitespace from
 `Zs` plus TAB/LF/FF/CR, and punctuation from `P*`/`S*` plus CommonMark's ASCII
@@ -444,10 +477,11 @@ workload.
 The initial representation comparison and native follow-up are recorded in
 [`benchmark/unicode-results.md`](benchmark/unicode-results.md).
 
-Unicode data attribution is in `UNICODE-LICENSE.txt`, included and tested in
-the npm artifact. `commonmark_data.LICENSE` remains applicable to the unchanged
-renderer entity/case-fold tables; AST-only WASM excludes `render.c` and both
-of those includes. This change does not remove all third-party data.
+Standards data attribution is in `UNICODE-LICENSE.txt` and `HTML-LICENSE.txt`,
+included and tested in the npm artifact. The cmark-derived entity and case-fold
+tables and their superseded notice have been removed. This replaces imported
+Markdown implementation data, not the standards data needed for Unicode/HTML
+compatibility.
 
 ## Renderer development
 

@@ -8,15 +8,19 @@ import { NodeType } from '../web/abi.js';
 test('our fold matches the existing native oracle for every Unicode scalar', async () => {
   // Test-only oracle: no native table is imported or generated into JS shipping
   // code. This also detects Unicode-version drift in the host's case conversion.
-  const source = await readFile(new URL('../src/commonmark_case_fold.inc', import.meta.url), 'utf8');
-  const hex = text => [...text.matchAll(/0x([0-9A-F]+)/g)].map(match => Number.parseInt(match[1],16));
-  const packed = hex(source.match(/cf_table\[\d+\] = \{([\s\S]*?)\};/)[1]);
-  const bytes = Uint8Array.from(hex(source.match(/cf_repl\[\d+\] = \{([\s\S]*?)\};/)[1]));
+  const source = await readFile(new URL('../src/unicode_fold.inc', import.meta.url), 'utf8');
+  const rows = name => [...source.match(new RegExp(`${name}\\[\\] = \\{([\\s\\S]*?)\\};`))[1]
+    .matchAll(/\{([^}]+)\}/g)].map(match=>match[1].split(',').map(value=>Number(value.trim())));
+  const bytes = Uint8Array.from([...source.match(/unicode_fold_bytes\[\] = \{([\s\S]*?)\};/)[1]
+    .matchAll(/0x([0-9A-F]+)/g)].map(match=>Number.parseInt(match[1],16)));
   const decoder = new TextDecoder();
-  const native = new Map(packed.map(value => {
-    const start = ((value>>>17)&0xFFF)*2;
-    return [value&0x1FFFF,decoder.decode(bytes.subarray(start,start+(value>>>29)))];
-  }));
+  const native = new Map();
+  for (const [first,last,delta,step] of rows('unicode_fold_ranges')) {
+    for (let cp=first; cp<=last; cp+=step) native.set(cp,String.fromCodePoint(cp+delta));
+  }
+  for (const [cp,start,len] of rows('unicode_fold_expansions')) {
+    native.set(cp,decoder.decode(bytes.subarray(start,start+len)));
+  }
   for (let cp=0; cp<=0x10FFFF; cp++) {
     if (cp>=0xD800 && cp<=0xDFFF) continue;
     const char = String.fromCodePoint(cp);

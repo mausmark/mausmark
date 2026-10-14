@@ -17,6 +17,7 @@ dist/
 node_modules/
 .benchmark-cache/
 .unicode-cache/
+.html-cache/
 benchmark/results/*
 !benchmark/results/.gitkeep
 

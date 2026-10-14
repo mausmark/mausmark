@@ -3913,9 +3913,13 @@ TEST(cm_ascii_reference_case_fold) {
         ASSERT(it.piece_len == 1 && it.piece_pos == 0);
         ASSERT(it.piece[0] == expected);
     }
-    // This is what makes bypassing the table sound for non-uppercase ASCII.
-    for (isize i = 0; i < CF_TABLE_SIZE; ++i)
-        ASSERT(CF_CODE_POINT(cf_table[i]) >= 128);
+    // Bypassing Unicode lookup is sound for every ASCII byte.
+    for (u32 cp = 0; cp < 128; ++cp) {
+        u32 expected = cp >= 'A' && cp <= 'Z' ? cp + 'a' - 'A' : cp;
+        isize len = 0;
+        ASSERT(unicode_fold_scalar(cp) == expected);
+        ASSERT(unicode_fold_expansion(cp, &len) == NULL);
+    }
     return check_cm("[Ab_09-!]: /first\n[aB_09-!]: /second\n\n[ab_09-!]\n",
                     "<p><a href=\"/first\">ab_09-!</a></p>\n");
 }
