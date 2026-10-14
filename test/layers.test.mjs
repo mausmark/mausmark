@@ -25,7 +25,7 @@ test('layers link as minimal unity roots without unrelated implementations', asy
       await writeFile(source, ['base.h', ...includes].map(file => `#include "${file}"\n`).join('') +
         '\nint main(void) { return 0; }\n');
       // OS services use the platform's GNU/POSIX feature declarations on Linux.
-      execFileSync(process.env.CC || 'cc', [name === 'os' ? '-std=gnu11' : '-std=c11', '-ffreestanding', '-Wall', '-Wextra',
+      execFileSync(process.env.CC || 'clang', [name === 'os' ? '-std=gnu11' : '-std=c11', '-ffreestanding', '-Wall', '-Wextra',
         '-Werror', '-Wno-unused-function', '-Isrc', source, '-o', join(dir, name)], {cwd: root});
     }
   } finally {

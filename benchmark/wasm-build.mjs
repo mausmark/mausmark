@@ -103,7 +103,7 @@ if (mode === '--measure') {
     console.log(JSON.stringify(await measure(binary, dialects[dialect], JSON.parse(readFileSync(0, 'utf8')))));
 } else {
     const dir = mode;
-    if (!dir) throw new Error('run via ./build.sh bench-wasm-build [file|dir|--batch=dir|--list=file ...]');
+    if (!dir) throw new Error('run via ./build.sh bench-wasm-build -- [file|dir|--batch=dir|--list=file ...]');
     const workloads = workloadsFor(args);
     const passes = Number(process.env.WASM_BENCH_PASSES || 3);
     if (!Number.isInteger(passes) || passes < 1) throw new Error('WASM_BENCH_PASSES must be a positive integer');

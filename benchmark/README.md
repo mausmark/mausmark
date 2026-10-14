@@ -1,5 +1,32 @@
 # Native Parser Benchmark
 
+## WASM build experiments
+
+The build-matrix experiment is separate from the native comparison below:
+
+```sh
+./build.sh bench-wasm-build --strict -- test/cases/mobydick.md
+./build.sh bench-wasm-build -- --opt=Os --lto=on --binaryen=off -- README.md
+```
+
+`--strict` before the first `--` is a build modifier. Experiment arguments belong
+after it: `--opt=O2|Os|Oz|O3` selects one optimization (default: all four),
+`--lto=on|off|both` selects LTO candidates, and `--binaryen=auto|off` controls
+optional Binaryen runs. A second `--` ends experiment options before workloads.
+The default matrix retains the original seven compiler variants, without O3+LTO;
+explicit `--opt=O3 --lto=on` enables that candidate. Every selection includes an
+O2/no-LTO reference. Workload options such as `--batch=dir` and `--list=file`
+belong to the measurement driver and pass through unchanged.
+
+The script builds temporary SIMD AST-only binaries using the same compiler
+recipe as shipping WASM, and cleans them up afterward. `WASM_BENCH_PASSES=1`
+screens instead of the default three alternating passes; `WASM_BENCH_JSON=path`
+saves hashes, sizes and timing samples. These are measurement-harness settings,
+not shipping build flags. See [historical methodology](../docs/development-notes.md)
+for boundaries and caveats; results are not public-JS-API latency.
+
+## Native retained-stream comparison
+
 For Bun's built-in Markdown API, see [the separate HTML-string comparison](bun-results.md).
 Run it with `bun benchmark/bun.mjs` after corpus setup. It rebuilds the SIMD WASM
 C renderer and measures Markdown string → HTML string in Bun, including WASM

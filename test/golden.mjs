@@ -21,7 +21,7 @@
 // The hand-written shapes below are the project's own and are stored in full,
 // since they are the documented dialect decisions and worth reading in a diff.
 //
-// Run: ./build.sh golden [--update]
+// Run: ./build.sh golden -- [--update]
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -174,5 +174,5 @@ process.stdout.write(`golden: ${drift.length + gone.length} of ${counted} entrie
 for (const d of drift) process.stdout.write(`    ${d}\n`);
 for (const g of gone) process.stdout.write(`    ${g}: dropped from this run\n`);
 process.stdout.write('\n    Reproduce one:  printf \'…\' | ./mausmark [--cm]\n');
-process.stdout.write('    Bless the move: ./build.sh golden --update\n');
+process.stdout.write('    Bless the move: ./build.sh golden -- --update\n');
 process.exit(1);

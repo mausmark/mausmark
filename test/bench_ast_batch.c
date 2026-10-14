@@ -3,8 +3,8 @@
 // destinations, output, and arena are allocated before timing; each iteration
 // visits every document once. The copy is a hot-cache floor, not a parse target.
 //
-//   ./build.sh bench-ast-batch [--cm] --list=path/to/files.txt
-//   ./build.sh bench-ast-batch [--cm] [--html] file.md [file.md ...]
+//   ./build.sh bench-ast-batch -- [--cm] --list=path/to/files.txt
+//   ./build.sh bench-ast-batch -- [--cm] [--html] file.md [file.md ...]
 //
 // The list contains one path per line (the pinned corpus files.txt files use
 // absolute paths). Each result is the median of five ~250-ms repetitions.
@@ -200,7 +200,7 @@ int main(int argc, char **argv) {
                (unsigned long long)g_bstat.text_first_repeat);
         return 0;
 #else
-        fprintf(stderr, "--stats requires STATS=1\n");
+        fprintf(stderr, "--stats requires ./build.sh bench-ast-batch --stats -- --stats ...\n");
         return 1;
 #endif
     }

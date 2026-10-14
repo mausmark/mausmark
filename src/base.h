@@ -383,7 +383,7 @@ static inline void *arena_alloc_tail_array_nozero(Arena *a, isize count, isize i
 }
 
 // -----------------------------------------------------------------------------
-// Bench-only event counters (-DBENCH_STATS, set by STATS=1 in build.sh): plain
+// Bench-only event counters (-DBENCH_STATS, set by build.sh bench --stats): plain
 // u64 adds at a few hot sites, compiled out otherwise. Read/reset by bench.c.
 // -----------------------------------------------------------------------------
 #ifdef BENCH_STATS

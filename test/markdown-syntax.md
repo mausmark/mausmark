@@ -10,7 +10,7 @@ not a reason to silently change established dialect decisions.
 AST test, through the existing native test runner:
 
 ```sh
-CC=clang SANITIZE=1 WERROR=1 ./build.sh test
+./build.sh test --sanitize --strict
 ```
 
 Every case also runs the AST structural/source-slice invariants (`da_check`).

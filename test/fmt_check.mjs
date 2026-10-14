@@ -15,7 +15,7 @@
 //   - any file or directory given as an argument (a directory contributes its
 //     .md files).
 //
-// Run: ./build.sh fmt-check [file|dir ...]
+// Run: ./build.sh fmt-check -- [file|dir ...]
 import { readFileSync, readdirSync, existsSync, statSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { join } from 'node:path';

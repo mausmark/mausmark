@@ -1,6 +1,6 @@
 // WASM benchmark harness — the shipping path's throughput.
 //
-//   ./build.sh bench-wasm [--scalar|--simd|--both] [file.md|dir ...]
+//   ./build.sh bench-wasm -- [--scalar|--simd|--both] [file.md|dir ...]
 //
 // Run it through build.sh rather than node directly: this file times whatever
 // web/mausmark-{simd,nosimd}.wasm happen to be on disk, and the target rebuilds
@@ -10,7 +10,7 @@
 // scalar run and the simd-gain ratio. Pass a directory to sweep it, which is how
 // the df corpus gets measured:
 //
-//   ./build.sh bench-wasm ~/projects/mausmark-corpora/df
+//   ./build.sh bench-wasm -- ~/projects/mausmark-corpora/df
 //
 // Reported per fixture, mirroring test/bench.c so wasm and native numbers read the
 // same way: each phase is calibrated to ~250 ms, then the median of 5 reps with the

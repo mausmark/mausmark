@@ -52,7 +52,7 @@ test('both C lookup layouts agree with authoritative data for every code point',
       const header = join(dir, `${layout}.inc`);
       const binary = join(dir, layout);
       await writeFile(header, generate(classes, layout));
-      execFileSync(process.env.CC || 'cc', ['-std=c11', '-O2', '-Wall', '-Wextra', '-Werror',
+      execFileSync(process.env.CC || 'clang', ['-std=c11', '-O2', '-Wall', '-Wextra', '-Werror',
         `-DMM_UNICODE_HEADER="${header}"`, 'test/unicode-classify.c', '-o', binary], { cwd: root });
       const actual = execFileSync(binary, [], { maxBuffer: 2 * 1024 * 1024 });
       assert.equal(actual.length, expected.length);

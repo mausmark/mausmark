@@ -10,6 +10,13 @@ Their presence here does not establish fixture redistribution permission.
 All shell commands below assume the repository root. This file is not included
 in the npm package.
 
+Historical command syntax below predates the argument-based build interface.
+See [current build commands](../DEVELOPING.md#build-commands): environment build
+switches are now modifiers, `debug` is `cli --debug`, `wasm-core` is
+`wasm --ast-only`, and forwarded arguments follow `--`. Preserve the original
+flags/revisions when reproducing a dated experiment rather than substituting
+the current build and treating its result as the old measurement.
+
 ## Source layers and unity composition
 
 Layers describe dependency direction, not separately compiled objects. Every

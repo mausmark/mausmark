@@ -8,7 +8,7 @@ Detailed rationale and dated experiments live in [development notes](docs/develo
 
 You need:
 
-- A POSIX shell, C compiler, and ordinary developer tools (`awk`, `nm`, `cmp`).
+- A POSIX shell, Clang, and ordinary developer tools (`awk`, `nm`, `cmp`).
 - Node.js **22.14 or newer**, with npm, for JS builds and test drivers.
 - Clang with a wasm32 target and `wasm-ld`/LLD for WASM. On macOS the build
   locates Homebrew `llvm` and `lld`; elsewhere it uses `clang` and `wasm-ld`.
@@ -21,16 +21,60 @@ examples, not a promise of a tested OS/compiler support matrix.
 
 ```sh
 npm ci
-CC=clang WERROR=1 ./build.sh test
-CC=clang ./build.sh cli
+./build.sh test --strict
+./build.sh cli
 ./mausmark README.md
 npm test
 ```
 
-`npm test` checks source layers, builds the AST-only WASM and JS bindings,
+`npm test` checks build commands and source layers, builds the AST-only WASM and JS bindings,
 enforces WASM size budgets, and runs package and type tests. `npm run prepack`
 uses that same gate. Native CLI usage also includes `./mausmark format file.md`;
 default HTML output is a fragment, and `--full` emits a complete document.
+
+## Build commands
+
+Use **target + modifiers + `--` + driver arguments**:
+
+```sh
+./build.sh cli --debug
+./build.sh test --sanitize --strict
+./build.sh bench --profile -- --cm README.md
+./build.sh bench-ast-batch --stats -- --stats --list=files.txt
+./build.sh spec --strict -- --failures
+./build.sh wasm --ast-only --strict
+```
+
+| Modifier | Meaning |
+| --- | --- |
+| `--debug` | Native `-O0` and debug symbols |
+| `--profile` | Native `-O2`, symbols and frame pointers |
+| `--sanitize` | Native ASan + UBSan, symbols and frame pointers; keeps the selected optimization |
+| `--strict` | Compiler warnings as errors |
+| `--stats` | Native benchmark counters; do not use the resulting build for timings |
+| `--ast-only` | `wasm` writes the npm AST artifact instead of the browser artifact |
+
+`--debug` and `--profile` conflict. Native instrumentation is rejected for WASM
+and ABI-codegen targets. The default target is `test`; all builds are unity builds.
+Native release flags remain `-O2`; WASM remains `-Os` + LTO. `cli --debug` writes
+the ordinary `mausmark` path. `wasm` writes `web/mausmark.wasm`, and
+`wasm --ast-only` writes `dist/mausmark.wasm`. `wasm-check` builds scalar/SIMD
+variants and checks correctness, not throughput.
+
+Clang is the default native compiler, including native test drivers. Override
+`CC` for another compiler, such as `CC=gcc` for compatibility testing.
+Compiler/tool locations remain environment choices: `CC`, `WASM_CC`,
+`WASM_LD_DIR`, and the benchmark's `WASM_OPT_BIN`. `CC`/`WASM_CC` name one
+executable (paths with spaces work); use an executable wrapper for custom
+compiler arguments. The old `SANITIZE`, `WERROR`, `PROF`, `STATS`, `CFLAGS`,
+`WASM_OPT`, and `WASM_LTO` build settings are rejected instead of silently ignored.
+Use `cli --debug` instead of the old `debug` target and `wasm --ast-only` instead
+of `wasm-core`. `./build.sh --help` lists targets and modifiers.
+
+Build-optimization experiments belong in `benchmark/wasm-build.sh`; the normal
+build has no optimization/LTO switches. The experiment shares the shipping WASM
+compiler recipe in `tools/build-wasm.sh`. See the
+[benchmark commands](benchmark/README.md#wasm-build-experiments).
 
 ## Layers, not object files
 
@@ -124,11 +168,11 @@ tests. See [Writing a renderer](README.md#writing-a-renderer) for the public JS 
 Run builds **sequentially**: ABI generation and output paths are shared.
 
 ```sh
-CC=clang SANITIZE=1 WERROR=1 ./build.sh test
-CC=clang WERROR=1 ./build.sh spec
-CC=clang WERROR=1 ./build.sh golden
-CC=clang WERROR=1 ./build.sh fmt-check
-WERROR=1 ./build.sh wasm-check
+./build.sh test --sanitize --strict
+./build.sh spec --strict
+./build.sh golden --strict
+./build.sh fmt-check --strict
+./build.sh wasm-check --strict
 npm test
 ```
 
@@ -139,14 +183,14 @@ npm test
 | `golden` | Per-example output stability, not proof that output is correct |
 | `fmt-check` | Canonical formatting round trips and stability |
 | `wasm-check` | Scalar/SIMD AST agreement and native-HTML/JS-consumer comparisons |
-| `npm test` | Layer checks, artifact size, owned JS API, package contents, DOM example, types |
+| `npm test` | Build-command/layer checks, artifact size, owned JS API, package contents, DOM example, types |
 
 `fmt-check` also includes benchmark corpora when cached. A fresh checkout runs
 the spec and checked-in cases; it does not implicitly reproduce a corpus-expanded
 run. Use `./benchmark/bench.sh setup` for those additional inputs, following the
 [benchmark setup instructions](benchmark/README.md).
 
-`WERROR=1` matters on wasm32 as well as native: pointer-sized arithmetic and
+`--strict` matters on wasm32 as well as native: pointer-sized arithmetic and
 signedness differ. Do not change a golden snapshot or size budget just to make a
 failure disappear. Explain the behavior/resource change and review it first.
 
@@ -159,7 +203,7 @@ when doing differential work. When comparing against the cmark CLI, use
 
 CommonMark currently matches **641/652** suite examples: eight intentional
 literal-image differences and three unresolved reference-definedness cases.
-`./build.sh spec --failures` gives current results; the
+`./build.sh spec -- --failures` gives current results; the
 [exception notes](docs/development-notes.md#commonmark-scope-and-known-exceptions)
 explain the parser/renderer implications. A passing golden gate does not erase
 these exceptions.

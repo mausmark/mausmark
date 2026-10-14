@@ -28,9 +28,9 @@
 // measurement). Unlike MB/s it carries the fixture's size, so it compares only
 // against runs on the same input.
 //
-// Build knobs (env vars for build.sh, composable):
-//   PROF=1   ./build.sh bench   # -g -fno-omit-frame-pointer, still -O2
-//   STATS=1  ./build.sh bench   # -DBENCH_STATS event counters (inline copies,
+// Composable build modifiers:
+//   ./build.sh bench --profile # -g -fno-omit-frame-pointer, still -O2
+//   ./build.sh bench --stats   # -DBENCH_STATS event counters (inline copies,
 //                               # html_escape paths, buf_write calls); counting
 //                               # build — do not record throughput from it
 //
@@ -393,7 +393,7 @@ int main(int argc, char **argv) {
     #undef SPREAD
 
     // Event report: one fresh parse + render, counted. Histograms are free
-    // (post-hoc walks); the BSTAT counters need a STATS=1 build.
+    // (post-hoc walks); the BSTAT counters need a build with --stats.
     {
 #ifdef BENCH_STATS
         mem_zero(&g_bstat, sizeof g_bstat);

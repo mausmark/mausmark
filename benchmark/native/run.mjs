@@ -37,7 +37,7 @@ async function buildNative(setup) {
   await writeFile(join(buildDir, "generated/cmark_export.h"), "#ifndef CMARK_EXPORT_H\n#define CMARK_EXPORT_H\n#define CMARK_EXPORT\n#define CMARK_NO_EXPORT\n#endif\n");
   await writeFile(join(buildDir, "generated/cmark_version.h"), "#ifndef CMARK_VERSION_H\n#define CMARK_VERSION_H\n#define CMARK_VERSION ((0 << 16) | (31 << 8) | 2)\n#define CMARK_VERSION_STRING \"0.31.2\"\n#endif\n");
 
-  const cc = process.env.CC || "cc";
+  const cc = process.env.CC || "clang";
   const common = ["-std=c11", ...manifest.build.cFlags, "-DCMARK_STATIC_DEFINE", "-D_DARWIN_C_SOURCE",
     `-I${join(root, "src")}`, `-I${join(benchmarkDir, "native")}`,
     `-I${join(setup.sourcePaths.cmark, "src")}`, `-I${join(buildDir, "generated")}`,

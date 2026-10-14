@@ -34,7 +34,7 @@ test('native entity decoder agrees with WHATWG data and retains Markdown boundar
   const dir=await mkdtemp(join(tmpdir(),'mausmark-entities-'));
   try {
     const binary=join(dir,'decode');
-    execFileSync(process.env.CC || 'cc',['-std=c11','-O2','-Wall','-Wextra','-Werror','-Wno-unused-function',
+    execFileSync(process.env.CC || 'clang',['-std=c11','-O2','-Wall','-Wextra','-Werror','-Wno-unused-function',
       '-Isrc','test/entities-decode.c','-o',binary],{cwd:new URL('../',import.meta.url)});
     const actual=execFileSync(binary,[],{input:cases.join('\n')+'\n',maxBuffer:2*1024*1024});
     assert.equal(actual.length,cases.length*16);

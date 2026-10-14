@@ -27,7 +27,7 @@
 // and the process exits non-zero if any of them regresses. Raise them when a
 // conformance item lands. See DEVELOPING.md for the remaining exceptions.
 //
-// Run: ./build.sh spec  [--failures] [--section=NAME]
+// Run: ./build.sh spec -- [--failures] [--section=NAME]
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 

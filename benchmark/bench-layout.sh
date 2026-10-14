@@ -3,7 +3,7 @@ set -e
 
 # Paired source-tree comparison under ten semantics-preserving code layouts.
 # Invoked by build.sh with CC and CFLAGS; run from the project root.
-CC=${CC:-gcc}
+CC=${CC:-clang}
 CFLAGS=${CFLAGS:--O2 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Isrc}
 
 ref_dir=$1
@@ -33,9 +33,9 @@ for fl in "" "-falign-functions=16" "-falign-functions=32" \
     # $fl must word-split, so it is deliberately unquoted. Abort on a
     # failed build rather than silently re-measuring the previous
     # layout's binary, which is how a bogus 10/10 gets manufactured.
-    $CC $CFLAGS $fl -ffreestanding test/bench.c -o mausmark_bench_layout \
+    "$CC" $CFLAGS $fl -ffreestanding test/bench.c -o mausmark_bench_layout \
         || { echo "bench-layout: layout $i failed to build (flags: $fl)" >&2; exit 1; }
-    ( cd "$ref_dir" && $CC $CFLAGS $fl -ffreestanding test/bench.c \
+    ( cd "$ref_dir" && "$CC" $CFLAGS $fl -ffreestanding test/bench.c \
         -o "$out_dir/mausmark_bench_layout_ref" ) \
         || { echo "bench-layout: layout $i failed to build in $ref_dir (flags: $fl)" >&2; exit 1; }
     for f in "$@"; do

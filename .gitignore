@@ -4,14 +4,14 @@
 mausmark
 mausmark_bench
 mausmark_bench_ast_batch
-mausmark_bench.dSYM/
+mausmark*.dSYM/
 mausmark_bench_layout
 mausmark_bench_layout_ref
 mausmark_bench_layout.tsv
 mausmark_debug
-mausmark_debug.dSYM/
 mausmark_test
 mausmark_codegen
+.codegen.*/
 web/*.wasm
 dist/
 node_modules/

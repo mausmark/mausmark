@@ -27,7 +27,7 @@ test('compiled lookup matches authoritative Unicode folding for every code point
   const dir=await mkdtemp(join(tmpdir(),'mausmark-fold-'));
   try {
     const binary=join(dir,'fold');
-    execFileSync(process.env.CC || 'cc',['-std=c11','-O2','-Wall','-Wextra','-Werror',
+    execFileSync(process.env.CC || 'clang',['-std=c11','-O2','-Wall','-Wextra','-Werror',
       'test/unicode-fold.c','-o',binary],{cwd:new URL('../',import.meta.url)});
     const actual=execFileSync(binary,[],{maxBuffer:16*1024*1024});
     assert.equal(actual.length,0x110000*12);

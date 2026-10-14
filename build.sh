@@ -1,252 +1,170 @@
 #!/bin/sh
 set -e
 
-CC=${CC:-gcc}
-CFLAGS="-O2 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Isrc"
+fail() { echo "build.sh: $*" >&2; exit 2; }
+usage() {
+    cat <<'EOF'
+usage: ./build.sh TARGET [MODIFIERS] [-- DRIVER_ARGUMENTS...]
 
-setup_wasm_tools() {
-    if [ -z "${WASM_CC:-}" ]; then
-        if command -v brew >/dev/null 2>&1; then
-            WASM_CC=$(brew --prefix llvm)/bin/clang
-        else
-            WASM_CC=clang
-        fi
-    fi
-    if [ -z "${WASM_LD_DIR:-}" ]; then
-        if command -v brew >/dev/null 2>&1; then
-            WASM_LD_DIR=$(brew --prefix lld)/bin
-        else
-            wasm_ld=$(command -v wasm-ld || true)
-            [ -n "$wasm_ld" ] || {
-                echo "wasm-ld not found; install lld or set WASM_LD_DIR" >&2
-                exit 1
-            }
-            WASM_LD_DIR=$(dirname "$wasm_ld")
-        fi
-    fi
-}
+targets:
+  test, cli, spec, golden, fmt-check, codegen, codegen-check
+  wasm, wasm-check, bench, bench-ast-batch, bench-layout
+  bench-wasm, bench-wasm-build
 
-# Every WASM target shares the same compiler and linker flags; only SIMD, the
-# AST-only define, and (for the build benchmark) optimization/LTO differ.
-compile_wasm() {
-    output=$1
-    shift
-    setup_wasm_tools
-    wasm_lto_flag=
-    case "${WASM_LTO:-1}" in
-        1) wasm_lto_flag=-flto ;;
-        0) ;;
-        *) echo 'WASM_LTO must be 0 or 1' >&2; exit 2 ;;
-    esac
-    PATH="$WASM_LD_DIR:$PATH" "$WASM_CC" "${WASM_OPT:--Os}" $wasm_lto_flag $WASM_WARN -Isrc \
-        --target=wasm32 -nostdlib -ffreestanding -mbulk-memory \
-        -Wl,--no-entry -Wl,--export=__heap_base -Wl,--strip-all \
-        "$@" src/wasm.c -o "$output"
-}
+modifiers:
+  --debug       native -O0 with debug symbols
+  --profile     native -O2 with symbols and frame pointers
+  --sanitize    native ASan + UBSan, symbols and frame pointers
+  --strict      warnings as errors
+  --stats       native benchmark event counters (not timing builds)
+  --ast-only    wasm: npm AST artifact instead of the browser artifact
 
-# The scalar/SIMD variant pair that wasm-check diffs and bench-wasm times.
-build_wasm_variants() {
-    compile_wasm web/mausmark-nosimd.wasm
-    compile_wasm web/mausmark-simd.wasm -msimd128
-}
-
-# Optional: Address + Undefined Behavior sanitizers
-[ "${SANITIZE:-0}" = "1" ] && CFLAGS="$CFLAGS -fsanitize=address,undefined -fno-omit-frame-pointer"
-
-# Optional: Treat warnings as errors
-[ "${WERROR:-0}" = "1" ] && CFLAGS="$CFLAGS -Werror"
-WASM_WARN="-Wall -Wextra"
-[ "${WERROR:-0}" = "1" ] && WASM_WARN="$WASM_WARN -Werror"
-
-# Optional: profiling build — symbols + frame pointers for sample/xctrace,
-# still -O2 so attribution matches the shipped code.
-[ "${PROF:-0}" = "1" ] && CFLAGS="$CFLAGS -g -fno-omit-frame-pointer"
-
-# Optional: bench-only event counters (see base.h BSTAT). Distorts timings a
-# little; use for counting, not for recording throughput numbers.
-[ "${STATS:-0}" = "1" ] && CFLAGS="$CFLAGS -DBENCH_STATS"
-
-# Unity build: each binary is a single translation unit. The consumer source
-# (#includes base.h, parser.h, document.c, parser.c, formatter.c, render.c,
-# os.c) is compiled and linked in one step, so the core inlines into the
-# consumer instead of crossing an object boundary.
-# -ffreestanding keeps the core's codegen identical to the wasm build (no hosted
-# libc assumptions in the core); libc is still linked for the consumer's IO.
-
-# No-libc check: allow the hosted executable's startup symbols, os.c's syscall
-# wrappers, errno (EINTR), compiler memcpy/memset lowerings, and stack protector
-# runtime. `nm -j` keeps the symbol list consistent between Mach-O and ELF.
-check_nolibc() {
-    [ "${SANITIZE:-0}" = "1" ] && return 0 # sanitizer runtimes pull in libc
-    bad=$(nm -u -j "$1" | grep -vE '^(_?(read|write|open|close|fstat|mmap|munmap|madvise|memcpy|memset|bzero)|___error|__errno_location|_{2,3}stack_chk_(fail|guard)|_ITM_(deregister|register)TMCloneTable|__cxa_finalize|__gmon_start__|__libc_start_main)(@.*)?$') || true
-    if [ -n "$bad" ]; then
-        echo "$1: unexpected libc symbols:" >&2
-        echo "$bad" >&2
-        exit 1
-    fi
+Default target: test. Compiler/tool selection: CC, WASM_CC, WASM_LD_DIR.
+Examples:
+  ./build.sh test --sanitize --strict
+  ./build.sh wasm --ast-only
+  ./build.sh bench --profile -- --cm README.md
+  ./build.sh spec --strict -- --failures
+EOF
 }
 
 cmd=${1:-test}
+[ $# -eq 0 ] || shift
 case "$cmd" in
-    codegen|codegen-check)
-        # Build the host generator; C definitions and sizeof(MmNode) are the
-        # single source for the package, demo and equivalence tests.
-        $CC -std=c11 -Wall -Wextra -Werror -Isrc src/codegen.c -o mausmark_codegen
-        ./mausmark_codegen ts > js/abi.ts.tmp
-        ./mausmark_codegen js > web/abi.js.tmp
-        if [ "$cmd" = codegen-check ]; then
-            cmp -s js/abi.ts.tmp js/abi.ts && cmp -s web/abi.js.tmp web/abi.js || {
-                rm js/abi.ts.tmp web/abi.js.tmp
-                echo 'generated ABI files are stale; run ./build.sh codegen' >&2
-                exit 1
-            }
-            rm js/abi.ts.tmp web/abi.js.tmp
-        else
-            cmp -s js/abi.ts.tmp js/abi.ts && rm js/abi.ts.tmp || mv js/abi.ts.tmp js/abi.ts
-            cmp -s web/abi.js.tmp web/abi.js && rm web/abi.js.tmp || mv web/abi.js.tmp web/abi.js
-        fi
-        ;;
+    --help|help) usage; exit 0 ;;
+    debug) fail 'use cli --debug' ;;
+    wasm-core) fail 'use wasm --ast-only' ;;
+    test|cli|spec|golden|fmt-check|codegen|codegen-check|wasm|wasm-check|bench|bench-ast-batch|bench-layout|bench-wasm|bench-wasm-build) ;;
+    *) fail "unknown target '$cmd' (see --help)" ;;
+esac
+
+debug=0 profile=0 sanitize=0 strict=0 stats=0 ast_only=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --debug) debug=1 ;;
+        --profile) profile=1 ;;
+        --sanitize) sanitize=1 ;;
+        --strict) strict=1 ;;
+        --stats) stats=1 ;;
+        --ast-only) ast_only=1 ;;
+        --help) usage; exit 0 ;;
+        --) shift; break ;;
+        *) fail "unknown modifier '$1'; put driver arguments after --" ;;
+    esac
+    shift
+done
+[ "$debug$profile" != 11 ] || fail '--debug and --profile are mutually exclusive'
+case "$cmd" in
+    test|cli|wasm|wasm-check|codegen|codegen-check)
+        [ $# -eq 0 ] || fail "$cmd takes no driver arguments" ;;
+esac
+case "$cmd" in
+    wasm|wasm-check|bench-wasm|bench-wasm-build|codegen|codegen-check)
+        [ "$debug$profile$sanitize$stats" = 0000 ] || fail "$cmd does not support native instrumentation modifiers" ;;
+esac
+case "$cmd" in
+    bench|bench-ast-batch|bench-layout) ;;
+    *) [ "$stats" = 0 ] || fail '--stats is for native benchmark targets only' ;;
+esac
+[ "$ast_only" = 0 ] || [ "$cmd" = wasm ] || fail '--ast-only is for wasm only'
+if [ -n "${SANITIZE-}${WERROR-}${PROF-}${STATS-}${WASM_OPT-}${WASM_LTO-}${CFLAGS-}" ]; then
+    fail 'build settings are arguments now; use --help (custom flags require a compiler wrapper)'
+fi
+
+CC=${CC:-clang}
+native_opt=-O2
+[ "$debug" = 0 ] || native_opt=-O0
+native_flags="$native_opt -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Isrc"
+[ "$debug$profile$sanitize" = 000 ] || native_flags="$native_flags -g"
+[ "$profile$sanitize" = 00 ] || native_flags="$native_flags -fno-omit-frame-pointer"
+[ "$sanitize" = 0 ] || native_flags="$native_flags -fsanitize=address,undefined"
+[ "$strict" = 0 ] || native_flags="$native_flags -Werror"
+[ "$stats" = 0 ] || native_flags="$native_flags -DBENCH_STATS"
+wasm_warn='-Wall -Wextra'
+[ "$strict" = 0 ] || wasm_warn="$wasm_warn -Werror"
+. ./tools/build-wasm.sh
+
+# One root, one translation unit. Freestanding compilation forbids hosted libc
+# assumptions in the core; the native adapter still links OS/startup services.
+compile_native() {
+    "$CC" $native_flags -ffreestanding "$1" -o "$2"
+}
+
+check_nolibc() {
+    [ "$sanitize" = 0 ] || return 0
+    # Separate nm from filtering so a failed inspection cannot pass the gate.
+    symbols=$(nm -u -j "$1") || { echo "symbol inspection failed: $1" >&2; exit 1; }
+    bad=$(printf '%s\n' "$symbols" | grep -vE '^$|^(_?(read|write|open|close|fstat|mmap|munmap|madvise|memcpy|memset|bzero)|___error|__errno_location|_{2,3}stack_chk_(fail|guard)|_ITM_(deregister|register)TMCloneTable|__cxa_finalize|__gmon_start__|__libc_start_main)(@.*)?$') || [ "$?" -eq 1 ]
+    [ -z "$bad" ] || { echo "$1: unexpected libc symbols:" >&2; echo "$bad" >&2; exit 1; }
+}
+
+build_cli() {
+    compile_native src/mausmark.c mausmark
+    check_nolibc mausmark
+}
+
+generate_abi() (
+    # Private executable and outputs; failed/concurrent generation cannot reuse
+    # another invocation's files. Stage beside destinations for atomic renames.
+    codegen_dir=$(mktemp -d ./.codegen.XXXXXX)
+    trap 'rm -rf "$codegen_dir"' 0
+    trap 'exit 130' INT
+    trap 'exit 143' HUP TERM
+    "$CC" -std=c11 -Wall -Wextra -Werror -Isrc src/codegen.c -o "$codegen_dir/generator"
+    "$codegen_dir/generator" ts > "$codegen_dir/abi.ts"
+    "$codegen_dir/generator" js > "$codegen_dir/abi.js"
+    if [ "$cmd" = codegen-check ]; then
+        cmp -s "$codegen_dir/abi.ts" js/abi.ts && cmp -s "$codegen_dir/abi.js" web/abi.js || {
+            echo 'generated ABI files are stale; run ./build.sh codegen' >&2; exit 1;
+        }
+    else
+        if ! cmp -s "$codegen_dir/abi.ts" js/abi.ts; then mv "$codegen_dir/abi.ts" js/abi.ts; fi
+        if ! cmp -s "$codegen_dir/abi.js" web/abi.js; then mv "$codegen_dir/abi.js" web/abi.js; fi
+    fi
+)
+
+build_wasm_variants() {
+    compile_wasm web/mausmark-nosimd.wasm -Os on
+    compile_wasm web/mausmark-simd.wasm -Os on -msimd128
+}
+
+case "$cmd" in
+    codegen|codegen-check) generate_abi ;;
     test)
-        # Test harness: hosted consumer; test.c includes the core + os.c.
         awk -f tools/check-test-registration.awk test/test.c test/markdown-syntax.h
-        $CC $CFLAGS -ffreestanding test/test.c -o mausmark_test
+        compile_native test/test.c mausmark_test
         check_nolibc mausmark_test
-        ./mausmark_test
-        ;;
-    bench)
-        # Benchmark harness: hosted consumer; reads a workload file and times it.
-        # Every remaining argument is forwarded, so `bench --cm <file>` works in
-        # either order -- the harness takes the dialect flag and the path apart.
-        shift
-        $CC $CFLAGS -ffreestanding test/bench.c -o mausmark_bench
-        ./mausmark_bench "$@"
-        ;;
-    bench-ast-batch)
-        shift
-        $CC $CFLAGS -ffreestanding test/bench_ast_batch.c -o mausmark_bench_ast_batch
-        ./mausmark_bench_ast_batch "$@"
-        ;;
-    bench-wasm)
-        # WASM benchmark harness: the shipping path's throughput, scalar vs SIMD.
-        # Builds the variant pair fresh, so the numbers cannot come from a stale
-        # web/*.wasm left behind by an earlier revision.
-        #
-        #   ./build.sh bench-wasm [--scalar|--simd|--both] [file.md|dir ...]
-        #
-        # Arguments pass through to the harness; it defaults to --simd over
-        # test/cases, and a directory argument expands to its .md files.
-        # Requires node.
-        shift
-        "$0" codegen
-        build_wasm_variants
-        node test/bench_wasm.mjs "$@"
-        ;;
-    bench-wasm-build)
-        # Compare shipping AST-only SIMD compiler and optional Binaryen settings.
-        # Keep transient binaries outside dist/ and web/; a trap removes them.
-        shift
-        bench_dir=$(mktemp -d "${TMPDIR:-/tmp}/mausmark-wasm-bench.XXXXXX")
-        trap 'rm -rf "$bench_dir"' EXIT
-        for opt in O2 Os Oz O3; do
-            WASM_OPT="-$opt" WASM_LTO=0 compile_wasm "$bench_dir/$opt.wasm" -msimd128 -DMAUSMARK_AST_ONLY
-        done
-        for opt in O2 Os Oz; do
-            WASM_OPT="-$opt" WASM_LTO=1 compile_wasm "$bench_dir/$opt-lto.wasm" -msimd128 -DMAUSMARK_AST_ONLY
-        done
-        if command -v "${WASM_OPT_BIN:-wasm-opt}" >/dev/null 2>&1; then
-            for opt in O2 Os Oz; do
-                "${WASM_OPT_BIN:-wasm-opt}" --enable-simd --enable-bulk-memory "-$opt" \
-                    "$bench_dir/O2.wasm" -o "$bench_dir/O2-binaryen-$opt.wasm"
-            done
-        else
-            echo 'wasm-opt not found; skipping Binaryen candidates' >&2
-        fi
-        WASM_BENCH_CC="$WASM_CC" WASM_BENCH_LD="$WASM_LD_DIR/wasm-ld" \
-            WASM_BENCH_OPT_BIN="${WASM_OPT_BIN:-wasm-opt}" \
-            node benchmark/wasm-build.mjs "$bench_dir" "$@"
-        ;;
+        ./mausmark_test ;;
+    cli) build_cli ;;
+    spec|golden|fmt-check)
+        build_cli
+        case "$cmd" in fmt-check) driver=fmt_check ;; *) driver=$cmd ;; esac
+        node "test/$driver.mjs" "$@" ;;
+    bench|bench-ast-batch)
+        case "$cmd" in bench) source=bench ;; *) source=bench_ast_batch ;; esac
+        compile_native "test/$source.c" "mausmark_$source"
+        "./mausmark_$source" "$@" ;;
     bench-layout)
-        shift
-        CC="$CC" CFLAGS="$CFLAGS" ./benchmark/bench-layout.sh "$@"
-        ;;
-    cli)
-        # CLI: hosted consumer; markdown (file arg or stdin) -> HTML on stdout.
-        $CC $CFLAGS -ffreestanding src/mausmark.c -o mausmark
-        check_nolibc mausmark
-        ;;
-    debug)
-        # Debug build: no optimization, debug symbols for cli.
-        CFLAGS="-O0 -g -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Isrc"
-        $CC $CFLAGS -ffreestanding src/mausmark.c -o mausmark_debug
-        ;;
-    spec)
-        # CommonMark conformance: pipes every spec example through the CLI and
-        # gates on the recorded baseline. Requires node; fetches (and caches)
-        # spec.json on first run.
-        $CC $CFLAGS -ffreestanding src/mausmark.c -o mausmark
-        check_nolibc mausmark
-        shift
-        node test/spec.mjs "$@"
-        ;;
-    golden)
-        # Dialect regression guard: records mausmark's own output per spec example
-        # per mode and compares byte for byte, which is what the spec baseline's
-        # pass *counts* cannot see. Reuses the spec fixture, so run `spec` once
-        # first to fetch it. --update re-records (bless a deliberate change).
-        $CC $CFLAGS -ffreestanding src/mausmark.c -o mausmark
-        check_nolibc mausmark
-        shift
-        node test/golden.mjs "$@"
-        ;;
-    fmt-check)
-        # Canonical-format gate: `format` over the spec examples, test/cases,
-        # the fetched bench corpora and any extra paths; the CLI checks meaning
-        # and stability itself. Reuses the spec fixture, so run `spec` once
-        # first to fetch it. Requires node.
-        $CC $CFLAGS -ffreestanding src/mausmark.c -o mausmark
-        check_nolibc mausmark
-        shift
-        node test/fmt_check.mjs "$@"
-        ;;
+        CC="$CC" CFLAGS="$native_flags" sh ./benchmark/bench-layout.sh "$@" ;;
     wasm)
-        # Browser build: wasm.c is a sibling os-layer (unity TU, no mmap).
-        # Apple clang ships no wasm backend; use Homebrew llvm + lld.
-        "$0" codegen
-        # -mbulk-memory: lower struct/loop mem ops to wasm memory.copy/fill
-        # instructions instead of libc memcpy/memset calls (we have no libc).
-        # -msimd128: enables the wasm_simd128 scan paths (defines __wasm_simd128__);
-        # the nl/special/escape bitmap builds vectorize via i8x16 swizzle+bitmask,
-        # mirroring the NEON substrate. Supported by all current browsers.
-        # Exports: mm_parse_dom + mm_abi_version (via export_name) + __heap_base
-        # (end of static data, so JS knows where free linear memory starts).
-        # -Os + LTO is the shipping default; bench-wasm-build measures the current
-        # speed/download-size tradeoff (including gzip/Brotli). --strip-all still
-        # drops the name section, so wasm frames in devtools show indices,
-        # not function names.
-        compile_wasm web/mausmark.wasm -msimd128
-        ls -l web/mausmark.wasm
-        ;;
-    wasm-core)
-        # npm package build: SIMD AST parser only. The JS wrapper owns loading,
-        # memory layout, and copying the packed document out of wasm memory.
-        "$0" codegen
-        mkdir -p dist
-        compile_wasm dist/mausmark.wasm -msimd128 -DMAUSMARK_AST_ONLY
-        ls -l dist/mausmark.wasm
-        ;;
-    wasm-check)
-        # Build the SIMD and scalar wasm variants and diff their node arrays over a
-        # set of inputs (the SIMD scan must classify exactly as scalar), then check
-        # the JS-built DOM against the C renderer's HTML. Correctness only --
-        # throughput on the same two binaries is `./build.sh bench-wasm`.
-        # Requires node.
-        "$0" codegen
+        generate_abi
+        if [ "$ast_only" = 1 ]; then
+            mkdir -p dist
+            compile_wasm dist/mausmark.wasm -Os on -msimd128 -DMAUSMARK_AST_ONLY
+        else
+            compile_wasm web/mausmark.wasm -Os on -msimd128
+        fi ;;
+    wasm-check|bench-wasm)
+        generate_abi
         build_wasm_variants
-        node test/wasm_simd_check.mjs
-        node test/dom_equiv.mjs
-        ;;
-    *)
-        echo "usage: $0 [test|bench [--cm] [input-file]|bench-ast-batch [files|--list=file]|bench-wasm [--scalar|--simd|--both] [file|dir ...]|bench-wasm-build [file|dir ...]|bench-layout <ref-dir> <fixture>...|spec [--failures] [--section=NAME]|golden [--update]|fmt-check [file|dir ...]|cli|debug|wasm|wasm-core|wasm-check|codegen|codegen-check]" >&2
-        exit 2
-        ;;
+        if [ "$cmd" = wasm-check ]; then
+            node test/wasm_simd_check.mjs
+            node test/dom_equiv.mjs
+        else
+            node test/bench_wasm.mjs "$@"
+        fi ;;
+    bench-wasm-build)
+        # The experiment owns its matrix; it shares the shipping compiler recipe.
+        if [ "$strict" = 1 ]; then set -- --strict "$@"; fi
+        sh ./benchmark/wasm-build.sh "$@" ;;
 esac
