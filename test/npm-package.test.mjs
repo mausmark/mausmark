@@ -106,6 +106,108 @@ test('the DOM example renders brace delimiters around rich children without a wr
   }
 });
 
+test('DOM link and image titles distinguish empty from absent, including first-definition wins', () => {
+  function element(tag) {
+    return {tag, attrs: {}, parts: [],
+      setAttribute(name, value) { this.attrs[name] = value; },
+      append(...parts) { this.parts.push(...parts); }};
+  }
+  function targets(node) {
+    if (typeof node === 'string') return [];
+    return [...(['a', 'img'].includes(node.tag) ? [node] : []), ...node.parts.flatMap(targets)];
+  }
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  Object.defineProperty(globalThis, 'document', {value: {createElement: element}, configurable: true});
+  try {
+    const cases = [
+      ['[x](/u)', [false]],
+      ['[x](/u "")', [true]],
+      ['[x](/u "t")', [true], 't'],
+      ['> `a\n> b` [x](/u "")\n', [true]],
+      ['> [x](/u "a\n> b")\n', [true], 'a\nb'],
+      ['![*x* &amp;](/u "")', [true]],
+      ['[x][id]\n\n[id]: /u ""', [true]],
+      ['![x][id]\n\n[id]: /u ""', [true]],
+      ['[id][] [id]\n\n[id]: /u ""', [true, true]],
+      ['[x][id]\n\n[id]: /u ""\n[id]: /later "ignored"', [true]],
+      ['[x][id]\n\n[id]: /u\n[id]: /later ""', [false]],
+      ['[![x](/i "")](/u)', [false, true]],
+    ];
+    for (const dialect of [Dialect.MARKDOWN, Dialect.COMMONMARK]) {
+      for (const [source, presence, title = ''] of cases) {
+        const parent = element('root');
+        renderToDom(parser.parse(source, dialect), parent);
+        const rendered = targets(parent);
+        assert.deepEqual(rendered.map(node => Object.hasOwn(node.attrs, 'title')), presence, source);
+        for (const node of rendered) {
+          if (Object.hasOwn(node.attrs, 'title')) assert.equal(node.attrs.title, title);
+        }
+        if (source.startsWith('![*x*')) assert.equal(rendered[0].attrs.alt, '*x* &amp;');
+        if (source.includes('/later')) assert.equal(rendered[0].attrs.href, '/u');
+      }
+    }
+  } finally {
+    if (original) Object.defineProperty(globalThis, 'document', original);
+    else delete globalThis.document;
+  }
+});
+
+test('unresolved references keep link formatting and literal image descriptions across chunks', () => {
+  function element(tag) {
+    const node = {tag, parts: [], append(...parts) { this.parts.push(...parts); }};
+    // Minimal browser entity decoding for this regression's encoded backslash.
+    if (tag === 'textarea') Object.defineProperty(node, 'innerHTML', {
+      set(value) { this.value = value.replace(/&#92;/g, '\\'); },
+    });
+    return node;
+  }
+  function text(node) {
+    return typeof node === 'string' ? node : node.parts.map(text).join('');
+  }
+  function tags(node) {
+    return typeof node === 'string' ? [] : [node.tag, ...node.parts.flatMap(tags)];
+  }
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  Object.defineProperty(globalThis, 'document', {value: {createElement: element}, configurable: true});
+  try {
+    const label = 'a'.repeat(65534) + '😀tail';
+    const alt = '*x* &amp; <b> ' + 'a'.repeat(65534) + '😀tail';
+    const cases = [
+      ['[*x*][missing\\!]', '[x][missing!]', ['em']],
+      ['[*x*][missing\\?]', '[x][missing?]', ['em']],
+      ['[x][missing&#92;!]', '[x][missing!]', []],
+      ['![*x* &amp; <b>][missing\\!]', '![*x* &amp; <b>][missing!]', []],
+      ['![*x*][]', '![*x*][]', []],
+      ['![*x*]', '![*x*]', []],
+      ['> [x][mis\n> sing]\n', '[x][mis\nsing]', []],
+      ['> ![a\n> *b* &amp;][missing]\n', '![a\n*b* &amp;][missing]', []],
+      [`[x][${label}]`, `[x][${label}]`, []],
+      [`![${alt}][missing]`, `![${alt}][missing]`, []],
+    ];
+    for (const dialect of [Dialect.MARKDOWN, Dialect.COMMONMARK]) {
+      for (const [source, expected, formatting] of cases) {
+        const doc = parser.parse(source, dialect), parent = element('root');
+        renderToDom(doc, parent);
+        assert.equal(text(parent), expected);
+        const rendered = tags(parent);
+        assert.ok(!rendered.includes('a') && !rendered.includes('img'));
+        for (const tag of formatting) assert.ok(rendered.includes(tag));
+        if (source === `[x][${label}]`) {
+          assert.equal(doc.link(first(doc, NodeType.LINK)).label, label);
+          assert.ok([...doc.children(first(doc, NodeType.LABEL))].length > 1);
+        }
+        if (source === `![${alt}][missing]`) {
+          assert.equal(doc.joinedText(first(doc, NodeType.IMAGE)), alt);
+          assert.ok([...doc.children(first(doc, NodeType.IMAGE))].length > 1);
+        }
+      }
+    }
+  } finally {
+    if (original) Object.defineProperty(globalThis, 'document', original);
+    else delete globalThis.document;
+  }
+});
+
 test('brace slices retain whitespace, escapes, entities, UTF-8 offsets and empty positions on copied runs', () => {
   // The multiline link forces the joined-copy path inside a blockquote.
   const source = '> [a\n> b](/u) {  世界 **é** \\} &amp; `}` {n}  } {} tail\n';

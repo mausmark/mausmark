@@ -50,7 +50,7 @@ export function renderToDom(doc, parent) {
         }
         into.append("]");
         if (style === ReferenceStyle.FULL) {
-            into.append("[" + decodeEntities(label) + "]");
+            into.append("[" + unescapeLink(label) + "]");
         } else if (style === ReferenceStyle.COLLAPSED) {
             into.append("[]");
         }
@@ -140,7 +140,7 @@ export function renderToDom(doc, parent) {
             }
             const a = document.createElement("a");
             a.setAttribute("href", target.url);
-            if (target.title) {
+            if (target.titlePresent) {
                 a.setAttribute("title", target.title);
             }
             children(index, a);
@@ -156,7 +156,7 @@ export function renderToDom(doc, parent) {
             const img = document.createElement("img");
             img.setAttribute("src", target.url);
             img.setAttribute("alt", plainText(doc, index));
-            if (target.title) {
+            if (target.titlePresent) {
                 img.setAttribute("title", target.title);
             }
             into.append(img);
@@ -213,11 +213,23 @@ function plainText(doc, index) {
     return doc.joinedText(index);
 }
 
+// link().title is '' for both absent and empty titles; the leading field run
+// preserves that distinction. Do not inspect nested content for title fields.
+/** @param {MausmarkDocument} doc @param {number} index */
+function titlePresent(doc, index) {
+    for (let child = index + 1; child < doc.subtreeEnd(index); child = doc.subtreeEnd(child)) {
+        const type = doc.type(child);
+        if (type === NodeType.TITLE) return true;
+        if (type !== NodeType.URL && type !== NodeType.LABEL) break;
+    }
+    return false;
+}
+
 // Reference links arrive unresolved. Definitions can sit anywhere, including
 // inside lists and quotes, so scan every node; the first definition of a label wins.
 /** @param {MausmarkDocument} doc */
 function collectDefinitions(doc) {
-    /** @type {Map<string, {url: string, title: string}>} */
+    /** @type {Map<string, {url: string, title: string, titlePresent: boolean}>} */
     const definitions = new Map();
     for (let index = 0; index < doc.nodeCount; index += 1) {
         if (doc.type(index) !== NodeType.REF_DEF) continue;
@@ -225,7 +237,7 @@ function collectDefinitions(doc) {
         const {label, url, title} = doc.link(index);
         const key = normalizeLabel(label);
         if (!definitions.has(key)) {
-            definitions.set(key, {url, title});
+            definitions.set(key, {url, title, titlePresent: titlePresent(doc, index)});
         }
     }
     return definitions;
@@ -242,7 +254,7 @@ function normalizeLabel(label) {
 /**
  * @param {MausmarkDocument} doc
  * @param {number} index
- * @param {Map<string, {url: string, title: string}>} definitions
+ * @param {Map<string, {url: string, title: string, titlePresent: boolean}>} definitions
  */
 function resolve(doc, index, definitions) {
     const {url, title, label, style} = doc.link(index);
@@ -250,19 +262,19 @@ function resolve(doc, index, definitions) {
     if (style === ReferenceStyle.AUTOLINK_EMAIL) {
         return {
             url: "mailto:" + decodeEntities(url),
-            title: ""
+            title: "", titlePresent: false
         };
     }
     if (style === ReferenceStyle.AUTOLINK_URI) {
         return {
             url: decodeEntities(url),
-            title: ""
+            title: "", titlePresent: false
         };
     }
     if (style === ReferenceStyle.INLINE) {
         return {
             url: unescapeLink(url),
-            title: unescapeLink(title)
+            title: unescapeLink(title), titlePresent: titlePresent(doc, index)
         };
     }
     const definition = definitions.get(normalizeLabel(label));
@@ -270,14 +282,14 @@ function resolve(doc, index, definitions) {
 
     return {
         url: unescapeLink(definition.url),
-        title: unescapeLink(definition.title)
+        title: unescapeLink(definition.title), titlePresent: definition.titlePresent
     };
 }
 
-// Destinations and titles are raw source: drop backslash escapes, decode
-// entities. The browser percent-encodes the URL when it resolves it.
-// WIP — it’s weird to expose this in a tree, it’s likely will change
+// Fields are raw source. This renderer decodes entities before resolving
+// backslash escapes; the browser percent-encodes URLs when it resolves them.
+// Keeping interpretation here leaves the AST lossless for other consumers.
 /** @param {string} text */
 function unescapeLink(text) {
-    return decodeEntities(text.replace(/\\([!-/:-@[-`{-~])/g, "$1"));
+    return decodeEntities(text).replace(/\\([!-/:-@[-`{-~])/g, "$1");
 }

@@ -223,8 +223,9 @@ rounds the close results from both dialects. GB/s uses decimal bytes.
     dialects, not parsed inline content (eight specification differences).
     Three definition-dependent reference-link cases remain unresolved.
 -   Image descriptions retain source markup, escapes and entities. The HTML
-    renderer escapes them for an attribute without interpreting them. Consumers
-    may parse the description separately if they want inline structure.
+    renderer escapes them without interpretation, in alt attributes and in
+    unresolved image-reference text. Consumers may parse the description
+    separately if they want inline structure.
 -   No GFM yet: no tables, strikethrough, task lists or autolink
     literals.
 

@@ -70,11 +70,11 @@ function dom(md, dialect = 0) {
   // A link's parts, off those children. Absent part -> '', which is what every
   // caller tests for. Mirrors render.c's node_link.
   d.link = i => {
-    const r = { url: '', title: '', label: '' };
+    const r = { url: '', title: '', label: '', titlePresent: false };
     for (let j = i + 1; j < d.skip(i); j = d.skip(j)) {
       const t = d.type(j);
       if (t === T.URL) r.url = d.fieldText(j);
-      else if (t === T.TITLE) r.title = d.fieldText(j);
+      else if (t === T.TITLE) { r.title = d.fieldText(j); r.titlePresent = true; }
       else if (t === T.LABEL) r.label = d.fieldText(j);
       else break;
     }
@@ -127,31 +127,32 @@ const unescape = s => {
   }
   return out;
 };
+const referenceLabelText = s => s.replace(/\\([!-/:-@[-`{-~])/g, '$1');
 
 // Resolve a LINK/IMAGE to {url, title}, or null when a reference has no
 // definition (the caller then re-emits the literal source text).
 function resolve(d, i, refs) {
   const style = d.level(i), l = d.link(i);
-  let url = l.url, title = l.title;
-  if (style === REF.AUTOLINK_EMAIL) return { url: 'mailto:' + url, title };
+  let url = l.url, title = l.title, titlePresent = l.titlePresent;
+  if (style === REF.AUTOLINK_EMAIL) return { url: 'mailto:' + url, title, titlePresent };
   // Both autolink spellings carry their own url; only a reference style needs
   // the label lookup (mirrors mm_ref_needs_lookup in parser.h).
   if (style !== REF.INLINE && style !== REF.AUTOLINK_URI) {
     const r = refs.get(l.label.toLowerCase());
     if (!r) return null;
-    url = r.url; title = r.title;
+    url = r.url; title = r.title; titlePresent = r.titlePresent;
   }
-  return { url: unescape(url), title };
+  return { url: unescape(url), title, titlePresent };
 }
 
 // The literal source text of an unresolved reference: the bracketed content plus
 // the style-specific tail (mirrors render.c's render_ref_literal).
 function refLiteral(d, i, out, emitKids) {
-  if (d.type(i) === T.IMAGE) out.push('![' + esc(chunks(d, i), false));
+  if (d.type(i) === T.IMAGE) out.push('![' + escCode(chunks(d, i)).replace(/"/g, '&quot;'));
   else { out.push('['); emitKids(); }
   out.push(']');
   const style = d.level(i);
-  if (style === REF.FULL) out.push('[' + esc(d.link(i).label, false) + ']');
+  if (style === REF.FULL) out.push('[' + esc(referenceLabelText(d.link(i).label), true) + ']');
   else if (style === REF.COLLAPSED) out.push('[]');
 }
 
@@ -196,13 +197,13 @@ function emit(d, i, out, refs, depth = 0) {
       const r = resolve(d, i, refs);
       if (!r) { refLiteral(d, i, out, () => kids(out)); return; }
       out.push('<a href="'+escHref(r.url)+'"');
-      if (r.title.length) out.push(' title="'+esc(r.title,true)+'"');
+      if (r.titlePresent) out.push(' title="'+esc(r.title,true)+'"');
       out.push('>'); kids(out); out.push('</a>'); return; }
     case T.IMAGE: {
       const r = resolve(d, i, refs);
       if (!r) { refLiteral(d, i, out, () => kids(out)); return; }
       out.push('<img src="'+escHref(r.url)+'" alt="'+altChunks(d,i));
-      if (r.title.length) out.push('" title="'+esc(r.title,true));
+      if (r.titlePresent) out.push('" title="'+esc(r.title,true));
       out.push('" />'); return; }
     case T.THEMATIC_BREAK: blkCr(out, depth); out.push('<hr />'); return;
     case T.CODE_BLOCK: { const txt = d.skip(i) > i+1 ? chunks(d,i) : d.txt(i);
@@ -347,5 +348,33 @@ for (const [md, title, label] of [
   const got = link >= 0 && d.link(link);
   if (got && got.title === title && got.label === label) console.log('cm-chunked-inline-fields: PASS');
   else { fail++; console.log('cm-chunked-inline-fields: FAIL', got); }
+}
+for (const dialect of [0, 1]) {
+  for (const [md, want] of [
+    ['[x](/u "")\n', '<p><a href="/u" title="">x</a></p>\n'],
+    ['![x](/u "")\n', '<p><img src="/u" alt="x" title="" /></p>\n'],
+    ['[x][id]\n\n[id]: /u ""\n[id]: /v "later"\n', '<p><a href="/u" title="">x</a></p>\n'],
+    ['![x][id]\n\n[id]: /u ""\n', '<p><img src="/u" alt="x" title="" /></p>\n'],
+    ['[x][id]\n\n[id]: /u\n[id]: /v ""\n', '<p><a href="/u">x</a></p>\n'],
+  ]) {
+    const d = dom(md, dialect), out = [];
+    emit(d, 0, out, referenceTable(d));
+    const native = mmConvert(md, 3, dialect);
+    if (native === want && out.join('') + '\n' === want) console.log(`empty-title dialect=${dialect}: PASS`);
+    else { fail++; console.log(`empty-title dialect=${dialect}: FAIL`, {native, dom: out.join(''), want}); }
+  }
+}
+for (const dialect of [0, 1]) {
+  for (const [md, want] of [
+    ['[*x*][missing\\!]\n', '<p>[<em>x</em>][missing!]</p>\n'],
+    ['![*x* &amp; <b>][missing\\!]\n', '<p>![*x* &amp;amp; &lt;b&gt;][missing!]</p>\n'],
+    ['[x][mis\nsing]\n', '<p>[x][mis\nsing]</p>\n'],
+  ]) {
+    const d = dom(md, dialect), out = [];
+    emit(d, 0, out, referenceTable(d));
+    const native = mmConvert(md, 3, dialect);
+    if (native === want && out.join('') + '\n' === want) console.log(`unresolved-reference dialect=${dialect}: PASS`);
+    else { fail++; console.log(`unresolved-reference dialect=${dialect}: FAIL`, {native, dom: out.join(''), want}); }
+  }
 }
 process.exit(fail ? 1 : 0);

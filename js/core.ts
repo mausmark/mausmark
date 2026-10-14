@@ -2,7 +2,8 @@ import { ABI_VERSION, Dialect, Join, NODE_SIZE, NODE_TYPE_MAX, NodeLayout, NodeT
 import type { ReferenceStyle } from './abi.js';
 export { ABI_VERSION, Dialect, HtmlMode, Join, ListFlags, NODE_SIZE, NODE_TYPE_MAX, NodeLayout, NodeType, ReferenceStyle } from './abi.js';
 
-/** The raw, unresolved fields of a LINK, IMAGE or REF_DEF. An absent field is `''`. */
+/** Raw, unresolved LINK/IMAGE/REF_DEF fields. Absent and empty fields are `''`;
+ * a leading TITLE node distinguishes an explicit empty title from no title. */
 export interface LinkFields {
   /** Destination as written: backslash escapes and entities are not processed. */
   readonly url: string;

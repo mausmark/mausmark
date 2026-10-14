@@ -778,7 +778,7 @@ static void render_child_range(const MmDoc *da, isize first, isize end, Buf *hb,
                     gap = 1;
                 } else if (more.level != MM_JOIN_NONE) {
                     // Any other join is a byte the source does not hold, so the
-                    // chunk cannot join its predecessor's slice -- alt_text has
+                    // chunk cannot join its predecessor's slice -- image_text has
                     // always tested this. Also stops two zero-length join chunks,
                     // which are contiguous by text_off and would merge away.
                     break;
@@ -848,8 +848,9 @@ static void chunk_run(const MmDoc *da, isize i, Buf *hb, const RenderSrc *src, i
 }
 
 // Image descriptions are literal source chunks in both dialects. Escape for
-// the attribute only: do not interpret entities, escapes or inline markup.
-static void alt_text(const MmDoc *da, isize i, isize first, Buf *hb, const RenderSrc *src) {
+// the output context only: do not interpret entities, escapes or inline markup.
+// This serves both alt attributes and the text of unresolved image references.
+static void image_text(const MmDoc *da, isize i, isize first, Buf *hb, const RenderSrc *src, int quote) {
     for (isize j = first, end = ND(da, i).skip; j < end;) {
         MmNode nd = ND(da, j);
         if (nd.level == MM_JOIN_SPACE) buf_byte(hb, ' ');
@@ -868,7 +869,7 @@ static void alt_text(const MmDoc *da, isize i, isize first, Buf *hb, const Rende
         String text = {0};
         if ((isize)off + len <= src->len)
             text = (String){(u8 *)src->base + off, len};
-        html_escape(hb, text, src, 1, 0);
+        html_escape(hb, text, src, quote, 0);
         j = next;
     }
 }
@@ -881,8 +882,10 @@ static void render_ref_literal(const MmDoc *da, isize i, Buf *hb, MmHtmlMode mod
     LinkData ld = node_link(da, i, &content);
     // An unresolved reference is ordinary source text, not an attribute.
     // Image descriptions remain literal chunks; link labels have inline children.
-    buf_write(hb, ND(da, i).type == MM_NODE_IMAGE ? S("![") : S("["));
-    render_link_children(da, i, content, hb, mode, src, depth);
+    int image = ND(da, i).type == MM_NODE_IMAGE;
+    buf_write(hb, image ? S("![") : S("["));
+    if (image) image_text(da, i, content, hb, src, !!(mode & MM_HTML_COMMONMARK));
+    else render_link_children(da, i, content, hb, mode, src, depth);
     buf_byte(hb, ']');
     if (ND(da, i).level == MM_REF_FULL) {
         buf_byte(hb, '[');
@@ -1070,7 +1073,7 @@ static void render_node(const MmDoc *da, isize i, Buf *hb, MmHtmlMode mode, cons
             if (cm) html_escape_destination_cm(hb, ld.url, src, 0); // never an autolink
             else html_escape_destination(hb, ld.url, src);
             buf_write(hb, S("\" alt=\""));
-            alt_text(da, i, content, hb, src);
+            image_text(da, i, content, hb, src, 1);
             if (ld.title.data) {
                 buf_write(hb, S("\" title=\""));
                 html_escape_title(hb, ld.title, src, cm);

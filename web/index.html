@@ -113,14 +113,13 @@ function parse(md) {
   // One past the leading link-field children: where content children begin.
   // Mirrors render.c's link_fields_end.
   d.fieldsEnd = i => { let j = i + 1; while (j < d.skip(i) && isField(d.type(j))) j = d.skip(j); return j; };
-  // A link's parts, off those children. An absent part comes back '', which is
-  // what every caller tests for. Mirrors render.c's node_link.
+  // Raw fields plus title presence: an empty TITLE differs from no TITLE.
   d.link = i => {
-    const r = { url: '', title: '', label: '' };
+    const r = { url: '', title: '', label: '', titlePresent: false };
     for (let j = i + 1; j < d.skip(i); j = d.skip(j)) {
       const t = d.type(j);
       if (t === T.URL) r.url = d.fieldText(j);
-      else if (t === T.TITLE) r.title = d.fieldText(j);
+      else if (t === T.TITLE) { r.title = d.fieldText(j); r.titlePresent = true; }
       else if (t === T.LABEL) r.label = d.fieldText(j);
       else break;
     }
@@ -130,7 +129,7 @@ function parse(md) {
   return d;
 }
 
-// Backslash unescaping for a destination/title (render.c destination_unescape).
+// Backslash unescaping for a Markdown destination/title.
 const ESCAPEE = new Set([...`\\\`*_{}[]()#+-.!`]);
 function unescapeDest(s) {
   if (!s.includes('\\')) return s;
@@ -141,21 +140,22 @@ function unescapeDest(s) {
   }
   return out;
 }
+const referenceLabelText = s => semanticText(s).replace(/\\([!-/:-@[-`{-~])/g, '$1');
 
-// Resolve a LINK/IMAGE to {url, title}, or null if a reference has no definition
+// Resolve to {url, title, titlePresent}, or null for an undefined reference
 // (the caller then re-emits the literal source text).
 function resolveLink(d, i) {
   const style = d.level(i), l = d.link(i);
-  let url = l.url, title = l.title;
-  if (style === REF.AUTOLINK_EMAIL) return { url: 'mailto:' + url, title };
+  let url = l.url, title = l.title, titlePresent = l.titlePresent;
+  if (style === REF.AUTOLINK_EMAIL) return { url: 'mailto:' + url, title, titlePresent };
   // Both autolink spellings carry their own url; only a reference style needs
   // the label lookup (mirrors mm_ref_needs_lookup in parser.h).
   if (style !== REF.INLINE && style !== REF.AUTOLINK_URI) {
     const r = d.refs.get(l.label.toLowerCase());
     if (!r) return null;
-    url = r.url; title = r.title;
+    url = r.url; title = r.title; titlePresent = r.titlePresent;
   }
-  return { url: unescapeDest(url), title };
+  return { url: unescapeDest(url), title, titlePresent };
 }
 
 // Decode a slice column entry (ptr/len) to a string. Re-fetch the buffer view
@@ -255,14 +255,14 @@ function build(d, i, parent) {
       if (!r) { // unresolved reference: re-emit the literal source text
         parent.append('['); children(d, i, parent); parent.append(']');
         const style = d.level(i);
-        if (style === REF.FULL) parent.append('[' + semanticText(d.link(i).label) + ']');
+        if (style === REF.FULL) parent.append('[' + referenceLabelText(d.link(i).label) + ']');
         else if (style === REF.COLLAPSED) parent.append('[]');
         return;
       }
       const a = document.createElement('a');
       a.dataset.nodeIndex = i;
       a.setAttribute('href', semanticText(r.url));
-      if (r.title.length) a.setAttribute('title', semanticText(r.title));
+      if (r.titlePresent) a.setAttribute('title', semanticText(r.title));
       children(d, i, a);
       parent.appendChild(a);
       return;
@@ -274,7 +274,7 @@ function build(d, i, parent) {
       if (!r) {
         let lit = '![' + alt + ']';
         const style = d.level(i);
-        if (style === REF.FULL) lit += '[' + semanticText(d.link(i).label) + ']';
+        if (style === REF.FULL) lit += '[' + referenceLabelText(d.link(i).label) + ']';
         else if (style === REF.COLLAPSED) lit += '[]';
         parent.append(lit);
         return;
@@ -283,7 +283,7 @@ function build(d, i, parent) {
       img.dataset.nodeIndex = i;
       img.setAttribute('src', semanticText(r.url));
       img.setAttribute('alt', alt);
-      if (r.title.length) img.setAttribute('title', semanticText(r.title));
+      if (r.titlePresent) img.setAttribute('title', semanticText(r.title));
       parent.appendChild(img);
       return;
     }

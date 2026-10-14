@@ -2436,6 +2436,19 @@ TEST(undef_shortcut_ref_html) { return check_html("see [x] now", "<p>see [x] now
 TEST(undef_full_ref_html)     { return check_html("see [a][b] now", "<p>see [a][b] now</p>"); }
 TEST(undef_collapsed_ref_html){ return check_html("see [a][] now", "<p>see [a][] now</p>"); }
 
+TEST(unresolved_reference_text_and_literal_image_chunks) {
+    if (check_commonmark("[*x*][missing\\!]\n", "<p>[<em>x</em>][missing!]</p>\n")) return 1;
+    if (check_commonmark("[x][missing&#92;!]\n", "<p>[x][missing!]</p>\n")) return 1;
+    if (check_commonmark("![*x* &amp; <b>][missing\\!]\n",
+        "<p>![*x* &amp;amp; &lt;b&gt;][missing!]</p>\n")) return 1;
+    if (check_commonmark("> [x][mis\n> sing]\n",
+        "<blockquote>\n<p>[x][mis\nsing]</p>\n</blockquote>\n")) return 1;
+    if (check_commonmark("> ![a\n> *b* &amp;][missing]\n",
+        "<blockquote>\n<p>![a\n*b* &amp;amp;][missing]</p>\n</blockquote>\n")) return 1;
+    return check_html("![*x* &amp; <b>][missing]",
+        "<p>![*x* &amp;amp; &lt;b&gt;][missing]</p>");
+}
+
 TEST(inner_explicit_ref_precedes_outer_ref) {
     const char *in = "[foo *bar [baz][ref]*][ref]\n\n[ref]: /uri\n";
     const char *html = "<p>[foo <em>bar <a href=\"/uri\">baz</a></em>]<a href=\"/uri\">ref</a></p>";
@@ -5328,6 +5341,7 @@ int run_all_tests(void) {
     failed += test_format_and_dump_failure_scopes_preserve_caches();
     failed += test_dump_without_definitions_needs_no_sorting_scratch();
     failed += test_inner_explicit_ref_precedes_outer_ref();
+    failed += test_unresolved_reference_text_and_literal_image_chunks();
     failed += test_inner_ref_inert_inside_code_html_or_image();
     failed += test_nested_shortcut_label();
     failed += test_p7_ref_fields_source_backed();
