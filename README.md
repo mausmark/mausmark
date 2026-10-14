@@ -242,5 +242,6 @@ MIT.
 
 ## License
 
-MIT. See [LICENSE](LICENSE). Unicode classification data carries the
-notice in [UNICODE-LICENSE.txt](UNICODE-LICENSE.txt).
+MIT. See [LICENSE](LICENSE). Unicode data carries the notice in
+[UNICODE-LICENSE.txt](UNICODE-LICENSE.txt); HTML entity data carries the
+notice in [HTML-LICENSE.txt](HTML-LICENSE.txt).
