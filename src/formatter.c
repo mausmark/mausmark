@@ -1,6 +1,17 @@
-// Canonical Markdown output from the shared flat document.
+// Canonical Markdown consumer. Unity roots provide base.h + parser.h +
+// document.c; neither parser.c nor another renderer is required.
 #ifndef MM_FORMAT_C
 #define MM_FORMAT_C
+
+// Canonical Markdown output policy, not the input parser's selected dialect.
+static inline b32 fmt_escapee(u8 c) {
+    static const u8 escapee[256] = {
+        ['\\'] = 1, ['`'] = 1, ['*'] = 1, ['_'] = 1, ['{'] = 1, ['}'] = 1,
+        ['['] = 1, [']'] = 1, ['('] = 1, [')'] = 1, ['#'] = 1, ['+'] = 1,
+        ['-'] = 1, ['.'] = 1, ['!'] = 1,
+    };
+    return escapee[c] != 0;
+}
 
 // =============================================================================
 // Canonical format -- one spelling per element, whatever the source wrote.
@@ -147,7 +158,7 @@ static int fmt_url_needs_angle(String u) {
     for (isize i = 0; i < u.len; i += 1) {
         u8 c = u.data[i];
         if (c == ' ' || c == '\t') return 1;
-        if (c == '\\' && i + 1 < u.len && is_escapee(u.data[i + 1])) { i += 1; continue; }
+        if (c == '\\' && i + 1 < u.len && fmt_escapee(u.data[i + 1])) { i += 1; continue; }
         if (c == '(') depth += 1;
         else if (c == ')' && --depth < 0) return 1;
     }

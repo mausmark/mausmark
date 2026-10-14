@@ -1,9 +1,9 @@
 // =============================================================================
 // Base Layer: types, memory (arena), sized strings, output sink.
-// Header-only; everything is `static inline` so it is safe to include from
-// multiple translation units (unity core + hosted test) with no duplicate
-// symbols and no -Wunused-function noise.
-// Freestanding-safe: depends only on <stdint.h> and <stddef.h>.
+// Header-only; helpers are internal (normally static inline), safe to include
+// from multiple unity roots without duplicate symbols or unused-function noise.
+// Freestanding-safe: standard integer/size headers and compiler SIMD intrinsics.
+// No document, grammar, renderer, or OS dependencies.
 // =============================================================================
 #ifndef MM_BASE_H
 #define MM_BASE_H
@@ -239,6 +239,41 @@ static inline b32 str_eq_ascii_ci(String a, String b) {
     for (isize i = 0; i < a.len; i += 1)
         if (ascii_lower(a.data[i]) != ascii_lower(b.data[i])) return 0;
     return 1;
+}
+
+// -----------------------------------------------------------------------------
+// Bounded byte search shared by producers and consumers. Return e if absent.
+// Callers supply 0 <= i <= e; no reads outside [i, e).
+// -----------------------------------------------------------------------------
+// Keep ordinary static inlining heuristics; an inline hint grows the WASM parser.
+// Some unity roots use base.h without a byte scanner.
+static __attribute__((unused)) isize find_any4(const u8 *d, isize i, isize e, u8 c0, u8 c1, u8 c2, u8 c3) {
+#if defined(__aarch64__)
+    uint8x16_t v0 = vdupq_n_u8(c0), v1 = vdupq_n_u8(c1);
+    uint8x16_t v2 = vdupq_n_u8(c2), v3 = vdupq_n_u8(c3);
+    for (; i + 16 <= e; i += 16) {
+        uint8x16_t x = vld1q_u8(d + i);
+        uint8x16_t m = vorrq_u8(vorrq_u8(vceqq_u8(x, v0), vceqq_u8(x, v1)),
+                                vorrq_u8(vceqq_u8(x, v2), vceqq_u8(x, v3)));
+        u64 bm = neon_nonzero_mask(m);
+        if (bm) return i + (__builtin_ctzll(bm) >> 2);
+    }
+#elif defined(__wasm_simd128__)
+    v128_t v0 = wasm_i8x16_splat(c0), v1 = wasm_i8x16_splat(c1);
+    v128_t v2 = wasm_i8x16_splat(c2), v3 = wasm_i8x16_splat(c3);
+    for (; i + 16 <= e; i += 16) {
+        v128_t x = wasm_v128_load(d + i);
+        v128_t m = wasm_v128_or(wasm_v128_or(wasm_i8x16_eq(x, v0), wasm_i8x16_eq(x, v1)),
+                                wasm_v128_or(wasm_i8x16_eq(x, v2), wasm_i8x16_eq(x, v3)));
+        u32 bm = (u32)(u16)wasm_i8x16_bitmask(m);
+        if (bm) return i + __builtin_ctz(bm);
+    }
+#endif
+    for (; i < e; i += 1) {
+        u8 c = d[i];
+        if (c == c0 || c == c1 || c == c2 || c == c3) return i;
+    }
+    return e;
 }
 
 // -----------------------------------------------------------------------------

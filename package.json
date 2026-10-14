@@ -33,11 +33,12 @@
     "check:wasm-size": "node test/wasm_size.mjs",
     "test:package": "node --test test/npm-package.test.mjs test/wasm-size.test.mjs test/source-retention.test.mjs test/test-registration.test.mjs test/reference-matching.test.mjs",
     "test:types": "tsc -p tsconfig.test.json --noEmit && tsc -p tsconfig.references.json",
+    "test:layers": "node --test test/layers.test.mjs",
     "check:unicode": "node tools/unicode.mjs --check && node tools/case-fold.mjs --check",
     "test:unicode": "node --test test/unicode.test.mjs test/case-fold.test.mjs",
     "check:entities": "node tools/entities.mjs --check",
     "test:entities": "node --test test/entities.test.mjs",
-    "test": "npm run build && npm run check:wasm-size && npm run test:package && npm run test:types",
+    "test": "npm run test:layers && npm run build && npm run check:wasm-size && npm run test:package && npm run test:types",
     "prepack": "npm test"
   },
   "engines": {

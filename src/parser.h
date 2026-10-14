@@ -1,6 +1,10 @@
 #ifndef MM_PARSER_H
 #define MM_PARSER_H
 
+// Shared document/API contract, using base.h types supplied by the unity root.
+// Implementations live in parser.c, document.c and independent consumers;
+// declarations here do not require including all of those implementations.
+
 #include "abi.h"
 
 // =============================================================================

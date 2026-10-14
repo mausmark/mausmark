@@ -1,6 +1,7 @@
-// Platform layer: the only file that includes system headers. On macOS these
+// Platform services: depends on base.h + os.h, never parser or consumers.
+// The runtime's only file that includes OS headers. On macOS these
 // resolve to libSystem's syscall wrappers (raw syscalls are unsupported on
-// darwin); no other libc functions are used anywhere in the project.
+// darwin); the freestanding core does not use those wrappers.
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <fcntl.h>

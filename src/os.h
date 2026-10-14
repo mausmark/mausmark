@@ -1,6 +1,9 @@
 #ifndef MM_OS_H
 #define MM_OS_H
 
+// Platform services over base.h types. No document, parser, or renderer types.
+// Unity roots include base.h before this header, then os.c for implementation.
+
 void *os_alloc(isize size);
 void os_free(void *ptr, isize size);
 // Release the physical pages backing [ptr, ptr+size) without unmapping the

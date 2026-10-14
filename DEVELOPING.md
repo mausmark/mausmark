@@ -3,6 +3,57 @@
 Internal development notes for the native C implementation and npm artifact.
 This file is not included in the npm package.
 
+## Source layers and unity composition
+
+Layers describe dependency direction, not separately compiled objects. Every
+artifact remains a unity build: its root includes the implementations it needs,
+and internal helpers stay `static`. Keep the parser in one file; a future
+optional dialect module would remain part of that same translation unit.
+
+| Layer | Owner | Depends on |
+| --- | --- | --- |
+| Foundation | `base.h`: types, byte operations, strings, arenas, output sink | Freestanding/compiler headers only |
+| Document contract | `abi.h`, `parser.h`: wire vocabulary, document layout, API declarations | Foundation |
+| Document operations | `document.c`: traversal, field reconstruction, equality and semantic dump | Contract + foundation |
+| Producer | `parser.c`: source to source-backed flat AST | Document operations + contract + foundation |
+| Consumers | `render.c`, `formatter.c`: HTML and canonical Markdown | Document operations + contract + foundation |
+| Platform services | `os.h`, `os.c`: files, mappings, OS allocation | Foundation only |
+| Adapters/roots | `mausmark.c`, `wasm.c`, JS bindings | The core APIs and platform facilities each artifact needs |
+
+The OS is a side branch, not a prerequisite for parsing or rendering. Core
+functions receive source, arenas and output storage from the caller. The CLI
+chooses allocations and IO; the WASM adapter exposes linear-memory operations,
+and its JS caller owns memory growth and document lifetimes. `codegen.c` is a
+hosted build tool, not a core dependency.
+
+Typical native composition, still one compiler invocation:
+
+```c
+#include "base.h"
+#include "parser.h"
+#include "document.c"
+#include "parser.c"
+#include "formatter.c" // optional independent consumer
+#include "render.c"    // optional independent consumer
+#include "os.h"        // only if this root needs OS services
+#include "os.c"
+```
+
+The parser does not depend on either consumer; consumers do not depend on the
+parser implementation or on one another. Their output escape/reference/entity
+policies remain their own, independent of the input dialect. Generic byte
+primitives belong in `base.h`, not in a producer that consumers must include.
+Document reconstruction has no HTML or formatter policy. Generated standards
+data stay beside their owner: classification is parser data; folding and named
+entities are HTML-renderer data. The public declarations in `parser.h`, including
+the adapter convenience `mm_to_html`, do not change these implementation owners.
+
+`npm run test:layers` links minimal unity roots for the foundation, contract,
+document operations, parser, each consumer independently, and OS services.
+An include allowlist also catches forbidden layer/header dependencies. These
+checks run in `npm test`; compilation/linking catches accidental use of another
+layer's helpers even when the full application unity build would hide it.
+
 ## Native CLI
 
 ```sh

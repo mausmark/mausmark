@@ -11,12 +11,6 @@
 #ifndef MM_PARSER_C
 #define MM_PARSER_C
 
-#if defined(__aarch64__)
-#include <arm_neon.h>
-#elif defined(__wasm_simd128__)
-#include <wasm_simd128.h>
-#endif
-
 // ----------------------------------------------------------------------------
 // Scan + inline helpers: token types, char classes, the special-byte table,
 // the autolink/inline-HTML span scanner, ws/indent scans, and the
@@ -127,12 +121,6 @@ static const u8 g_escapee_cm[256] = {
     ['{'] = 1, ['|'] = 1, ['}'] = 1, ['~'] = 1,
 };
 
-// The Markdown set by name, for the string renderer: mm_render_html's default
-// convention is Markdown.pl's, and it has cm_is_escapee for the other. Output
-// convention is a separate axis from input dialect, so the renderer picks by
-// MmHtmlMode rather than by the parse dialect.
-static inline b32 is_escapee(u8 c) { return g_escapee_md[c] != 0; }
-
 // ASCII punctuation — flanking neighbour class.
 static inline b32 is_ascii_punct(u8 c) {
     return (c >= '!' && c <= '/') || (c >= ':' && c <= '@') ||
@@ -219,7 +207,6 @@ static inline b32 is_special(u8 c) {
 
 // Forward decl: SIMD helper lives with the rest of the scan section below,
 // but scan_angle here (and the link-def parsing further down) want it too.
-static isize find_any4(const u8 *d, isize i, isize e, u8 c0, u8 c1, u8 c2, u8 c3);
 
 // -----------------------------------------------------------------------------
 // The CommonMark 0.31.2 `<...>` grammar (spec 6.5 Autolinks, 6.6 Raw HTML).
@@ -3476,35 +3463,6 @@ static void leaf_sp(const u8 *d, isize nn, u64 *sp) {
 // e: 16B chunks only while a full chunk fits, scalar for the rest (short
 // spans fall straight through to the scalar loop). A single-byte search
 // passes that byte four times, e.g. find_any4(d, i, e, '\n', '\n', '\n', '\n').
-static isize find_any4(const u8 *d, isize i, isize e, u8 c0, u8 c1, u8 c2, u8 c3) {
-#if defined(__aarch64__)
-    uint8x16_t v0 = vdupq_n_u8(c0), v1 = vdupq_n_u8(c1);
-    uint8x16_t v2 = vdupq_n_u8(c2), v3 = vdupq_n_u8(c3);
-    for (; i + 16 <= e; i += 16) {
-        uint8x16_t x = vld1q_u8(d + i);
-        uint8x16_t m = vorrq_u8(vorrq_u8(vceqq_u8(x, v0), vceqq_u8(x, v1)),
-                                vorrq_u8(vceqq_u8(x, v2), vceqq_u8(x, v3)));
-        u64 bm = neon_nonzero_mask(m);
-        if (bm) return i + (__builtin_ctzll(bm) >> 2);
-    }
-#elif defined(__wasm_simd128__)
-    v128_t v0 = wasm_i8x16_splat(c0), v1 = wasm_i8x16_splat(c1);
-    v128_t v2 = wasm_i8x16_splat(c2), v3 = wasm_i8x16_splat(c3);
-    for (; i + 16 <= e; i += 16) {
-        v128_t x = wasm_v128_load(d + i);
-        v128_t m = wasm_v128_or(wasm_v128_or(wasm_i8x16_eq(x, v0), wasm_i8x16_eq(x, v1)),
-                                wasm_v128_or(wasm_i8x16_eq(x, v2), wasm_i8x16_eq(x, v3)));
-        u32 bm = (u32)(u16)wasm_i8x16_bitmask(m);
-        if (bm) return i + __builtin_ctz(bm);
-    }
-#endif
-    for (; i < e; i += 1) {
-        u8 c = d[i];
-        if (c == c0 || c == c1 || c == c2 || c == c3) return i;
-    }
-    return e;
-}
-
 #if defined(__aarch64__)
 // Keep the unconsumed bits of a word across inline-token visits. The native
 // AArch64 path benefits from avoiding repeated bitmap loads and shifts; WASM

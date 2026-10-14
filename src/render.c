@@ -1,8 +1,8 @@
 // =============================================================================
 // HTML rendering over the source-backed flat document.
 //
-// Amalgamation unit: #included into the platform root after document.c and parser.c (one TU
-// per binary), so it sees the document and the base-layer helpers (Buf,
+// Unity consumer: included after base.h + parser.h + document.c, without
+// requiring parser.c or another renderer. It sees base-layer helpers (Buf,
 // String, arena_*, bits_next and the SWAR/NEON scanners).
 // No parsing, no platform decisions: every entry point takes a parsed AST and
 // writes to a caller buffer. Not side-effect free, though — mm_render_html
@@ -282,6 +282,16 @@ static int bytes_cmp(const u8 *a, isize an, const u8 *b, isize bn) {
         if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
     }
     return an == bn ? 0 : (an < bn ? -1 : 1);
+}
+
+// Output convention, deliberately independent of the parser's escape table.
+static inline b32 md_html_escapee(u8 c) {
+    static const u8 escapee[256] = {
+        ['\\'] = 1, ['`'] = 1, ['*'] = 1, ['_'] = 1, ['{'] = 1, ['}'] = 1,
+        ['['] = 1, [']'] = 1, ['('] = 1, [')'] = 1, ['#'] = 1, ['+'] = 1,
+        ['-'] = 1, ['.'] = 1, ['!'] = 1,
+    };
+    return escapee[c] != 0;
 }
 
 static String named_entity(String name) {
@@ -631,7 +641,7 @@ static void html_escape_destination(Buf *hb, String s, const RenderSrc *src) {
     // fresh range, so each does need its own scan.
     isize start = 0;
     for (isize i = 0; i < s.len; i += 1) {
-        if (s.data[i] != '\\' || i + 1 >= s.len || !is_escapee(s.data[i + 1])) continue;
+        if (s.data[i] != '\\' || i + 1 >= s.len || !md_html_escapee(s.data[i + 1])) continue;
         String p = {s.data + start, i - start};
         href_write_at(hb, p, src, href_first_unsafe(p.data, p.len), 1);
         start = ++i;
