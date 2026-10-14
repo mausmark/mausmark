@@ -6,10 +6,10 @@
 // String, arena_*, bits_next and the SWAR/NEON scanners).
 // No parsing, no platform decisions: every entry point takes a parsed AST and
 // writes to a caller buffer. Not side-effect free, though — mm_render_html
-// allocates HTML-only scratch (the escape bitmap, the reference-def list) into
-// the document's parse arena and caches it on the document, so a
-// render can trip that arena's sticky oom and mutates cached state on the tree.
-// TODO: review overall memory usage / arena ownership across parse+render.
+// caches the escape bitmap and reference-def list (including reconstructed
+// fields) in the document arena's tail. Inline-field reconstructions are
+// render-scoped scratch and reclaimed afterward. Failed cache builds roll back;
+// successful caches survive even if the output buffer is too small.
 //
 // Entry point: mm_render_html (AST -> HTML string).
 // =============================================================================
@@ -64,8 +64,9 @@ static LinkRef *collect_refs(MmDoc *doc, Arena *a) {
     for (isize i = 0; i < doc->node_count; i += 1) {
         if (doc->nodes[i].type != MM_NODE_REF_DEF) continue;
         LinkRef *r = arena_alloc_tail(a, (isize)sizeof(LinkRef));
-        if (!r) return head;
+        if (!r) return NULL;
         LinkData ld = node_refdef(doc, i);
+        if (a->oom) return NULL;
         r->id    = ld.label;
         r->url   = ld.url;
         r->title = ld.title;
@@ -846,29 +847,11 @@ static void chunk_run(const MmDoc *da, isize i, Buf *hb, const RenderSrc *src, i
     chunk_run_from(da, i, i + 1, hb, src, cm);
 }
 
-// An image's alt text: every text leaf under the image, markup dropped. That is
-// CommonMark's rule -- alt is the plain-text rendering of the label -- and it is
-// also what the Markdown dialect's literal alt produces, since there the label
-// is a flat run of TEXT chunks and the walk never descends. quote=1 because it
-// lands in an attribute.
-//
-// Two things the walk must not do. A wrapper (emphasis, a code span) is stepped
-// *into*, not over, so its content reaches the attribute; and a nested link or
-// image is entered at node_link's content_out, because its url and title are
-// leading field children that would otherwise be emitted as alt text.
-static void alt_text(const MmDoc *da, isize i, isize first, Buf *hb, const RenderSrc *src, int quote, int cm) {
+// Image descriptions are literal source chunks in both dialects. Escape for
+// the attribute only: do not interpret entities, escapes or inline markup.
+static void alt_text(const MmDoc *da, isize i, isize first, Buf *hb, const RenderSrc *src) {
     for (isize j = first, end = ND(da, i).skip; j < end;) {
         MmNode nd = ND(da, j);
-        if (nd.type != MM_NODE_TEXT && nd.type != MM_NODE_LITERAL_TEXT) {
-            if (nd.type == MM_NODE_LINK || nd.type == MM_NODE_IMAGE) {
-                isize inner = j + 1;
-                node_link(da, j, &inner);
-                j = inner;
-            } else {
-                j += 1;  // descend into the wrapper
-            }
-            continue;
-        }
         if (nd.level == MM_JOIN_SPACE) buf_byte(hb, ' ');
         else if (nd.level == MM_JOIN_NL) buf_byte(hb, '\n');
         u32 off = nd.text_off;
@@ -885,8 +868,7 @@ static void alt_text(const MmDoc *da, isize i, isize first, Buf *hb, const Rende
         String text = {0};
         if ((isize)off + len <= src->len)
             text = (String){(u8 *)src->base + off, len};
-        if (cm && nd.type != MM_NODE_LITERAL_TEXT) html_escape_cm(hb, text, src, quote);
-        else html_escape(hb, text, src, quote, nd.type != MM_NODE_LITERAL_TEXT);
+        html_escape(hb, text, src, 1, 0);
         j = next;
     }
 }
@@ -897,10 +879,8 @@ static void alt_text(const MmDoc *da, isize i, isize first, Buf *hb, const Rende
 static void render_ref_literal(const MmDoc *da, isize i, Buf *hb, MmHtmlMode mode, const RenderSrc *src, int depth) {
     isize content = 0;
     LinkData ld = node_link(da, i, &content);
-    // Both branches render the children, not the alt: this is the source text,
-    // so an image's label keeps the markup that alt_text exists to drop. With an
-    // inline-resolved alt the label can hold a whole nested link, and rendering
-    // it as alt would swallow its brackets (`![[foo]]` -> `![foo]`).
+    // An unresolved reference is ordinary source text, not an attribute.
+    // Image descriptions remain literal chunks; link labels have inline children.
     buf_write(hb, ND(da, i).type == MM_NODE_IMAGE ? S("![") : S("["));
     render_link_children(da, i, content, hb, mode, src, depth);
     buf_byte(hb, ']');
@@ -1090,7 +1070,7 @@ static void render_node(const MmDoc *da, isize i, Buf *hb, MmHtmlMode mode, cons
             if (cm) html_escape_destination_cm(hb, ld.url, src, 0); // never an autolink
             else html_escape_destination(hb, ld.url, src);
             buf_write(hb, S("\" alt=\""));
-            alt_text(da, i, content, hb, src, 1, cm);
+            alt_text(da, i, content, hb, src);
             if (ld.title.data) {
                 buf_write(hb, S("\" title=\""));
                 html_escape_title(hb, ld.title, src, cm);
@@ -1262,32 +1242,32 @@ isize mm_render_html(MmDoc *doc, char *output, isize output_len, MmHtmlMode mode
     Arena *a = doc->arena;
     if (a && a->oom) return -1;
 
-    // Render caches live on the document, built on first use. They come off the
-    // arena's tail, so a failed build rewinds `end`.
-    if (!doc->esc_bits && a && doc->len) {
-        u8 *mark = a->end;
-        doc->esc_bits = esc_bitmap_build(doc->base, doc->len, a);
-        if (a->oom) {
-            // The bitmap is only an optimization; render without it when the
-            // arena has no room for the persistent cache.
-            a->end = mark;
-            a->oom = 0;
-            doc->esc_bits = NULL;
-        }
-    }
     // The reference table is not optional: a document with definitions renders
     // wrong without it (unresolved links), so a build that cannot fit fails the
     // render and leaves the arena untouched, rather than emitting degraded
     // output or rebuilding on every repeat render.
-    if (doc->has_refs && !doc->refs && a) {
+    // Build required state before optional optimizations: the escape bitmap
+    // must not consume the only space available for reference resolution.
+    if (doc->has_refs && !doc->refs) {
+        if (!a) return -1;
         u8 *mark = a->end;
-        int old_oom = a->oom;
-        doc->refs = collect_refs(doc, a);
+        LinkRef *refs = collect_refs(doc, a);
+        if (!refs || a->oom) {
+            a->end = mark;
+            a->oom = 0;
+            return -1;
+        }
+        doc->refs = refs;
+    }
+    // Optional cache: failure leaves its arena space available for field scratch.
+    if (!doc->esc_bits && a && doc->len) {
+        u8 *mark = a->end;
+        const u64 *esc = esc_bitmap_build(doc->base, doc->len, a);
         if (a->oom) {
             a->end = mark;
-            a->oom = old_oom;
-            doc->refs = NULL;
-            return -1;
+            a->oom = 0;
+        } else {
+            doc->esc_bits = esc;
         }
     }
 

@@ -24,7 +24,7 @@
     "build:js": "./build.sh codegen && tsc -p tsconfig.json",
     "build": "npm run clean && npm run build:wasm && npm run build:js",
     "check:wasm-size": "node test/wasm_size.mjs",
-    "test:package": "node --test test/npm-package.test.mjs test/wasm-size.test.mjs test/source-retention.test.mjs",
+    "test:package": "node --test test/npm-package.test.mjs test/wasm-size.test.mjs test/source-retention.test.mjs test/test-registration.test.mjs",
     "test:types": "tsc -p tsconfig.test.json --noEmit",
     "check:unicode": "node tools/unicode.mjs --check",
     "test:unicode": "node --test test/unicode.test.mjs",

@@ -114,18 +114,7 @@ const chunks = (d, i) => {
   for (let j = d.fieldsEnd(i); j < d.skip(i); j = d.skip(j)) t += JOIN[d.level(j)] + d.txt(j);
   return t;
 };
-// Keep escaped '&' out of the ordinary entity-preserving run, including alt
-// attributes: the C renderer must encode it instead of decoding its suffix.
-const altChunks = (d, i) => {
-  let out = '', run = '';
-  for (let j = d.fieldsEnd(i); j < d.skip(i); j = d.skip(j)) {
-    if (d.type(j) === T.LITERAL_TEXT) {
-      out += esc(run, true) + escCode(d.txt(j));
-      run = '';
-    } else run += JOIN[d.level(j)] + d.txt(j);
-  }
-  return out + esc(run, true);
-};
+const altChunks = (d, i) => escCode(chunks(d, i)).replace(/"/g, '&quot;');
 
 // Backslash unescaping for a link destination/title, mirroring render.c's
 // destination_unescape: the flat AST stores the raw source slice.
@@ -314,13 +303,15 @@ for (const [name, md, want] of [
 }
 for (const [name, md, want] of [
   ['cm-escaped-entity', '\\&ouml;', '<p>&amp;ouml;</p>\n'],
-  ['cm-escaped-entity-alt', '![\\&ouml;](/u)', '<p><img src="/u" alt="&amp;ouml;" /></p>\n'],
+  ['cm-escaped-entity-alt', '![\\&ouml;](/u)', '<p><img src="/u" alt="\\&amp;ouml;" /></p>\n'],
 ]) {
   const d = dom(md, 1);
   const out = []; emit(d, 0, out, referenceTable(d));
   const actual = mmConvert(md, 3, 1);
   const raw = [...Array(d.n).keys()].filter(i => d.type(i) === T.LITERAL_TEXT);
-  if (actual === want && out.join('') + '\n' === want && raw.length === 1 && d.txt(raw[0]) === '&')
+  const provenance = name === 'cm-escaped-entity-alt' ? raw.length === 0
+    : raw.length === 1 && d.txt(raw[0]) === '&';
+  if (actual === want && out.join('') + '\n' === want && provenance)
     console.log(`${name}: PASS`);
   else { fail++; console.log(`${name}: FAIL`, { actual, emitted: out.join(''), raw }); }
 }

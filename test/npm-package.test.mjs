@@ -256,6 +256,41 @@ test('multi-line reference fields retain their logical text and source chunks', 
   assert.equal([...document.children(label)].length, 2);
 });
 
+test('image descriptions stay literal in both dialects, including deep bracket nesting', () => {
+  for (const dialect of [Dialect.MARKDOWN, Dialect.COMMONMARK]) {
+    for (const alt of ['*x* `code` [link](/v)', '\\&ouml; <b> "x"',
+      '!['.repeat(256) + 'x' + '](/u)'.repeat(256)]) {
+      const doc = parser.parse(`![${alt}](/outer)`, dialect);
+      const image = first(doc, NodeType.IMAGE);
+      assert.equal(doc.link(image).url, '/outer');
+      assert.equal(doc.joinedText(image), alt);
+      assert.ok([...doc.children(image)].every(i => doc.type(i) === NodeType.TEXT));
+      assert.equal([...Array(doc.nodeCount).keys()].filter(i => doc.type(i) === NodeType.IMAGE).length, 1);
+    }
+    const doc = parser.parse('> ![*a\n> b*](/u)\n', dialect);
+    assert.equal(doc.joinedText(first(doc, NodeType.IMAGE)), '*a\nb*');
+  }
+});
+
+test('long delimiter runs keep the rule-of-three remainder and literal excess outside emphasis', () => {
+  for (const marker of ['*', '_']) {
+    for (const length of [31, 32, 33, 255, 256, 257, 258, 512]) {
+      for (const close of [1, 2]) {
+        const source = 'a.' + marker.repeat(length) + '.b.' + marker.repeat(close) + '.c';
+        const blocked = (length + close) % 3 === 0 && !(length % 3 === 0 && close % 3 === 0);
+        const doc = parser.parse(source, Dialect.COMMONMARK);
+        const emphasis = [...Array(doc.nodeCount).keys()].filter(i =>
+          doc.type(i) === NodeType.EMPH || doc.type(i) === NodeType.STRONG);
+        assert.equal(emphasis.length, blocked ? 0 : 1);
+        if (!blocked) {
+          assert.equal(doc.type(emphasis[0]), close === 1 ? NodeType.EMPH : NodeType.STRONG);
+          assert.equal(doc.joinedText(emphasis[0]), '.b.');
+        }
+      }
+    }
+  }
+});
+
 test('copied inline fields retain multiline values and source chunks', () => {
   for (const marker of ['', '!']) {
     const source = `> ${marker}[x](/u "α\n> β")\n`;

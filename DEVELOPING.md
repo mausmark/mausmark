@@ -41,6 +41,12 @@ and WASM builds regenerate their dependent files before compiling.
 `./build.sh codegen-check` verifies the checked-in files are current; CI checks
 that the build did not change either generated file.
 
+Native tests declared with `TEST(name)` are explicitly registered in
+`run_all_tests()`. Before compiling, `./build.sh test` audits `test/test.c` and
+`test/markdown-syntax.h` with `tools/check-test-registration.awk`, rejecting
+missing, duplicate or unknown registrations. Add any new test-bearing header
+to that invocation too. The audit uses POSIX awk, not Node or Python.
+
 Names follow ownership: `mm_` / `Mm` / `MM_` for project-wide interfaces and
 types, `md_` for original Markdown-specific behavior, `cm_` for CommonMark
 behavior. The demo and equivalence tests import the generated wire vocabulary.
@@ -155,10 +161,16 @@ the shared fixture.
 ## CommonMark scope and known exceptions
 
 `--cm` targets CommonMark 0.31.2 with both its parse dialect and HTML output
-mode. The current exact and normalized result is **649/652**;
-`./build.sh spec --failures` is authoritative. The only failing examples are
-**#523, #569 and #571**, all involving reference-link definedness during inline
-parsing:
+mode, except that image descriptions are literal source chunks in both dialects.
+They are never recursively inline-resolved; HTML attribute escaping does not
+interpret their markup, escapes or entities. A consumer can join the chunks and
+parse the description separately. This is intentional for **#520, #573–577,
+#585 and #589**, including links written inside image descriptions that no longer
+deactivate a surrounding link.
+
+The current exact and normalized result is **641/652**;
+`./build.sh spec --failures` is authoritative. The remaining non-intentional
+failures are **#523, #569 and #571**, involving reference-link definedness:
 
 - `*foo [bar* baz]` (#523): an undefined shortcut must leave the brackets as
   text so emphasis can cross them. Defining `[bar* baz]: /url` later changes

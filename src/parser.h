@@ -60,14 +60,18 @@ isize mm_to_html(String input, char *output, isize output_len, MmHtmlMode mode, 
 // Parse markdown to the flat AST.
 // input: the markdown string. The document keeps no copy of these bytes and
 //        every text field is an offset into them, so `input` must outlive it.
+//        Length must be 0..INT32_MAX-64; a NULL source is valid only at length 0.
 // arena_buf/arena_size: all memory the parse and any later render will use.
 // dialect: which of the two input languages `input` is written in.
 // Returns: the document, or NULL on error.
 MmDoc *mm_parse(String input, void *arena_buf, isize arena_size, MmDialect dialect);
 
-// Render to a caller buffer. Each returns the number of bytes written, or -1 if
-// the output did not fit (output_len too small). Output is NOT NUL-terminated —
-// callers use the returned length.
+// Render to a caller buffer. Returns the number of bytes written, or -1 if
+// the output did not fit or required arena allocations failed. Output is NOT
+// NUL-terminated — callers use the returned length. HTML rendering lazily caches
+// required references before its optional escape bitmap. Failed cache builds
+// roll back; successful caches survive output failure. Temporary field scratch
+// is reclaimed after each render. Rendering mutates document cache state.
 isize mm_render_html(MmDoc *doc, char *output, isize output_len, MmHtmlMode mode);
 
 // Render to canonical Markdown (the `format` command): one spelling per element
@@ -213,6 +217,10 @@ enum {
 //             dialect leaves it empty rather than recording something a
 //             consumer might act on.
 
+// IMAGE content children are literal source-backed TEXT chunks in both dialects,
+// after its leading URL/TITLE/LABEL fields. They are not an inline subtree.
+// Consumers may concatenate them and run a separate parse if desired.
+//
 // Consecutive same-type sibling chunks concatenate back to one logical run, and
 // a consumer should treat them that way rather than as distinct content. They
 // arise two ways: a run longer than text_len's 16 bits, split into byte-

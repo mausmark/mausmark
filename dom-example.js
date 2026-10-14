@@ -206,23 +206,11 @@ function decodeEntities(text) {
     return area.value;
 }
 
-// Alt text is the plain text of an image's content, with markup dropped.
+// Image descriptions are literal source chunks; consumers may parse them
+// separately if their renderer wants inline structure.
 /** @param {MausmarkDocument} doc @param {number} index @returns {string} */
 function plainText(doc, index) {
-    let text = "";
-    for (const child of doc.children(index)) {
-        const type = doc.type(child);
-        if (type === NodeType.TEXT) {
-            text += joinPrefix(doc.level(child)) + decodeEntities(doc.text(child));
-        } else if (type === NodeType.LITERAL_TEXT) {
-            text += doc.text(child);
-        } else if (type === NodeType.CODE_SPAN) {
-            text += doc.joinedText(child);
-        } else {
-            text += plainText(doc, child);
-        }
-    }
-    return text;
+    return doc.joinedText(index);
 }
 
 // Reference links arrive unresolved. Definitions can sit anywhere, including

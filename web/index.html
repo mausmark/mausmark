@@ -180,18 +180,6 @@ function chunkText(d, i) {
   return t;
 }
 
-// Entity decoding must stop at an escaped ampersand even when its suffix is a
-// separate text chunk (e.g. ![\&ouml;](/u)). DOM text/attributes escape it later.
-function semanticChunks(d, i) {
-  let out = '', run = '';
-  for (let j = d.fieldsEnd(i); j < d.skip(i); j = d.skip(j)) {
-    if (d.type(j) === T.LITERAL_TEXT) {
-      out += semanticText(run) + d.txt(j);
-      run = '';
-    } else run += JOIN[d.level(j)] + d.txt(j);
-  }
-  return out + semanticText(run);
-}
 
 // Void elements: an open tag never takes children.
 const VOID = new Set(['area','base','br','col','embed','hr','img','input','link','meta','param','source','track','wbr']);
@@ -281,7 +269,7 @@ function build(d, i, parent) {
     }
     case T.IMAGE: {
       // alt is the concatenation of the chunk children, like CODE_SPAN above.
-      const alt = semanticChunks(d, i);
+      const alt = chunkText(d, i);
       const r = resolveLink(d, i);
       if (!r) {
         let lit = '![' + alt + ']';

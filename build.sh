@@ -108,6 +108,7 @@ case "$cmd" in
         ;;
     test)
         # Test harness: hosted consumer; test.c includes the core + os.c.
+        awk -f tools/check-test-registration.awk test/test.c test/markdown-syntax.h
         $CC $CFLAGS -ffreestanding test/test.c -o mausmark_test
         check_nolibc mausmark_test
         ./mausmark_test

@@ -264,16 +264,16 @@ typedef struct Arena {
 // Returns NULL if buf cannot hold an aligned Arena header plus any payload.
 static inline Arena *arena_init(void *buf, isize size) {
     enum { ARENA_ALIGN = 16 };
+    if (!buf || size <= 0) return NULL;
     uintptr_t raw = (uintptr_t)buf;
-    uintptr_t aligned = (raw + (ARENA_ALIGN - 1)) & ~(uintptr_t)(ARENA_ALIGN - 1);
-    isize pad = (isize)(aligned - raw);
+    isize pad = (isize)(-raw & (uintptr_t)(ARENA_ALIGN - 1));
     // Round the header's size up so base is itself ARENA_ALIGN-aligned: both
     // bump ends align to that boundary, and a tail allocation rounds *down*, so
     // an unaligned base would make the two regions unable to meet exactly.
     isize hdr = ((isize)sizeof(Arena) + (ARENA_ALIGN - 1)) & ~(isize)(ARENA_ALIGN - 1);
-    if (!buf || size < pad + hdr + ARENA_ALIGN) return NULL;
-    Arena *a = (Arena *)aligned;
-    a->base = (u8 *)aligned + hdr;
+    if (size < pad + hdr + ARENA_ALIGN) return NULL;
+    Arena *a = (Arena *)((u8 *)buf + pad);
+    a->base = (u8 *)a + hdr;
     a->ptr  = a->base;
     a->size = size - pad - hdr;
     a->end  = a->base + a->size;
@@ -286,13 +286,15 @@ static inline Arena *arena_init(void *buf, isize size) {
 // contents are whatever the previous parse left. Use arena_alloc unless you
 // overwrite every byte (e.g. a buffer written in full before it is read).
 static inline void *arena_alloc_nozero(Arena *a, isize n) {
-    if (n < 0) return NULL;
+    if (n < 0) { a->oom = 1; return NULL; }
     // Align the bump pointer so every allocation satisfies max alignment.
     enum { ALIGN = 16 };
     uintptr_t cur = (uintptr_t)a->ptr;
-    uintptr_t aligned = (cur + (ALIGN - 1)) & ~(uintptr_t)(ALIGN - 1);
-    isize pad = (isize)(aligned - cur);
-    if (a->ptr + pad + n > a->end) { a->oom = 1; return NULL; } // meets the tail
+    isize pad = (isize)(-cur & (uintptr_t)(ALIGN - 1));
+    isize room = a->end - a->ptr;
+    // Check sizes before forming a pointer: even an unused out-of-buffer
+    // pointer is undefined behavior, and a huge request can wrap its address.
+    if (pad > room || n > room - pad) { a->oom = 1; return NULL; }
     a->ptr += pad;
     void *p = a->ptr;
     a->ptr += n;
@@ -310,7 +312,7 @@ static inline void *arena_alloc(Arena *a, isize n) {
 // base of the block down, so the returned pointer is 16-byte aligned like the
 // head allocator's.
 static inline void *arena_alloc_tail_nozero(Arena *a, isize n) {
-    if (n < 0) return NULL;
+    if (n < 0) { a->oom = 1; return NULL; }
     enum { ALIGN = 16 };
     if (n > a->end - a->ptr) { a->oom = 1; return NULL; } // no room before the head
     uintptr_t aligned = ((uintptr_t)a->end - (uintptr_t)n) & ~(uintptr_t)(ALIGN - 1);
@@ -323,6 +325,21 @@ static inline void *arena_alloc_tail(Arena *a, isize n) {
     void *p = arena_alloc_tail_nozero(a, n);
     if (p) mem_zero(p, n);
     return p;
+}
+
+// Return a sentinel negative size on overflow; the byte allocators reject it
+// and set sticky OOM without moving either bump pointer.
+static inline isize arena_array_size(isize count, isize item_size) {
+    if (count < 0 || item_size < 0 || (item_size && count > PTRDIFF_MAX / item_size)) return -1;
+    return count * item_size;
+}
+
+static inline void *arena_alloc_array_nozero(Arena *a, isize count, isize item_size) {
+    return arena_alloc_nozero(a, arena_array_size(count, item_size));
+}
+
+static inline void *arena_alloc_tail_array_nozero(Arena *a, isize count, isize item_size) {
+    return arena_alloc_tail_nozero(a, arena_array_size(count, item_size));
 }
 
 // -----------------------------------------------------------------------------

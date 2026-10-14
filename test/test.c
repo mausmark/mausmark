@@ -190,6 +190,117 @@ TEST(arena_double_ended_exhaustion) {
     return 0;
 }
 
+TEST(arena_invalid_requests_preserve_bounds) {
+    u8 buf[512];
+    Arena *arena = arena_init(buf, sizeof(buf));
+    ASSERT(arena != NULL && arena_alloc_nozero(arena, 1) != NULL);
+    u8 *head = arena->ptr, *tail = arena->end;
+    const isize requests[] = {-1, PTRDIFF_MIN, PTRDIFF_MAX, tail - head + 1};
+    for (isize i = 0; i < countof(requests); i += 1) {
+        arena->oom = 0;
+        ASSERT(arena_alloc(arena, requests[i]) == NULL);
+        ASSERT(arena->oom && arena->ptr == head && arena->end == tail);
+        arena->oom = 0;
+        ASSERT(arena_alloc_tail(arena, requests[i]) == NULL);
+        ASSERT(arena->oom && arena->ptr == head && arena->end == tail);
+    }
+    // Alignment padding counts against remaining capacity, even for a zero-size
+    // request. Failed alignment must not advance either bump pointer.
+    arena->oom = 0;
+    arena->end = head + 14;
+    ASSERT(arena_alloc_nozero(arena, 0) == NULL && arena->oom);
+    ASSERT(arena->ptr == head && arena->end == head + 14);
+    arena->oom = 0;
+    arena->end = head + 16;
+    ASSERT(arena_alloc_nozero(arena, 2) == NULL && arena->oom);
+    ASSERT(arena->ptr == head && arena->end == head + 16);
+    arena->oom = 0;
+    u8 *exact = arena_alloc_nozero(arena, 1);
+    ASSERT(exact == head + 15 && arena->ptr == arena->end && !arena->oom);
+    return 0;
+}
+
+TEST(arena_checked_array_sizes) {
+    ASSERT(arena_array_size(PTRDIFF_MAX, 1) == PTRDIFF_MAX);
+    ASSERT(arena_array_size(0, PTRDIFF_MAX) == 0);
+    ASSERT(arena_array_size(PTRDIFF_MAX, 0) == 0);
+    ASSERT(arena_array_size(PTRDIFF_MAX, 2) == -1);
+    ASSERT(arena_array_size(-1, 1) == -1 && arena_array_size(1, -1) == -1);
+    ASSERT(arena_array_size(PTRDIFF_MAX / 8, 8) == PTRDIFF_MAX / 8 * 8);
+    ASSERT(arena_array_size(PTRDIFF_MAX / 8 + 1, 8) == -1);
+    u8 buf[512];
+    Arena *arena = arena_init(buf, sizeof(buf));
+    ASSERT(arena != NULL);
+    u8 *head = arena->ptr, *tail = arena->end;
+    ASSERT(arena_alloc_array_nozero(arena, PTRDIFF_MAX, 2) == NULL);
+    ASSERT(arena->oom && arena->ptr == head && arena->end == tail);
+    arena->oom = 0;
+    ASSERT(arena_alloc_tail_array_nozero(arena, PTRDIFF_MAX, 2) == NULL);
+    ASSERT(arena->oom && arena->ptr == head && arena->end == tail);
+    arena->oom = 0;
+    ASSERT(arena_alloc_array_nozero(arena, 3, 7) == head && !arena->oom);
+    ASSERT(arena->ptr == head + 21);
+    ASSERT(arena_alloc_tail_array_nozero(arena, 3, 7) != NULL && !arena->oom);
+    return 0;
+}
+
+TEST(node_count_representation_limit) {
+    u8 buf[512];
+    Arena *arena = arena_init(buf, sizeof(buf));
+    ASSERT(arena != NULL);
+    Emit emit = {.a = arena, .n = INT32_MAX - 1};
+    u8 *head = arena->ptr, *tail = arena->end;
+    ASSERT(reserve_nodes(&emit, 2) == NULL && arena->oom);
+    ASSERT(emit.n == INT32_MAX - 1 && arena->ptr == head && arena->end == tail);
+    arena->oom = 0;
+    MmNode *last = node_create(&emit, MM_NODE_TEXT);
+    ASSERT(last != NULL && last->skip == INT32_MAX && emit.n == INT32_MAX);
+    head = arena->ptr;
+    ASSERT(emit_one(&emit, S("x"), MM_NODE_TEXT, MM_JOIN_NONE) == NULL && arena->oom);
+    ASSERT(emit.n == INT32_MAX && arena->ptr == head && arena->end == tail);
+    return 0;
+}
+
+TEST(arena_init_alignment_and_small_buffers) {
+    u8 buf[256];
+    ASSERT(arena_init(NULL, 4096) == NULL);
+    ASSERT(arena_init(buf, -1) == NULL);
+    for (isize offset = 0; offset < 16; offset += 1) {
+        for (isize size = 0; size <= 112; size += 1) {
+            for (isize i = 0; i < (isize)sizeof(buf); i += 1) buf[i] = 0xA5;
+            Arena *arena = arena_init(buf + offset, size);
+            for (isize i = 0; i < offset; i += 1) ASSERT(buf[i] == 0xA5);
+            for (isize i = offset + size; i < (isize)sizeof(buf); i += 1) ASSERT(buf[i] == 0xA5);
+            if (!arena) continue;
+            ASSERT(((uintptr_t)arena & 15) == 0 && ((uintptr_t)arena->base & 15) == 0);
+            ASSERT(arena->ptr == arena->base && arena->end == buf + offset + size);
+            ASSERT(arena->size >= 16 && !arena->oom);
+        }
+    }
+    return 0;
+}
+
+TEST(parse_invalid_arena_arguments) {
+    u8 arena[4096];
+    ASSERT(mm_parse(S("text"), NULL, sizeof(arena), MM_DIALECT_MARKDOWN) == NULL);
+    ASSERT(mm_parse(S("text"), arena, 0, MM_DIALECT_MARKDOWN) == NULL);
+    ASSERT(mm_parse(S("text"), arena, -1, MM_DIALECT_MARKDOWN) == NULL);
+    ASSERT(mm_parse(S("text"), arena, PTRDIFF_MIN, MM_DIALECT_MARKDOWN) == NULL);
+    ASSERT(mm_parse(S("text"), arena, 1, MM_DIALECT_MARKDOWN) == NULL);
+    return 0;
+}
+
+TEST(parse_invalid_source_arguments) {
+    u8 arena[4096];
+    ASSERT(mm_parse((String){NULL, 1}, arena, sizeof(arena), MM_DIALECT_MARKDOWN) == NULL);
+    ASSERT(mm_parse((String){(u8 *)"x", -1}, arena, sizeof(arena), MM_DIALECT_MARKDOWN) == NULL);
+    ASSERT(mm_parse((String){(u8 *)"x", INT32_MAX - 63}, arena, sizeof(arena), MM_DIALECT_MARKDOWN) == NULL);
+    ASSERT(mm_parse((String){(u8 *)"x", PTRDIFF_MAX}, arena, sizeof(arena), MM_DIALECT_MARKDOWN) == NULL);
+    MmDoc *empty = mm_parse((String){0}, arena, sizeof(arena), MM_DIALECT_MARKDOWN);
+    ASSERT(empty != NULL && empty->node_count == 1 && empty->len == 0);
+    return 0;
+}
+
 // The parse arena's head holds the working node array and nothing else: every
 // other allocation goes to the tail. That is what lets the conversion to MmDoc
 // be a contiguous 1:1 pass, so assert it directly rather than trusting the call
@@ -1058,6 +1169,64 @@ TEST(repeated_render_refs) {
     return 0;
 }
 
+TEST(render_required_cache_precedes_optional_bitmap) {
+    u8 arena[16384];
+    char out[1024];
+    MmDoc *doc = mm_parse(S("[x]\n\n[x]: /u\n"), arena, sizeof(arena), MM_DIALECT_MARKDOWN);
+    ASSERT(doc != NULL);
+    Arena *a = doc->arena;
+    u8 *head = a->ptr;
+    Arena plan = *a;
+    ASSERT(arena_alloc_tail_nozero(&plan, sizeof(LinkRef)) != NULL);
+    a->ptr = plan.end; // enough for required references only, not both caches
+    isize len = mm_render_html(doc, out, sizeof(out), MM_HTML_FRAGMENT);
+    ASSERT(out_eq(out, len, "<p><a href=\"/u\">x</a></p>"));
+    ASSERT(doc->refs != NULL && doc->esc_bits == NULL && !a->oom && a->end == a->ptr);
+    LinkRef *refs = doc->refs;
+    u8 *end = a->end;
+    ASSERT(mm_render_html(doc, out, sizeof(out), MM_HTML_FRAGMENT) == len);
+    ASSERT(a->end == end && doc->refs == refs && doc->esc_bits == NULL && !a->oom);
+    a->ptr = head;
+    ASSERT(mm_render_html(doc, out, sizeof(out), MM_HTML_FRAGMENT) == len);
+    ASSERT(doc->refs == refs && doc->esc_bits != NULL && !a->oom);
+    return 0;
+}
+
+TEST(render_reference_cache_partial_failure_rollback) {
+    const String sources[] = {
+        S("[x] [y]\n\n[x]: /u\n[y]: /v\n"),
+        S("> [a\n> b]: /u \"t\n> s\"\n>\n> [a b]\n"),
+    };
+    for (isize c = 0; c < countof(sources); c += 1) {
+        u8 arena[32768];
+        char one[2048], two[2048];
+        MmDoc *doc = mm_parse(sources[c], arena, sizeof(arena), MM_DIALECT_COMMONMARK);
+        ASSERT(doc != NULL);
+        Arena *a = doc->arena;
+        u8 *head = a->ptr, *end = a->end;
+        Arena plan = *a;
+        ASSERT(arena_alloc_tail_nozero(&plan, sizeof(LinkRef)) != NULL);
+        a->ptr = plan.end;
+        // One record fits; either the second record or reconstructed fields
+        // fail. No partial table or optional bitmap may be published.
+        ASSERT(mm_render_html(doc, one, sizeof(one), MM_HTML_FRAGMENT | MM_HTML_COMMONMARK) == -1);
+        ASSERT(a->end == end && a->ptr == plan.end && !a->oom);
+        ASSERT(doc->refs == NULL && doc->esc_bits == NULL);
+        a->ptr = head;
+        isize len = mm_render_html(doc, one, sizeof(one), MM_HTML_FRAGMENT | MM_HTML_COMMONMARK);
+        ASSERT(len > 0 && doc->refs != NULL && doc->esc_bits != NULL);
+        end = a->end;
+        ASSERT(mm_render_html(doc, two, sizeof(two), MM_HTML_FRAGMENT | MM_HTML_COMMONMARK) == len);
+        ASSERT(a->end == end && !a->oom);
+        ASSERT(str_eq((String){(u8 *)one, len}, (String){(u8 *)two, len}));
+        a->oom = 1;
+        ASSERT(mm_render_html(doc, two, sizeof(two), MM_HTML_FRAGMENT | MM_HTML_COMMONMARK) == -1);
+        ASSERT(a->oom && a->end == end); // do not clear an error predating render
+        a->oom = 0;
+    }
+    return 0;
+}
+
 TEST(repeated_render_chunked_ref_fields) {
     char arena[32768], one[1024], two[1024];
     MmDoc *doc = mm_parse(S("[Foo\n  bar]: /url \"a\nb\"\n\n[Foo bar]\n"),
@@ -1185,7 +1354,7 @@ TEST(cm_escaped_ampersand_provenance) {
     if (check_commonmark("\\&ouml; &ouml; \\&#35; \\&amp;",
                          "<p>&amp;ouml; ö &amp;#35; &amp;amp;</p>\n")) return 1;
     if (check_commonmark("![\\&ouml;](/u) [\\&amp;](/v)",
-                         "<p><img src=\"/u\" alt=\"&amp;ouml;\" /> <a href=\"/v\">&amp;amp;</a></p>\n")) return 1;
+        "<p><img src=\"/u\" alt=\"\\&amp;ouml;\" /> <a href=\"/v\">&amp;amp;</a></p>\n")) return 1;
     if (check_commonmark("`\\&ouml;` \\\\&ouml;",
                          "<p><code>\\&amp;ouml;</code> \\ö</p>\n")) return 1;
     const char *input = "\\&ouml;";
@@ -1255,15 +1424,14 @@ TEST(atx_closing_sequence_cm) {
     return check_commonmark("# foo \\#\n", "<h1>foo #</h1>\n");
 }
 
-TEST(image_alt_inline_cm) {
-    // CommonMark's alt is the plain-text rendering of the label: emphasis and a
-    // nested link contribute their text, their markup and destinations do not.
+TEST(image_alt_literal_cm) {
+    // Intentional CommonMark difference: descriptions retain literal markup.
     if (check_commonmark("![foo *bar*](/u)\n",
-                         "<p><img src=\"/u\" alt=\"foo bar\" /></p>\n")) return 1;
+                         "<p><img src=\"/u\" alt=\"foo *bar*\" /></p>\n")) return 1;
     if (check_commonmark("![foo [bar](/url)](/url2)\n",
-                         "<p><img src=\"/url2\" alt=\"foo bar\" /></p>\n")) return 1;
+                         "<p><img src=\"/url2\" alt=\"foo [bar](/url)\" /></p>\n")) return 1;
     if (check_commonmark("![foo ![bar](/url)](/url2)\n",
-                         "<p><img src=\"/url2\" alt=\"foo bar\" /></p>\n")) return 1;
+                         "<p><img src=\"/url2\" alt=\"foo ![bar](/url)\" /></p>\n")) return 1;
     // An unresolved reference is source text, not alt: the label keeps its
     // markup, including a nested link's brackets.
     if (check_commonmark("![[foo]]\n", "<p>![[foo]]</p>\n")) return 1;
@@ -2733,12 +2901,12 @@ TEST(link_plain_still_works) {
 }
 
 TEST(link_cm_inner_inline_deactivation) {
-    // A formed inner link deactivates the outer opener, even across emphasis or
-    // inside an image alt. An unformable link, a code span, and a raw tag do not.
+    // A formed inner link deactivates the outer opener, even across emphasis.
+    // Literal image descriptions, unformable links, code and raw tags do not.
     if (check_commonmark("[a [b](/u) c](z)\n",
         "<p>[a <a href=\"/u\">b</a> c](z)</p>\n")) return 1;
     if (check_commonmark("[![x [a](u)](v)](z)\n",
-        "<p>[<img src=\"v\" alt=\"x a\" />](z)</p>\n")) return 1;
+        "<p><a href=\"z\"><img src=\"v\" alt=\"x [a](u)\" /></a></p>\n")) return 1;
     if (check_commonmark("[a [b](bad dest) c](z)\n",
         "<p><a href=\"z\">a [b](bad dest) c</a></p>\n")) return 1;
     if (check_commonmark("[a `<b [c](/u)>` c](z)\n",
@@ -2844,7 +3012,7 @@ TEST(copied_inline_empty_field_coordinates) {
     for (isize i = 0; i < doc->node_count; i += 1) {
         const MmNode *node = &doc->nodes[i];
         if (node->type == MM_NODE_URL) {
-            ASSERT(node->text_off == 15 && node->text_len == 0);
+            ASSERT(node->text_len == 0);
             urls += 1;
         }
         if (node->type == MM_NODE_TITLE) {
@@ -2852,7 +3020,7 @@ TEST(copied_inline_empty_field_coordinates) {
             titles += 1;
         }
     }
-    ASSERT(urls == 1 && titles == 1);
+    ASSERT(urls == 0 && titles == 1); // empty URLs have no field node
     return 0;
 }
 
@@ -2882,6 +3050,7 @@ TEST(inline_copy_scratch_allocation_failures) {
         resolve_segs(&emit, paragraph, source, segs, 0, 2, 1, main, scratch,
                      specials, newlines, whitespace, &g_cm_rules);
         ASSERT(main->end == tail && !main->oom);
+        ASSERT(scratch->ptr == scratch->base); // success and failure release the run
         if (stage < 3) {
             ASSERT(scratch->oom && emit.n == 1); // no unsafe fallback emission
         } else {
@@ -2892,6 +3061,185 @@ TEST(inline_copy_scratch_allocation_failures) {
         }
     }
     return 0;
+}
+
+TEST(contained_reference_probe_scratch_scope) {
+    const String sources[] = {S("> [a]: /u \"t\"\n>\n"), S("> [a]: <bad\n>\n")};
+    Container quote = {.kind = C_QUOTE};
+    for (isize s = 0; s < countof(sources); s += 1) {
+        u64 newlines[1] = {0};
+        for (isize i = 0; i < sources[s].len; i += 1)
+            if (sources[s].data[i] == '\n') newlines[0] |= 1ULL << i;
+        for (isize stage = 0; stage < 4; stage += 1) {
+            u8 buf[1024];
+            Arena *scratch = arena_init(buf, sizeof(buf));
+            ASSERT(scratch != NULL);
+            u8 *live = arena_alloc_nozero(scratch, 16);
+            ASSERT(live != NULL);
+            for (isize i = 0; i < 16; i += 1) live[i] = 0xA5;
+            u8 *mark = scratch->ptr;
+            Arena plan = *scratch;
+            u8 *limits[3] = {mark};
+            isize view_bytes = bits_next(newlines, 0, sources[s].len) + 1;
+            ASSERT(arena_alloc_nozero(&plan, view_bytes) != NULL);
+            limits[1] = plan.ptr;
+            ASSERT(arena_alloc_array_nozero(&plan, 1, sizeof(CmRefLine)) != NULL);
+            limits[2] = plan.ptr;
+            scratch->end = limits[stage < 3 ? stage : 2];
+            scratch->oom = stage == 3; // an existing error must survive probing
+            CmRefLocated result = {0};
+            int found = scan_ref_def_contained(sources[s], 0, 2, newlines, &quote, 1,
+                                               scratch, &g_cm_rules, &result);
+            ASSERT(scratch->ptr == mark);
+            ASSERT(scratch->oom == (stage < 2 || stage == 3));
+            ASSERT(found == (stage >= 2 && s == 0));
+            for (isize i = 0; i < 16; i += 1) ASSERT(live[i] == 0xA5);
+            if (found) {
+                ASSERT(result.id.start == 3 && result.id.end == 4);
+                ASSERT(result.url.start == 7 && result.url.end == 9);
+                ASSERT(result.title.start == 11 && result.title.end == 12);
+                ASSERT(result.end == 14);
+            }
+        }
+    }
+    return 0;
+}
+
+TEST(inline_scratch_reused_before_reference_probe) {
+    char source[8192];
+    u8 arena[65536];
+    Buf input = buf_make(source, sizeof(source));
+    buf_write(&input, S("> `"));
+    for (isize i = 0; i < 600; i += 1) buf_byte(&input, 'a');
+    buf_write(&input, S("`\n>\n> [x]: /"));
+    for (isize i = 0; i < 6000; i += 1) buf_byte(&input, 'b');
+    buf_write(&input, S("\n>\n> [x]\n"));
+    ASSERT(!input.overflow);
+    MmDoc *doc = mm_parse((String){(u8 *)source, input.len}, arena, sizeof(arena), MM_DIALECT_COMMONMARK);
+    ASSERT(doc != NULL && doc->has_refs && skip_check(doc, 0));
+    // Overwrite the scratch quarter: the emitted code/definition/link fields
+    // must still be slices of source, not the reclaimed scanner views.
+    mem_zero(arena + sizeof(arena) * 3 / 4, sizeof(arena) / 4);
+    isize code = 0, def = 0;
+    for (isize i = 0; i < doc->node_count; i += 1) {
+        if (doc->nodes[i].type == MM_NODE_CODE_SPAN) {
+            code += 1;
+            String content = node_text(doc, i + 1);
+            ASSERT(content.len == 600 && content.data == (u8 *)source + 3);
+            for (isize k = 0; k < content.len; k += 1) ASSERT(content.data[k] == 'a');
+        }
+        if (doc->nodes[i].type != MM_NODE_REF_DEF) continue;
+        def += 1;
+        LinkData fields = node_refdef(doc, i);
+        ASSERT(fields.url.len == 6001 && fields.url.data[0] == '/' && fields.url.data[6000] == 'b');
+    }
+    ASSERT(code == 1 && def == 1);
+    return 0;
+}
+
+TEST(nested_inline_scratch_lifetime) {
+    String source = S("> [*a\n> b*](/u)\n");
+    String view = S("[*a\nb*](/u)");
+    Seg segs[] = {{2, 3}, {8, 7}};
+    for (isize stage = 0; stage < 3; stage += 1) {
+        u8 main_buf[4096], scratch_buf[4096];
+        Arena *main = arena_init(main_buf, sizeof(main_buf));
+        Arena *scratch = arena_init(scratch_buf, sizeof(scratch_buf));
+        ASSERT(main != NULL && scratch != NULL);
+        u8 *joined = arena_alloc_nozero(scratch, view.len);
+        u64 *specials = arena_alloc_nozero(scratch, (isize)sizeof(u64));
+        isize capacity = 2 * view.len + 2;
+        Token *outer = arena_alloc_nozero(scratch, capacity * (isize)sizeof(Token));
+        ASSERT(joined != NULL && specials != NULL && outer != NULL);
+        mem_copy(joined, view.data, view.len);
+        leaf_sp(joined, view.len, specials);
+        isize count = scan_inline((String){joined, view.len}, 0, view.len, specials,
+                                  outer, 0, 0, g_cm_rules.inline_mask, &g_cm_rules, 0);
+        Token saved[32];
+        ASSERT(count <= countof(saved));
+        mem_copy(saved, outer, count * (isize)sizeof(Token));
+        u64 saved_specials = *specials;
+        u8 *mark = scratch->ptr;
+        Emit emit = {.a = main, .doc = source.data, .doc_len = source.len};
+        MmNode *link = node_create(&emit, MM_NODE_LINK);
+        Parser parser = {0};
+        parser.e = &emit;
+        parser.arena = main;
+        parser.scratch = scratch;
+        parser.dl = &g_cm_rules;
+        parser.doc = source.data;
+        parser.gd = joined;
+        parser.segs = segs;
+        parser.nseg = 2;
+        parser.multiline = 1;
+        parser.brace_depth = 3;
+        if (stage == 0) scratch->end = mark; // nested token allocation fails
+        if (stage == 1) main->end = main->ptr; // child emission fails
+        InlineTokens parent = {joined, view.len, outer, count, view.len, specials};
+        int ok = resolve_link_label(&parser, link, parent, 1, 6, g_cm_rules.inline_mask);
+        ASSERT(ok == (stage == 2));
+        ASSERT(scratch->ptr == mark && parser.no_inner_link == 0 && parser.brace_depth == 3);
+        ASSERT(str_eq((String){joined, view.len}, view) && *specials == saved_specials);
+        for (isize i = 0; i < count; i += 1) {
+            ASSERT(outer[i].off == saved[i].off && outer[i].len == saved[i].len &&
+                   outer[i].kind == saved[i].kind && outer[i].flags == saved[i].flags);
+        }
+        if (stage == 0) ASSERT(scratch->oom && !main->oom && emit.n == 1);
+        if (stage == 1) ASSERT(main->oom && !scratch->oom);
+        if (stage == 2) {
+            node_close(&emit, link);
+            // Overwrite the joined view and tokens before consuming the AST.
+            mem_zero(scratch->base, scratch->ptr - scratch->base);
+            MmDoc doc = {.nodes = (MmNode *)main->base, .node_count = emit.n,
+                         .base = source.data, .len = source.len, .arena = main};
+            char out[256];
+            isize len = mm_render_html(&doc, out, sizeof(out), MM_HTML_FRAGMENT | MM_HTML_COMMONMARK);
+            ASSERT(out_eq(out, len, "<a href=\"\"><em>a\nb</em></a>"));
+        }
+    }
+    return 0;
+}
+
+TEST(emphasis_placeholder_promotion) {
+    u8 main_buf[4096];
+    Arena *arena = arena_init(main_buf, sizeof(main_buf));
+    ASSERT(arena != NULL);
+    String source = S("> *x\n> y*\n");
+    String joined = S("*x\ny*");
+    Seg segs[] = {{2, 2}, {7, 2}};
+    Emit emit = {.a = arena, .doc = source.data, .doc_len = source.len};
+    MmNode *root = node_create(&emit, MM_NODE_DOC);
+    MmNode *emphasis = node_create(&emit, MM_NODE_EMPH);
+    MmNode *text = node_create_text(&emit, str_slice(source, 3, 1));
+    node_close(&emit, emphasis);
+    node_close(&emit, root);
+    ASSERT(root != NULL && emphasis != NULL && text != NULL);
+    Parser parser = {0};
+    parser.e = &emit;
+    parser.arena = arena;
+    parser.doc = source.data;
+    parser.gd = joined.data;
+    parser.segs = segs;
+    parser.nseg = 2;
+    emphasis_to_text(&parser, emphasis, 0, 1);
+    ASSERT(emphasis->type == MM_NODE_TEXT && emphasis->skip == 2);
+    ASSERT(emphasis->text_off == 2 && emphasis->text_len == 1);
+    ASSERT(root->skip == 3 && text->skip == 3 && text->text_off == 3 && text->text_len == 1);
+    // Emptying the consumed outer placeholder is the same promotion, with no
+    // delimiter bytes retained. It must not swallow its former child again.
+    emphasis->type = MM_NODE_EMPH;
+    emphasis->skip = 3;
+    emphasis_to_text(&parser, emphasis, 0, 0);
+    ASSERT(emphasis->type == MM_NODE_TEXT && emphasis->skip == 2 && emphasis->text_len == 0);
+    ASSERT(root->skip == 3 && text->skip == 3 && emit.n == 3);
+    return 0;
+}
+
+TEST(cm_nested_inline_copied_labels) {
+    if (check_commonmark("> [![*a\n> b*](/i)](/u)\n",
+        "<blockquote>\n<p><a href=\"/u\"><img src=\"/i\" alt=\"*a\nb*\" /></a></p>\n</blockquote>\n")) return 1;
+    return check_commonmark("> [*a\n> b*](/u) and [**c**](/v)\n",
+        "<blockquote>\n<p><a href=\"/u\"><em>a\nb</em></a> and <a href=\"/v\"><strong>c</strong></a></p>\n</blockquote>\n");
 }
 
 TEST(cm_reference_definitions_multiline) {
@@ -2964,6 +3312,11 @@ TEST(repeated_render_chunked_inline_fields) {
     isize len = mm_render_html(doc, one, sizeof(one), MM_HTML_COMMONMARK);
     ASSERT(len > 0 && doc->refs != NULL);
     u8 *end = doc->arena->end;
+    LinkRef *cached_refs = doc->refs;
+    const u64 *cached_esc = doc->esc_bits;
+    ASSERT(mm_render_html(doc, two, 1, MM_HTML_COMMONMARK) == -1);
+    ASSERT(doc->arena->end == end && !doc->arena->oom);
+    ASSERT(doc->refs == cached_refs && doc->esc_bits == cached_esc);
     for (isize i = 0; i < 10; i += 1) {
         isize again = mm_render_html(doc, two, sizeof(two), MM_HTML_COMMONMARK);
         ASSERT(again == len && str_eq((String){(u8 *)one, len}, (String){(u8 *)two, again}));
@@ -2981,11 +3334,13 @@ TEST(repeated_render_chunked_inline_fields) {
     ASSERT(mm_render_fmt(doc, two, sizeof(two)) == len && doc->arena->end == end);
     ASSERT(str_eq((String){(u8 *)one, len}, (String){(u8 *)two, len}));
     u8 formatted_arena[65536];
-    MmDoc *formatted = mm_parse((String){(u8 *)one, len}, formatted_arena, sizeof(formatted_arena),
+    char formatted_source[2048];
+    mem_copy(formatted_source, one, len);
+    MmDoc *formatted = mm_parse((String){(u8 *)formatted_source, len}, formatted_arena, sizeof(formatted_arena),
                                 MM_DIALECT_COMMONMARK);
     ASSERT(formatted != NULL);
-    len = mm_render_html(doc, one, sizeof(one), MM_HTML_COMMONMARK);
-    isize formatted_len = mm_render_html(formatted, two, sizeof(two), MM_HTML_COMMONMARK);
+    len = mm_render_html(doc, one, sizeof(one), MM_HTML_FRAGMENT | MM_HTML_COMMONMARK);
+    isize formatted_len = mm_render_html(formatted, two, sizeof(two), MM_HTML_FRAGMENT | MM_HTML_COMMONMARK);
     ASSERT(len > 0 && len == formatted_len &&
            str_eq((String){(u8 *)one, len}, (String){(u8 *)two, formatted_len}));
     len = mm_ast_dump(doc, one, sizeof(one));
@@ -3001,7 +3356,7 @@ TEST(cm_reference_definitions_reject_invalid) {
     if (check_commonmark("[foo\n> bar]: /u\n\n[foo]\n",
         "<p>[foo</p>\n<blockquote>\n<p>bar]: /u</p>\n</blockquote>\n<p>[foo]</p>\n")) return 1;
     if (check_commonmark("[foo]: <bar>(baz)\n\n[foo]\n",
-        "<p>[foo]: &lt;bar&gt;(baz)</p>\n<p>[foo]</p>\n")) return 1;
+        "<p>[foo]: <bar>(baz)</p>\n<p>[foo]</p>\n")) return 1;
     if (check_commonmark("[foo]: /url\n\"title\" ok\n",
         "<p>&quot;title&quot; ok</p>\n")) return 1;
     return check_commonmark("[foo]: /url 'title\n\nwith blank line'\n\n[foo]\n",
@@ -3015,7 +3370,9 @@ TEST(cm_reference_definitions_do_not_loosen_empty_item) {
 
 TEST(link_cm_destination_line_end) {
     if (check_commonmark("[x](foo\nbar)\n", "<p>[x](foo\nbar)</p>\n")) return 1;
-    if (check_commonmark("[x](<foo\nbar>)\n", "<p>[x](&lt;foo\nbar&gt;)</p>\n")) return 1;
+    // Invalid destinations return to ordinary inline parsing; valid HTML tags
+    // remain raw HTML, including a tag whose attributes wrap across lines.
+    if (check_commonmark("[x](<foo\nbar>)\n", "<p>[x](<foo\nbar>)</p>\n")) return 1;
     if (check_commonmark("[x](  /u\n \"t\"  )\n",
         "<p><a href=\"/u\" title=\"t\">x</a></p>\n")) return 1;
     return check_commonmark("[x](foo\n)\n", "<p><a href=\"foo\">x</a></p>\n");
@@ -3036,6 +3393,45 @@ TEST(link_cm_destination_line_end) {
 TEST(emph_rule_of_3_strong_inside_em) {
     return check_html("*foo**bar**baz*",
                       "<p><em>foo<strong>bar</strong>baz</em></p>");
+}
+
+TEST(long_delimiter_run_remainders_and_literal_excess) {
+    const isize lengths[] = {31, 32, 33, 254, 255, 256, 257, 258, 511, 512, 513};
+    const u8 markers[] = {'*', '_'};
+    for (isize m = 0; m < countof(markers); m += 1) {
+        for (isize r = 0; r < countof(lengths); r += 1) {
+            for (isize close = 1; close <= 2; close += 1) {
+                char source[2048], expected[2048], out[2048];
+                Buf input = buf_make(source, sizeof(source));
+                buf_write(&input, S("a."));
+                for (isize i = 0; i < lengths[r]; i += 1) buf_byte(&input, markers[m]);
+                buf_write(&input, S(".b."));
+                for (isize i = 0; i < close; i += 1) buf_byte(&input, markers[m]);
+                buf_write(&input, S(".c\n"));
+                // Punctuation on both sides makes either marker's runs both
+                // opening and closing, so the original run's modulo matters.
+                int blocked = (lengths[r] + close) % 3 == 0 &&
+                              !(lengths[r] % 3 == 0 && close % 3 == 0);
+                for (int dialect = MM_DIALECT_MARKDOWN; dialect <= MM_DIALECT_COMMONMARK; dialect += 1) {
+                    int paired = dialect == MM_DIALECT_COMMONMARK && !blocked;
+                    Buf want = buf_make(expected, sizeof(expected));
+                    buf_write(&want, S("<p>a."));
+                    for (isize i = 0; i < lengths[r] - (paired ? close : 0); i += 1)
+                        buf_byte(&want, markers[m]);
+                    if (paired) buf_write(&want, close == 1 ? S("<em>") : S("<strong>"));
+                    buf_write(&want, S(".b."));
+                    if (paired) buf_write(&want, close == 1 ? S("</em>") : S("</strong>"));
+                    else for (isize i = 0; i < close; i += 1) buf_byte(&want, markers[m]);
+                    buf_write(&want, S(".c</p>\n"));
+                    isize len = mm_to_html((String){(u8 *)source, input.len}, out, sizeof(out),
+                        MM_HTML_FRAGMENT | MM_HTML_COMMONMARK, (MmDialect)dialect);
+                    ASSERT(!input.overflow && !want.overflow);
+                    ASSERT(len == want.len && str_eq((String){(u8 *)out, len}, (String){(u8 *)expected, want.len}));
+                }
+            }
+        }
+    }
+    return 0;
 }
 
 TEST(cm_unicode_flanking) {
@@ -3385,10 +3781,9 @@ TEST(cm_entity_crosses_alt_chunk) {
                            (MmHtmlMode)(MM_HTML_FRAGMENT | MM_HTML_COMMONMARK), MM_DIALECT_MARKDOWN);
     String prefix = S("<p><img src=\"/u\" alt=\"");
     String suffix = S("\" /></p>\n");
-    ASSERT(len == prefix.len + CHUNK_MAX - 1 + 2 + suffix.len);
+    ASSERT(len == prefix.len + CHUNK_MAX - 1 + 10 + suffix.len);
     ASSERT(str_eq((String){(u8 *)g_big_out, prefix.len}, prefix));
-    ASSERT(g_big_out[prefix.len + CHUNK_MAX - 1] == (char)0xC2);
-    ASSERT(g_big_out[prefix.len + CHUNK_MAX] == (char)0xA9);
+    ASSERT(str_eq((String){(u8 *)g_big_out + prefix.len + CHUNK_MAX - 1, 10}, S("&amp;copy;")));
     ASSERT(str_eq((String){(u8 *)g_big_out + len - suffix.len, suffix.len}, suffix));
     return 0;
 }
@@ -4473,6 +4868,12 @@ int run_all_tests(void) {
     failed += test_arena_double_ended();
     failed += test_arena_double_ended_exhaustion();
     failed += test_arena_head_is_nodes_only();
+    failed += test_arena_invalid_requests_preserve_bounds();
+    failed += test_arena_checked_array_sizes();
+    failed += test_node_count_representation_limit();
+    failed += test_arena_init_alignment_and_small_buffers();
+    failed += test_parse_invalid_arena_arguments();
+    failed += test_parse_invalid_source_arguments();
     failed += test_node_skip_is_well_formed();
     failed += test_parser_basic();
     failed += test_html_rendering();
@@ -4495,7 +4896,7 @@ int run_all_tests(void) {
     failed += test_indented_code_blank_keeps_residual_ws();
     failed += test_autolink_destination_backslash_cm();
     failed += test_atx_closing_sequence_cm();
-    failed += test_image_alt_inline_cm();
+    failed += test_image_alt_literal_cm();
     failed += test_image_alt_empty();
     failed += test_strong_emphasis();
     failed += test_html_block();
@@ -4859,6 +5260,35 @@ int run_all_tests(void) {
     failed += test_href_safe_set();
 
     // MmDoc (index-based AST) tests
+    // Existing cases recovered by the registration audit.
+    failed += test_long_delimiter_run_remainders_and_literal_excess();
+    failed += test_repeated_render_chunked_ref_fields();
+    failed += test_render_required_cache_precedes_optional_bitmap();
+    failed += test_render_reference_cache_partial_failure_rollback();
+    failed += test_inner_explicit_ref_precedes_outer_ref();
+    failed += test_inner_ref_inert_inside_code_html_or_image();
+    failed += test_nested_shortcut_label();
+    failed += test_p7_ref_fields_source_backed();
+    failed += test_link_cm_inner_inline_deactivation();
+    failed += test_linked_image_in_both_dialects();
+    failed += test_link_cm_reference_label_escapes();
+    failed += test_cm_reference_definitions_reject_invalid();
+    failed += test_cm_reference_definitions_do_not_loosen_empty_item();
+    failed += test_link_cm_destination_line_end();
+    failed += test_cm_list_content_column_and_tabs();
+    failed += test_cm_list_empty_item_blank_prefix();
+    failed += test_cm_list_blank_ownership();
+    failed += test_inline_segment_source_mapping();
+    failed += test_copied_inline_empty_field_coordinates();
+    failed += test_inline_copy_scratch_allocation_failures();
+    failed += test_contained_reference_probe_scratch_scope();
+    failed += test_inline_scratch_reused_before_reference_probe();
+    failed += test_nested_inline_scratch_lifetime();
+    failed += test_emphasis_placeholder_promotion();
+    failed += test_cm_nested_inline_copied_labels();
+    failed += test_cm_reference_definitions_multiline();
+    failed += test_cm_inline_fields_across_container_seams();
+    failed += test_repeated_render_chunked_inline_fields();
     failed += test_da_simple_doc();
     failed += test_da_links();
     failed += test_da_custom_span();

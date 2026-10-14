@@ -646,8 +646,6 @@ typedef struct {
     u8 list_cm;           // `)` as an ordered delimiter, a 9-digit cap, and a
                           // retained start number -- all CommonMark additions
     u8 indent_cm;         // logical-column container prefixes and tab consumption
-    u8 image_alt_inline;  // an image's alt is inline content resolved into
-                          // children, not a literal slice of the label
     u8 atx_close_cm;      // an ATX closing '#' run must be preceded by
                           // whitespace; Markdown.pl strips any trailing run
     u8 emph_runs_cm;      // delimiter runs of any length, partially consumable,
@@ -678,7 +676,7 @@ static const ParseRules g_cm_rules = {
     .flanking_cm = 1, .fenced_code = 1,
     .angle_cm = 1, .para_interrupt_cm = 1,
     .html_block_cm = 1, .list_cm = 1, .indent_cm = 1,
-    .image_alt_inline = 1, .atx_close_cm = 1, .emph_runs_cm = 1,
+    .atx_close_cm = 1, .emph_runs_cm = 1,
     .code_span_all_sp = 1, .break_backslash = 1, .link_cm = 1,
     .escape_amp_raw = 1,
 };
@@ -720,8 +718,14 @@ static inline isize node_total(const Emit *e) { return e->n; }
 //
 // always_inline on this and the other small per-line helpers: see bits_next in
 // base.h.
+static inline MmNode *reserve_nodes(Emit *e, isize count) {
+    // skip is signed 32-bit, even when the caller's native arena is larger.
+    if (count < 0 || e->n > INT32_MAX - count) { e->a->oom = 1; return NULL; }
+    return arena_alloc_array_nozero(e->a, count, sizeof(MmNode));
+}
+
 static inline __attribute__((always_inline)) MmNode *node_create(Emit *e, MmNodeType type) {
-    MmNode *n = arena_alloc_nozero(e->a, sizeof(MmNode));
+    MmNode *n = reserve_nodes(e, 1);
     if (!n) return NULL;
     e->n += 1;
     *n = (MmNode){.type = (u8)type, .skip = (i32)e->n}; // a leaf
@@ -775,6 +779,7 @@ static void emit_link_field(Emit *e, MmNodeType type, String s, int keep_empty) 
     if (!n) return;
     if (s.len <= CHUNK_MAX) {
         node_set_text(e, n, s);
+        if (s.len == 0) n->text_off = (u32)(s.data - e->doc);
     } else {
         // One field, not sibling URL/TITLE nodes: consumers join its chunks.
         emit_capped(e, s, MM_NODE_TEXT, MM_JOIN_NONE);
@@ -1205,7 +1210,7 @@ static int line_has_close_tag(String line, String name, int anywhere) {
 // can stamp a fact about the slice (see text_aux); NULL when the arena is
 // exhausted, and every other caller ignores the return.
 static inline __attribute__((always_inline)) MmNode *emit_one(Emit *e, String s, u8 type, u8 join) {
-    MmNode *n = arena_alloc_nozero(e->a, sizeof(MmNode));
+    MmNode *n = reserve_nodes(e, 1);
     if (!n) return NULL;
     u32 off = 0; u16 len = 0;
     if (s.data && s.len > 0) {
@@ -1583,10 +1588,14 @@ static int has_inner_inline_link(const u8 *D, const Token *tk, isize n,
             isize endo = (isize)tk[j].off + tk[j].len;
             while (j + 1 < outer_close && (isize)tk[j + 1].off + (isize)tk[j + 1].len <= endo) j += 1;
         } else if (tk[j].kind == (u8)TOK_LINK_OPEN) {
-            // ![ opens an image, not a link. Its label can still hold an
-            // actual inline link, which the remaining scan must examine.
+            // Image descriptions are literal, so their brackets cannot
+            // deactivate a surrounding link.
             if (j > open && tk[j - 1].kind == (u8)TOK_BANG &&
-                tk[j - 1].off + 1 == tk[j].off) continue;
+                tk[j - 1].off + 1 == tk[j].off) {
+                isize close = link_close_match(tk, n, j, end);
+                if (close < outer_close) j = close;
+                continue;
+            }
             isize close = link_close_match(tk, n, j, end);
             if (close >= outer_close) continue;
             isize after = (isize)tk[close].off + 1;
@@ -1616,7 +1625,11 @@ static int has_inner_explicit_ref(const u8 *D, const Token *tk, isize n,
             while (j + 1 < outer_close && (isize)tk[j + 1].off + (isize)tk[j + 1].len <= endo) j += 1;
         } else if (tk[j].kind == (u8)TOK_LINK_OPEN) {
             if (j > open && tk[j - 1].kind == (u8)TOK_BANG &&
-                tk[j - 1].off + 1 == tk[j].off) continue;
+                tk[j - 1].off + 1 == tk[j].off) {
+                isize close = link_close_match(tk, n, j, end);
+                if (close < outer_close) j = close;
+                continue;
+            }
             isize close = link_close_match(tk, n, j, end);
             if (close < outer_close &&
                 has_ref_suffix(D, (isize)tk[close].off + 1, end, dl)) return 1;
@@ -1866,10 +1879,8 @@ static void set_image_alt(Parser *p, String alt) {
 
 // txt_start/txt_end (out, relative to `text`) bound the link-text bytes so the
 // caller can inline-resolve them; 0/0 for an image whose alt stays literal.
-// Under image_alt_inline an image reports its label the same way a link does,
-// so the caller resolves the alt into children and set_image_alt is skipped --
-// CommonMark's alt is the plain-text rendering of the label, which the renderer
-// then derives by walking those children for their text leaves.
+// Image descriptions remain source-backed text in both dialects. A consumer
+// that wants inline structure can parse the description separately.
 static MmNode *parse_link_slice(Parser *p, String text, int *consumed, int *txt_start, int *txt_end,
                               int close_rel) {
     int i = 0;
@@ -1888,8 +1899,7 @@ static MmNode *parse_link_slice(Parser *p, String text, int *consumed, int *txt_
     i = close_rel;
     if (text.data[i] != ']') return NULL;
     String link_text = str_slice(text, text_start, i - text_start);
-    int alt_inline = is_image && p->dl->image_alt_inline;
-    if (!is_image || alt_inline) { *txt_start = text_start; *txt_end = i; } // [text_start, ']')
+    if (!is_image) { *txt_start = text_start; *txt_end = i; } // [text_start, ']')
     i += 1; // consume ']'
 
     int after = i;
@@ -1913,7 +1923,7 @@ static MmNode *parse_link_slice(Parser *p, String text, int *consumed, int *txt_
                 // The field children go first, before any of that content.
                 link->level = collapsed ? MM_REF_COLLAPSED : MM_REF_FULL;
                 emit_inline_link_fields(p, (String){0}, (String){0}, ref_id);
-                if (is_image && !alt_inline) set_image_alt(p, link_text);
+                if (is_image) set_image_alt(p, link_text);
                 *consumed = j + 1;
                 return link;
             }
@@ -1932,7 +1942,7 @@ static MmNode *parse_link_slice(Parser *p, String text, int *consumed, int *txt_
                 // See the note in the reference branch above: field children
                 // first, then the content children the caller resolves.
                 emit_inline_link_fields(p, url, title, (String){0});
-                if (is_image && !alt_inline) set_image_alt(p, link_text);
+                if (is_image) set_image_alt(p, link_text);
                 *consumed = k + 1;
                 return link;
             }
@@ -1961,7 +1971,7 @@ static MmNode *parse_link_slice(Parser *p, String text, int *consumed, int *txt_
     if (link) {
         link->level = MM_REF_SHORTCUT;
         emit_inline_link_fields(p, (String){0}, (String){0}, link_text);
-        if (is_image && !alt_inline) set_image_alt(p, link_text); // see the note above
+        if (is_image) set_image_alt(p, link_text);
         *consumed = i;
         return link;
     }
@@ -2066,7 +2076,7 @@ static void emit_text_lines(Parser *p, const u8 *D, isize ro, isize re) {
             BSTAT(text_cuts, cuts);
             BSTAT(text_cut_bytes, re - ro);
             isize count = cuts + (first > ro ? 1 : 0);
-            MmNode *out = arena_alloc_nozero(e->a, count * (isize)sizeof(MmNode));
+            MmNode *out = reserve_nodes(e, count);
             if (out) {
                 isize at = 0;
                 i32 index = (i32)e->n;
@@ -2293,6 +2303,47 @@ static int brace_span_at(Parser *p, InlineTokens g, isize i, u32 mask,
     return 1;
 }
 
+// Retype an emphasis placeholder as a text leaf, promoting its already-emitted
+// children to following siblings. Preorder stays unchanged; only skip shrinks.
+// len == 0 empties the outer placeholder consumed by a CommonMark strong pair.
+static inline void emphasis_to_text(Parser *p, MmNode *node, u32 off, int len) {
+    if (!node) return;
+    node->type = MM_NODE_TEXT;
+    node->level = MM_JOIN_NONE;
+    String text = len ? p_doc(p, (String){(u8 *)p->gd + off, len}) : (String){0};
+    node_set_text(p->e, node, text);
+    node->skip = (i32)(node_index(p->arena, node) + 1);
+}
+
+static void resolve_tokens(Parser *p, MmNode *out, InlineTokens g, u32 mask);
+
+// Re-tokenize only this label, in the parent's byte store and coordinate system.
+// Its scratch frame starts after the live outer tokens, bitmap and joined view.
+static int resolve_link_label(Parser *p, MmNode *link, InlineTokens parent,
+                              isize start, isize end, u32 mask) {
+    // Link text may contain images but not links. Without a ![ candidate,
+    // brackets can stay plain text. Images never re-tokenize their descriptions.
+    Parser child = *p;
+    child.no_inner_link = 1;
+    isize bang = find_any4(parent.D, start, end, '!', '!', '!', '!');
+    int has_image = 0;
+    while (bang < end) {
+        if (bang + 1 < end && parent.D[bang + 1] == '[') { has_image = 1; break; }
+        bang = find_any4(parent.D, bang + 1, end, '!', '!', '!', '!');
+    }
+    if (!has_image) mask &= ~(u32)IM_LINK;
+    Arena *scratch = p->scratch;
+    u8 *mark = scratch->ptr;
+    Token *tokens = arena_alloc_array_nozero(scratch, end - start + 1, 2 * (isize)sizeof(Token));
+    if (!tokens) return 0; // sticky OOM makes the whole parse fail
+    String store = {(u8 *)parent.D, parent.dlen};
+    isize count = scan_inline(store, start, end - start, parent.sp, tokens, 0, 0, mask, p->dl, 0);
+    InlineTokens label = {parent.D, end, tokens, count, parent.dlen, parent.sp};
+    resolve_tokens(&child, link, label, mask);
+    scratch->ptr = mark;
+    return !scratch->oom && !p->arena->oom;
+}
+
 // Resolve a inline run's token stream into inline children appended to `out`. `out` is
 // the already-created block (paragraph, header, link) the children belong to, so
 // nothing intermediate is allocated: the caller used to pass nothing and get back
@@ -2309,11 +2360,11 @@ static void resolve_tokens(Parser *p, MmNode *out, InlineTokens g, u32 mask) {
     // inline run end never found its closer (a later closer was consumed by a nested
     // pair): rewrite it into literal delimiter text with its children promoted
     // to siblings, matching CommonMark. See the unwind loop below.
-    // `count` is the width this entry consumes (1 em / 2 strong); `runlen` is the
-    // length of the whole delimiter run it came from and `both` whether that run
-    // could open *and* close -- the two inputs the rule-of-3 pairing test needs,
-    // which is not derivable from `count` once a run of 3 has been split in two.
-    struct { MmNode *node; u8 ch; int count; u8 runlen; u8 both; u32 off; } open[EMPH_MAX];
+    // `count` is the width this entry consumes (1 em / 2 strong). The rule of
+    // three needs the original run's length modulo three, not this width; store
+    // that remainder explicitly so runs over 255 cannot truncate it. `both`
+    // records whether the original run could open and close.
+    struct { MmNode *node; u8 ch; int count; u8 run_mod3; u8 both; u32 off; } open[EMPH_MAX];
     int depth = 0;
     // Under emph_runs_cm an opener run pushes one entry per delimiter (count ==
     // 1) instead of the Markdown split into a STRONG of 2 and an EMPH of 1,
@@ -2339,35 +2390,6 @@ static void resolve_tokens(Parser *p, MmNode *out, InlineTokens g, u32 mask) {
     // only moves forward too — track it instead of rescanning from i+1 each time.
     isize seam = 0;
 #define FLUSH() do { if (ro >= 0 && re > ro) emit_text_run(p, D, ro, re); ro = -1; } while (0)
-    // Turn open[k] back into the literal delimiter text it was written as. The
-    // node already sits at the right preorder position and its children already
-    // follow it there, so rewriting it to a TEXT leaf and shortening skip to one
-    // is the whole splice: the former children become its following siblings,
-    // since sibling-stepping is `j = skip[j]`. One node touched, nothing shifted.
-    // Used both when a match discards the openers above it and at inline run end.
-#define EMPH_TO_LITERAL(k) do { \
-        MmNode *em_ = open[k].node; \
-        if (em_) { \
-            em_->type = MM_NODE_TEXT; \
-            em_->level = MM_JOIN_NONE; \
-            node_set_text(p->e, em_, p_doc(p, (String){(u8 *)D + open[k].off, open[k].count})); \
-            em_->skip = (i32)(node_index(p->arena, em_) + 1); \
-        } \
-    } while (0)
-    // The same splice with nothing left behind. A pair of delimiters wants one
-    // STRONG, but emph_runs_cm gave each delimiter its own placeholder node, so
-    // the outer of the pair is emptied while the inner becomes the STRONG. An
-    // empty TEXT leaf writes no bytes; it is the price of placing a run's
-    // unconsumed delimiters (EMPH_TO_LITERAL above) at their own offsets.
-#define EMPH_TO_NOTHING(k) do { \
-        MmNode *em_ = open[k].node; \
-        if (em_) { \
-            em_->type = MM_NODE_TEXT; \
-            em_->level = MM_JOIN_NONE; \
-            node_set_text(p->e, em_, (String){0}); \
-            em_->skip = (i32)(node_index(p->arena, em_) + 1); \
-        } \
-    } while (0)
 #define ADD(O, L) do { \
         isize _o = (O); \
         if (ro >= 0 && _o > re && D[re] == '\\') FLUSH(); \
@@ -2581,38 +2603,7 @@ static void resolve_tokens(Parser *p, MmNode *out, InlineTokens g, u32 mask) {
                         BSTAT(link_plain_bytes, b_off - a_off);
                         emit_text_run(p, D, a_off, b_off);
                     } else {
-                        // A link's text may contain images but cannot contain
-                        // links. Keep the cheap bracket-free mask unless a ![
-                        // occurs; in that case re-lex brackets and suppress only
-                        // link formation in the nested resolver. An image's CM
-                        // alt may itself contain links, so it restores that rule.
-                        u32 child_mask = mask;
-                        int nested_no_link = link->type == (u8)MM_NODE_LINK;
-                        if (nested_no_link) {
-                            isize bang = find_any4(D, a_off, b_off, '!', '!', '!', '!');
-                            int has_image = 0;
-                            while (bang < b_off) {
-                                if (bang + 1 < b_off && D[bang + 1] == '[') { has_image = 1; break; }
-                                bang = find_any4(D, bang + 1, b_off, '!', '!', '!', '!');
-                            }
-                            if (!has_image) child_mask &= ~(u32)IM_LINK;
-                        } else if (!p->dl->image_alt_inline) {
-                            child_mask &= ~(u32)IM_LINK;
-                        }
-                        // Nested tokens live only until this label is resolved.
-                        Arena *sc = p->scratch;
-                        u8 *save = sc->ptr;
-                        Token *lt = arena_alloc_nozero(sc, (2 * (b_off - a_off) + 2) * (isize)sizeof(Token));
-                        if (lt) {
-                            String vv = {(u8 *)D, g.dlen};
-                            isize lc = scan_inline(vv, a_off, b_off - a_off, g.sp, lt, 0, 0, child_mask, p->dl, 0);
-                            InlineTokens gt = {D, b_off, lt, lc, g.dlen, g.sp};
-                            int saved_no_link = p->no_inner_link;
-                            p->no_inner_link = nested_no_link;
-                            resolve_tokens(p, link, gt, child_mask);
-                            p->no_inner_link = saved_no_link;
-                        }
-                        sc->ptr = save;
+                        if (!resolve_link_label(p, link, g, a_off, b_off, mask)) return;
                     }
                 }
                 node_close(p->e, link); // close: link text resolved
@@ -2661,8 +2652,8 @@ static void resolve_tokens(Parser *p, MmNode *out, InlineTokens g, u32 mask) {
                     // vacuous, and the loop stays exactly what it was.
                     if (open[k].ch != c || open[k].count > count) continue;
                     if ((both || open[k].both) &&
-                        (open[k].runlen + count) % 3 == 0 &&
-                        !(open[k].runlen % 3 == 0 && count % 3 == 0)) continue;
+                        (open[k].run_mod3 + count) % 3 == 0 &&
+                        !(open[k].run_mod3 == 0 && count % 3 == 0)) continue;
                     match = k;
                     break;
                 }
@@ -2730,7 +2721,7 @@ static void resolve_tokens(Parser *p, MmNode *out, InlineTokens g, u32 mask) {
                 // the same splice as the inline run-end unwind below.
                 while (depth - 1 > match) {
                     depth -= 1;
-                    EMPH_TO_LITERAL(depth);
+                    emphasis_to_text(p, open[depth].node, open[depth].off, open[depth].count);
                 }
                 int remaining = count;
                 int was_depth = depth;
@@ -2759,7 +2750,7 @@ static void resolve_tokens(Parser *p, MmNode *out, InlineTokens g, u32 mask) {
                             // collecting indices keeps resolve_tokens' stack
                             // frame the size it was -- this is the hottest
                             // function in the parser. A consumed entry never
-                            // reaches EMPH_TO_LITERAL, so its count is free.
+                            // becomes unmatched literal text, so its count is free.
                             open[depth - 2].count = 0;
                             remaining -= 2;
                             depth -= 2;
@@ -2780,7 +2771,8 @@ static void resolve_tokens(Parser *p, MmNode *out, InlineTokens g, u32 mask) {
                     while (was_depth > depth) { // close: matched closer
                         was_depth -= 1;
                         node_close(p->e, open[was_depth].node);
-                        if (open[was_depth].count == 0) EMPH_TO_NOTHING(was_depth);
+                        if (open[was_depth].count == 0)
+                            emphasis_to_text(p, open[was_depth].node, 0, 0);
                     }
                 } else {
                     while (remaining > 0 && depth > 0 && open[depth - 1].ch == c && open[depth - 1].count <= remaining) {
@@ -2805,7 +2797,7 @@ static void resolve_tokens(Parser *p, MmNode *out, InlineTokens g, u32 mask) {
                         open[depth].node = st;
                         open[depth].ch = c;
                         open[depth].count = 2;
-                        open[depth].runlen = (u8)count;
+                        open[depth].run_mod3 = (u8)(count % 3);
                         open[depth].both = (u8)both;
                         open[depth].off = t.off;
                         depth += 1;
@@ -2818,7 +2810,7 @@ static void resolve_tokens(Parser *p, MmNode *out, InlineTokens g, u32 mask) {
                         open[depth].node = em;
                         open[depth].ch = c;
                         open[depth].count = 1;
-                        open[depth].runlen = (u8)count;
+                        open[depth].run_mod3 = (u8)(count % 3);
                         open[depth].both = (u8)both;
                         open[depth].off = t.off;
                         depth += 1;
@@ -2834,14 +2826,17 @@ static void resolve_tokens(Parser *p, MmNode *out, InlineTokens g, u32 mask) {
                 // until a closer decides otherwise. Two properties come out of
                 // this: the run can be consumed a piece at a time, and a piece
                 // that is never consumed becomes literal text at its *own*
-                // offset (EMPH_TO_LITERAL), which is what puts the leftover '*'
+                // offset (emphasis_to_text), which is what puts the leftover '*'
                 // of `**foo*` before the emphasis rather than inside it.
                 int room = EMPH_MAX - depth;
                 int push = count <= room ? count : room;
                 // A run past the stack's depth keeps its leading delimiters as
                 // text: consumption works from the inner end, so those are the
                 // ones that would have gone literal anyway.
-                if (push < count) ADD(t.off, count - push);
+                if (push < count) {
+                    ADD(t.off, count - push);
+                    FLUSH(); // literal excess precedes, not nests inside, placeholders
+                }
                 for (int q = count - push; q < count; q += 1) {
                     MmNode *em = node_create(p->e, MM_NODE_EMPH);
                     if (!em) break;
@@ -2849,7 +2844,7 @@ static void resolve_tokens(Parser *p, MmNode *out, InlineTokens g, u32 mask) {
                     open[depth].node = em;
                     open[depth].ch = c;
                     open[depth].count = 1;
-                    open[depth].runlen = (u8)count;
+                    open[depth].run_mod3 = (u8)(count % 3);
                     open[depth].both = (u8)both;
                     open[depth].off = t.off + (u32)q;
                     depth += 1;
@@ -2885,18 +2880,15 @@ static void resolve_tokens(Parser *p, MmNode *out, InlineTokens g, u32 mask) {
         }
     }
     FLUSH();
-    // Unwrap openers that never closed (innermost first, so each slot still
-    // points into an intact parent). An open node is the last child of its
-    // parent (nothing followed it while it stayed open), so its children's
-    // chain already ends at NULL: replacing the node with its delimiter text
-    // followed by that chain is the whole splice.
+    // Unwrap unmatched openers innermost first. Retyping each placeholder as a
+    // leaf promotes its following preorder descendants; no nodes are moved.
     while (depth > 0) {
         depth -= 1;
-        EMPH_TO_LITERAL(depth);
+        emphasis_to_text(p, open[depth].node, open[depth].off, open[depth].count);
     }
-#undef EMPH_TO_LITERAL
 #undef FLUSH
 #undef ADD
+#undef EMPH_RUNS
 }
 
 
@@ -3113,7 +3105,7 @@ static int scan_ref_def_contained(String doc, isize start, isize first_off, cons
     u8 *mark = scratch->ptr;
     int old_oom = scratch->oom;
     u8 *view = arena_alloc_nozero(scratch, q - start);
-    CmRefLine *lines = arena_alloc_nozero(scratch, count * (isize)sizeof(CmRefLine));
+    CmRefLine *lines = arena_alloc_array_nozero(scratch, count, sizeof(CmRefLine));
     if (!view || !lines) {
         // A valid definition must not silently turn into literal prose just
         // because the transient mapping did not fit. mm_parse reports OOM.
@@ -3366,10 +3358,10 @@ static NlStop scan_nl_stop(String input, Arena *a) {
     isize n = input.len;
     isize words = (n + 63) >> 6;
     if (words == 0) words = 1;
-    r.nl = arena_alloc_tail_nozero(a, words * (isize)sizeof(u64));
-    r.stop = arena_alloc_tail_nozero(a, words * (isize)sizeof(u64));
-    r.sp = arena_alloc_tail_nozero(a, words * (isize)sizeof(u64));
-    r.wsnl = arena_alloc_tail_nozero(a, words * (isize)sizeof(u64));
+    r.nl = arena_alloc_tail_array_nozero(a, words, sizeof(u64));
+    r.stop = arena_alloc_tail_array_nozero(a, words, sizeof(u64));
+    r.sp = arena_alloc_tail_array_nozero(a, words, sizeof(u64));
+    r.wsnl = arena_alloc_tail_array_nozero(a, words, sizeof(u64));
     if (!r.nl || !r.stop || !r.sp || !r.wsnl) { r.nl = NULL; return r; }
     r.words = words;
     const u8 *d = input.data;
@@ -3870,8 +3862,11 @@ static void resolve_segs(Emit *e, MmNode *node, String input, const Seg *segs, i
     }
     isize sum = 0;
     for (isize s = 0; s < nseg; s += 1) sum += segs[s0 + s].len;
-    Arena *sa = scratch ? scratch : a;
-    Token *t = arena_alloc_nozero(sa, (2 * sum + 2 * nseg + 2) * (isize)sizeof(Token));
+    // Tokens, joined bytes and their bitmap live only for this inline run.
+    // All callers supply a separate scratch arena; emitted nodes use `a`.
+    Arena *sa = scratch;
+    u8 *scratch_mark = sa->ptr;
+    Token *t = arena_alloc_array_nozero(sa, sum + nseg + 1, 2 * (isize)sizeof(Token));
     if (!t) return;
 
     isize count = 0;
@@ -3901,9 +3896,9 @@ static void resolve_segs(Emit *e, MmNode *node, String input, const Seg *segs, i
         // The joined store is only a scanner view: all emitted slices map back
         // to input. Keep it with tokens/bitmap in reusable inline scratch.
         u8 *buf = arena_alloc_nozero(sa, total);
-        if (!buf) return;
-        u64 *lsp = arena_alloc_nozero(sa, ((total + 63) >> 6) * (isize)sizeof(u64));
-        if (!lsp) return; // unsafe zero-copy tokens must never be resolved
+        if (!buf) goto inline_done;
+        u64 *lsp = arena_alloc_array_nozero(sa, (total + 63) >> 6, sizeof(u64));
+        if (!lsp) goto inline_done; // unsafe zero-copy tokens must never be resolved
         isize bn = 0;
         for (isize s = 0; s < nseg; s += 1) {
             if (s) buf[bn++] = '\n';
@@ -3973,6 +3968,8 @@ static void resolve_segs(Emit *e, MmNode *node, String input, const Seg *segs, i
     pp.multiline = multiline;
     pp.ws_at_nl = ws_at_nl;
     resolve_tokens(&pp, node, g, dl->inline_mask);
+inline_done:
+    sa->ptr = scratch_mark; // preserve sticky OOM while releasing transient bytes
 }
 
 static inline __attribute__((always_inline)) int atx(String rest, int *level, isize *hs, isize *he, const ParseRules *dl) {
@@ -4289,7 +4286,7 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
     isize lines = 1;
     for (isize w = 0; w < words; w += 1) lines += __builtin_popcountll(nl[w]);
     ParagraphState paragraph = {0};
-    paragraph.segments = arena_alloc_tail_nozero(a, (lines + 1) * (isize)sizeof(Seg));
+    paragraph.segments = arena_alloc_tail_array_nozero(a, lines + 1, sizeof(Seg));
     if (!paragraph.segments) return doc;
 
     Container stk[CONT_MAX];
@@ -4306,7 +4303,6 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
     // following line actually belongs to the block.
     OpenHtmlBlock html = {0};
     b32 indent_cm = dl->indent_cm;
-    void *sb = scratch->ptr;
 
 // Reuse the open paragraph's position in the flat preorder AST. Its inline
 // children have not been emitted yet, so a multi-line source range can become
@@ -4314,7 +4310,6 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
 #define FINISH_PARA(lvl) do { \
     if (paragraph.node) { \
         if (lvl) { paragraph.node->type = MM_NODE_HEADING; paragraph.node->level = (u8)(lvl); } \
-        scratch->ptr = sb; \
         resolve_segs(e, paragraph.node, input, paragraph.segments, paragraph.first, paragraph.count - paragraph.first, 1, \
                      a, scratch, doc_sp, nl, wsnl, dl); \
         node_close(e, paragraph.node); paragraph.node = NULL; \
@@ -4333,7 +4328,7 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
 
     isize pos = 0;
     while (pos < n) {
-        if (a->oom) break;
+        if (a->oom || scratch->oom) break;
         isize le = bits_next(nl, pos, n);
         String line = {(u8 *)d + pos, le - pos};
         isize adv = le < n ? le + 1 : n; // next line start
@@ -5089,7 +5084,6 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                         isize he = le;
                         while (he > abs_cs && (d[he - 1] == ' ' || d[he - 1] == '\t')) he -= 1;
                         Seg s = {(u32)abs_cs, (u32)(he - abs_cs)};
-                        scratch->ptr = sb;
                         resolve_segs(e, h, input, &s, 0, 1, 0, a, scratch, doc_sp, nl, wsnl, dl);
                         node_close(e, h); // close: header inline children done
                     }
@@ -5108,7 +5102,6 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                 if (h) {
                     h->level = (u8)lvl;
                     Seg s = {(u32)(rbase + hs), (u32)(he - hs)};
-                    scratch->ptr = sb;
                     resolve_segs(e, h, input, &s, 0, 1, 0, a, scratch, doc_sp, nl, wsnl, dl);
                     node_close(e, h); // close: header inline children done
                 }
@@ -5253,14 +5246,21 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
 //            bump region could not hold both.
 //
 // Only the main arena's internal head/tail division is dynamic; the 3/4 : 1/4
-// figure is the fixed part, and scratch peak is one leaf's tokens.
+// figure is the fixed part. Inline runs and contained-reference probes reclaim
+// their own scratch frames; peak scratch is one active phase (including any
+// nested label tokens), not the sum of successive phases.
 // ----------------------------------------------------------------------------
 MmDoc *mm_parse(String input, void *arena_buf, isize arena_size, MmDialect dialect) {
+    if (!arena_buf || arena_size <= 0) return NULL;
+    // Signed 32-bit scanner lengths and packed-node counters need representable
+    // source coordinates, plus headroom for bitmap rounding and inline seams.
+    if (input.len < 0 || input.len > INT32_MAX - 64 || (!input.data && input.len)) return NULL;
     isize scratch_size = arena_size / 4;
     isize main_size = arena_size - scratch_size;
     Arena *arena = arena_init(arena_buf, main_size);
+    if (!arena) return NULL;
     Arena *scratch = arena_init((char *)arena_buf + main_size, scratch_size);
-    if (!arena || !scratch) return NULL;
+    if (!scratch) return NULL;
     NlStop ns = scan_nl_stop(input, arena);
     if (!ns.nl) return NULL;
 

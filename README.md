@@ -218,9 +218,13 @@ rounds the close results from both dialects. GB/s uses decimal bytes.
     MiB.
 -   Two input dialects, parsed at the same speed. `Dialect.MARKDOWN`
     (the default) is original Markdown; `Dialect.COMMONMARK` is
-    CommonMark 0.31.2, currently 649/652 (99.5%) of the 0.31.2 spec
-    suite byte-exact. Three definition-dependent reference-link cases
-    remain unresolved.
+    based on CommonMark 0.31.2, currently 641/652 (98.3%) of its spec
+    suite byte-exact. Image descriptions are deliberately literal in both
+    dialects, not parsed inline content (eight specification differences).
+    Three definition-dependent reference-link cases remain unresolved.
+-   Image descriptions retain source markup, escapes and entities. The HTML
+    renderer escapes them for an attribute without interpreting them. Consumers
+    may parse the description separately if they want inline structure.
 -   No GFM yet: no tables, strikethrough, task lists or autolink
     literals.
 
