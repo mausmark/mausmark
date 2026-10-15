@@ -3770,6 +3770,19 @@ static inline int leaf_is_plain(const u8 *d, const u64 *sp, isize lo, isize hi) 
     return 1;
 }
 
+// The complete leaf is one single-backtick code span. No earlier link or HTML
+// opener can own its first backtick. Keep normalization and source-backed chunk
+// emission in the ordinary resolver; only avoid lexing the literal interior.
+static int code_leaf_tokens(String input, const Seg *seg, Token *tokens) {
+    isize lo = seg->off, hi = lo + seg->len;
+    const u8 *d = input.data;
+    if (hi - lo < 3 || d[lo] != '`' || d[lo + 1] == '`' || d[hi - 1] != '`') return 0;
+    if (find_any4(d, lo + 1, hi, '`', '`', '`', '`') != hi - 1) return 0;
+    tokens[0] = (Token){.off = (u32)lo, .len = 1, .kind = (u8)TOK_CODE};
+    tokens[1] = (Token){.off = (u32)(hi - 1), .len = 1, .kind = (u8)TOK_CODE};
+    return 1;
+}
+
 static void resolve_segs(Emit *e, MmNode *node, String input, const Seg *segs, isize s0, isize nseg,
                              int allow_break, Arena *a, Arena *scratch,
                              const u64 *doc_sp, const u64 *nl, const u64 *wsnl,
@@ -3831,11 +3844,16 @@ static void resolve_segs(Emit *e, MmNode *node, String input, const Seg *segs, i
     // All callers supply a separate scratch arena; emitted nodes use `a`.
     Arena *sa = scratch;
     u8 *scratch_mark = sa->ptr;
-    Token *t = arena_alloc_array_nozero(sa, sum + nseg + 1, 2 * (isize)sizeof(Token));
+    // Whole-code leaves need only delimiters. Other leaves keep the general
+    // path's conservative scratch reservation.
+    Token code_tokens[2];
+    int code_leaf = nseg == 1 && (dl->inline_mask & IM_CODE) &&
+                    code_leaf_tokens(input, &segs[s0], code_tokens);
+    Token *t = code_leaf ? code_tokens : arena_alloc_array_nozero(sa, sum + nseg + 1, 2 * (isize)sizeof(Token));
     if (!t) return;
 
-    isize count = 0;
-    for (isize s = 0; s < nseg; s += 1) {
+    isize count = code_leaf ? 2 : 0;
+    for (isize s = 0; !code_leaf && s < nseg; s += 1) {
         const Seg *sg = &segs[s0 + s];
         if (s) {
             const Seg *pr = &segs[s0 + s - 1];
@@ -3848,7 +3866,7 @@ static void resolve_segs(Emit *e, MmNode *node, String input, const Seg *segs, i
     InlineTokens g = {input.data, 0, t, count, input.len, doc_sp};
 
     // Which of the three inline run shapes this leaf took, and what the token array
-    // actually held against the (2*sum + 2*nseg + 2) worst case reserved above.
+    // actually held against the general path's (2*sum + 2*nseg + 2) reservation.
     // The copy path is the expensive one -- a memcpy, a second special-bitmap
     // build and a second scan_inline over the same content -- so its frequency is
     // the thing worth knowing before touching this code.

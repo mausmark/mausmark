@@ -3577,6 +3577,21 @@ TEST(code_span_all_spaces_cm) {
     return check_html("`  `", "<p><code></code></p>");
 }
 
+TEST(code_span_whole_leaf) {
+    // Whole-leaf shortcuts must leave inner Markdown literal and use the same
+    // whitespace, backslash and soft-wrap rules as an embedded code span.
+    if (check_html("`{{arg}} [x](/u) *em* <b>`",
+                   "<p><code>{{arg}} [x](/u) *em* &lt;b&gt;</code></p>")) return 1;
+    if (check_commonmark("`{{arg}} [x](/u) *em* <b>`",
+                         "<p><code>{{arg}} [x](/u) *em* &lt;b&gt;</code></p>\n")) return 1;
+    if (check_html("`a\\`", "<p><code>a\\</code></p>")) return 1;
+    if (check_commonmark("`a\\`", "<p><code>a\\</code></p>\n")) return 1;
+    if (check_html("`a\nb`", "<p><code>a b</code></p>")) return 1;
+    if (check_commonmark("`a\nb`", "<p><code>a b</code></p>\n")) return 1;
+    if (check_html("`a` *b* `c`", "<p><code>a</code> <em>b</em> <code>c</code></p>")) return 1;
+    return check_commonmark("``a`b``", "<p><code>a`b</code></p>\n");
+}
+
 TEST(emph_runs_cm) {
     // CommonMark takes two delimiters at a time from the inner ends of a run,
     // so a run of 3 is strong inside em and a run of 4 is two strongs. The
@@ -5294,6 +5309,7 @@ int run_all_tests(void) {
     failed += test_emph_rule_of_3_parens();
     failed += test_html_block_keeps_own_indent_cm();
     failed += test_code_span_all_spaces_cm();
+    failed += test_code_span_whole_leaf();
     failed += test_emph_runs_cm();
     failed += test_emph_rule_of_3_underscore();
     failed += test_emph_rule_of_3_unpaired_stays_literal();

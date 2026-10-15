@@ -66,6 +66,13 @@ if (files.length === 0) {
 
 let allOk = true;
 const inputs = files.map(f => ({ name: f, bytes: enc.encode(readFileSync(resolve(__dirname, '..', f), 'utf8')) }));
+for (const source of [
+    '`{{arg}} [x](/u) *em* <b>`', '`a\\`', '`a\nb`', '`a` *b* `c`', '``a`b``',
+    '`a'.padEnd(65538, 'a') + '`', '`' + '😀'.repeat(17000) + '`',
+    '[a](/u`x) outside`', '![`a](/u) outside`', '<a title="`">x</a>`',
+]) {
+    inputs.push({ name: `whole-leaf code ${JSON.stringify(source.slice(0, 80))}`, bytes: enc.encode(source) });
+}
 for (const pattern of ['a', '\n', 'a \n> *b* &x; [c](d)\n', '`x`\n\t_é_\n']) {
     const bytes = enc.encode(pattern.repeat(200));
     for (let n = 0; n <= 193; ++n) {
