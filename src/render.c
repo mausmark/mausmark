@@ -861,10 +861,12 @@ static void chunk_run(const MmDoc *da, isize i, Buf *hb, const RenderSrc *src, i
     chunk_run_from(da, i, i + 1, hb, src, cm);
 }
 
-// Image descriptions are literal source chunks in both dialects. Escape for
-// the output context only: do not interpret entities, escapes or inline markup.
-// This serves both alt attributes and the text of unresolved image references.
-static void image_text(const MmDoc *da, isize i, isize first, Buf *hb, const RenderSrc *src, int quote) {
+// An image description is alt text held as a flat chunk run: the literal
+// source in Markdown, the text between the markup in CommonMark (the parser
+// dropped it). Markdown escapes for the output context only. CommonMark gives
+// the chunks the ordinary text rules: TEXT decodes entities, LITERAL_TEXT does
+// not. This serves both alt attributes and the text of unresolved references.
+static void image_text(const MmDoc *da, isize i, isize first, Buf *hb, const RenderSrc *src, int quote, int cm) {
     for (isize j = first, end = ND(da, i).skip; j < end;) {
         MmNode nd = ND(da, j);
         if (nd.level == MM_JOIN_SPACE) buf_byte(hb, ' ');
@@ -874,7 +876,7 @@ static void image_text(const MmDoc *da, isize i, isize first, Buf *hb, const Ren
         isize next = nd.skip;
         while (next < end) {
             MmNode more = ND(da, next);
-            if (more.type != MM_NODE_TEXT || more.skip != next + 1
+            if (more.type != nd.type || more.skip != next + 1
                 || more.level != MM_JOIN_NONE
                 || (isize)more.text_off != (isize)off + len) break;
             len += more.text_len;
@@ -883,7 +885,8 @@ static void image_text(const MmDoc *da, isize i, isize first, Buf *hb, const Ren
         String text = {0};
         if ((isize)off + len <= src->len)
             text = (String){(u8 *)src->base + off, len};
-        html_escape(hb, text, src, quote, 0);
+        if (cm && nd.type == MM_NODE_TEXT) html_escape_cm(hb, text, src, quote);
+        else html_escape(hb, text, src, quote, 0);
         j = next;
     }
 }
@@ -895,10 +898,11 @@ static void render_ref_literal(const MmDoc *da, isize i, Buf *hb, MmHtmlMode mod
     isize content = 0;
     LinkData ld = node_link(da, i, &content);
     // An unresolved reference is ordinary source text, not an attribute.
-    // Image descriptions remain literal chunks; link labels have inline children.
+    // Image descriptions are flat chunks; link labels have inline children.
     int image = ND(da, i).type == MM_NODE_IMAGE;
     buf_write(hb, image ? S("![") : S("["));
-    if (image) image_text(da, i, content, hb, src, !!(mode & MM_HTML_COMMONMARK));
+    int cm = !!(mode & MM_HTML_COMMONMARK);
+    if (image) image_text(da, i, content, hb, src, cm, cm);
     else render_link_children(da, i, content, hb, mode, src, depth);
     buf_byte(hb, ']');
     if (ND(da, i).level == MM_REF_FULL) {
@@ -1087,7 +1091,7 @@ static void render_node(const MmDoc *da, isize i, Buf *hb, MmHtmlMode mode, cons
             if (cm) html_escape_destination_cm(hb, ld.url, src, 0); // never an autolink
             else html_escape_destination(hb, ld.url, src);
             buf_write(hb, S("\" alt=\""));
-            image_text(da, i, content, hb, src, 1);
+            image_text(da, i, content, hb, src, 1, cm);
             if (ld.title.data) {
                 buf_write(hb, S("\" title=\""));
                 html_escape_title(hb, ld.title, src, cm);

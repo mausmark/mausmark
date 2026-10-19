@@ -146,9 +146,12 @@ Parsing describes structure and retains raw field spelling. Reference lookup,
 entity decoding, HTML escaping, and output conventions belong to consumers.
 Input dialect and HTML output convention are independent choices.
 
-Image descriptions are literal source-backed text in **both dialects**, including
-markup, escapes, and entities. HTML only escapes them for the attribute context.
-A consumer wanting inline structure can parse the joined description separately.
+Image descriptions are alt text, held as flat source-backed chunks, never an
+inline subtree. Markdown keeps the literal description; HTML only escapes it for
+the attribute. CommonMark resolves the description and keeps the text between
+the markup (`flatten_alt` in `parser.c`); code span and inline HTML chunks become
+LITERAL_TEXT, and HTML gives TEXT chunks the CommonMark text rules. Nesting is
+bounded by `NEST_DEPTH_MAX`, shared with brace spans.
 
 Native consumer helpers in `document.c` include `ND`, `KIDS`, `node_text`,
 `node_link`, and `node_refdef`. Walk children by advancing to each child's `skip`,
@@ -201,8 +204,8 @@ is not vendored; fetch the reference archive from
 when doing differential work. When comparing against the cmark CLI, use
 `cmark --unsafe` so raw HTML is not silently suppressed.
 
-CommonMark currently matches **641/652** suite examples: eight intentional
-literal-image differences and three unresolved reference-definedness cases.
+CommonMark currently matches **649/652** suite examples; the three failures
+are unresolved reference-definedness cases.
 `./build.sh spec -- --failures` gives current results; the
 [exception notes](docs/development-notes.md#commonmark-scope-and-known-exceptions)
 explain the parser/renderer implications. A passing golden gate does not erase

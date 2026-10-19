@@ -45,12 +45,11 @@ const CLI = new URL('../mausmark', import.meta.url).pathname;
 // lowering one is a deliberate act: state why.
 //
 // `render` and `cm` share CommonMark HTML serialization, so their gap isolates
-// parse behavior. The floor is 641/652: #523/#569/#571 remain open; literal
-// image descriptions intentionally differ in #520/#573-577/#585/#589.
+// parse behavior. The CommonMark floor is 649/652; #523/#569/#571 remain open.
 const BASELINE = {
   'markdown.exact':  1, 'markdown.norm': 411,
   'render.exact':  433, 'render.norm':   440,
-  'cm.exact':      641, 'cm.norm':       641,
+  'cm.exact':      649, 'cm.norm':       649,
 };
 
 const args = process.argv.slice(2);

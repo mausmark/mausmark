@@ -1414,7 +1414,7 @@ TEST(cm_escaped_ampersand_provenance) {
     if (check_commonmark("\\&ouml; &ouml; \\&#35; \\&amp;",
                          "<p>&amp;ouml; ö &amp;#35; &amp;amp;</p>\n")) return 1;
     if (check_commonmark("![\\&ouml;](/u) [\\&amp;](/v)",
-        "<p><img src=\"/u\" alt=\"\\&amp;ouml;\" /> <a href=\"/v\">&amp;amp;</a></p>\n")) return 1;
+        "<p><img src=\"/u\" alt=\"&amp;ouml;\" /> <a href=\"/v\">&amp;amp;</a></p>\n")) return 1;
     if (check_commonmark("`\\&ouml;` \\\\&ouml;",
                          "<p><code>\\&amp;ouml;</code> \\ö</p>\n")) return 1;
     const char *input = "\\&ouml;";
@@ -1484,19 +1484,75 @@ TEST(atx_closing_sequence_cm) {
     return check_commonmark("# foo \\#\n", "<h1>foo #</h1>\n");
 }
 
-TEST(image_alt_literal_cm) {
-    // Intentional CommonMark difference: descriptions retain literal markup.
+TEST(image_alt_text_cm) {
+    // A CommonMark description is alt text: the text between the markup.
     if (check_commonmark("![foo *bar*](/u)\n",
-                         "<p><img src=\"/u\" alt=\"foo *bar*\" /></p>\n")) return 1;
+                         "<p><img src=\"/u\" alt=\"foo bar\" /></p>\n")) return 1;
     if (check_commonmark("![foo [bar](/url)](/url2)\n",
-                         "<p><img src=\"/url2\" alt=\"foo [bar](/url)\" /></p>\n")) return 1;
+                         "<p><img src=\"/url2\" alt=\"foo bar\" /></p>\n")) return 1;
     if (check_commonmark("![foo ![bar](/url)](/url2)\n",
-                         "<p><img src=\"/url2\" alt=\"foo ![bar](/url)\" /></p>\n")) return 1;
-    // An unresolved reference is source text, not alt: the label keeps its
-    // markup, including a nested link's brackets.
+                         "<p><img src=\"/url2\" alt=\"foo bar\" /></p>\n")) return 1;
+    if (check_commonmark("![a `*b*`](/u)\n",
+                         "<p><img src=\"/u\" alt=\"a *b*\" /></p>\n")) return 1;
+    if (check_commonmark("![a <b>c</b>](/u)\n",
+                         "<p><img src=\"/u\" alt=\"a &lt;b&gt;c&lt;/b&gt;\" /></p>\n")) return 1;
+    if (check_commonmark("![&ouml; <http://x>](/u)\n",
+                         "<p><img src=\"/u\" alt=\"ö http://x\" /></p>\n")) return 1;
+    // A shortcut label cannot hold brackets, so this is no image.
     if (check_commonmark("![[foo]]\n", "<p>![[foo]]</p>\n")) return 1;
     // The Markdown dialect keeps the label literal -- the alt is the source.
     return check_html("![foo *bar*](/u)", "<p><img src=\"/u\" alt=\"foo *bar*\" /></p>");
+}
+
+// Descriptions nested past NEST_DEPTH_MAX stay literal: image 33 keeps its
+// source as text, and every level above it drops only its own markup.
+static int check_nested_image_alt(int levels) {
+    static char in[4096], want[4096];
+    isize n = 0, w = 0;
+    for (int k = 0; k < levels; k += 1) { in[n++] = '!'; in[n++] = '['; }
+    in[n++] = 'x';
+    for (int k = 0; k < levels; k += 1) { mem_copy(in + n, "](/u)", 5); n += 5; }
+    in[n++] = '\n';
+    in[n] = 0;
+    int literal = levels > NEST_DEPTH_MAX ? levels - NEST_DEPTH_MAX - 1 : 0;
+    mem_copy(want, "<p><img src=\"/u\" alt=\"", 22); w = 22;
+    for (int k = 0; k < literal; k += 1) { want[w++] = '!'; want[w++] = '['; }
+    want[w++] = 'x';
+    for (int k = 0; k < literal; k += 1) { mem_copy(want + w, "](/u)", 5); w += 5; }
+    mem_copy(want + w, "\" /></p>\n", 9); w += 9;
+    want[w] = 0;
+    return check_commonmark(in, want);
+}
+
+TEST(image_alt_nesting_bound_cm) {
+    if (check_nested_image_alt(2)) return 1;
+    if (check_nested_image_alt(NEST_DEPTH_MAX + 1)) return 1;
+    return check_nested_image_alt(256);
+}
+
+TEST(image_alt_flat_chunks_cm) {
+    // No structure survives under the image: only its fields and text chunks.
+    static char arena[65536];
+    MmDoc *doc = mm_parse(S("![a *b* [c](/u) `d` <e>](/i)"), arena, sizeof arena, MM_DIALECT_COMMONMARK);
+    ASSERT(doc);
+    isize image = 0;
+    while (image < doc->node_count && doc->nodes[image].type != MM_NODE_IMAGE) image += 1;
+    ASSERT(image < doc->node_count);
+    isize j = image + 1;
+    ASSERT(doc->nodes[j].type == MM_NODE_URL);
+    j = doc->nodes[j].skip;
+    const char *want[] = {"a ", "b", " ", "c", " ", "d", " ", "<e>"};
+    const u8 types[] = {MM_NODE_TEXT, MM_NODE_TEXT, MM_NODE_TEXT, MM_NODE_TEXT, MM_NODE_TEXT,
+                        MM_NODE_LITERAL_TEXT, MM_NODE_TEXT, MM_NODE_LITERAL_TEXT};
+    for (isize k = 0; k < 8; k += 1, j += 1) {
+        ASSERT(j < doc->nodes[image].skip);
+        ASSERT(doc->nodes[j].type == types[k] && doc->nodes[j].skip == j + 1);
+        String text = mm_slice_text(doc->base, doc->len,
+                                    (MmSlice){doc->nodes[j].text_off, doc->nodes[j].text_len});
+        ASSERT(str_eq(text, str_from_cstr(want[k])));
+    }
+    ASSERT(j == doc->nodes[image].skip);
+    return 0;
 }
 
 TEST(cm_logical_indent_examples) {
@@ -2436,15 +2492,16 @@ TEST(undef_shortcut_ref_html) { return check_html("see [x] now", "<p>see [x] now
 TEST(undef_full_ref_html)     { return check_html("see [a][b] now", "<p>see [a][b] now</p>"); }
 TEST(undef_collapsed_ref_html){ return check_html("see [a][] now", "<p>see [a][] now</p>"); }
 
-TEST(unresolved_reference_text_and_literal_image_chunks) {
+TEST(unresolved_reference_text_and_image_alt_chunks) {
     if (check_commonmark("[*x*][missing\\!]\n", "<p>[<em>x</em>][missing!]</p>\n")) return 1;
     if (check_commonmark("[x][missing&#92;!]\n", "<p>[x][missing!]</p>\n")) return 1;
+    // Unresolved, a CommonMark description is still its alt text.
     if (check_commonmark("![*x* &amp; <b>][missing\\!]\n",
-        "<p>![*x* &amp;amp; &lt;b&gt;][missing!]</p>\n")) return 1;
+        "<p>![x &amp; &lt;b&gt;][missing!]</p>\n")) return 1;
     if (check_commonmark("> [x][mis\n> sing]\n",
         "<blockquote>\n<p>[x][mis\nsing]</p>\n</blockquote>\n")) return 1;
     if (check_commonmark("> ![a\n> *b* &amp;][missing]\n",
-        "<blockquote>\n<p>![a\n*b* &amp;amp;][missing]</p>\n</blockquote>\n")) return 1;
+        "<blockquote>\n<p>![a\nb &amp;][missing]</p>\n</blockquote>\n")) return 1;
     return check_html("![*x* &amp; <b>][missing]",
         "<p>![*x* &amp;amp; &lt;b&gt;][missing]</p>");
 }
@@ -2975,11 +3032,12 @@ TEST(link_plain_still_works) {
 
 TEST(link_cm_inner_inline_deactivation) {
     // A formed inner link deactivates the outer opener, even across emphasis.
-    // Literal image descriptions, unformable links, code and raw tags do not.
+    // A link inside an image description counts too; unformable links, code
+    // and raw tags do not.
     if (check_commonmark("[a [b](/u) c](z)\n",
         "<p>[a <a href=\"/u\">b</a> c](z)</p>\n")) return 1;
     if (check_commonmark("[![x [a](u)](v)](z)\n",
-        "<p><a href=\"z\"><img src=\"v\" alt=\"x [a](u)\" /></a></p>\n")) return 1;
+        "<p>[<img src=\"v\" alt=\"x a\" />](z)</p>\n")) return 1;
     if (check_commonmark("[a [b](bad dest) c](z)\n",
         "<p><a href=\"z\">a [b](bad dest) c</a></p>\n")) return 1;
     if (check_commonmark("[a `<b [c](/u)>` c](z)\n",
@@ -3245,13 +3303,13 @@ TEST(nested_inline_scratch_lifetime) {
         parser.segs = segs;
         parser.nseg = 2;
         parser.multiline = 1;
-        parser.brace_depth = 3;
+        parser.nest_depth = 3;
         if (stage == 0) scratch->end = mark; // nested token allocation fails
         if (stage == 1) main->end = main->ptr; // child emission fails
         InlineTokens parent = {joined, view.len, outer, count, view.len, specials};
         int ok = resolve_link_label(&parser, link, parent, 1, 6, g_cm_rules.inline_mask);
         ASSERT(ok == (stage == 2));
-        ASSERT(scratch->ptr == mark && parser.no_inner_link == 0 && parser.brace_depth == 3);
+        ASSERT(scratch->ptr == mark && parser.no_inner_link == 0 && parser.nest_depth == 3);
         ASSERT(str_eq((String){joined, view.len}, view) && *specials == saved_specials);
         for (isize i = 0; i < count; i += 1) {
             ASSERT(outer[i].off == saved[i].off && outer[i].len == saved[i].len &&
@@ -3310,7 +3368,7 @@ TEST(emphasis_placeholder_promotion) {
 
 TEST(cm_nested_inline_copied_labels) {
     if (check_commonmark("> [![*a\n> b*](/i)](/u)\n",
-        "<blockquote>\n<p><a href=\"/u\"><img src=\"/i\" alt=\"*a\nb*\" /></a></p>\n</blockquote>\n")) return 1;
+        "<blockquote>\n<p><a href=\"/u\"><img src=\"/i\" alt=\"a\nb\" /></a></p>\n</blockquote>\n")) return 1;
     return check_commonmark("> [*a\n> b*](/u) and [**c**](/v)\n",
         "<blockquote>\n<p><a href=\"/u\"><em>a\nb</em></a> and <a href=\"/v\"><strong>c</strong></a></p>\n</blockquote>\n");
 }
@@ -3866,12 +3924,12 @@ TEST(cm_entity_crosses_alt_chunk) {
     String tail = S("&copy;](/u)\n");
     for (isize i = 0; i < tail.len; i += 1) input[n++] = (char)tail.data[i];
     isize len = mm_to_html((String){(u8 *)input, n}, g_big_out, sizeof(g_big_out),
-                           (MmHtmlMode)(MM_HTML_FRAGMENT | MM_HTML_COMMONMARK), MM_DIALECT_MARKDOWN);
+                           (MmHtmlMode)(MM_HTML_FRAGMENT | MM_HTML_COMMONMARK), MM_DIALECT_COMMONMARK);
     String prefix = S("<p><img src=\"/u\" alt=\"");
     String suffix = S("\" /></p>\n");
-    ASSERT(len == prefix.len + CHUNK_MAX - 1 + 10 + suffix.len);
+    ASSERT(len == prefix.len + CHUNK_MAX - 1 + 2 + suffix.len);
     ASSERT(str_eq((String){(u8 *)g_big_out, prefix.len}, prefix));
-    ASSERT(str_eq((String){(u8 *)g_big_out + prefix.len + CHUNK_MAX - 1, 10}, S("&amp;copy;")));
+    ASSERT(str_eq((String){(u8 *)g_big_out + prefix.len + CHUNK_MAX - 1, 2}, S("\xC2\xA9")));
     ASSERT(str_eq((String){(u8 *)g_big_out + len - suffix.len, suffix.len}, suffix));
     return 0;
 }
@@ -4988,7 +5046,9 @@ int run_all_tests(void) {
     failed += test_indented_code_blank_keeps_residual_ws();
     failed += test_autolink_destination_backslash_cm();
     failed += test_atx_closing_sequence_cm();
-    failed += test_image_alt_literal_cm();
+    failed += test_image_alt_text_cm();
+    failed += test_image_alt_nesting_bound_cm();
+    failed += test_image_alt_flat_chunks_cm();
     failed += test_image_alt_empty();
     failed += test_strong_emphasis();
     failed += test_html_block();
@@ -5361,7 +5421,7 @@ int run_all_tests(void) {
     failed += test_format_and_dump_failure_scopes_preserve_caches();
     failed += test_dump_without_definitions_needs_no_sorting_scratch();
     failed += test_inner_explicit_ref_precedes_outer_ref();
-    failed += test_unresolved_reference_text_and_literal_image_chunks();
+    failed += test_unresolved_reference_text_and_image_alt_chunks();
     failed += test_inner_ref_inert_inside_code_html_or_image();
     failed += test_nested_shortcut_label();
     failed += test_p7_ref_fields_source_backed();

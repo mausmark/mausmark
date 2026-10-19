@@ -224,9 +224,11 @@ enum {
 //             dialect leaves it empty rather than recording something a
 //             consumer might act on.
 
-// IMAGE content children are literal source-backed TEXT chunks in both dialects,
-// after its leading URL/TITLE/LABEL fields. They are not an inline subtree.
-// Consumers may concatenate them and run a separate parse if desired.
+// IMAGE content children, after its leading URL/TITLE/LABEL fields, are its alt
+// text as a flat chunk run, never an inline subtree. Markdown: the literal
+// description as TEXT chunks. CommonMark: the text between the markup, as TEXT
+// plus LITERAL_TEXT for code span and inline HTML bytes. A description nested
+// deeper than NEST_DEPTH_MAX stays literal.
 //
 // Consecutive same-type sibling chunks concatenate back to one logical run, and
 // a consumer should treat them that way rather than as distinct content. They

@@ -211,8 +211,8 @@ function decodeEntities(text) {
     return area.value;
 }
 
-// Image descriptions are literal source chunks; consumers may parse them
-// separately if their renderer wants inline structure.
+// An image description is alt text held as flat chunks: the literal source in
+// Markdown, the text between the markup in CommonMark.
 /** @param {MausmarkDocument} doc @param {number} index @returns {string} */
 function plainText(doc, index) {
     return doc.joinedText(index);

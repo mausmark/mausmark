@@ -237,14 +237,13 @@ the shared fixture.
 ## CommonMark scope and known exceptions
 
 `--cm` targets CommonMark 0.31.2 with both its parse dialect and HTML output
-mode, except that image descriptions are literal source chunks in both dialects.
-They are never recursively inline-resolved; HTML attribute escaping does not
-interpret their markup, escapes or entities. A consumer can join the chunks and
-parse the description separately. This is intentional for **#520, #573–577,
-#585 and #589**, including links written inside image descriptions that no longer
-deactivate a surrounding link.
+mode. Image descriptions are alt text, never an inline subtree: CommonMark
+resolves them and keeps the text between the markup as flat chunks, which
+yields the spec's alt output (#520, #573–577, #585, #589). Unresolved
+reference images render that text, not cmark's inline formatting; no spec
+example covers this.
 
-The current exact and normalized result is **641/652**;
+The current exact and normalized result is **649/652**;
 `./build.sh spec --failures` is authoritative. The remaining non-intentional
 failures are **#523, #569 and #571**, involving reference-link definedness:
 
@@ -474,8 +473,8 @@ npm run test:unicode                    # exhaustive compiled C checks; offline
 SHA-256, and generates `src/html_entities.inc`. The table uses explicit name and
 replacement offsets/lengths; aliases share replacement bytes. All 2,125 named
 entities match the removed cmark table. Only semicolon-terminated spellings are
-included. Numeric decoding, case sensitivity, and literal image descriptions
-remain Mausmark renderer policies; this is not the browser HTML tokenizer.
+included. Numeric decoding and case sensitivity remain Mausmark renderer
+policies; this is not the browser HTML tokenizer.
 The simpler representation adds 2,408 bytes of native data. Neither renderer
 table is in AST-only WASM. WHATWG attribution and its source-code BSD license are
 in `HTML-LICENSE.txt`, also shipped in the npm artifact.

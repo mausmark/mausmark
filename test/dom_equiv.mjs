@@ -117,7 +117,16 @@ const chunks = (d, i) => {
   for (let j = d.fieldsEnd(i); j < d.skip(i); j = d.skip(j)) t += JOIN[d.level(j)] + d.txt(j);
   return t;
 };
-const altChunks = (d, i) => escCode(chunks(d, i)).replace(/"/g, '&quot;');
+// Mirrors render.c's image_text in CommonMark output: TEXT chunks get the text
+// rules, LITERAL_TEXT (code span, inline HTML, an escaped '&') escapes every '&'.
+const imageText = (d, i) => {
+  let t = '';
+  for (let j = d.fieldsEnd(i); j < d.skip(i); j = d.skip(j)) {
+    const txt = d.txt(j);
+    t += JOIN[d.level(j)] + (d.type(j) === T.TEXT ? esc(txt, true) : escCode(txt).replace(/"/g, '&quot;'));
+  }
+  return t;
+};
 
 // Backslash unescaping for a link destination/title, mirroring render.c's
 // destination_unescape: the flat AST stores the raw source slice.
@@ -152,7 +161,7 @@ function resolve(d, i, refs) {
 // The literal source text of an unresolved reference: the bracketed content plus
 // the style-specific tail (mirrors render.c's render_ref_literal).
 function refLiteral(d, i, out, emitKids) {
-  if (d.type(i) === T.IMAGE) out.push('![' + escCode(chunks(d, i)).replace(/"/g, '&quot;'));
+  if (d.type(i) === T.IMAGE) out.push('![' + imageText(d, i));
   else { out.push('['); emitKids(); }
   out.push(']');
   const style = d.level(i);
@@ -206,7 +215,7 @@ function emit(d, i, out, refs, depth = 0) {
     case T.IMAGE: {
       const r = resolve(d, i, refs);
       if (!r) { refLiteral(d, i, out, () => kids(out)); return; }
-      out.push('<img src="'+escHref(r.url)+'" alt="'+altChunks(d,i));
+      out.push('<img src="'+escHref(r.url)+'" alt="'+imageText(d,i));
       if (r.titlePresent) out.push('" title="'+esc(r.title,true));
       out.push('" />'); return; }
     case T.THEMATIC_BREAK: blkCr(out, depth); out.push('<hr />'); return;
@@ -308,14 +317,13 @@ for (const [name, md, want] of [
 }
 for (const [name, md, want] of [
   ['cm-escaped-entity', '\\&ouml;', '<p>&amp;ouml;</p>\n'],
-  ['cm-escaped-entity-alt', '![\\&ouml;](/u)', '<p><img src="/u" alt="\\&amp;ouml;" /></p>\n'],
+  ['cm-escaped-entity-alt', '![\\&ouml;](/u)', '<p><img src="/u" alt="&amp;ouml;" /></p>\n'],
 ]) {
   const d = dom(md, 1);
   const out = []; emit(d, 0, out, referenceTable(d));
   const actual = mmConvert(md, 3, 1);
   const raw = [...Array(d.n).keys()].filter(i => d.type(i) === T.LITERAL_TEXT);
-  const provenance = name === 'cm-escaped-entity-alt' ? raw.length === 0
-    : raw.length === 1 && d.txt(raw[0]) === '&';
+  const provenance = raw.length === 1 && d.txt(raw[0]) === '&';
   if (actual === want && out.join('') + '\n' === want && provenance)
     console.log(`${name}: PASS`);
   else { fail++; console.log(`${name}: FAIL`, { actual, emitted: out.join(''), raw }); }
@@ -371,7 +379,9 @@ for (const dialect of [0, 1]) {
 for (const dialect of [0, 1]) {
   for (const [md, want] of [
     ['[*x*][missing\\!]\n', '<p>[<em>x</em>][missing!]</p>\n'],
-    ['![*x* &amp; <b>][missing\\!]\n', '<p>![*x* &amp;amp; &lt;b&gt;][missing!]</p>\n'],
+    // CommonMark output decodes TEXT entities; a CommonMark parse drops markup.
+    ['![*x* &amp; <b>][missing\\!]\n', dialect ? '<p>![x &amp; &lt;b&gt;][missing!]</p>\n'
+                                               : '<p>![*x* &amp; &lt;b&gt;][missing!]</p>\n'],
     ['[x][mis\nsing]\n', '<p>[x][mis\nsing]</p>\n'],
   ]) {
     const d = dom(md, dialect), out = [];

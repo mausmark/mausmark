@@ -829,8 +829,13 @@ typedef struct {
     int multiline;        // this leaf spans more than one source line
     int ws_at_nl;         // some line end in this leaf has whitespace before it
     int no_inner_link;    // resolving link text: images form, links do not
-    int brace_depth;      // bounded resolver recursion for rich brace containers
+    int nest_depth;       // resolver recursion into nested inline containers: brace
+                          // spans (Markdown), image descriptions (CommonMark)
 } Parser;
+
+// Bound for Parser.nest_depth. Brace spans and parsed image descriptions never
+// occur in the same dialect, so they share it.
+enum { NEST_DEPTH_MAX = 32 };
 
 static int is_blank(String s) {
     for (isize i = 0; i < s.len; i += 1) if (!char_is_space(s.data[i])) return 0;
@@ -1575,14 +1580,10 @@ static int has_inner_inline_link(const u8 *D, const Token *tk, isize n,
             isize endo = (isize)tk[j].off + tk[j].len;
             while (j + 1 < outer_close && (isize)tk[j + 1].off + (isize)tk[j + 1].len <= endo) j += 1;
         } else if (tk[j].kind == (u8)TOK_LINK_OPEN) {
-            // Image descriptions are literal, so their brackets cannot
-            // deactivate a surrounding link.
+            // ![ opens an image, not a link. A CommonMark image description is
+            // resolved, so a link inside it still counts: keep scanning.
             if (j > open && tk[j - 1].kind == (u8)TOK_BANG &&
-                tk[j - 1].off + 1 == tk[j].off) {
-                isize close = link_close_match(tk, n, j, end);
-                if (close < outer_close) j = close;
-                continue;
-            }
+                tk[j - 1].off + 1 == tk[j].off) continue;
             isize close = link_close_match(tk, n, j, end);
             if (close >= outer_close) continue;
             isize after = (isize)tk[close].off + 1;
@@ -1611,8 +1612,11 @@ static int has_inner_explicit_ref(const u8 *D, const Token *tk, isize n,
             isize endo = (isize)tk[j].off + tk[j].len;
             while (j + 1 < outer_close && (isize)tk[j + 1].off + (isize)tk[j + 1].len <= endo) j += 1;
         } else if (tk[j].kind == (u8)TOK_LINK_OPEN) {
+            // A Markdown image description is literal: skip it whole. A
+            // CommonMark one is resolved, so scan into it.
             if (j > open && tk[j - 1].kind == (u8)TOK_BANG &&
                 tk[j - 1].off + 1 == tk[j].off) {
+                if (dl->link_cm) continue;
                 isize close = link_close_match(tk, n, j, end);
                 if (close < outer_close) j = close;
                 continue;
@@ -1866,12 +1870,14 @@ static void set_image_alt(Parser *p, String alt) {
 
 // txt_start/txt_end (out, relative to `text`) bound the link-text bytes so the
 // caller can inline-resolve them; 0/0 for an image whose alt stays literal.
-// Image descriptions remain source-backed text in both dialects. A consumer
-// that wants inline structure can parse the description separately.
+// An image description is alt text. Markdown keeps it literal. CommonMark
+// resolves it like link text, and the caller then flattens it to the text
+// between the markup (flatten_alt); past NEST_DEPTH_MAX it stays literal.
 static MmNode *parse_link_slice(Parser *p, String text, int *consumed, int *txt_start, int *txt_end,
                               int close_rel) {
     int i = 0;
     int is_image = 0;
+    int literal_alt = !p->dl->link_cm || p->nest_depth >= NEST_DEPTH_MAX;
     *txt_start = 0;
     *txt_end = 0;
     if (text.len > 0 && text.data[0] == '!') {
@@ -1886,7 +1892,7 @@ static MmNode *parse_link_slice(Parser *p, String text, int *consumed, int *txt_
     i = close_rel;
     if (text.data[i] != ']') return NULL;
     String link_text = str_slice(text, text_start, i - text_start);
-    if (!is_image) { *txt_start = text_start; *txt_end = i; } // [text_start, ']')
+    if (!is_image || !literal_alt) { *txt_start = text_start; *txt_end = i; } // [text_start, ']')
     i += 1; // consume ']'
 
     int after = i;
@@ -1910,7 +1916,7 @@ static MmNode *parse_link_slice(Parser *p, String text, int *consumed, int *txt_
                 // The field children go first, before any of that content.
                 link->level = collapsed ? MM_REF_COLLAPSED : MM_REF_FULL;
                 emit_inline_link_fields(p, (String){0}, (String){0}, ref_id);
-                if (is_image) set_image_alt(p, link_text);
+                if (is_image && literal_alt) set_image_alt(p, link_text);
                 *consumed = j + 1;
                 return link;
             }
@@ -1929,7 +1935,7 @@ static MmNode *parse_link_slice(Parser *p, String text, int *consumed, int *txt_
                 // See the note in the reference branch above: field children
                 // first, then the content children the caller resolves.
                 emit_inline_link_fields(p, url, title, (String){0});
-                if (is_image) set_image_alt(p, link_text);
+                if (is_image && literal_alt) set_image_alt(p, link_text);
                 *consumed = k + 1;
                 return link;
             }
@@ -1942,8 +1948,10 @@ static MmNode *parse_link_slice(Parser *p, String text, int *consumed, int *txt_
     // A shortcut's label cannot contain an unescaped bracket. In [[foo]] the
     // outer brackets therefore stay literal and the inner [foo] gets its own
     // chance to resolve. Markdown.pl 1.0.2b7 also rejects escaped brackets in
-    // shortcuts; CommonMark permits them in labels.
-    if (!is_image && find_any4(link_text.data, 0, link_text.len, '[', ']', '[', ']') < link_text.len) {
+    // shortcuts; CommonMark permits them in labels. A literal Markdown image
+    // description is exempt; a CommonMark one is a label like any other.
+    if ((!is_image || p->dl->link_cm) &&
+        find_any4(link_text.data, 0, link_text.len, '[', ']', '[', ']') < link_text.len) {
         if (!p->dl->link_cm) return NULL;
         for (isize k = 0; k < link_text.len; k += 1) {
             u8 c = link_text.data[k];
@@ -1958,7 +1966,7 @@ static MmNode *parse_link_slice(Parser *p, String text, int *consumed, int *txt_
     if (link) {
         link->level = MM_REF_SHORTCUT;
         emit_inline_link_fields(p, (String){0}, (String){0}, link_text);
-        if (is_image) set_image_alt(p, link_text);
+        if (is_image && literal_alt) set_image_alt(p, link_text);
         *consumed = i;
         return link;
     }
@@ -2163,7 +2171,6 @@ static inline __attribute__((always_inline)) void emit_text_run(Parser *p, const
 // skips complete brace spans; matching braces skips complete links, but a link
 // label may not steal an unmatched '}' from its enclosing brace span. Code and
 // angle tokens protect their bytes in either scan. Lookahead allocates no nodes.
-enum { BRACE_DEPTH_MAX = 32 };
 
 static isize brace_close_match(Parser *p, const u8 *D, const Token *tk, isize n,
                                isize i, isize end, u32 mask, int budget);
@@ -2267,7 +2274,7 @@ static int brace_span_at(Parser *p, InlineTokens g, isize i, u32 mask,
     const u8 *D = g.D;
     const Token *tk = g.t;
     isize n = g.n;
-    if (p->brace_depth >= BRACE_DEPTH_MAX) return 0;
+    if (p->nest_depth >= NEST_DEPTH_MAX) return 0;
     isize s = *seam;
     while (s < n && (s <= i || !(tk[s].flags & TOKF_SEAM))) s += 1;
     *seam = s;
@@ -2275,7 +2282,7 @@ static int brace_span_at(Parser *p, InlineTokens g, isize i, u32 mask,
     isize cap = (isize)tk[i].off + CHUNK_MAX + 2;
     if (lend > cap) lend = cap;
     lend = next_line_end(p, D, tk[i].off, lend);
-    isize j = brace_close_match(p, D, tk, n, i, lend, mask, BRACE_DEPTH_MAX - p->brace_depth);
+    isize j = brace_close_match(p, D, tk, n, i, lend, mask, NEST_DEPTH_MAX - p->nest_depth);
     if (j >= n) return 0;
 
     isize istart = (isize)tk[i].off + 1;   // the '{' token is 1 byte wide
@@ -2302,6 +2309,53 @@ static inline void emphasis_to_text(Parser *p, MmNode *node, u32 off, int len) {
     node->skip = (i32)(node_index(p->arena, node) + 1);
 }
 
+// A CommonMark image description is alt text: keep only the text between the
+// markup, as a flat chunk run. Rewrites the image's resolved subtree in place;
+// it is the last thing emitted, so the head shrinks by what was dropped.
+// Emphasis wrappers, nested link/image nodes with their fields, and hard breaks
+// go (the next chunk carries the line join). Code span and inline HTML chunks
+// stay as LITERAL_TEXT: their bytes are not entity references.
+static void flatten_alt(Emit *e, MmNode *image) {
+    MmNode *nodes = (MmNode *)e->a->base;
+    isize at = node_index(e->a, image);
+    isize end = image->skip;
+    isize r = at + 1;
+    // The image's own URL/TITLE/LABEL fields lead and stay where they are.
+    while (r < end && (nodes[r].type == (u8)MM_NODE_URL || nodes[r].type == (u8)MM_NODE_TITLE ||
+                       nodes[r].type == (u8)MM_NODE_LABEL)) r = nodes[r].skip;
+    isize w = r;
+    isize literal_end = 0; // inside a code span's chunks until this index
+    while (r < end) {
+        MmNode nd = nodes[r];
+        switch (nd.type) {
+        case MM_NODE_TEXT:
+        case MM_NODE_LITERAL_TEXT:
+        case MM_NODE_HTML_INLINE:
+            if (nd.type == (u8)MM_NODE_HTML_INLINE || r < literal_end) nd.type = (u8)MM_NODE_LITERAL_TEXT;
+            nd.skip = (i32)(w + 1);
+            nodes[w] = nd;
+            w += 1;
+            r += 1;
+            break;
+        case MM_NODE_CODE_SPAN:
+            literal_end = nd.skip;
+            r += 1;
+            break;
+        case MM_NODE_URL:
+        case MM_NODE_TITLE:
+        case MM_NODE_LABEL:
+            r = nd.skip; // a nested link's or image's fields
+            break;
+        default:
+            r += 1; // a wrapper or break: drop the node, keep what it holds
+            break;
+        }
+    }
+    image->skip = (i32)w;
+    e->n = w;
+    e->a->ptr = (u8 *)(nodes + w);
+}
+
 static void resolve_tokens(Parser *p, MmNode *out, InlineTokens g, u32 mask);
 
 // Re-tokenize only this label, in the parent's byte store and coordinate system.
@@ -2309,16 +2363,21 @@ static void resolve_tokens(Parser *p, MmNode *out, InlineTokens g, u32 mask);
 static int resolve_link_label(Parser *p, MmNode *link, InlineTokens parent,
                               isize start, isize end, u32 mask) {
     // Link text may contain images but not links. Without a ![ candidate,
-    // brackets can stay plain text. Images never re-tokenize their descriptions.
+    // brackets can stay plain text. A CommonMark image description may contain
+    // links, unless the image itself sits in link text.
     Parser child = *p;
-    child.no_inner_link = 1;
-    isize bang = find_any4(parent.D, start, end, '!', '!', '!', '!');
-    int has_image = 0;
-    while (bang < end) {
-        if (bang + 1 < end && parent.D[bang + 1] == '[') { has_image = 1; break; }
-        bang = find_any4(parent.D, bang + 1, end, '!', '!', '!', '!');
+    if (link->type == (u8)MM_NODE_IMAGE) {
+        child.nest_depth += 1;
+    } else {
+        child.no_inner_link = 1;
+        isize bang = find_any4(parent.D, start, end, '!', '!', '!', '!');
+        int has_image = 0;
+        while (bang < end) {
+            if (bang + 1 < end && parent.D[bang + 1] == '[') { has_image = 1; break; }
+            bang = find_any4(parent.D, bang + 1, end, '!', '!', '!', '!');
+        }
+        if (!has_image) mask &= ~(u32)IM_LINK;
     }
-    if (!has_image) mask &= ~(u32)IM_LINK;
     Arena *scratch = p->scratch;
     u8 *mark = scratch->ptr;
     Token *tokens = arena_alloc_array_nozero(scratch, end - start + 1, 2 * (isize)sizeof(Token));
@@ -2548,7 +2607,7 @@ static void resolve_tokens(Parser *p, MmNode *out, InlineTokens g, u32 mask) {
             // concatenation-equivalent everywhere.
             FLUSH();
             isize close_tok = (mask & IM_CURLY)
-                ? brace_link_close_match(p, D, tk, n, i, lend, mask, BRACE_DEPTH_MAX - p->brace_depth, 0)
+                ? brace_link_close_match(p, D, tk, n, i, lend, mask, NEST_DEPTH_MAX - p->nest_depth, 0)
                 : link_close_match(tk, n, i, lend);
             if (t.kind == (u8)TOK_LINK_OPEN && close_tok < n) {
                 int inner_inline = p->dl->link_cm &&
@@ -2573,8 +2632,8 @@ static void resolve_tokens(Parser *p, MmNode *out, InlineTokens g, u32 mask) {
                 // text node parse_link_slice left. Links can't nest, so re-lex
                 // the [...] byte range with IM_LINK cleared — '[' etc. inside
                 // become literal text (no wasted link-parse attempt), and the
-                // reduced token stream resolves like any other span. (Image alt
-                // stays literal: txt_e == txt_s.)
+                // reduced token stream resolves like any other span. (A literal
+                // image description reports txt_e == txt_s.)
                 if (txt_e > txt_s) {
                     isize a_off = (isize)(t.off + (u32)txt_s);
                     isize b_off = (isize)(t.off + (u32)txt_e);
@@ -2600,6 +2659,7 @@ static void resolve_tokens(Parser *p, MmNode *out, InlineTokens g, u32 mask) {
                     }
                 }
                 node_close(p->e, link); // close: link text resolved
+                if (link->type == (u8)MM_NODE_IMAGE && txt_e > txt_s) flatten_alt(p->e, link);
                 u32 endoff = t.off + (u32)consumed;
                 i += 1;
                 // Skip tokens fully inside the link span; a token straddling the
@@ -2858,9 +2918,9 @@ static void resolve_tokens(Parser *p, MmNode *out, InlineTokens g, u32 mask) {
                 node_set_text(p->e, span, inner);
                 if (span && !inner.len) span->text_off = (u32)(inner.data - p->doc);
                 InlineTokens child = {D, (isize)tk[j].off, g.t + i + 1, j - i - 1, g.dlen, g.sp};
-                p->brace_depth += 1;
+                p->nest_depth += 1;
                 resolve_tokens(p, span, child, mask);
-                p->brace_depth -= 1;
+                p->nest_depth -= 1;
                 node_close(p->e, span);
                 i = j + 1;
             } else {

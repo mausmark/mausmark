@@ -147,7 +147,9 @@ test('DOM link and image titles distinguish empty from absent, including first-d
         for (const node of rendered) {
           if (Object.hasOwn(node.attrs, 'title')) assert.equal(node.attrs.title, title);
         }
-        if (source.startsWith('![*x*')) assert.equal(rendered[0].attrs.alt, '*x* &amp;');
+        if (source.startsWith('![*x*')) {
+          assert.equal(rendered[0].attrs.alt, dialect === Dialect.COMMONMARK ? 'x &amp;' : '*x* &amp;');
+        }
         if (source.includes('/later')) assert.equal(rendered[0].attrs.href, '/u');
       }
     }
@@ -201,7 +203,7 @@ test('DOM reference matching is explicit and independent of the parser dialect',
   }
 });
 
-test('unresolved references keep link formatting and literal image descriptions across chunks', () => {
+test('unresolved references keep link formatting and image alt text across chunks', () => {
   function element(tag) {
     const node = {tag, parts: [], append(...parts) { this.parts.push(...parts); }};
     // Minimal browser entity decoding for this regression's encoded backslash.
@@ -220,24 +222,26 @@ test('unresolved references keep link formatting and literal image descriptions 
   Object.defineProperty(globalThis, 'document', {value: {createElement: element}, configurable: true});
   try {
     const label = 'a'.repeat(65534) + '😀tail';
-    const alt = '*x* &amp; <b> ' + 'a'.repeat(65534) + '😀tail';
+    const tail = ' ' + 'a'.repeat(65534) + '😀tail';
+    const alt = '*x* &amp; <b>' + tail;
+    // A CommonMark image description is its alt text: markup dropped.
     const cases = [
       ['[*x*][missing\\!]', '[x][missing!]', ['em']],
       ['[*x*][missing\\?]', '[x][missing?]', ['em']],
       ['[x][missing&#92;!]', '[x][missing!]', []],
-      ['![*x* &amp; <b>][missing\\!]', '![*x* &amp; <b>][missing!]', []],
-      ['![*x*][]', '![*x*][]', []],
-      ['![*x*]', '![*x*]', []],
+      ['![*x* &amp; <b>][missing\\!]', '![*x* &amp; <b>][missing!]', [], '![x &amp; <b>][missing!]'],
+      ['![*x*][]', '![*x*][]', [], '![x][]'],
+      ['![*x*]', '![*x*]', [], '![x]'],
       ['> [x][mis\n> sing]\n', '[x][mis\nsing]', []],
-      ['> ![a\n> *b* &amp;][missing]\n', '![a\n*b* &amp;][missing]', []],
+      ['> ![a\n> *b* &amp;][missing]\n', '![a\n*b* &amp;][missing]', [], '![a\nb &amp;][missing]'],
       [`[x][${label}]`, `[x][${label}]`, []],
-      [`![${alt}][missing]`, `![${alt}][missing]`, []],
+      [`![${alt}][missing]`, `![${alt}][missing]`, [], `![x &amp; <b>${tail}][missing]`],
     ];
     for (const dialect of [Dialect.MARKDOWN, Dialect.COMMONMARK]) {
-      for (const [source, expected, formatting] of cases) {
+      for (const [source, expected, formatting, expectedCm = expected] of cases) {
         const doc = parser.parse(source, dialect), parent = element('root');
         renderToDom(doc, parent);
-        assert.equal(text(parent), expected);
+        assert.equal(text(parent), dialect === Dialect.COMMONMARK ? expectedCm : expected);
         const rendered = tags(parent);
         assert.ok(!rendered.includes('a') && !rendered.includes('img'));
         for (const tag of formatting) assert.ok(rendered.includes(tag));
@@ -246,7 +250,8 @@ test('unresolved references keep link formatting and literal image descriptions 
           assert.ok([...doc.children(first(doc, NodeType.LABEL))].length > 1);
         }
         if (source === `![${alt}][missing]`) {
-          assert.equal(doc.joinedText(first(doc, NodeType.IMAGE)), alt);
+          assert.equal(doc.joinedText(first(doc, NodeType.IMAGE)),
+            dialect === Dialect.COMMONMARK ? 'x &amp; <b>' + tail : alt);
           assert.ok([...doc.children(first(doc, NodeType.IMAGE))].length > 1);
         }
       }
@@ -407,19 +412,26 @@ test('multi-line reference fields retain their logical text and source chunks', 
   assert.equal([...document.children(label)].length, 2);
 });
 
-test('image descriptions stay literal in both dialects, including deep bracket nesting', () => {
+test('image descriptions: literal in Markdown, alt text without markup in CommonMark', () => {
+  const deep = (levels) => '!['.repeat(levels) + 'x' + '](/u)'.repeat(levels);
+  // CommonMark keeps descriptions nested deeper than 32 literal: with the
+  // outer image as level 1, deep(256)'s innermost 224 levels stay source.
+  const cases = [
+    ['*x* `code` [link](/v)', 'x code link'],
+    ['\\&ouml; <b> "x"', '&ouml; <b> "x"'],
+    [deep(256), deep(256 - 32)],
+  ];
   for (const dialect of [Dialect.MARKDOWN, Dialect.COMMONMARK]) {
-    for (const alt of ['*x* `code` [link](/v)', '\\&ouml; <b> "x"',
-      '!['.repeat(256) + 'x' + '](/u)'.repeat(256)]) {
-      const doc = parser.parse(`![${alt}](/outer)`, dialect);
+    for (const [description, altCm] of cases) {
+      const doc = parser.parse(`![${description}](/outer)`, dialect);
       const image = first(doc, NodeType.IMAGE);
       assert.equal(doc.link(image).url, '/outer');
-      assert.equal(doc.joinedText(image), alt);
-      assert.ok([...doc.children(image)].every(i => doc.type(i) === NodeType.TEXT));
+      assert.equal(doc.joinedText(image), dialect === Dialect.COMMONMARK ? altCm : description);
+      assert.ok([...doc.children(image)].every(i => [NodeType.TEXT, NodeType.LITERAL_TEXT].includes(doc.type(i))));
       assert.equal([...Array(doc.nodeCount).keys()].filter(i => doc.type(i) === NodeType.IMAGE).length, 1);
     }
     const doc = parser.parse('> ![*a\n> b*](/u)\n', dialect);
-    assert.equal(doc.joinedText(first(doc, NodeType.IMAGE)), '*a\nb*');
+    assert.equal(doc.joinedText(first(doc, NodeType.IMAGE)), dialect === Dialect.COMMONMARK ? 'a\nb' : '*a\nb*');
   }
 });
 

@@ -224,14 +224,17 @@ rounds the close results from both dialects. GB/s uses decimal bytes.
     MiB.
 -   Two input dialects, parsed at the same speed. `Dialect.MARKDOWN`
     (the default) is original Markdown; `Dialect.COMMONMARK` is
-    based on CommonMark 0.31.2, currently 641/652 (98.3%) of its spec
-    suite byte-exact. Image descriptions are deliberately literal in both
-    dialects, not parsed inline content (eight specification differences).
-    Three definition-dependent reference-link cases remain unresolved.
--   Image descriptions retain source markup, escapes and entities. The HTML
-    renderer escapes them without interpretation, in alt attributes and in
-    unresolved image-reference text. Consumers may parse the description
-    separately if they want inline structure.
+    based on CommonMark 0.31.2, currently 649/652 (99.5%) of its spec
+    suite byte-exact. Three definition-dependent reference-link cases
+    remain unresolved.
+-   An image description is alt text: text for readers without the image,
+    not inline content. Its children are flat text chunks, never a subtree.
+    The Markdown dialect keeps the literal source. CommonMark parses the
+    description and keeps only the text between the markup, so
+    `![a *b* [c](/u)](/i)` gives `a b c`; descriptions nested deeper than
+    32 levels stay literal. Unresolved reference images render that same
+    text. Consumers wanting CommonMark's inline structure can parse the
+    description source separately.
 -   No GFM yet: no tables, strikethrough, task lists or autolink
     literals.
 
