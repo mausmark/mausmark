@@ -42,10 +42,16 @@ for fl in "" "-falign-functions=16" "-falign-functions=32" \
         for w in cur ref; do
             [ "$w" = cur ] && b=./mausmark_bench_layout || b=./mausmark_bench_layout_ref
             # $bflags must word-split, so it is deliberately unquoted.
+            # Each side runs its own test/bench.c, so read both table formats:
+            # current rows carry MiB/s in field 9 (label, p50, min, mean, p99,
+            # max); before 2026-10-20 rows carried it in field 4, followed by
+            # "MB/s", and render had a row of its own.
             "$b" $bflags "$f" | awk -v i="$i" -v f="$f" -v w="$w" '
-                /source -> AST/  { print i"\t"f"\t"w"\tAST\t"$4 }
-                /source -> HTML/ { print i"\t"f"\t"w"\tHTML\t"$4 }
-                /^ *render /     { print i"\t"f"\t"w"\trender\t"$2 }'
+                function rate() { return $5 == "MB/s" ? $4 : $9 }
+                /^  source -> AST /  { print i"\t"f"\t"w"\tAST\t"rate() }
+                /^  source -> HTML / { print i"\t"f"\t"w"\tHTML\t"rate() }
+                /^  AST -> HTML /    { print i"\t"f"\t"w"\trender\t"$9 }
+                /^ *render .*MB\/s/  { print i"\t"f"\t"w"\trender\t"$2 }'
         done
     done
 done > mausmark_bench_layout.tsv
@@ -85,5 +91,5 @@ awk -F'\t' '
                    r ? 100 * (c - r) / r : 0, won, pairs, \
                    (won >= 8 || pairs - won >= 8) ? "" : "  (unproven)"
         }
-        printf "\nMB/s, higher is better. Raw pairs in mausmark_bench_layout.tsv.\n"
+        printf "\nMiB/s, higher is better. Raw pairs in mausmark_bench_layout.tsv.\n"
     }' mausmark_bench_layout.tsv

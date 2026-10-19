@@ -1,13 +1,12 @@
 // Benchmark harness — a hosted consumer (libc, unity build) mirroring the
 // test runner.
 //
-// Output is two levels. First the pipelines a caller actually runs, which are
-// the same two the README's Performance table reports: source -> AST
-// (mm_parse) and source -> HTML (mm_parse + mm_render_html), each against a
-// memory-copy baseline. This single-buffer copy is a hot-cache floor, not a
-// target for constructing and retaining an AST. For real file boundaries use
-// bench-ast-batch, which copies each document to its own destination.
-// Then, nested under those, the parts each decomposes into.
+// Output: the pipelines a caller actually runs, source -> AST (mm_parse) and
+// source -> HTML (mm_parse + mm_render_html), the render step between them
+// (AST -> HTML, from an already-parsed document), and a memory-copy baseline.
+// The single-buffer copy is a hot-cache floor, not a target for constructing
+// and retaining an AST; for real file boundaries use bench-ast-batch. Then the
+// arena footprint and the node-type histogram, and with --stats the counters.
 //
 // source -> AST is mm_parse, which produces MmDoc: the flat node array the
 // renderers read directly. There is no second representation and no conversion
@@ -17,16 +16,18 @@
 // loop reuses one allocation instead of paying mm_to_html's per-call
 // mmap/munmap of a fresh arena.
 //
-// Methodology: monotonic wall clock; per-rep iteration counts calibrated so
-// each rep runs ~TARGET_SEC (the calibration loop doubles as warmup); REPS
-// repetitions with median/best/worst reported and ratios taken from medians.
-// Core migration and frequency noise on heterogeneous CPUs only average out
-// over long runs — single short samples are not comparable run to run.
+// Methodology: monotonic wall clock. Each phase calibrates a batch to
+// ~BATCH_SEC (the calibration doubles as warmup), then times SAMPLES batches;
+// a sample is the batch time per call. The table reports p50 first, then
+// min, mean, p99 and max; MiB/s, ops/s (whole-fixture calls per second) and
+// the memcpy ratio come from p50. The tail
+// (p99, max) is where scheduler and frequency noise shows: compare p50s, and
+// distrust a run whose p99 is far from its p50. bench-layout parses the MiB/s
+// column.
 //
-// ops/s is whole-fixture calls per second, derived from the same sample as the
-// MB/s column (it is exactly the reciprocal of the us column, not a second
-// measurement). Unlike MB/s it carries the fixture's size, so it compares only
-// against runs on the same input.
+// --svg=PATH also writes the per-phase distributions as an SVG: each phase on
+// a scale relative to its own p50, with every sample, so spread compares across
+// phases of different cost.
 //
 // Composable build modifiers:
 //   ./build.sh bench --profile # -g -fno-omit-frame-pointer, still -O2
@@ -61,12 +62,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <math.h>
 #include <signal.h>
 #include <sys/time.h>
 #include <dlfcn.h>
-
-#define REPS       5
-#define TARGET_SEC 0.25
 
 static double now_sec(void) {
     struct timespec ts;
@@ -193,28 +192,111 @@ static void pcsamp_report(void) {
     }
 }
 
-// Calibrate iterations to ~TARGET_SEC (also warmup), then time REPS reps of
-// STMT and store the median/best/worst MB/s. mb is bytes/MiB of the workload.
-#define TIME_PHASE(med, lo, hi, STMT)                                          \
+#define SAMPLES   200
+#define BATCH_SEC 0.005
+
+// Distribution of one phase, in microseconds per call; `us` sorted ascending.
+typedef struct { const char *name; double us[SAMPLES]; double min, p25, p50, mean, p75, p99, max; } Phase;
+
+// Nearest-rank percentile of the sorted samples.
+static double phase_pct(const Phase *ph, int p) { return ph->us[(SAMPLES * p + 99) / 100 - 1]; }
+
+static void phase_stats(Phase *ph) {
+    double sum = 0;
+    for (int i = 0; i < SAMPLES; i++) sum += ph->us[i];
+    qsort(ph->us, SAMPLES, sizeof(double), cmp_double);
+    ph->min = ph->us[0]; ph->max = ph->us[SAMPLES - 1]; ph->mean = sum / SAMPLES;
+    ph->p25 = phase_pct(ph, 25); ph->p50 = phase_pct(ph, 50);
+    ph->p75 = phase_pct(ph, 75); ph->p99 = phase_pct(ph, 99);
+}
+
+// Each phase on its own scale relative to its p50, shared across rows so spread
+// compares between phases of different cost. The axis ends past the largest
+// p99; a max beyond it gets an arrow. Light and dark themes via CSS.
+static int write_svg(const char *svg_path, const char *path, long n, Phase **ph, int count) {
+    FILE *f = fopen(svg_path, "w");
+    if (!f) return 0;
+    double lo = 0, hi = 0;
+    for (int k = 0; k < count; k++) {
+        double a = (ph[k]->min / ph[k]->p50 - 1) * 100, b = (ph[k]->p99 / ph[k]->p50 - 1) * 100;
+        if (a < lo) lo = a;
+        if (b > hi) hi = b;
+    }
+    hi = hi * 1.15 + 1;
+    lo -= 1;
+    const double left = 250, right = 680, row = 38, width = 880;
+    double height = 60 + row * count + 60;
+    const char *base = strrchr(path, '/') ? strrchr(path, '/') + 1 : path;
+#define X(v) (left + ((v) < lo ? 0 : (v) > hi ? hi - lo : (v) - lo) / (hi - lo) * (right - left))
+#define REL(k, v) (((v) / ph[k]->p50 - 1) * 100)
+    fprintf(f, "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 %.0f %.0f\" width=\"%.0f\" height=\"%.0f\" "
+               "font-family=\"ui-monospace, SFMono-Regular, Menlo, monospace\" font-size=\"12\">\n", width, height, width, height);
+    fprintf(f, "<style>svg{background:#fff;color:#1c1c1e} text{fill:currentColor} .title{font-weight:600} "
+               ".head,.legend,.tick{fill:#6e6e73} .tick{text-anchor:middle;font-size:10px} .end{text-anchor:end} "
+               ".p50v{text-anchor:end;font-weight:600} .axis{stroke:#8e8e93} .wick{stroke:#3a6ea5;stroke-width:1.5;fill:none} "
+               ".box{fill:#3a6ea5;fill-opacity:.35;stroke:#3a6ea5} .p50{stroke:#1c1c1e;stroke-width:2} "
+               ".p99{stroke:#c0392b;stroke-width:2} .mean{fill:#fff;stroke:#1c1c1e} .dot{fill:#3a6ea5;fill-opacity:.5} "
+               "@media (prefers-color-scheme:dark){svg{background:#1c1c1e;color:#f2f2f7} .p50{stroke:#f2f2f7} "
+               ".mean{fill:#1c1c1e;stroke:#f2f2f7}}</style>\n");
+    fprintf(f, "<text x=\"20\" y=\"26\" class=\"title\">%s · %ld bytes · %d samples per phase</text>\n", base, n, SAMPLES);
+    fprintf(f, "<text x=\"%.0f\" y=\"50\" class=\"head end\">p50</text>"
+               "<text x=\"%.0f\" y=\"50\" class=\"head\">time relative to the phase's p50</text>"
+               "<text x=\"%.0f\" y=\"50\" class=\"head end\">p99</text>"
+               "<text x=\"%.0f\" y=\"50\" class=\"head end\">max (µs)</text>\n", left - 20, left, right + 90, right + 170);
+    double y = 60;
+    for (int k = 0; k < count; k++) {
+        const Phase *p = ph[k];
+        double m = y + row / 2;
+        fprintf(f, "<text x=\"20\" y=\"%.1f\">%s</text><text x=\"%.0f\" y=\"%.1f\" class=\"p50v\">%.2f µs</text>\n",
+                m + 4, p->name, left - 20, m + 4, p->p50);
+        fprintf(f, "<line x1=\"%.1f\" x2=\"%.1f\" y1=\"%.1f\" y2=\"%.1f\" class=\"wick\"/>\n",
+                X(REL(k, p->min)), X(REL(k, p->max)), m, m);
+        if (REL(k, p->max) > hi)
+            fprintf(f, "<path d=\"M%.1f %.1f L%.1f %.1f L%.1f %.1f\" class=\"wick\"/>\n",
+                    right + 2, m - 4, right + 8, m, right + 2, m + 4);
+        double x1 = X(REL(k, p->p25)), x3 = X(REL(k, p->p75));
+        fprintf(f, "<rect x=\"%.1f\" y=\"%.1f\" width=\"%.1f\" height=\"%.1f\" class=\"box\"/>\n",
+                x1, y + 9, x3 - x1 > 1 ? x3 - x1 : 1, row - 18);
+        fprintf(f, "<line x1=\"%.1f\" x2=\"%.1f\" y1=\"%.1f\" y2=\"%.1f\" class=\"p50\"/>\n", X(0.0), X(0.0), y + 6, y + row - 6);
+        fprintf(f, "<line x1=\"%.1f\" x2=\"%.1f\" y1=\"%.1f\" y2=\"%.1f\" class=\"p99\"/>\n",
+                X(REL(k, p->p99)), X(REL(k, p->p99)), y + 10, y + row - 10);
+        fprintf(f, "<circle cx=\"%.1f\" cy=\"%.1f\" r=\"2.5\" class=\"mean\"/>\n", X(REL(k, p->mean)), m);
+        for (int r = 0; r < SAMPLES; r++)
+            fprintf(f, "<circle cx=\"%.1f\" cy=\"%.1f\" r=\"0.9\" class=\"dot\"/>", X(REL(k, p->us[r])), y + row - 3);
+        fprintf(f, "\n<text x=\"%.0f\" y=\"%.1f\" class=\"end\">%.2f</text><text x=\"%.0f\" y=\"%.1f\" class=\"end\">%.2f</text>\n",
+                right + 90, m + 4, p->p99, right + 170, m + 4, p->max);
+        y += row;
+    }
+    double range = hi - lo, step = range > 120 ? 50 : range > 40 ? 20 : range > 15 ? 5 : 2;
+    fprintf(f, "<line x1=\"%.0f\" x2=\"%.0f\" y1=\"%.1f\" y2=\"%.1f\" class=\"axis\"/>\n", left, right, y + 4, y + 4);
+    for (double t = ceil(lo / step) * step; t <= hi; t += step)
+        fprintf(f, "<line x1=\"%.1f\" x2=\"%.1f\" y1=\"%.1f\" y2=\"%.1f\" class=\"axis\"/>"
+                   "<text x=\"%.1f\" y=\"%.1f\" class=\"tick\">%+.0f%%</text>\n", X(t), X(t), y + 4, y + 8, X(t), y + 20, t + 0.0);
+    fprintf(f, "<text x=\"20\" y=\"%.1f\" class=\"legend\">wick min..max (arrow: max beyond axis) · box p25..p75 · "
+               "bar p50 · red tick p99 · circle mean · dots: every sample</text>\n</svg>\n", y + 44);
+#undef X
+#undef REL
+    return fclose(f) == 0;
+}
+
+// Calibrate a batch to ~BATCH_SEC (the calibration doubles as warmup), then
+// time SAMPLES batches of STMT.
+#define TIME_PHASE(ph, STMT)                                                   \
     do {                                                                       \
         long iters = 1;                                                        \
         for (;;) {                                                             \
             double t0 = now_sec();                                             \
             for (long i = 0; i < iters; i++) { STMT; }                         \
             double dt = now_sec() - t0;                                        \
-            if (dt >= 0.05) { iters = (long)((double)iters * (TARGET_SEC / dt)) + 1; break; } \
+            if (dt >= 0.05) { iters = (long)((double)iters * (BATCH_SEC / dt)) + 1; break; } \
             iters *= 2;                                                        \
         }                                                                      \
-        double mbps[REPS];                                                     \
-        for (int r = 0; r < REPS; r++) {                                       \
+        for (int r = 0; r < SAMPLES; r++) {                                    \
             double t0 = now_sec();                                             \
             for (long i = 0; i < iters; i++) { STMT; }                         \
-            double dt = now_sec() - t0;                                        \
-            if (dt <= 0.0) dt = 1e-9;                                          \
-            mbps[r] = mb * (double)iters / dt;                                 \
+            (ph).us[r] = (now_sec() - t0) / (double)iters * 1e6;               \
         }                                                                      \
-        qsort(mbps, REPS, sizeof(double), cmp_double);                         \
-        (med) = mbps[REPS / 2]; (lo) = mbps[0]; (hi) = mbps[REPS - 1];         \
+        phase_stats(&(ph));                                                    \
     } while (0)
 
 int main(int argc, char **argv) {
@@ -231,9 +313,10 @@ int main(int argc, char **argv) {
     // implying it, so either can be timed without the other.
     MmDialect dialect = MM_DIALECT_MARKDOWN;
     MmHtmlMode hmode = MM_HTML_FRAGMENT;
-    const char *path = NULL;
+    const char *path = NULL, *svg = NULL;
     for (int i = 1; i < argc; i += 1) {
-        if (!strcmp(argv[i], "--cm")) dialect = MM_DIALECT_COMMONMARK;
+        if (!strncmp(argv[i], "--svg=", 6)) svg = argv[i] + 6;
+        else if (!strcmp(argv[i], "--cm")) dialect = MM_DIALECT_COMMONMARK;
         else if (!strcmp(argv[i], "--cm-html")) hmode = MM_HTML_FRAGMENT | MM_HTML_COMMONMARK;
         else path = argv[i];
     }
@@ -301,96 +384,50 @@ int main(int argc, char **argv) {
     isize nodes = doc->node_count;
     isize node_sz = (isize)sizeof(MmNode);
 
-    double mb = (double)n / (1024.0 * 1024.0);
-    double parse_med, parse_lo, parse_hi;
-    double rptr_med, rptr_lo, rptr_hi;
-    double comb_med, comb_lo, comb_hi;
-    double base_med, base_lo, base_hi;
-
-    // Scan only: input -> nl/stop/special bitmaps (the stateless SIMD substrate,
-    // the front of the parse in isolation). Content-independent throughput;
-    // compare across the syntax-dense and prose fixtures.
-    double scan_med, scan_lo, scan_hi;
-    TIME_PHASE(scan_med, scan_lo, scan_hi,
-               { Arena *la = arena_init(arena, arena_size);
-                 NlStop ns = scan_nl_stop(input, la);
-                 g_sink += ns.nl ? (u32)ns.nl[0] : 0u; });
+    static Phase parse = {.name = "source → AST"}, render = {.name = "AST → HTML"},
+                 comb = {.name = "source → HTML"}, base = {.name = "memcpy"};
 
     // Parse only (re-inits the arena each call).
-    TIME_PHASE(parse_med, parse_lo, parse_hi,
+    TIME_PHASE(parse,
                { MmDoc *d = mm_parse(input, arena, arena_size, dialect); g_sink += d ? 1u : 0u; });
 
     // Render only, pointer tree. Parse once and keep doc valid in the arena.
     doc = mm_parse(input, arena, arena_size, dialect);
-    TIME_PHASE(rptr_med, rptr_lo, rptr_hi,
+    TIME_PHASE(render,
                { mm_render_html(doc, out, out_cap, hmode); g_sink += (u32)(u8)out[0]; });
 
 
     // Combined parse+render (reparses the arena; doc/f are stale after this).
-    TIME_PHASE(comb_med, comb_lo, comb_hi,
+    TIME_PHASE(comb,
                { MmDoc *d = mm_parse(input, arena, arena_size, dialect);
                  mm_render_html(d, out, out_cap, hmode);
                  g_sink += (u32)(u8)out[0]; });
 
     // Baseline: libc memcpy of the same input (cache-resident). The asm barrier
     // marks the destination observed so the compiler cannot elide the copy.
-    TIME_PHASE(base_med, base_lo, base_hi,
+    TIME_PHASE(base,
                { memcpy(cp, src, (size_t)n); __asm__ volatile("" : : "r"(cp) : "memory"); });
 
-    // Per-MB times (s/MB) for the ceiling model.
-    double t_parse = 1.0 / parse_med;
-    double t_rptr  = 1.0 / rptr_med;
-    double render_share = t_rptr / (t_parse + t_rptr);
-
-    // Node array size, straight off the parse result. One array is all there is:
-    // a link's url/title/label are child nodes, so they are already counted.
-    isize da_bytes = doc ? doc->node_count * (isize)sizeof(MmNode) + (isize)sizeof(MmDoc)
-                         : 0;
-
-    // Two levels: the two end-to-end pipelines a caller actually runs, then the
-    // parts each decomposes into. "source -> AST" is mm_parse, which writes the
-    // node array the renderers read directly -- there is no second representation
-    // and nothing is converted between the two.
-    double x_ast  = base_med / parse_med;
-    double x_html = base_med / comb_med;
-
+    const char *dname = dialect == MM_DIALECT_COMMONMARK ? "CommonMark" : "Markdown";
+    const char *hname = (hmode & MM_HTML_COMMONMARK) ? "CommonMark HTML" : "Markdown HTML";
     printf("%s\n", path);
-    printf("%ld bytes, %lld nodes, %d reps ~%.0f ms each\n\n",
-           n, (long long)nodes, REPS, TARGET_SEC * 1e3);
-
-    // Spread as +-% of the median rather than raw lo..hi: what the reader wants
-    // from it is "is this run trustworthy", and a percentage answers that
-    // without a second number to compare against.
-    #define SPREAD(lo, hi, med) ((hi) - (lo)) / (2.0 * (med)) * 100.0
-
-    printf("  source -> AST  %9.0f MB/s %8.1f us %8.0f ops/s  %6.1fx memcpy  +-%.1f%%\n",
-           parse_med, mb / parse_med * 1e6, parse_med / mb, x_ast,
-           SPREAD(parse_lo, parse_hi, parse_med));
-    printf("  source -> HTML %9.0f MB/s %8.1f us %8.0f ops/s  %6.1fx memcpy  +-%.1f%%\n",
-            comb_med, mb / comb_med * 1e6, comb_med / mb, x_html,
-            SPREAD(comb_lo, comb_hi, comb_med));
-    printf("  memcpy         %9.0f MB/s %8.1f us %8.0f ops/s                  +-%.1f%%\n\n",
-           base_med, mb / base_med * 1e6, base_med / mb, SPREAD(base_lo, base_hi, base_med));
-
-    printf("  AST\n");
-    printf("    scan         %9.0f MB/s %8.1f us %8.0f ops/s  %5.0f%% of AST   +-%.1f%%\n",
-           scan_med, mb / scan_med * 1e6, scan_med / mb,
-           (1.0 / scan_med) / (1.0 / parse_med) * 100.0, SPREAD(scan_lo, scan_hi, scan_med));
-    printf("    node memory  %9.0f KB                          %lld x %lld B, %.1fx input\n\n",
-           (double)(nodes * node_sz) / 1024.0, (long long)nodes, (long long)node_sz,
-           (double)(nodes * node_sz) / (double)n);
-
-    printf("  HTML\n");
-    printf("    render       %9.0f MB/s %8.1f us %8.0f ops/s  %5.0f%% of HTML  +-%.1f%%  (from a parsed doc)\n\n",
-           rptr_med, mb / rptr_med * 1e6, rptr_med / mb, render_share * 100.0,
-           SPREAD(rptr_lo, rptr_hi, rptr_med));
-
-    printf("  node array\n");
-    printf("    size         %9.0f KB                          %lld x %lld B, %.2f B/input-byte\n",
-           (double)da_bytes / 1024.0, (long long)(doc ? doc->node_count : 0),
-           (long long)sizeof(MmNode), (double)da_bytes / (double)n);
-
-    #undef SPREAD
+    printf("%ld bytes, %lld nodes, %s -> %s, %d samples of ~%.0f ms per phase\n\n",
+           n, (long long)nodes, dname, hname, SAMPLES, BATCH_SEC * 1e3);
+    // One header, one format: the columns line up by construction.
+    printf("  %-16s %8s   %8s %8s %8s %8s %9s %10s %9s\n",
+           "us per call", "p50", "min", "mean", "p99", "max", "MiB/s", "ops/s", "x memcpy");
+#define ROW(label, ph, ratio) \
+    printf("  %-16s %8.2f   %8.2f %8.2f %8.2f %8.2f %9.0f %10.0f %9s\n", label, (ph).p50, (ph).min, \
+           (ph).mean, (ph).p99, (ph).max, (double)n / 1048576.0 / ((ph).p50 * 1e-6), 1e6 / (ph).p50, ratio)
+    char a[16], c[16];
+    snprintf(a, sizeof a, "%.1f", parse.p50 / base.p50);
+    snprintf(c, sizeof c, "%.1f", comb.p50 / base.p50);
+    ROW("source -> AST", parse, a);
+    ROW("AST -> HTML", render, "");
+    ROW("source -> HTML", comb, c);
+    ROW("memcpy", base, "1.0");
+#undef ROW
+    printf("\n");
 
     // Event report: one fresh parse + render, counted. Histograms are free
     // (post-hoc walks); the BSTAT counters need a build with --stats.
@@ -410,19 +447,22 @@ int main(int argc, char **argv) {
         Arena *ar = (Arena *)(((uintptr_t)arena + 15) & ~(uintptr_t)15);
         isize head = ar->ptr - ar->base;
         isize tail = (ar->base + ar->size) - ar->end;
-        printf("  arena\n");
-        printf("    head         %9lld KB                          %.1fx input, nodes\n",
-               (long long)(head / 1024), (double)head / (double)n);
-        printf("    tail         %9lld KB                          %.1fx input, bitmaps/links/copies/caches\n",
-               (long long)(tail / 1024), (double)tail / (double)n);
-        printf("    used         %9lld KB                          %.1fx input, after parse+render\n\n",
-               (long long)((head + tail) / 1024), (double)(head + tail) / (double)n);
+        printf("  %-12s %12s %10s\n", "memory", "bytes", "x input");
+        printf("  arena head   %12lld %10.2f   node array: %lld nodes x %lld B\n", (long long)head,
+               (double)head / (double)n, (long long)nodes, (long long)node_sz);
+        printf("  arena tail   %12lld %10.2f   bitmaps, links, copies, render caches\n", (long long)tail, (double)tail / (double)n);
+        printf("  arena used   %12lld %10.2f   after parse + render\n\n", (long long)(head + tail), (double)(head + tail) / (double)n);
 
         isize by_type[countof(node_names)] = {0};
         count_nodes(d1, by_type);
-        printf("  node types  (%.1f B input per node)\n", (double)n / (double)nodes);
-        for (isize k = 0; k < countof(node_names); k++)
-            if (by_type[k]) printf("    %-16s %8lld\n", node_names[k], (long long)by_type[k]);
+        printf("  node types   %.1f input bytes per node\n", (double)n / (double)nodes);
+        int col = 0;
+        for (isize k = 0; k < countof(node_names); k++) {
+            if (!by_type[k]) continue;
+            printf("%s%-12s %7lld", col % 4 ? "   " : "  ", node_names[k], (long long)by_type[k]);
+            if (++col % 4 == 0) printf("\n");
+        }
+        if (col % 4) printf("\n");
 
 #ifdef BENCH_STATS
         printf("\n  event counters  (parse+render of one doc)\n");
@@ -457,6 +497,14 @@ int main(int argc, char **argv) {
 #endif
     }
 
+    if (svg) {
+        Phase *phases[] = {&parse, &render, &comb, &base};
+        if (!write_svg(svg, path, n, phases, (int)countof(phases))) {
+            fprintf(stderr, "bench: cannot write %s\n", svg);
+            return 1;
+        }
+        printf("\n  distributions written to %s\n", svg);
+    }
     (void)g_sink;
     free(cp); free(out); free(arena); free(src);
     return 0; // informational, like the conformance check
