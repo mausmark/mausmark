@@ -4998,6 +4998,428 @@ TEST(da_long_link_fields) {
     return 0;
 }
 
+TEST(image_alt_line_chunks_markdown) {
+    // A literal description is inline text: one chunk per source line, the
+    // line end carried as MM_JOIN_NL, never a newline inside a slice.
+    MmDoc *doc = NULL;
+    if (da_check("![a\nb](/u)\n", &doc)) return 1;
+    isize image = 0;
+    while (image < doc->node_count && doc->nodes[image].type != MM_NODE_IMAGE) image += 1;
+    ASSERT(image < doc->node_count);
+    isize j = doc->nodes[image + 1].skip; // past the URL field
+    ASSERT(j + 2 == doc->nodes[image].skip);
+    ASSERT(str_eq(node_text(doc, j), S("a")) && doc->nodes[j].level == MM_JOIN_NONE);
+    ASSERT(str_eq(node_text(doc, j + 1), S("b")) && doc->nodes[j + 1].level == MM_JOIN_NL);
+    if (da_check("![\n]\n", NULL)) return 1;
+    return check_html("![a\nb](/u)", "<p><img src=\"/u\" alt=\"a\nb\" /></p>");
+}
+
+// Generated block-structure documents, from the block-planner experiment
+// (experiment/block-refinement): containers, lazy lines, lists, HTML blocks,
+// definitions and raw blocks, mixed line by line under fixed seeds. There they
+// were diffed against a second parser; here each document, in both dialects,
+// must parse in a large arena, keep the AST invariants, render, agree with any
+// smaller arena that also succeeds, and format. A Markdown source must also
+// keep its meaning and format stably (the CommonMark-to-Markdown conversion is
+// lossy by design, so only its formatting is required).
+//
+// Known formatter failures are pinned by count and by a fingerprint of which
+// documents fail, so a fix and a regression both show up here:
+//   - lone \r, \v or \f content in items and quotes is dropped
+//     (`- \r`); list looseness flips around quotes, empty items and
+//     definition-like lines in items (`- >\n  t`, `- []:/`); a lazy line ending
+//     a multi-line inline construct gets a prefix and changes block (`><a\n# >`,
+//     `>[\n- ]`); a lazy `=` after a hard break becomes an underline
+//     (`>d  \n=`).
+enum { GEN_BIG = 16 << 20, GEN_SMALL = 65536, OUT_GEN = 1 << 20 };
+enum { GEN_KNOWN_FORMAT = 2946 };
+static const u32 GEN_KNOWN_FORMAT_FP = 1198703665u;
+
+typedef struct {
+    void *big, *small, *again;
+    char *html, *html_small, *fmt, *fmt_again, *dump_a, *dump_b;
+    isize docs, failed, format;
+    u32 format_fp; // FNV-1a over the failing document numbers
+    isize budget_step; // 0: doubling budgets; otherwise every step bytes
+} GenRun;
+
+static u32 gen_fp(u32 h, isize doc) { return (h ^ (u32)doc) * 16777619u; }
+
+static void gen_report(GenRun *g, const char *what, String input, int cm) {
+    g->failed += 1;
+    if (g->failed > 5) return;
+    eprint_cstr("generated document, "); eprint_cstr(cm ? "CommonMark" : "Markdown");
+    eprint_cstr(": "); eprint_cstr(what); eprint_cstr(":\n"); eprint(input); eprint_cstr("\n");
+}
+
+static void gen_check_dialect(GenRun *g, String input, int cm) {
+    MmDialect dialect = cm ? MM_DIALECT_COMMONMARK : MM_DIALECT_MARKDOWN;
+    MmHtmlMode mode = (MmHtmlMode)(MM_HTML_FRAGMENT | (cm ? MM_HTML_COMMONMARK : 0));
+    MmDoc *doc = mm_parse(input, g->big, GEN_BIG, dialect);
+    if (!doc) { gen_report(g, "parse failed", input, cm); return; }
+    if (check_arena_invariants(doc, input.len) || !skip_check(doc, 0))
+        gen_report(g, "AST invariants", input, cm);
+    isize html = mm_render_html(doc, g->html, OUT_GEN, mode);
+    if (html < 0) gen_report(g, "render failed", input, cm);
+    // A smaller arena may fail outright, but a parse or render it completes
+    // must agree with the large one.
+    for (isize budget = g->budget_step ? g->budget_step : 128; budget <= GEN_SMALL;
+         budget = g->budget_step ? budget + g->budget_step : budget * 2) {
+        MmDoc *small = mm_parse(input, g->small, budget, dialect);
+        if (!small) continue;
+        if (!mm_ast_equal(doc, small)) { gen_report(g, "small-arena AST differs", input, cm); break; }
+        isize n = mm_render_html(small, g->html_small, OUT_GEN, mode);
+        if (n >= 0 && html >= 0 && !str_eq((String){(u8 *)g->html, html}, (String){(u8 *)g->html_small, n})) {
+            gen_report(g, "small-arena HTML differs", input, cm);
+            break;
+        }
+    }
+    isize f1 = mm_render_fmt(doc, g->fmt, OUT_GEN);
+    MmDoc *again = f1 < 0 ? NULL : mm_parse((String){(u8 *)g->fmt, f1}, g->again, GEN_BIG, MM_DIALECT_MARKDOWN);
+    if (!again) { gen_report(g, "format failed", input, cm); return; }
+    if (cm) return;
+    isize na = mm_ast_dump(doc, g->dump_a, OUT_GEN), nb = mm_ast_dump(again, g->dump_b, OUT_GEN);
+    isize f2 = mm_render_fmt(again, g->fmt_again, OUT_GEN);
+    if (na < 0 || nb < 0 || !str_eq((String){(u8 *)g->dump_a, na}, (String){(u8 *)g->dump_b, nb}) ||
+        f2 < 0 || !str_eq((String){(u8 *)g->fmt, f1}, (String){(u8 *)g->fmt_again, f2})) {
+        g->format += 1;
+        g->format_fp = gen_fp(g->format_fp, g->docs);
+    }
+}
+
+static void gen_check(GenRun *g, String input) {
+    gen_check_dialect(g, input, 0);
+    gen_check_dialect(g, input, 1);
+    g->docs += 1;
+}
+
+static void gen_cases(GenRun *g, const char **cases, isize n) {
+    for (isize i = 0; i < n; i += 1) gen_check(g, str_from_cstr(cases[i]));
+}
+
+static u32 gen_next(u32 *seed) { return *seed = *seed * 1664525u + 1013904223u; }
+
+static void gen_put(u8 *text, isize *len, String s) {
+    mem_copy(text + *len, s.data, s.len);
+    *len += s.len;
+}
+
+// `depth` container prefixes per line, each with 0-3 leading spaces and an
+// optional space after '>'.
+static void gen_quote_prefixes(u8 *text, isize *len, int depth, u32 *seed) {
+    for (int q = 0; q < depth; q += 1) {
+        gen_next(seed);
+        int spaces = (int)((*seed >> 12) % 4);
+        for (int p = 0; p < spaces; p += 1) text[(*len)++] = ' ';
+        text[(*len)++] = '>';
+        if (*seed & 1) text[(*len)++] = ' ';
+    }
+}
+
+static void gen_quotes(GenRun *g) {
+    static const char *cases[] = {
+        "> text\n", "> a\n> b\n", "> a\n> b\n> ---\n", "> # head\n> para\n", ">     code\n",
+        ">     code\n>\n>     more\n>\n", "> para\n>     continuation\n", "    code\n\n    more\n",
+        "word\n    not code\n", "> > nested\n> > two\n>\n> outer\n", "> {\n> > literal\n>     indent\n> }\n",
+        "{\n> literal\n}\n", "> <div>\n> text\n", "> [not-a-definition]\n> next\n",
+        "> # head\nplain outside\n", ">     code\nplain outside\n", "> # head\n> ---\n",
+        "> a\n> * * *\n", "> a\n> --x\n", "> a\n> # head\n> b\n", ">     > literal\n", "   > code\n",
+        ">\tcode", "> >\tcode\n", ">     code\n>   \n>     more", "> word  \n> next\n", "> `a\n> b`\n",
+        "> <a\n> href='x'>link</a>\n", ">\n", "> >\n", ">     \n", ">     # noheading\n",
+        "> a\n>     # head\n", "> \r\n> word\n", "> word\n> \r\n> next\n", "> \v\n> word\n",
+        "> \f\n> word\n", "> {\n> raw\noutside\n", "> > {\n> > raw\n> outer\n", "> > # h\n> outer\n",
+        "word\n>     not a quote block\n", "> {\n>", "> {\n>\n", ">{\n>}", ">     x\n", "> a\nb\n",
+    };
+    gen_cases(g, cases, countof(cases));
+    static const char *content[] = {
+        "text", "another *inline* [link](url)", "", " ", "\t", "\r", "    code", "\tcode",
+        "# heading ###", "###", "####### literal", "  ## heading", "=", "---", "___", "* * *",
+        "{", "{ \t", "}", "    }", "{a *span*}", "   {", "<div>", "[id]", "--x",
+        "word  ", "`a", "b`", "<a", "href='x'>link</a>", "    # text", "    * * *",
+    };
+    u32 seed = 0x71c9f213;
+    for (int sample = 0; sample < 4000; sample += 1) {
+        u8 text[4096];
+        isize len = 0;
+        int lines = 1 + (int)(gen_next(&seed) % 24);
+        for (int i = 0; i < lines; i += 1) {
+            gen_quote_prefixes(text, &len, 1 + sample % 4, &seed);
+            gen_next(&seed);
+            gen_put(text, &len, str_from_cstr(content[(seed >> 8) % countof(content)]));
+            if (i + 1 < lines || (seed & 1)) text[len++] = '\n';
+        }
+        gen_check(g, (String){text, len});
+    }
+}
+
+static void gen_lazy(GenRun *g) {
+    static const char *cases[] = {
+        "> a\nb\n", "> a\nb\n> c\n", "> a\nb\n> # h\n", "> a\n# not heading\n{\n[id]: /url\n- item\n> c\n",
+        "> a\n---\n", "> a\n    ---\n> c\n", "> a\n\t* * *\n> b\n", "> a\n\nb\n", "> # h\nb\n",
+        ">     code\nb\n", "> {\n> raw\nb\n", "> a\nb\n> ---\n", "> a\nb\n> c\n> ---\n",
+        "> > a\nb\n> > c\n", "> > a\n> b\n> > c\n", "> > a\nb\n> c\n", "> > a\nb\n> # notheading\n",
+        "> > a\nb\n> > # heading\n> outer\n", "> > a\n> ---\n", "> > a\n---\n", "> a\n> > b\nc\n> > d\n",
+        "> a\n> > # h\nc\n", "> a\n> > b\n>\n> c\n", "> a\nb\n> {\n> raw\n> }\noutside\n",
+        "> a\nb  \n   c\n\t d\n> e\n", "> `a\nb`\n> c\n", "> [link](\n/url)\n", "> [id]\n[id]: /url\n",
+        "> > a\nb\nc\n> > d\n",
+    };
+    gen_cases(g, cases, countof(cases));
+    static const char *content[] = {
+        "word", "another *inline* [link](url)", "", " ", "\t", "\r", "\v", "\f",
+        "    code", "\tcode", "# heading", "####### literal", "  ## heading", "=", "---",
+        "___", "{", "}", "    }", "{a *span*}", "[id]", "--x", "word  ",
+        "`a", "b`", "<https://example.com>", "    # text",
+    };
+    u32 seed = 0xb579f13;
+    for (int sample = 0; sample < 4000; sample += 1) {
+        u8 text[4096];
+        isize len = 0;
+        for (int q = 0; q < 1 + sample % 4; q += 1) gen_put(text, &len, S("> "));
+        gen_put(text, &len, S("seed\n"));
+        int lines = 1 + (int)(gen_next(&seed) % 24);
+        for (int i = 0; i < lines; i += 1) {
+            gen_quote_prefixes(text, &len, (int)((gen_next(&seed) >> 8) % 5), &seed);
+            gen_next(&seed);
+            gen_put(text, &len, str_from_cstr(content[(seed >> 8) % countof(content)]));
+            if (i + 1 < lines || (seed & 1)) text[len++] = '\n';
+        }
+        gen_check(g, (String){text, len});
+    }
+}
+
+// Lines of `opener` then each a prefix and a content pick.
+static void gen_prefixed(GenRun *g, u32 seed, int samples, const char *opener,
+                         const char **prefixes, isize nprefix, const char **content, isize ncontent) {
+    for (int sample = 0; sample < samples; sample += 1) {
+        u8 text[4096];
+        isize len = 0;
+        gen_put(text, &len, str_from_cstr(opener));
+        int lines = 1 + (int)(gen_next(&seed) % 24);
+        for (int i = 0; i < lines; i += 1) {
+            gen_next(&seed);
+            gen_put(text, &len, str_from_cstr(prefixes[(seed >> 8) % nprefix]));
+            gen_next(&seed);
+            gen_put(text, &len, str_from_cstr(content[(seed >> 8) % ncontent]));
+            if (i + 1 < lines || (seed & 1)) text[len++] = '\n';
+        }
+        gen_check(g, (String){text, len});
+    }
+}
+
+static void gen_lists(GenRun *g) {
+    static const char *cases[] = {
+        "- a\n- b\n", "1. a\n2. b\n", "- a\n+ b\n1. c\n", "- \n- b\n", "-   \n  foo\n", "- a\n\n- b\n",
+        "- a\n\n  b\n", "- a\n\noutside\n", "- a\n  - nested\n  - more\n- b\n",
+        "- a\n    - nested\n    - more\n- b\n", "- outer\n  - inner\n\n  after\n", "- a\n\n  > quote\n",
+        "- > a\n  > b\n  >\n  > c\n", "- {\n raw\n}\n", "- {\n \n \n- b\n", "- {\n  \n    \n  }\n",
+        "- a\nb\nc\n- d\n", "- a\n# heading\n", "- a\n> quote\n", "- a\n[id]: /url\n", "- a\n{ \n",
+        "- a\n---\n", "- a\n  ---\n", "- a\nb\n  ---\n", "- a\n  b\n  ---\n", "prose\n- item\n",
+        "prose\n    - item\n", "prose\n- - -\n", "prose\n* * *\n", "-\titem\n\tmore\n",
+        "123. item\n    continuation\n", "-     code\n", "- a\n      code\n", "-     code\n\n      more\n",
+        "-     code\n\n        more\n", "- > > a\nb\n  > > c\n", "> - a\n> - b\n", "> - a\nb\n> - c\n",
+        "> - a\n- literal\n", "- - a\n  - b\n", "- a\n  - b\n   - c\n", "- > \n- b\n", "- > a\n\n- b\n",
+    };
+    gen_cases(g, cases, countof(cases));
+    static const char *content[] = {
+        "word", "another *inline* [link](url)", "", " ", "\t", "\r", "\v", "    code",
+        "# heading", "####### literal", "---", "___", "* * *", "{", "}", "{a *span*}",
+        "[id]", "--x", "word  ", "`a", "b`", "> quote",
+    };
+    static const char *prefixes[] = {"- ", "+ ", "1. ", "12. ", "  ", "    ", "      ", "", "-\t", "-     "};
+    gen_prefixed(g, 0x2e7c13f1, 4000, "- seed\n", prefixes, countof(prefixes), content, countof(content));
+}
+
+static void gen_html_definitions(GenRun *g) {
+    static const char *cases[] = {
+        "<div>\n# raw\n\n[id]: /hidden\n</div>\n\n[id]: /visible\n", "<div>\nraw\n\n# outside without closer\n",
+        "<div>same-line</div>\nafter\n", "  <DIV>\n raw </div>\n\n</DIV>\n", "</div>\nafter\n",
+        "<hr>\nraw\n\nafter\n", "<!-- a\n\n# raw\n--> trailing\nafter\n", "<!-- unclosed\n\nraw\n",
+        "<!DOCTYPE html>\nafter\n", "<![CDATA[\n\nraw\n]]>\nafter\n", "<!?unknown\nraw\n\nafter\n",
+        "<script>\n\n[id]: /hidden\n</script>\n", "<div/>\n\n# next\n", "<?pi?>\nordinary\n",
+        "word\n<div>\nnot a block\n", "> <div>\n> # still Markdown\n", "- <div>\n  # heading\n",
+        "[a]: /url\n[b]: <other> 'title'\n\n[a] [b]\n", "[a]: /url\n  \"next title\"\n[a]\n",
+        "[a]: /url \"\"\n[b]: /other\n\"\"\n", "[a]: /url\n\"not consumed\" junk\n", "[a]:\n---\n",
+        "[a]: /url extra\nnext\n", "    [a]: /code\n", "> [a]: /url\n> \"title\"\n> [a]\n",
+        "> [a]: /url\n\"outside title\"\n", "- [a]: /url\n  \"title\"\n  [a]\n", "- [a]: /url\n\"outside title\"\n",
+        "> - [a]: /url\n>   \"title\"\n>   [a]\n", "> > [a]: /url\n> \"partial prefix\"\n",
+        "- [a]: /url\n\n  [b]: /other\n", "[forward]\n\n[forward]: /url\n", "> paragraph\n[id]: /literal\n",
+        "- paragraph\n[id]: /literal\n", "{\n[id]: /literal\n<div>\n}\n",
+        "[a]: /url\n\"title\"\n[b]: /other\n\n[c]: /third\n", "[a]: /url\n\"title\"\n[b]: /other\n",
+        "<div>\n\n[id]: /hidden\n</div>\n",
+    };
+    gen_cases(g, cases, countof(cases));
+    static const char *content[] = {
+        "word", "", " ", "\t", "\r", "# heading", "---", "* * *", "{", "}", "[id]",
+        "<div>", "</div>", "<hr>", "<!--", "-->", "<!DOCTYPE html>", "<![CDATA[", "]]>",
+        "<script>", "</script>", "[id]: /url", "[id]: /url \"title\"", "[bad]:", "[id]: /url extra",
+        "\"title\"", "'title'", "(title)", "\"\"", "\"title\" junk", "<https://example.com>",
+    };
+    static const char *prefixes[] = {"", "> ", "- ", "  ", "    ", "  > ", "  - ", "> - ", "- > "};
+    gen_prefixed(g, 0x3a8fe17, 4000, "", prefixes, countof(prefixes), content, countof(content));
+    // Bodies past one node's 16-bit slice.
+    static u8 large[80000];
+    String open = S("<div>\n"), close = S("\n</div>\n[id]: /url\n");
+    isize len = 0;
+    gen_put(large, &len, open);
+    for (isize i = 0; i < 70000; i += 1) large[len++] = 'a';
+    gen_put(large, &len, close);
+    gen_check(g, (String){large, len});
+    len = 0;
+    large[len++] = '[';
+    for (isize i = 0; i < 70000; i += 1) large[len++] = 'a';
+    gen_put(large, &len, S("]: /url\n"));
+    gen_check(g, (String){large, len});
+}
+
+static void gen_repeated_items(GenRun *g) {
+    static const char *cases[] = {
+        "- item\nalpha\n beta\n\nword\n", "plain\nmore\n", "- item\n  body\n  more\n",
+        "- item\nunprefixed\n  title\n  ---\n", "<!--\nraw -->\nordinary\nmore\n",
+        "[id]: /url\n\"title\"\nordinary\nmore\n", "- text\n# heading\n---\n",
+        "# head\n\n- a\none\n two\n\n- b\nthree\n four\n", "# h\nplain\nthird\n",
+    };
+    gen_cases(g, cases, countof(cases));
+    static const char *parts[] = {"- item\n  text\n  more\n  again\n\n", "> - item\n>   text\n>   more\n>   again\n>\n"};
+    static u8 text[8192];
+    for (isize p = 0; p < countof(parts); p += 1) {
+        isize len = 0;
+        for (int i = 0; i < 128; i += 1) gen_put(text, &len, str_from_cstr(parts[p]));
+        gen_check(g, (String){text, len});
+    }
+}
+
+// Whole lines, `count` of them, each picked from `lines`.
+static void gen_lines(GenRun *g, u32 seed, int samples, int max, const char **lines, isize nlines) {
+    for (int sample = 0; sample < samples; sample += 1) {
+        u8 text[4096];
+        isize len = 0;
+        int count = (int)(gen_next(&seed) % (u32)max);
+        for (int i = 0; i < count; i += 1) {
+            gen_next(&seed);
+            gen_put(text, &len, str_from_cstr(lines[(seed >> 8) % nlines]));
+            gen_next(&seed);
+            if (i + 1 < count || (seed & 1)) text[len++] = '\n';
+        }
+        gen_check(g, (String){text, len});
+    }
+}
+
+static void gen_containers(GenRun *g) {
+    static const char *lines[] = {
+        "text", "more *inline*", "", " ", "\t", "\r", "> text", "> more", ">", "> > text",
+        "- item", "- next", "  continuation", "  - child", "- > quote", "  > more",
+        "# heading", "---", "=", "2. next", "1. first", "    code", "{", "[id]: /url",
+    };
+    gen_lines(g, 0x7e91u, 4000, 12, lines, countof(lines));
+    // An opener, then lines that carry its prefix or not.
+    static const char *openers[] = {"> seed\n", "> > seed\n", "- seed\n", "> - seed\n", "- > seed\n", "- - seed\n"};
+    static const char *prefixes[] = {"> ", "> > ", "  ", ">   ", "  > ", "      "};
+    static const char *content[] = {"word", "more *inline*", "", " ", "# heading", "---", "=", "{", "[id]: /url", "    indented"};
+    u32 seed = 0x927ea1u;
+    for (int sample = 0; sample < 2000; sample += 1) {
+        u8 text[2048];
+        isize len = 0;
+        int shape = sample % 6;
+        gen_put(text, &len, str_from_cstr(openers[shape]));
+        int count = 1 + (int)(gen_next(&seed) % 12);
+        for (int line = 0; line < count; line += 1) {
+            gen_next(&seed);
+            if (seed & 1) gen_put(text, &len, str_from_cstr(prefixes[shape]));
+            gen_put(text, &len, str_from_cstr(content[(seed >> 8) % countof(content)]));
+            text[len++] = '\n';
+        }
+        gen_check(g, (String){text, len});
+    }
+}
+
+static void gen_mixed(GenRun *g) {
+    static const char *cases[] = {
+        "- - -\n---\nword\n# h\n####### literal\n{\n}\n", "{\n- list\n<div>\n# h\n}\n",
+        "word\nsecond\n---\n", "word\n# heading\n{\n<div>\n[id]: /url\n    indent\n2. item\n---\n",
+        "word\n--x\n",
+    };
+    gen_cases(g, cases, countof(cases));
+    static u8 prose[2048];
+    for (isize i = 0; i < (isize)sizeof(prose); i += 2) { prose[i] = 'x'; prose[i + 1] = '\n'; }
+    gen_check(g, (String){prose, sizeof(prose)});
+    static const char *lines[] = {
+        "ordinary text", "another *inline* [link](url)", "", " ", "\t", "\r",
+        "# heading ###", "###", "####### literal", "#heading", "  ## indented",
+        "=", "---", "  -- \t", "- - -", "* * *", "___", "==x", "----x",
+        "{", "{ \t", "}", "    }", "\t}", "{not a block}", "{a *span*}",
+        "    code", "\tcode", "  paragraph", "text  ", "text\\", "`code`",
+        "```", "~~~", "> quote", "- item", "1. item", "2. item", "- ",
+        "[id]: /url", "[id]", "<div>", "</div>", "<https://example.com>",
+        "<style>", "a\t b", "**strong** &amp;", "  {", "  }", "+ item",
+    };
+    gen_lines(g, 0x51a7e123, 8000, 24, lines, countof(lines));
+}
+
+// Long repetitive documents, checked at every 128-byte arena budget.
+static void gen_budget_sweep(GenRun *g) {
+    g->budget_step = 128;
+    for (int variant = 0; variant < 10; variant += 1) {
+        static u8 text[4096];
+        isize len = 0;
+        if (variant == 1) gen_put(text, &len, S("{\n"));
+        if (variant == 4) gen_put(text, &len, S("> > seed\n"));
+        if (variant == 5) gen_put(text, &len, S("- seed\n"));
+        if (variant == 6) gen_put(text, &len, S("- > seed\n"));
+        if (variant == 8) gen_put(text, &len, S("<div>\n"));
+        for (int i = 0; i < (variant >= 7 ? 100 : 400); i += 1) {
+            if (variant >= 7) {
+                gen_put(text, &len, variant == 7 ? S("[id]: /url\n") : variant == 9 ? S("- x\n  y\n\n") : S("raw\n"));
+                continue;
+            }
+            if (variant >= 5) {
+                gen_put(text, &len, variant == 5 ? (i % 3 ? S("  ") : S("- ")) : (i % 3 ? S("  > ") : S("- ")));
+            } else {
+                int prefixes = variant == 4 ? i % 3 : variant - 1;
+                for (int q = 0; q < prefixes; q += 1) gen_put(text, &len, S("> "));
+            }
+            gen_put(text, &len, S("x*\n"));
+        }
+        if (variant == 8) gen_put(text, &len, S("</div>\n[id]: /url\n\"title\"\n"));
+        if (variant == 1) text[len++] = '}';
+        gen_check(g, (String){text, len});
+    }
+    g->budget_step = 0;
+}
+
+static int gen_known(const char *what, isize count, isize want, u32 fp, u32 want_fp) {
+    if (count == want && fp == want_fp) return 0;
+    u8 nb[24];
+    eprint_cstr("generated documents: known "); eprint_cstr(what); eprint_cstr(" failures changed: ");
+    eprint(str_from_i64(nb, count)); eprint_cstr(" documents (recorded ");
+    eprint(str_from_i64(nb, want)); eprint_cstr("), fingerprint ");
+    eprint(str_from_i64(nb, (i64)fp)); eprint_cstr(" (recorded ");
+    eprint(str_from_i64(nb, (i64)want_fp)); eprint_cstr("). Review, then update GEN_KNOWN_*.\n");
+    return 1;
+}
+
+TEST(generated_block_documents) {
+    GenRun g = {0};
+    g.format_fp = 2166136261u;
+    g.big = os_alloc(GEN_BIG); g.again = os_alloc(GEN_BIG); g.small = os_alloc(GEN_SMALL);
+    char *out = os_alloc(6 * OUT_GEN);
+    ASSERT(g.big && g.again && g.small && out);
+    g.html = out; g.html_small = out + OUT_GEN; g.fmt = out + 2 * OUT_GEN;
+    g.fmt_again = out + 3 * OUT_GEN; g.dump_a = out + 4 * OUT_GEN; g.dump_b = out + 5 * OUT_GEN;
+    gen_quotes(&g);
+    gen_lazy(&g);
+    gen_lists(&g);
+    gen_html_definitions(&g);
+    gen_repeated_items(&g);
+    gen_containers(&g);
+    gen_mixed(&g);
+    gen_budget_sweep(&g);
+    os_free(g.big, GEN_BIG); os_free(g.again, GEN_BIG); os_free(g.small, GEN_SMALL);
+    os_free(out, 6 * OUT_GEN);
+    int known = gen_known("formatter", g.format, GEN_KNOWN_FORMAT, g.format_fp, GEN_KNOWN_FORMAT_FP);
+    ASSERT(g.failed == 0 && !known);
+    return 0;
+}
+
 #include "markdown-syntax.h"
 
 int run_all_tests(void) {
@@ -5049,6 +5471,7 @@ int run_all_tests(void) {
     failed += test_image_alt_text_cm();
     failed += test_image_alt_nesting_bound_cm();
     failed += test_image_alt_flat_chunks_cm();
+    failed += test_image_alt_line_chunks_markdown();
     failed += test_image_alt_empty();
     failed += test_strong_emphasis();
     failed += test_html_block();
@@ -5461,6 +5884,7 @@ int run_all_tests(void) {
     failed += test_da_long_text_split();
     failed += test_da_utf8_chunk_split();
     failed += test_da_long_link_fields();
+    failed += test_generated_block_documents();
 
     return failed;
 }

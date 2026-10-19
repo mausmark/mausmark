@@ -1857,15 +1857,16 @@ static void emit_inline_link_fields(Parser *p, String url, String title, String 
     emit_inline_link_field(p, MM_NODE_LABEL, label, 0);
 }
 
-// An image's alt text is held by TEXT children, the same shape as a code span's
-// content: one slice cannot represent alt text whose source wrapped across a
-// line seam, which the flat AST expresses as one chunk per document run. The
-// chunks are appended while the image node is open, so they are its children.
-// Empty alt keeps no child, so `![](u)` still renders alt="".
+static void emit_text_lines(Parser *p, const u8 *D, isize ro, isize re);
+
+// A literal image description is held by TEXT children cut like any inline
+// text: one chunk per source line, each line end a MM_JOIN_NL on the chunk
+// after it. The chunks are appended while the image node is open, so they are
+// its children. Empty alt keeps no child, so `![](u)` still renders alt="".
 static void set_image_alt(Parser *p, String alt) {
     if (alt.len == 0 || !alt.data) return;
     isize off = alt.data - p->gd;
-    emit_slice(p, off, off + alt.len, MM_JOIN_NONE);
+    emit_text_lines(p, p->gd, off, off + alt.len);
 }
 
 // txt_start/txt_end (out, relative to `text`) bound the link-text bytes so the
