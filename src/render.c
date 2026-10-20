@@ -861,7 +861,7 @@ static void chunk_run(const MmDoc *da, isize i, Buf *hb, const RenderSrc *src, i
     chunk_run_from(da, i, i + 1, hb, src, cm);
 }
 
-// An image description is alt text held as a flat chunk run: the literal
+// An image description is alt text held as chunks and reference boundaries: the literal
 // source in Markdown, the text between the markup in CommonMark (the parser
 // dropped it). Markdown escapes for the output context only. CommonMark gives
 // the chunks the ordinary text rules: TEXT decodes entities, LITERAL_TEXT does
@@ -869,6 +869,26 @@ static void chunk_run(const MmDoc *da, isize i, Buf *hb, const RenderSrc *src, i
 static void image_text(const MmDoc *da, isize i, isize first, Buf *hb, const RenderSrc *src, int quote, int cm) {
     for (isize j = first, end = ND(da, i).skip; j < end;) {
         MmNode nd = ND(da, j);
+        if (nd.type == MM_NODE_LINK || nd.type == MM_NODE_IMAGE) {
+            isize content = 0;
+            LinkData ld = node_link(da, j, &content);
+            LinkRef *ref = src ? (cm ? lookup_ref_cm(src->refs, ld.label)
+                                     : lookup_ref(src->refs, ld.label)) : NULL;
+            if (!ref) buf_write(hb, nd.type == MM_NODE_IMAGE ? S("![") : S("["));
+            image_text(da, j, content, hb, src, quote, cm);
+            if (!ref) {
+                buf_byte(hb, ']');
+                if (nd.level == MM_REF_FULL) {
+                    // Only CommonMark descriptions hold reference nodes; the
+                    // label decodes like render_ref_literal's.
+                    buf_byte(hb, '[');
+                    html_escape_title(hb, ld.label, src, 1);
+                    buf_byte(hb, ']');
+                } else if (nd.level == MM_REF_COLLAPSED) buf_write(hb, S("[]"));
+            }
+            j = nd.skip;
+            continue;
+        }
         if (nd.level == MM_JOIN_SPACE) buf_byte(hb, ' ');
         else if (nd.level == MM_JOIN_NL) buf_byte(hb, '\n');
         u32 off = nd.text_off;
@@ -898,7 +918,7 @@ static void render_ref_literal(const MmDoc *da, isize i, Buf *hb, MmHtmlMode mod
     isize content = 0;
     LinkData ld = node_link(da, i, &content);
     // An unresolved reference is ordinary source text, not an attribute.
-    // Image descriptions are flat chunks; link labels have inline children.
+    // Image descriptions have flattened content; link labels have inline children.
     int image = ND(da, i).type == MM_NODE_IMAGE;
     buf_write(hb, image ? S("![") : S("["));
     int cm = !!(mode & MM_HTML_COMMONMARK);

@@ -188,6 +188,35 @@ function chunkText(d, i) {
   return t;
 }
 
+// An image's alt text: its chunks under the text rules (TEXT decodes entities,
+// LITERAL_TEXT does not).
+function altText(d, i) {
+  let t = '', run = '', end = -1;
+  const flush = () => { t += semanticText(run); run = ''; };
+  for (let j = d.fieldsEnd(i); j < d.skip(i); j = d.skip(j)) {
+    const type = d.type(j);
+    if (type === T.TEXT) {
+      if (d.level(j) !== Join.NONE || d.off(j) !== end) flush();
+      run += JOIN[d.level(j)] + d.txt(j);
+      end = d.off(j) + d.len(j);
+    } else {
+      flush(); end = -1;
+      if (type === T.LINK || type === T.IMAGE) {
+        const content = altText(d, j);
+        if (resolveLink(d, j)) t += content;
+        else {
+          const l = d.link(j), style = d.level(j);
+          t += (type === T.IMAGE ? '![' : '[') + content + ']';
+          if (style === REF.FULL) t += '[' + referenceLabelText(l.label) + ']';
+          else if (style === REF.COLLAPSED) t += '[]';
+        }
+      } else t += JOIN[d.level(j)] + d.txt(j);
+    }
+  }
+  flush();
+  return t;
+}
+
 
 // Void elements: an open tag never takes children.
 const VOID = new Set(['area','base','br','col','embed','hr','img','input','link','meta','param','source','track','wbr']);
@@ -276,8 +305,7 @@ function build(d, i, parent) {
       return;
     }
     case T.IMAGE: {
-      // alt is the concatenation of the chunk children, like CODE_SPAN above.
-      const alt = chunkText(d, i);
+      const alt = altText(d, i);
       const r = resolveLink(d, i);
       if (!r) {
         let lit = '![' + alt + ']';

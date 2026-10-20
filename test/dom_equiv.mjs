@@ -119,12 +119,32 @@ const chunks = (d, i) => {
 };
 // Mirrors render.c's image_text in CommonMark output: TEXT chunks get the text
 // rules, LITERAL_TEXT (code span, inline HTML, an escaped '&') escapes every '&'.
-const imageText = (d, i) => {
-  let t = '';
+const imageText = (d, i, refs) => {
+  let t = '', run = '', end = -1;
+  const flush = () => { t += esc(run, true); run = ''; };
   for (let j = d.fieldsEnd(i); j < d.skip(i); j = d.skip(j)) {
+    if (d.type(j) === T.LINK || d.type(j) === T.IMAGE) {
+      flush(); end = -1;
+      const content = imageText(d, j, refs);
+      if (resolve(d, j, refs)) t += content;
+      else {
+        t += (d.type(j) === T.IMAGE ? '![' : '[') + content + ']';
+        if (d.level(j) === REF.FULL) t += '[' + esc(referenceLabelText(d.link(j).label), true) + ']';
+        else if (d.level(j) === REF.COLLAPSED) t += '[]';
+      }
+      continue;
+    }
     const txt = d.txt(j);
-    t += JOIN[d.level(j)] + (d.type(j) === T.TEXT ? esc(txt, true) : escCode(txt).replace(/"/g, '&quot;'));
+    if (d.type(j) === T.TEXT) {
+      if (d.level(j) !== Join.NONE || d.off(j) !== end) flush();
+      run += JOIN[d.level(j)] + txt;
+      end = d.off(j) + d.len(j);
+    } else {
+      flush(); end = -1;
+      t += JOIN[d.level(j)] + escCode(txt).replace(/"/g, '&quot;');
+    }
   }
+  flush();
   return t;
 };
 
@@ -160,8 +180,8 @@ function resolve(d, i, refs) {
 
 // The literal source text of an unresolved reference: the bracketed content plus
 // the style-specific tail (mirrors render.c's render_ref_literal).
-function refLiteral(d, i, out, emitKids) {
-  if (d.type(i) === T.IMAGE) out.push('![' + imageText(d, i));
+function refLiteral(d, i, out, emitKids, refs) {
+  if (d.type(i) === T.IMAGE) out.push('![' + imageText(d, i, refs));
   else { out.push('['); emitKids(); }
   out.push(']');
   const style = d.level(i);
@@ -208,14 +228,14 @@ function emit(d, i, out, refs, depth = 0) {
     case T.CODE_SPAN: out.push('<code>'+escCode(chunks(d,i))+'</code>'); return;
     case T.LINK: {
       const r = resolve(d, i, refs);
-      if (!r) { refLiteral(d, i, out, () => kids(out)); return; }
+      if (!r) { refLiteral(d, i, out, () => kids(out), refs); return; }
       out.push('<a href="'+escHref(r.url)+'"');
       if (r.titlePresent) out.push(' title="'+esc(r.title,true)+'"');
       out.push('>'); kids(out); out.push('</a>'); return; }
     case T.IMAGE: {
       const r = resolve(d, i, refs);
-      if (!r) { refLiteral(d, i, out, () => kids(out)); return; }
-      out.push('<img src="'+escHref(r.url)+'" alt="'+imageText(d,i));
+      if (!r) { refLiteral(d, i, out, () => kids(out), refs); return; }
+      out.push('<img src="'+escHref(r.url)+'" alt="'+imageText(d,i,refs));
       if (r.titlePresent) out.push('" title="'+esc(r.title,true));
       out.push('" />'); return; }
     case T.THEMATIC_BREAK: blkCr(out, depth); out.push('<hr />'); return;
@@ -363,6 +383,11 @@ for (const [md, title, label] of [
 }
 for (const dialect of [0, 1]) {
   for (const [md, want] of [
+    ['![[foo]](/u)\n', '<p><img src="/u" alt="[foo]" /></p>\n'],
+    ['![[foo][id] ![bar][]](/u)\n', '<p><img src="/u" alt="[foo][id] ![bar][]" /></p>\n'],
+    ['![[foo][id] ![bar][]](/u)\n\n[id]: /v\n[bar]: /w\n', dialect
+      ? '<p><img src="/u" alt="foo bar" /></p>\n'
+      : '<p><img src="/u" alt="[foo][id] ![bar][]" /></p>\n'],
     ['[x](/u "")\n', '<p><a href="/u" title="">x</a></p>\n'],
     ['![x](/u "")\n', '<p><img src="/u" alt="x" title="" /></p>\n'],
     ['[x][id]\n\n[id]: /u ""\n[id]: /v "later"\n', '<p><a href="/u" title="">x</a></p>\n'],

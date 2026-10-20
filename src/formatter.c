@@ -294,6 +294,26 @@ static void p_chunks(const MmDoc *doc, isize first, isize end, Buf *b) {
     }
 }
 
+// Alt content has no formatting wrappers, but reference boundaries must keep
+// their spelling: formatting does not choose a reference resolution policy.
+static void p_alt_chunks(const MmDoc *doc, isize first, isize end, Buf *b) {
+    for (isize j = first; j < end; j = ND(doc, j).skip) {
+        MmNode nd = ND(doc, j);
+        if (nd.type == MM_NODE_LINK || nd.type == MM_NODE_IMAGE) {
+            isize content = 0;
+            LinkData ld = node_link(doc, j, &content);
+            buf_write(b, nd.type == MM_NODE_IMAGE ? S("![") : S("["));
+            p_alt_chunks(doc, content, nd.skip, b);
+            buf_byte(b, ']');
+            if (nd.level == MM_REF_FULL) {
+                buf_byte(b, '[');
+                buf_write(b, ld.label);
+                buf_byte(b, ']');
+            } else if (nd.level == MM_REF_COLLAPSED) buf_write(b, S("[]"));
+        } else p_chunks(doc, j, nd.skip, b);
+    }
+}
+
 // Emit a code span, choosing a backtick fence longer than any internal run and
 // padding when the parser's one-space strip would otherwise eat content or the
 // content would touch the fence. Content is the concatenation of the node's
@@ -439,7 +459,7 @@ static void p_inline(const MmDoc *doc, Para *p, isize j, isize end) {
             LinkData ld = node_link(doc, j, &content);
             p_atom(p);
             buf_write(b, S("!["));
-            p_chunks(doc, content, nd.skip, b);
+            p_alt_chunks(doc, content, nd.skip, b);
             buf_byte(b, ']');
             if (nd.level == MM_REF_INLINE) {
                 buf_byte(b, '(');

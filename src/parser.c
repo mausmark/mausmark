@@ -705,9 +705,18 @@ static inline isize node_total(const Emit *e) { return e->n; }
 //
 // always_inline on this and the other small per-line helpers: see bits_next in
 // base.h.
+// skip and node indices are signed 32-bit, even when the caller's native arena
+// is larger. Nodes live only in the main arena's head, so mm_parse caps that
+// arena at INT32_MAX records: an allocation fails before a count overflows,
+// and no per-allocation check is needed. arena_array_size rejects a negative
+// count.
+static isize main_arena_cap(isize main_size) {
+    if (main_size / (isize)sizeof(MmNode) > INT32_MAX)
+        return (isize)((i64)INT32_MAX * (i64)sizeof(MmNode));
+    return main_size;
+}
+
 static inline __attribute__((always_inline)) MmNode *reserve_nodes(Emit *e, isize count) {
-    // skip is signed 32-bit, even when the caller's native arena is larger.
-    if (count < 0 || e->n > INT32_MAX - count) { e->a->oom = 1; return NULL; }
     return arena_alloc_array_nozero(e->a, count, sizeof(MmNode));
 }
 
@@ -2311,24 +2320,41 @@ static inline void emphasis_to_text(Parser *p, MmNode *node, u32 off, int len) {
 }
 
 // A CommonMark image description is alt text: keep only the text between the
-// markup, as a flat chunk run. Rewrites the image's resolved subtree in place;
+// markup, as chunks plus reference boundaries whose definedness the consumer
+// decides. Rewrites the image's resolved subtree in place;
 // it is the last thing emitted, so the head shrinks by what was dropped.
-// Emphasis wrappers, nested link/image nodes with their fields, and hard breaks
+// Emphasis wrappers, inline link/image nodes with their fields, and hard breaks
 // go (the next chunk carries the line join). Code span and inline HTML chunks
 // stay as LITERAL_TEXT: their bytes are not entity references.
-static void flatten_alt(Emit *e, MmNode *image) {
+static void flatten_alt_range(Emit *e, isize r, isize end, isize *write) {
     MmNode *nodes = (MmNode *)e->a->base;
-    isize at = node_index(e->a, image);
-    isize end = image->skip;
-    isize r = at + 1;
-    // The image's own URL/TITLE/LABEL fields lead and stay where they are.
-    while (r < end && (nodes[r].type == (u8)MM_NODE_URL || nodes[r].type == (u8)MM_NODE_TITLE ||
-                       nodes[r].type == (u8)MM_NODE_LABEL)) r = nodes[r].skip;
-    isize w = r;
+    isize w = *write;
     isize literal_end = 0; // inside a code span's chunks until this index
     while (r < end) {
         MmNode nd = nodes[r];
         switch (nd.type) {
+        case MM_NODE_LINK:
+        case MM_NODE_IMAGE:
+            if (mm_ref_needs_lookup(nd.level)) {
+                // Reference definedness belongs to the consumer. Keep this
+                // boundary and its fields, but flatten its description too.
+                isize parent = w++, stop = nd.skip;
+                nodes[parent] = nd;
+                r += 1;
+                while (r < stop && (nodes[r].type == MM_NODE_URL ||
+                       nodes[r].type == MM_NODE_TITLE || nodes[r].type == MM_NODE_LABEL)) {
+                    isize field_end = nodes[r].skip, delta = r - w;
+                    while (r < field_end) {
+                        nd = nodes[r++];
+                        nd.skip -= (i32)delta;
+                        nodes[w++] = nd;
+                    }
+                }
+                flatten_alt_range(e, r, stop, &w);
+                nodes[parent].skip = (i32)w;
+                r = stop;
+            } else r += 1;
+            break;
         case MM_NODE_TEXT:
         case MM_NODE_LITERAL_TEXT:
         case MM_NODE_HTML_INLINE:
@@ -2352,6 +2378,16 @@ static void flatten_alt(Emit *e, MmNode *image) {
             break;
         }
     }
+    *write = w;
+}
+
+static void flatten_alt(Emit *e, MmNode *image) {
+    MmNode *nodes = (MmNode *)e->a->base;
+    isize r = node_index(e->a, image) + 1;
+    while (r < image->skip && (nodes[r].type == MM_NODE_URL || nodes[r].type == MM_NODE_TITLE ||
+                               nodes[r].type == MM_NODE_LABEL)) r = nodes[r].skip;
+    isize w = r;
+    flatten_alt_range(e, r, image->skip, &w);
     image->skip = (i32)w;
     e->n = w;
     e->a->ptr = (u8 *)(nodes + w);
@@ -5300,7 +5336,7 @@ MmDoc *mm_parse(String input, void *arena_buf, isize arena_size, MmDialect diale
     // source coordinates, plus headroom for bitmap rounding and inline seams.
     if (input.len < 0 || input.len > INT32_MAX - 64 || (!input.data && input.len)) return NULL;
     isize scratch_size = arena_size / 4;
-    isize main_size = arena_size - scratch_size;
+    isize main_size = main_arena_cap(arena_size - scratch_size);
     Arena *arena = arena_init(arena_buf, main_size);
     if (!arena) return NULL;
     Arena *scratch = arena_init((char *)arena_buf + main_size, scratch_size);

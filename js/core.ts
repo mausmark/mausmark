@@ -65,7 +65,7 @@ export interface MausmarkDocument {
   type(index: number): NodeType;
   /**
    * Type-specific value: the heading level on HEADING, the `ReferenceStyle` on
-   * LINK and IMAGE, the `Join` code on TEXT, the marker character on LIST.
+   * LINK and IMAGE, the `Join` code on TEXT/LITERAL_TEXT, the marker on LIST.
    */
   level(index: number): number;
   /** `ListFlags` bits on LIST and LIST_ITEM. Other bits and nodes are internal. */
@@ -86,7 +86,8 @@ export interface MausmarkDocument {
   children(index: number): Iterable<number>;
   /**
    * The node's text chunks joined with their `Join` codes; not recursive.
-   * Use text() for a BRACE_SPAN's raw interior.
+   * Use text() for a BRACE_SPAN's raw interior. Image descriptions with
+   * reference containers need renderer-side traversal and resolution instead.
    */
   joinedText(index: number): string;
   /** Raw link fields of a LINK, IMAGE or REF_DEF; throws for other nodes. */
@@ -166,7 +167,7 @@ class PackedDocument implements MausmarkDocument {
     let result = '';
     for (const child of this.children(index)) {
       foundChild = true;
-      if (this.type(child) === NodeType.TEXT) {
+      if (this.type(child) === NodeType.TEXT || this.type(child) === NodeType.LITERAL_TEXT) {
         const join = this.level(child);
         if (join === Join.SPACE) result += ' ';
         else if (join === Join.NL) result += '\n';

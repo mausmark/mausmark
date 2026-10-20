@@ -13,6 +13,9 @@ Project page and demo: https://myshkin.eu/mausmark
 
     npm install mausmark
 
+Requires Node.js 22.14+ or a modern browser with WebAssembly SIMD.
+Browser bundlers must emit the package-relative `.wasm` asset.
+
 ## Usage
 
     import {createParser, Dialect, NodeType} from "mausmark";
@@ -88,19 +91,18 @@ raw, and CommonMark treats braces as ordinary text.
 Compare node types against the exported constants: their numeric values
 can change between versions.
 
-### Upgrading from 0.2.x
+### Upgrading from 0.3.x to 0.4.0
 
-Version 0.3.0 changes inline brace spans from raw `NodeType.CUSTOM` leaf
-nodes to `NodeType.BRACE_SPAN` containers. To preserve visible braces,
-wrap their rendered children in curly braces. Alternatively if you use
-curly braces for custom functionality you can either traverse span’s
-inline children or read the raw interior with `text(index)`. Multiline
-`CUSTOM` blocks are unchanged, and CommonMark still treats braces as
-ordinary text.
+For most projects this is a drop-in update: if your renderer doesn't
+output images, you don't need to change anything.
 
-The WASM ABI version is now **5**. Keep the WASM binary and bindings
-from the same release. The node record remains 16 bytes, and existing
-node-type numeric values are unchanged.
+-   To output images in the Markdown dialect, make sure you read the
+    description with `joinedText(index)`.
+-   CommonMark image descriptions should be read the same way; they are
+    plain text now. A reference inside one stays a LINK or IMAGE node
+    for your renderer to resolve; see `altText()` in `dom-example.js`.
+
+For more details, see the [release notes](RELEASE-NOTES.md).
 
 ## Writing a renderer
 
@@ -171,7 +173,9 @@ Things to decide when building a richer renderer:
     definitions in containers), store the first definition for each
     normalized label, and decide how to render unresolved references.
     CommonMark label matching uses Unicode case folding and whitespace
-    collapse, not just `toLowerCase()`. An `AUTOLINK_EMAIL` URL is the
+    collapse, not just `toLowerCase()`;
+    `normalizeReferenceLabel(label, "markdown" | "commonmark")` from
+    `mausmark/references` does either. An `AUTOLINK_EMAIL` URL is the
     bare address; add `mailto:` when emitting it. `title === ""` alone
     does not distinguish an absent title from an explicit empty title;
     inspect the leading `TITLE` field if that matters to your output.
@@ -189,52 +193,39 @@ Things to decide when building a richer renderer:
 
 ## Performance
 
-The SIMD WebAssembly parser build is **75.8 KB**, uncompressed, or
-**25.2 KB with Brotli** (quality 11, offline precompression).
+The SIMD WebAssembly parser build is **78.0 KB**, uncompressed, or
+**26.1 KB with Brotli** (quality 11, offline precompression).
 Source-to-AST measurements on an Apple M3 Pro, Node.js 26.3.1 and
 Bun 1.4.2, compiled with Clang 22.1.7 at `-Os` with LTO:
 
 | Input                  | Node (µs) | Bun (µs) | Node (GB/s) | Bun (GB/s) |
 | ---------------------- | --------: | -------: | ----------: | ---------: |
-| Moby-Dick (1.2 MB)     |    ~303   |   ~255   |       ~4.0  |      ~4.7  |
-| Line-wrapped Moby-Dick |    ~414   |   ~291   |       ~2.9  |      ~4.1  |
-| Pro Git chapters       |      36.5 |     30.7 |        1.53 |       1.82 |
-| tldr pages             |       1.7 |      1.5 |        0.33 |       0.37 |
+| Moby-Dick (1.2 MB)     |    ~287   |   ~242   |       ~4.2  |      ~5.0  |
+| Line-wrapped Moby-Dick |    ~413   |   ~287   |       ~2.9  |      ~4.2  |
+| Pro Git chapters       |      37.2 |     30.0 |        1.50 |       1.86 |
+| tldr pages             |       1.6 |      1.3 |        0.36 |       0.43 |
 
 These are warmed parser-export timings with preloaded UTF-8 input and a
 reused arena, including JavaScript iteration and export-call overhead.
 They exclude initialization, input encoding/copying, AST snapshot
 copying, and rendering; they are not end-to-end timings of the package’s
-`parse()` method. The last row (tldr) reports average time per document;
-figures are medians across three alternating passes, each with five
-timing samples. Pro Git uses Markdown, tldr uses CommonMark; Moby-Dick
-rounds the close results from both dialects. GB/s uses decimal bytes.
+`parse()` method. The corpus rows (Pro Git, tldr) report average time
+per document; figures are medians across three alternating passes, each
+with five timing samples. Pro Git uses Markdown, tldr uses CommonMark;
+Moby-Dick rounds the close results from both dialects. GB/s uses decimal
+bytes.
 
 ## Notes
 
--   The DOM example defaults to Markdown reference matching. Select CommonMark
-    lookup independently of the parser dialect with
-    `renderToDom(doc, parent, {referenceMatching: "commonmark"})`. Custom renderers
-    can import `normalizeReferenceLabel` from `mausmark/references`; it preserves
-    raw entity/escape spelling. Unicode folding uses our small implementation
-    over runtime case conversion, not an imported CommonMark table.
--   Node.js 22.14+ or a modern browser with WebAssembly SIMD.
--   Browser bundlers must emit the package-relative `.wasm` asset.
 -   Input is limited to 64 MiB; parser arena growth is limited to 512
     MiB.
--   Two input dialects, parsed at the same speed. `Dialect.MARKDOWN`
-    (the default) is original Markdown; `Dialect.COMMONMARK` is
-    based on CommonMark 0.31.2, currently 649/652 (99.5%) of its spec
-    suite byte-exact. Three definition-dependent reference-link cases
-    remain unresolved.
--   An image description is alt text: text for readers without the image,
-    not inline content. Its children are flat text chunks, never a subtree.
-    The Markdown dialect keeps the literal source. CommonMark parses the
-    description and keeps only the text between the markup, so
-    `![a *b* [c](/u)](/i)` gives `a b c`; descriptions nested deeper than
-    32 levels stay literal. Unresolved reference images render that same
-    text. Consumers wanting CommonMark's inline structure can parse the
-    description source separately.
+-   Two input dialects. `Dialect.MARKDOWN` (the default) is original
+    Markdown; `Dialect.COMMONMARK` is based on CommonMark 0.31.2,
+    currently 649/652 (99.5%) of its spec suite byte-exact. Three
+    definition-dependent reference-link cases are intentionally
+    unresolved.
+-   Unlike CommonMark, an image description is plain alt text, not
+    inline content.
 -   No GFM yet: no tables, strikethrough, task lists or autolink
     literals.
 

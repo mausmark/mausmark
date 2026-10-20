@@ -48,7 +48,7 @@ export function renderToDom(doc, parent, {referenceMatching = "markdown"} = {}) 
     function literalReference(index, into) {
         const {label, style} = doc.link(index);
         if (doc.type(index) === NodeType.IMAGE) {
-            into.append("![" + plainText(doc, index));
+            into.append("![" + altText(doc, index, definitions, referenceMatching));
         } else {
             into.append("[");
             children(index, into);
@@ -160,7 +160,7 @@ export function renderToDom(doc, parent, {referenceMatching = "markdown"} = {}) 
             }
             const img = document.createElement("img");
             img.setAttribute("src", target.url);
-            img.setAttribute("alt", plainText(doc, index));
+            img.setAttribute("alt", altText(doc, index, definitions, referenceMatching));
             if (target.titlePresent) {
                 img.setAttribute("title", target.title);
             }
@@ -211,11 +211,42 @@ function decodeEntities(text) {
     return area.value;
 }
 
-// An image description is alt text held as flat chunks: the literal source in
-// Markdown, the text between the markup in CommonMark.
-/** @param {MausmarkDocument} doc @param {number} index @returns {string} */
-function plainText(doc, index) {
-    return doc.joinedText(index);
+// An image description is alt text held as chunks: the literal source in
+// Markdown, the text between the markup in CommonMark. Chunks follow the text
+// rule above: TEXT decodes entities, LITERAL_TEXT (an escaped `&`, code, inline
+// HTML) does not. Reference nodes remain until the renderer resolves them.
+/**
+ * @param {MausmarkDocument} doc
+ * @param {number} index
+ * @param {Map<string, {url: string, title: string, titlePresent: boolean}>} definitions
+ * @param {ReferenceMatching} matching
+ * @returns {string}
+ */
+function altText(doc, index, definitions, matching) {
+    let text = "", run = "", end = -1;
+    function flush() { text += decodeEntities(run); run = ""; }
+    for (const child of doc.children(index)) {
+        const type = doc.type(child);
+        if (type === NodeType.TEXT) {
+            if (doc.level(child) !== Join.NONE || doc.offset(child) !== end) flush();
+            run += joinPrefix(doc.level(child)) + doc.text(child);
+            end = doc.offset(child) + doc.length(child);
+        } else {
+            flush(); end = -1;
+            if (type === NodeType.LINK || type === NodeType.IMAGE) {
+                const content = altText(doc, child, definitions, matching);
+                if (resolve(doc, child, definitions, matching)) text += content;
+                else {
+                    const {label, style} = doc.link(child);
+                    text += (type === NodeType.IMAGE ? "![" : "[") + content + "]";
+                    if (style === ReferenceStyle.FULL) text += "[" + unescapeLink(label) + "]";
+                    else if (style === ReferenceStyle.COLLAPSED) text += "[]";
+                }
+            } else text += joinPrefix(doc.level(child)) + doc.text(child);
+        }
+    }
+    flush();
+    return text;
 }
 
 // link().title is '' for both absent and empty titles; the leading field run

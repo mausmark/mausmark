@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { execFileSync } from 'node:child_process';
+import { runInNewContext } from 'node:vm';
 import {
   ABI_VERSION, Dialect, Join, ListFlags, NODE_SIZE, NODE_TYPE_MAX, NodeLayout, NodeType, ReferenceStyle, createParser,
 } from '../dist/node.js';
@@ -113,9 +114,14 @@ test('the DOM example renders brace delimiters around rich children without a wr
 
 test('DOM link and image titles distinguish empty from absent, including first-definition wins', () => {
   function element(tag) {
-    return {tag, attrs: {}, parts: [],
+    const node = {tag, attrs: {}, parts: [],
       setAttribute(name, value) { this.attrs[name] = value; },
       append(...parts) { this.parts.push(...parts); }};
+    // Minimal browser entity decoding for the alt-text fixtures.
+    if (tag === 'textarea') Object.defineProperty(node, 'innerHTML', {
+      set(value) { this.value = value.replace(/&amp;/g, '&').replace(/&ouml;/g, 'ö'); },
+    });
+    return node;
   }
   function targets(node) {
     if (typeof node === 'string') return [];
@@ -131,6 +137,7 @@ test('DOM link and image titles distinguish empty from absent, including first-d
       ['> `a\n> b` [x](/u "")\n', [true]],
       ['> [x](/u "a\n> b")\n', [true], 'a\nb'],
       ['![*x* &amp;](/u "")', [true]],
+      ['![&ouml; \\&amp; `&ouml;`](/u)', [false]],
       ['[x][id]\n\n[id]: /u ""', [true]],
       ['![x][id]\n\n[id]: /u ""', [true]],
       ['[id][] [id]\n\n[id]: /u ""', [true, true]],
@@ -147,8 +154,12 @@ test('DOM link and image titles distinguish empty from absent, including first-d
         for (const node of rendered) {
           if (Object.hasOwn(node.attrs, 'title')) assert.equal(node.attrs.title, title);
         }
+        if (source.startsWith('![&ouml;')) {
+          // TEXT chunks decode entities; an escaped `&` and code stay literal (CommonMark).
+          assert.equal(rendered[0].attrs.alt, dialect === Dialect.COMMONMARK ? 'ö &amp; &ouml;' : 'ö \\& `ö`');
+        }
         if (source.startsWith('![*x*')) {
-          assert.equal(rendered[0].attrs.alt, dialect === Dialect.COMMONMARK ? 'x &amp;' : '*x* &amp;');
+          assert.equal(rendered[0].attrs.alt, dialect === Dialect.COMMONMARK ? 'x &' : '*x* &');
         }
         if (source.includes('/later')) assert.equal(rendered[0].attrs.href, '/u');
       }
@@ -208,7 +219,7 @@ test('unresolved references keep link formatting and image alt text across chunk
     const node = {tag, parts: [], append(...parts) { this.parts.push(...parts); }};
     // Minimal browser entity decoding for this regression's encoded backslash.
     if (tag === 'textarea') Object.defineProperty(node, 'innerHTML', {
-      set(value) { this.value = value.replace(/&#92;/g, '\\'); },
+      set(value) { this.value = value.replace(/&#92;/g, '\\').replace(/&amp;/g, '&'); },
     });
     return node;
   }
@@ -229,13 +240,13 @@ test('unresolved references keep link formatting and image alt text across chunk
       ['[*x*][missing\\!]', '[x][missing!]', ['em']],
       ['[*x*][missing\\?]', '[x][missing?]', ['em']],
       ['[x][missing&#92;!]', '[x][missing!]', []],
-      ['![*x* &amp; <b>][missing\\!]', '![*x* &amp; <b>][missing!]', [], '![x &amp; <b>][missing!]'],
+      ['![*x* &amp; <b>][missing\\!]', '![*x* & <b>][missing!]', [], '![x & <b>][missing!]'],
       ['![*x*][]', '![*x*][]', [], '![x][]'],
       ['![*x*]', '![*x*]', [], '![x]'],
       ['> [x][mis\n> sing]\n', '[x][mis\nsing]', []],
-      ['> ![a\n> *b* &amp;][missing]\n', '![a\n*b* &amp;][missing]', [], '![a\nb &amp;][missing]'],
+      ['> ![a\n> *b* &amp;][missing]\n', '![a\n*b* &][missing]', [], '![a\nb &][missing]'],
       [`[x][${label}]`, `[x][${label}]`, []],
-      [`![${alt}][missing]`, `![${alt}][missing]`, [], `![x &amp; <b>${tail}][missing]`],
+      [`![${alt}][missing]`, `![*x* & <b>${tail}][missing]`, [], `![x & <b>${tail}][missing]`],
     ];
     for (const dialect of [Dialect.MARKDOWN, Dialect.COMMONMARK]) {
       for (const [source, expected, formatting, expectedCm = expected] of cases) {
@@ -410,6 +421,61 @@ test('multi-line reference fields retain their logical text and source chunks', 
   assert.equal(document.text(label), '');
   assert.equal(document.joinedText(label), 'Foo\n  bar');
   assert.equal([...document.children(label)].length, 2);
+});
+
+test('image alt joinedText keeps normalized code-span joins', () => {
+  const doc = parser.parse('![`a\nb`](/u)', Dialect.COMMONMARK);
+  assert.equal(doc.joinedText(first(doc, NodeType.IMAGE)), 'a b');
+});
+
+test('DOM image alt resolves nested references and decodes whole text runs', async () => {
+  const page = await readFile(new URL('../web/index.html', import.meta.url), 'utf8');
+  const webAlt = page.slice(page.indexOf('function altText(d, i) {'), page.indexOf('// Void elements:'));
+  function element(tag) {
+    const node = {tag, attrs: {}, parts: [],
+      setAttribute(name, value) { this.attrs[name] = value; },
+      append(...parts) { this.parts.push(...parts); }};
+    if (tag === 'textarea') Object.defineProperty(node, 'innerHTML', {
+      set(value) { this.value = value.replace(/&copy;/g, '©').replace(/&amp;/g, '&'); },
+    });
+    return node;
+  }
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  Object.defineProperty(globalThis, 'document', {value: {createElement: element}, configurable: true});
+  try {
+    const long = 'a'.repeat(65534);
+    for (const [source, want] of [
+      ['![[foo]](/u)', '[foo]'],
+      ['![[foo][id] ![bar][]](/u)', '[foo][id] ![bar][]'],
+      ['![[foo][id] ![bar][]](/u)\n\n[id]: /v\n[bar]: /w', 'foo bar'],
+      ['![a ![b [c][id]][img] d](/u)', 'a ![b [c][id]][img] d'],
+      ['![a ![b [c][id]][img] d](/u)\n\n[id]: /v\n[img]: /w', 'a b c d'],
+      ['![`a\nb`](/u)', 'a b'],
+      [`![${long}&copy; \\&amp; \`&copy;\`](/u)`, long + '© &amp; &copy;'],
+      ['![&*copy;*](/u)', '&copy;'],
+    ]) {
+      const doc = parser.parse(source, Dialect.COMMONMARK), root = element('root');
+      renderToDom(doc, root);
+      assert.equal(root.parts[0].parts[0].attrs.alt, want, source.slice(0, 80));
+      const d = {
+        fieldsEnd(i) { return [...doc.children(i)][0] ?? doc.subtreeEnd(i); },
+        skip: i => doc.subtreeEnd(i), type: i => doc.type(i), level: i => doc.level(i),
+        off: i => doc.offset(i), len: i => doc.length(i), txt: i => doc.text(i), link: i => doc.link(i),
+      };
+      const definitionsPresent = source.includes('[id]:');
+      const alt = runInNewContext(webAlt + '\naltText(d, image)', {
+        d, image: first(doc, NodeType.IMAGE), T: NodeType, REF: ReferenceStyle, Join,
+        JOIN: ['', ' ', '\n'],
+        semanticText(s) { const area = element('textarea'); area.innerHTML = s; return area.value; },
+        referenceLabelText: s => s,
+        resolveLink: () => definitionsPresent ? {} : null,
+      });
+      assert.equal(alt, want, 'web: ' + source.slice(0, 80));
+    }
+  } finally {
+    if (original) Object.defineProperty(globalThis, 'document', original);
+    else delete globalThis.document;
+  }
 });
 
 test('image descriptions: literal in Markdown, alt text without markup in CommonMark', () => {

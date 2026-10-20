@@ -249,19 +249,25 @@ TEST(arena_checked_array_sizes) {
 }
 
 TEST(node_count_representation_limit) {
+    // The main arena is capped at INT32_MAX node records, so node counts and
+    // skip values stay representable without a per-allocation check.
+    i64 limit = (i64)INT32_MAX * (i64)sizeof(MmNode);
+    ASSERT(main_arena_cap(4096) == 4096);
+    if (sizeof(isize) > 4) {
+        ASSERT((i64)main_arena_cap((isize)limit) == limit);
+        ASSERT((i64)main_arena_cap((isize)limit + 4096) == limit);
+        ASSERT((i64)main_arena_cap((isize)(limit * 4)) == limit);
+    }
+    // An allocation that does not fit fails without moving the arena.
     u8 buf[512];
     Arena *arena = arena_init(buf, sizeof(buf));
     ASSERT(arena != NULL);
-    Emit emit = {.a = arena, .n = INT32_MAX - 1};
+    Emit emit = {.a = arena};
     u8 *head = arena->ptr, *tail = arena->end;
-    ASSERT(reserve_nodes(&emit, 2) == NULL && arena->oom);
-    ASSERT(emit.n == INT32_MAX - 1 && arena->ptr == head && arena->end == tail);
+    ASSERT(reserve_nodes(&emit, 64) == NULL && arena->oom);
+    ASSERT(emit.n == 0 && arena->ptr == head && arena->end == tail);
     arena->oom = 0;
-    MmNode *last = node_create(&emit, MM_NODE_TEXT);
-    ASSERT(last != NULL && last->skip == INT32_MAX && emit.n == INT32_MAX);
-    head = arena->ptr;
-    ASSERT(emit_one(&emit, S("x"), MM_NODE_TEXT, MM_JOIN_NONE) == NULL && arena->oom);
-    ASSERT(emit.n == INT32_MAX && arena->ptr == head && arena->end == tail);
+    ASSERT(reserve_nodes(&emit, -1) == NULL && arena->oom);
     return 0;
 }
 
@@ -1485,6 +1491,19 @@ TEST(atx_closing_sequence_cm) {
 }
 
 TEST(image_alt_text_cm) {
+    static char arena[65536], fmt[256];
+    MmDoc *doc = mm_parse(S("![[foo][id]](/u)"), arena, sizeof arena, MM_DIALECT_COMMONMARK);
+    ASSERT(doc);
+    isize n = mm_render_fmt(doc, fmt, sizeof fmt);
+    ASSERT(n >= 0 && str_eq((String){(u8 *)fmt, n}, S("![[foo][id]](/u)\n")));
+    if (check_commonmark("![[foo]](/u)\n",
+                         "<p><img src=\"/u\" alt=\"[foo]\" /></p>\n")) return 1;
+    if (check_commonmark("![[foo][id] ![bar][]](/u)\n",
+                         "<p><img src=\"/u\" alt=\"[foo][id] ![bar][]\" /></p>\n")) return 1;
+    if (check_commonmark("![[foo][id] ![bar][]](/u)\n\n[id]: /v\n[bar]: /w\n",
+                         "<p><img src=\"/u\" alt=\"foo bar\" /></p>\n")) return 1;
+    if (check_commonmark("![a ![b [c][id]][img] d](/u)\n\n[img]: /v\n",
+                         "<p><img src=\"/u\" alt=\"a b [c][id] d\" /></p>\n")) return 1;
     // A CommonMark description is alt text: the text between the markup.
     if (check_commonmark("![foo *bar*](/u)\n",
                          "<p><img src=\"/u\" alt=\"foo bar\" /></p>\n")) return 1;

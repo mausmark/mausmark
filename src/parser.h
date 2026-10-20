@@ -225,9 +225,11 @@ enum {
 //             consumer might act on.
 
 // IMAGE content children, after its leading URL/TITLE/LABEL fields, are its alt
-// text as a flat chunk run, never an inline subtree. Markdown: the literal
+// text as chunks, not formatting wrappers. Markdown: the literal
 // description as TEXT chunks. CommonMark: the text between the markup, as TEXT
-// plus LITERAL_TEXT for code span and inline HTML bytes. A description nested
+// plus LITERAL_TEXT for code span and inline HTML bytes. Reference LINK/IMAGE
+// nodes retain their fields and flattened content so consumers can resolve them
+// or restore their literal brackets. A description nested
 // deeper than NEST_DEPTH_MAX stays literal.
 //
 // Consecutive same-type sibling chunks concatenate back to one logical run, and

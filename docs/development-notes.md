@@ -237,8 +237,9 @@ the shared fixture.
 ## CommonMark scope and known exceptions
 
 `--cm` targets CommonMark 0.31.2 with both its parse dialect and HTML output
-mode. Image descriptions are alt text, never an inline subtree: CommonMark
-resolves them and keeps the text between the markup as flat chunks, which
+mode. Image descriptions are alt text, not inline formatting: CommonMark
+keeps the text between the markup as chunks, retaining reference LINK/IMAGE
+containers until the consumer resolves them or restores literal brackets. This
 yields the spec's alt output (#520, #573–577, #585, #589). Unresolved
 reference images render that text, not cmark's inline formatting; no spec
 example covers this.
