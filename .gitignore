@@ -18,6 +18,7 @@ node_modules/
 .benchmark-cache/
 .unicode-cache/
 .html-cache/
+.browser-cache/
 benchmark/results/*
 !benchmark/results/.gitkeep
 

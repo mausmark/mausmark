@@ -28,9 +28,50 @@ npm test
 ```
 
 `npm test` checks build commands and source layers, builds the AST-only WASM and JS bindings,
-enforces WASM size budgets, and runs package and type tests. `npm run prepack`
+enforces WASM size budgets, and runs package, type, and available-browser tests. `npm run prepack`
 uses that same gate. Native CLI usage also includes `./mausmark format file.md`;
 default HTML output is a fragment, and `--full` emits a complete document.
+
+## Browser tests
+
+After `npm run build`, run `npm run test:browser`. A small dependency-free W3C
+WebDriver client serves the shipped browser bindings, WASM and DOM example over
+loopback HTTP and runs the regression suite in each available browser:
+
+- Chrome: a cached Chrome-for-Testing pair (see below), otherwise `chromedriver`
+  on PATH, using headless Chrome.
+- Safari: `safaridriver` on PATH or `/usr/bin/safaridriver` on macOS. Enable
+  Safari's **Allow Remote Automation** setting first. Safari runs visibly. If
+  session creation times out, quit Safari and let the driver launch it.
+- Firefox: `geckodriver` on PATH, using headless Firefox.
+
+Install the browser as well as its compatible driver. Set `CHROMEDRIVER`,
+`SAFARIDRIVER`, or `GECKODRIVER` to override an executable's path. `CHROME_BINARY`
+selects a specific Chrome browser executable. Setting either Chrome override
+disables cached-pair selection: use both overrides to select a custom pair.
+No npm browser automation packages are used, and test runs never download browsers.
+
+### Pinned Chrome for Testing
+
+Run `npm run setup:chrome` once, then `npm run test:browser`. Setup downloads
+Chrome and ChromeDriver at the exact version in `test/browser/chrome-version.json`
+from Google's Chrome-for-Testing JSON API. Both binaries are verified with
+`--version` and cached together in the gitignored `.browser-cache/` directory.
+The runner explicitly selects that browser binary, independent of everyday
+Chrome's auto-updates. Repeated setup reuses the cache without downloading.
+
+Setup supports macOS and Linux (x64/arm64) and requires `unzip` on PATH. To update,
+choose a version from the [official availability dashboard](https://googlechromelabs.github.io/chrome-for-testing/),
+change the committed version pin, and rerun setup. Both binaries update together.
+
+Missing drivers are reported as skips; installed drivers that cannot start a
+session and failing assertions fail the command. All discovered drivers are
+attempted, even after failures. With no drivers installed the default is a skip;
+use `npm run test:browser -- --require-browser` in CI to require at least one.
+Sessions, driver processes, and the HTTP server are closed after the run.
+
+The browser suite uses native DOM/entity decoding. Source-preservation fixtures
+are shared with Node tests in `test/text-decoding.test.mjs`.
 
 ## Build commands
 

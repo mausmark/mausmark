@@ -239,7 +239,7 @@ test('unresolved references keep link formatting and image alt text across chunk
     const cases = [
       ['[*x*][missing\\!]', '[x][missing!]', ['em']],
       ['[*x*][missing\\?]', '[x][missing?]', ['em']],
-      ['[x][missing&#92;!]', '[x][missing!]', []],
+      ['[x][missing&#92;!]', '[x][missing\\!]', []],
       ['![*x* &amp; <b>][missing\\!]', '![*x* & <b>][missing!]', [], '![x & <b>][missing!]'],
       ['![*x*][]', '![*x*][]', [], '![x][]'],
       ['![*x*]', '![*x*]', [], '![x]'],
@@ -633,7 +633,7 @@ test('published WASM is AST-only and browser loading uses the same ABI', async (
   }
 });
 
-test('Node and browser text decoding agree for ASCII, Unicode and per-range BOMs', async () => {
+test('Node and browser text decoding preserve source slices, including U+FEFF', async () => {
   const bytes = await readFile(new URL('../dist/mausmark.wasm', import.meta.url));
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async () => new Response(bytes, {
@@ -642,7 +642,7 @@ test('Node and browser text decoding agree for ASCII, Unicode and per-range BOMs
   try {
     const {createParser: createBrowserParser} = await import('../dist/browser.js');
     const browserParser = await createBrowserParser();
-    const decoder = new TextDecoder();
+    const decoder = new TextDecoder('utf-8', {ignoreBOM: true});
     const sources = [
       '', 'plain ASCII', '\0embedded\0NUL', 'Grüße, 世界 😀', '\uD800 lone \uDC00',
       '\uFEFFheading', '# \uFEFFheading\n\n`\uFEFFcode` and **\uFEFFbold**',
