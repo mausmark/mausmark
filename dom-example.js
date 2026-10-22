@@ -30,9 +30,24 @@ export function renderToDom(doc, parent, {referenceMatching = "markdown"} = {}) 
 
     /** @param {number} index @param {ParentNode} into */
     function children(index, into) {
-        for (const child of doc.children(index)) {
-            render(child, into);
+        let run = "", end = -1;
+        function flush() {
+            if (run) into.append(decodeEntities(run));
+            run = "";
         }
+        for (const child of doc.children(index)) {
+            if (doc.type(child) === NodeType.TEXT) {
+                const join = doc.level(child);
+                if (join !== Join.NONE || doc.offset(child) !== end) flush();
+                run += joinPrefix(join) + doc.text(child);
+                end = doc.offset(child) + doc.length(child);
+            } else {
+                flush();
+                end = -1;
+                render(child, into);
+            }
+        }
+        flush();
     }
 
     /** @param {string} tag @param {number} index @param {ParentNode} into */
@@ -199,16 +214,32 @@ function joinPrefix(join) {
     return join === Join.NL ? "\n" : join === Join.SPACE ? " " : "";
 }
 
-// A <textarea>'s content is RCDATA: assigning innerHTML decodes character
-// references but never creates elements, whatever the input.
+// Only complete Markdown references are eligible. Attribute-context decoding
+// plus the partial-match guard below keeps unknown names such as &notit; intact.
+// The token grammar cannot inject attribute delimiters.
+const entityPattern = /&(?:#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});/g;
+/** @param {string} token */
+function decodeEntity(token) {
+    if (token[1] === "#") {
+        // CommonMark keeps valid control scalars, unlike HTML's legacy numeric
+        // reference remapping (for example, &#128; is U+0080, not the euro sign).
+        const hex = token[2] === "x" || token[2] === "X";
+        const value = parseInt(token.slice(hex ? 3 : 2, -1), hex ? 16 : 10);
+        return value === 0 || value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff)
+            ? "\ufffd" : String.fromCodePoint(value);
+    }
+    const span = document.createElement("span");
+    span.innerHTML = '<span data-entity="' + token + '"></span>';
+    const decoded = span.firstElementChild?.getAttribute("data-entity") ?? token;
+    // Some engines still consume a legacy prefix in attribute context. A
+    // leftover semicolon identifies that partial match: no complete HTML named
+    // reference expands to multiple characters ending in ';' (&semi; is ';').
+    return decoded.length > 1 && decoded.endsWith(";") ? token : decoded;
+}
+
 /** @param {string} text */
 function decodeEntities(text) {
-    if (!text.includes("&")) {
-        return text;
-    }
-    const area = document.createElement("textarea");
-    area.innerHTML = text;
-    return area.value;
+    return text.replace(entityPattern, decodeEntity);
 }
 
 // An image description is alt text held as chunks: the literal source in
@@ -318,10 +349,10 @@ function resolve(doc, index, definitions, matching) {
     };
 }
 
-// Fields are raw source. This renderer decodes entities before resolving
-// backslash escapes; the browser percent-encodes URLs when it resolves them.
-// Keeping interpretation here leaves the AST lossless for other consumers.
+// Match escapes and references in the original source, never in decoded output.
+// The browser percent-encodes URLs when it resolves them.
 /** @param {string} text */
 function unescapeLink(text) {
-    return decodeEntities(text).replace(/\\([!-/:-@[-`{-~])/g, "$1");
+    return text.replace(/\\([!-/:-@[-`{-~])|&(?:#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});/g,
+        (token, escaped) => escaped === undefined ? decodeEntity(token) : escaped);
 }

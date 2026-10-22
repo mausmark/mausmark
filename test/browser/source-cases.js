@@ -30,4 +30,10 @@ export function sourceCases(test, assert, parser) {
     const doc = parser.parse('{\uFEFFtext}');
     assert.equal(doc.text(first(doc, NodeType.BRACE_SPAN)), '\uFEFFtext');
   });
+
+  test('text preserves U+FEFF at a chunk seam', () => {
+    const source = 'a'.repeat(65535) + '\uFEFFtail';
+    const doc = parser.parse(source);
+    assert.equal(doc.joinedText(first(doc, NodeType.PARAGRAPH)), source);
+  });
 }

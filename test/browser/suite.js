@@ -66,6 +66,34 @@ export async function run() {
     rendered('&copy; &#65; &#x41;', root => assert.equal(root.textContent, '© A A'));
   });
 
+  for (const [raw, expected] of [
+    ['&#0; &#xD800; &#1114112;', '\ufffd \ufffd \ufffd'],
+    ['&#128; &#x80;', '\u0080 \u0080'],
+    ['&#12345678; &#x1234567; &unknown;', '&#12345678; &#x1234567; &unknown;'],
+    ['&NotEqualTilde;', '\u2242\u0338'],
+    ['&semi; &notin; &notit;', '; ∉ &notit;'],
+  ]) {
+    test(`DOM numeric and named entity rules: ${raw}`, () => {
+      rendered(raw, root => assert.equal(root.textContent, expected));
+    });
+  }
+
+  test('DOM independently decodes destination and title escapes', () => {
+    rendered('[x](/&#92;! "\\&copy;")', root => {
+      assert.equal(root.querySelector('a').getAttribute('href'), '/\\!');
+      assert.equal(root.querySelector('a').getAttribute('title'), '&copy;');
+    });
+  });
+
+  test('DOM decodes numeric references across chunk seams', () => {
+    for (let split = 1; split < '&#x1F600;'.length; split++) {
+      const prefix = 'a'.repeat(65535 - split);
+      rendered(prefix + '&#x1F600;', root => {
+        assert.ok(root.textContent === prefix + '😀', `numeric reference split at ${split}`);
+      });
+    }
+  });
+
   for (const prefixLength of [65529, 65530, 65531, 65532, 65533, 65534, 65535]) {
     test(`DOM decodes an entity across the text slice cap after ${prefixLength} bytes`, () => {
       const prefix = 'a'.repeat(prefixLength);

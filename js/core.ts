@@ -20,7 +20,7 @@ const ALIGNMENT = 16;
 const MAX_INPUT_BYTES = 64 * 1024 * 1024;
 const MAX_ARENA_BYTES = 512 * 1024 * 1024;
 const MAX_WASM_ADDRESS = 0x7fffffff;
-const decoder = new TextDecoder();
+const decoder = new TextDecoder('utf-8', {ignoreBOM: true});
 
 type SourceDecoder = (offset: number, length: number) => string;
 type SourceDecoderFactory = (source: Uint8Array) => SourceDecoder;

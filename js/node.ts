@@ -12,10 +12,6 @@ function createSourceDecoder(source: Uint8Array): (offset: number, length: numbe
   const buffer = Buffer.from(source.buffer, source.byteOffset, source.byteLength);
   return (offset, length) => {
     const end = offset + length;
-    // TextDecoder removes a leading UTF-8 BOM from each decoded range.
-    if (length >= 3 && buffer[offset] === 0xef && buffer[offset + 1] === 0xbb && buffer[offset + 2] === 0xbf) {
-      offset += 3;
-    }
     return buffer.toString('utf8', offset, end);
   };
 }

@@ -12,6 +12,18 @@ import { renderToDom } from '../dom-example.js';
 
 const parser = await createParser();
 
+// Named-reference fixtures only; full HTML parsing is covered in real browsers.
+function entityAttribute(node, tag) {
+  if (tag === 'span') Object.defineProperty(node, 'innerHTML', {
+    set(value) {
+      const token = value.match(/data-entity="([^"]*)"/)[1];
+      const decoded = {'&amp;': '&', '&ouml;': 'ö', '&copy;': '©'}[token] ?? token;
+      this.firstElementChild = {getAttribute: () => decoded};
+    },
+  });
+  return node;
+}
+
 test('packed package includes the Unicode and HTML data notices', async () => {
   const report = JSON.parse(execFileSync('npm', ['pack', '--dry-run', '--ignore-scripts', '--json'], {
     cwd: new URL('../', import.meta.url), encoding: 'utf8',
@@ -117,11 +129,7 @@ test('DOM link and image titles distinguish empty from absent, including first-d
     const node = {tag, attrs: {}, parts: [],
       setAttribute(name, value) { this.attrs[name] = value; },
       append(...parts) { this.parts.push(...parts); }};
-    // Minimal browser entity decoding for the alt-text fixtures.
-    if (tag === 'textarea') Object.defineProperty(node, 'innerHTML', {
-      set(value) { this.value = value.replace(/&amp;/g, '&').replace(/&ouml;/g, 'ö'); },
-    });
-    return node;
+    return entityAttribute(node, tag);
   }
   function targets(node) {
     if (typeof node === 'string') return [];
@@ -175,9 +183,7 @@ test('DOM reference matching is explicit and independent of the parser dialect',
   function element(tag) {
     const node = {tag, attrs:{}, parts:[], setAttribute(name,value){this.attrs[name]=value;},
       append(...parts){this.parts.push(...parts);}};
-    // The missing-label fixture contains a raw ampersand, not a valid entity.
-    if (tag==='textarea') Object.defineProperty(node,'innerHTML',{set(value){this.value=value;}});
-    return node;
+    return entityAttribute(node, tag);
   }
   function links(node) {
     return typeof node==='string' ? [] : [...(node.tag==='a' ? [node] : []), ...node.parts.flatMap(links)];
@@ -217,11 +223,7 @@ test('DOM reference matching is explicit and independent of the parser dialect',
 test('unresolved references keep link formatting and image alt text across chunks', () => {
   function element(tag) {
     const node = {tag, parts: [], append(...parts) { this.parts.push(...parts); }};
-    // Minimal browser entity decoding for this regression's encoded backslash.
-    if (tag === 'textarea') Object.defineProperty(node, 'innerHTML', {
-      set(value) { this.value = value.replace(/&#92;/g, '\\').replace(/&amp;/g, '&'); },
-    });
-    return node;
+    return entityAttribute(node, tag);
   }
   function text(node) {
     return typeof node === 'string' ? node : node.parts.map(text).join('');
@@ -438,7 +440,7 @@ test('DOM image alt resolves nested references and decodes whole text runs', asy
     if (tag === 'textarea') Object.defineProperty(node, 'innerHTML', {
       set(value) { this.value = value.replace(/&copy;/g, '©').replace(/&amp;/g, '&'); },
     });
-    return node;
+    return entityAttribute(node, tag);
   }
   const original = Object.getOwnPropertyDescriptor(globalThis, 'document');
   Object.defineProperty(globalThis, 'document', {value: {createElement: element}, configurable: true});
