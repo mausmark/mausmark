@@ -8,21 +8,8 @@ import {
 } from '../dist/node.js';
 import * as demoABI from '../web/abi.js';
 import { referenceTable } from '../web/refs.js';
-import { renderToDom } from '../dom-example.js';
 
 const parser = await createParser();
-
-// Named-reference fixtures only; full HTML parsing is covered in real browsers.
-function entityAttribute(node, tag) {
-  if (tag === 'span') Object.defineProperty(node, 'innerHTML', {
-    set(value) {
-      const token = value.match(/data-entity="([^"]*)"/)[1];
-      const decoded = {'&amp;': '&', '&ouml;': 'ö', '&copy;': '©'}[token] ?? token;
-      this.firstElementChild = {getAttribute: () => decoded};
-    },
-  });
-  return node;
-}
 
 test('packed package includes the Unicode and HTML data notices', async () => {
   const report = JSON.parse(execFileSync('npm', ['pack', '--dry-run', '--ignore-scripts', '--json'], {
@@ -104,174 +91,17 @@ test('rich brace spans expose both owned inline children and exact raw interiors
   assert.deepEqual([...nested.children(inner)].map(i => nested.type(i)), [NodeType.STRONG]);
 });
 
-test('the DOM example renders brace delimiters around rich children without a wrapper element', () => {
-  function element(tag) {
-    return {tag, parts: [], append(...parts) { this.parts.push(...parts); }};
-  }
-  function snapshot(node) {
-    return typeof node === 'string' ? node : [node.tag, ...node.parts.map(snapshot)];
-  }
-  const original = Object.getOwnPropertyDescriptor(globalThis, 'document');
-  Object.defineProperty(globalThis, 'document', {value: {createElement: element}, configurable: true});
-  try {
-    const parent = element('root');
-    renderToDom(parser.parse('hello {my **dudes** and {`x`}} buy {}'), parent);
-    assert.deepEqual(snapshot(parent), ['root', ['p', 'hello ', '{', 'my ', ['strong', 'dudes'],
-      ' and ', '{', ['code', 'x'], '}', '}', ' buy ', '{', '}']]);
-  } finally {
-    if (original) Object.defineProperty(globalThis, 'document', original);
-    else delete globalThis.document;
-  }
-});
-
-test('DOM link and image titles distinguish empty from absent, including first-definition wins', () => {
-  function element(tag) {
-    const node = {tag, attrs: {}, parts: [],
-      setAttribute(name, value) { this.attrs[name] = value; },
-      append(...parts) { this.parts.push(...parts); }};
-    return entityAttribute(node, tag);
-  }
-  function targets(node) {
-    if (typeof node === 'string') return [];
-    return [...(['a', 'img'].includes(node.tag) ? [node] : []), ...node.parts.flatMap(targets)];
-  }
-  const original = Object.getOwnPropertyDescriptor(globalThis, 'document');
-  Object.defineProperty(globalThis, 'document', {value: {createElement: element}, configurable: true});
-  try {
-    const cases = [
-      ['[x](/u)', [false]],
-      ['[x](/u "")', [true]],
-      ['[x](/u "t")', [true], 't'],
-      ['> `a\n> b` [x](/u "")\n', [true]],
-      ['> [x](/u "a\n> b")\n', [true], 'a\nb'],
-      ['![*x* &amp;](/u "")', [true]],
-      ['![&ouml; \\&amp; `&ouml;`](/u)', [false]],
-      ['[x][id]\n\n[id]: /u ""', [true]],
-      ['![x][id]\n\n[id]: /u ""', [true]],
-      ['[id][] [id]\n\n[id]: /u ""', [true, true]],
-      ['[x][id]\n\n[id]: /u ""\n[id]: /later "ignored"', [true]],
-      ['[x][id]\n\n[id]: /u\n[id]: /later ""', [false]],
-      ['[![x](/i "")](/u)', [false, true]],
-    ];
-    for (const dialect of [Dialect.MARKDOWN, Dialect.COMMONMARK]) {
-      for (const [source, presence, title = ''] of cases) {
-        const parent = element('root');
-        renderToDom(parser.parse(source, dialect), parent);
-        const rendered = targets(parent);
-        assert.deepEqual(rendered.map(node => Object.hasOwn(node.attrs, 'title')), presence, source);
-        for (const node of rendered) {
-          if (Object.hasOwn(node.attrs, 'title')) assert.equal(node.attrs.title, title);
-        }
-        if (source.startsWith('![&ouml;')) {
-          // TEXT chunks decode entities; an escaped `&` and code stay literal (CommonMark).
-          assert.equal(rendered[0].attrs.alt, dialect === Dialect.COMMONMARK ? 'ö &amp; &ouml;' : 'ö \\& `ö`');
-        }
-        if (source.startsWith('![*x*')) {
-          assert.equal(rendered[0].attrs.alt, dialect === Dialect.COMMONMARK ? 'x &' : '*x* &');
-        }
-        if (source.includes('/later')) assert.equal(rendered[0].attrs.href, '/u');
-      }
-    }
-  } finally {
-    if (original) Object.defineProperty(globalThis, 'document', original);
-    else delete globalThis.document;
-  }
-});
-
-test('DOM reference matching is explicit and independent of the parser dialect', () => {
-  const original = Object.getOwnPropertyDescriptor(globalThis, 'document');
-  function element(tag) {
-    const node = {tag, attrs:{}, parts:[], setAttribute(name,value){this.attrs[name]=value;},
-      append(...parts){this.parts.push(...parts);}};
-    return entityAttribute(node, tag);
-  }
-  function links(node) {
-    return typeof node==='string' ? [] : [...(node.tag==='a' ? [node] : []), ...node.parts.flatMap(links)];
-  }
-  Object.defineProperty(globalThis, 'document', {value:{createElement:element}, configurable:true});
-  try {
-    const cases = [
-      ['[A  B]: /first ""\n[a b]: /second\n\n[a b]', '/second', '/first'],
-      ['[SS]: /u\n\n[ẞ]', null, '/u'],
-      ['[Σ]: /u\n\n[ς]', null, '/u'],
-      ['[a\u00a0b]: /u\n\n[a b]', null, null],
-      ['[a&amp;b]: /u\n\n[x][a&b]', null, null],
-      ['[a\\!b]: /u\n\n[x][a!b]', null, null],
-    ];
-    for (const dialect of [Dialect.MARKDOWN, Dialect.COMMONMARK]) {
-      for (const [source, md, cm] of cases) {
-        const doc = parser.parse(source,dialect);
-        for (const [referenceMatching, expected] of [['markdown',md],['commonmark',cm]]) {
-          // Re-use the same parsed document: selecting lookup does not reparse.
-          const parent = element('root');
-          renderToDom(doc,parent,{referenceMatching});
-          const rendered = links(parent);
-          assert.deepEqual(rendered.map(link=>link.attrs.href), expected ? [expected] : []);
-          if (expected==='/first') assert.equal(rendered[0].attrs.title,'');
-        }
-      }
-    }
-    const parent = element('root');
-    renderToDom(parser.parse('[a  b]: /u\n\n[a b]'),parent);
-    assert.equal(links(parent).length,0); // default is Markdown, not implicit CM
-  } finally {
-    if (original) Object.defineProperty(globalThis, 'document', original);
-    else delete globalThis.document;
-  }
-});
-
-test('unresolved references keep link formatting and image alt text across chunks', () => {
-  function element(tag) {
-    const node = {tag, parts: [], append(...parts) { this.parts.push(...parts); }};
-    return entityAttribute(node, tag);
-  }
-  function text(node) {
-    return typeof node === 'string' ? node : node.parts.map(text).join('');
-  }
-  function tags(node) {
-    return typeof node === 'string' ? [] : [node.tag, ...node.parts.flatMap(tags)];
-  }
-  const original = Object.getOwnPropertyDescriptor(globalThis, 'document');
-  Object.defineProperty(globalThis, 'document', {value: {createElement: element}, configurable: true});
-  try {
-    const label = 'a'.repeat(65534) + '😀tail';
-    const tail = ' ' + 'a'.repeat(65534) + '😀tail';
-    const alt = '*x* &amp; <b>' + tail;
-    // A CommonMark image description is its alt text: markup dropped.
-    const cases = [
-      ['[*x*][missing\\!]', '[x][missing!]', ['em']],
-      ['[*x*][missing\\?]', '[x][missing?]', ['em']],
-      ['[x][missing&#92;!]', '[x][missing\\!]', []],
-      ['![*x* &amp; <b>][missing\\!]', '![*x* & <b>][missing!]', [], '![x & <b>][missing!]'],
-      ['![*x*][]', '![*x*][]', [], '![x][]'],
-      ['![*x*]', '![*x*]', [], '![x]'],
-      ['> [x][mis\n> sing]\n', '[x][mis\nsing]', []],
-      ['> ![a\n> *b* &amp;][missing]\n', '![a\n*b* &][missing]', [], '![a\nb &][missing]'],
-      [`[x][${label}]`, `[x][${label}]`, []],
-      [`![${alt}][missing]`, `![*x* & <b>${tail}][missing]`, [], `![x & <b>${tail}][missing]`],
-    ];
-    for (const dialect of [Dialect.MARKDOWN, Dialect.COMMONMARK]) {
-      for (const [source, expected, formatting, expectedCm = expected] of cases) {
-        const doc = parser.parse(source, dialect), parent = element('root');
-        renderToDom(doc, parent);
-        assert.equal(text(parent), dialect === Dialect.COMMONMARK ? expectedCm : expected);
-        const rendered = tags(parent);
-        assert.ok(!rendered.includes('a') && !rendered.includes('img'));
-        for (const tag of formatting) assert.ok(rendered.includes(tag));
-        if (source === `[x][${label}]`) {
-          assert.equal(doc.link(first(doc, NodeType.LINK)).label, label);
-          assert.ok([...doc.children(first(doc, NodeType.LABEL))].length > 1);
-        }
-        if (source === `![${alt}][missing]`) {
-          assert.equal(doc.joinedText(first(doc, NodeType.IMAGE)),
-            dialect === Dialect.COMMONMARK ? 'x &amp; <b>' + tail : alt);
-          assert.ok([...doc.children(first(doc, NodeType.IMAGE))].length > 1);
-        }
-      }
-    }
-  } finally {
-    if (original) Object.defineProperty(globalThis, 'document', original);
-    else delete globalThis.document;
+test('unresolved reference labels and image descriptions retain raw chunks', () => {
+  const label = 'a'.repeat(65534) + '😀tail';
+  const alt = '*x* &amp; <b> ' + label;
+  for (const dialect of [Dialect.MARKDOWN, Dialect.COMMONMARK]) {
+    const link = parser.parse(`[x][${label}]`, dialect);
+    assert.equal(link.link(first(link, NodeType.LINK)).label, label);
+    assert.ok([...link.children(first(link, NodeType.LABEL))].length > 1);
+    const image = parser.parse(`![${alt}][missing]`, dialect);
+    assert.equal(image.joinedText(first(image, NodeType.IMAGE)),
+      dialect === Dialect.COMMONMARK ? 'x &amp; <b> ' + label : alt);
+    assert.ok([...image.children(first(image, NodeType.IMAGE))].length > 1);
   }
 });
 
@@ -430,53 +260,35 @@ test('image alt joinedText keeps normalized code-span joins', () => {
   assert.equal(doc.joinedText(first(doc, NodeType.IMAGE)), 'a b');
 });
 
-test('DOM image alt resolves nested references and decodes whole text runs', async () => {
+test('web demo image alt resolves nested references and decodes whole text runs', async () => {
   const page = await readFile(new URL('../web/index.html', import.meta.url), 'utf8');
   const webAlt = page.slice(page.indexOf('function altText(d, i) {'), page.indexOf('// Void elements:'));
-  function element(tag) {
-    const node = {tag, attrs: {}, parts: [],
-      setAttribute(name, value) { this.attrs[name] = value; },
-      append(...parts) { this.parts.push(...parts); }};
-    if (tag === 'textarea') Object.defineProperty(node, 'innerHTML', {
-      set(value) { this.value = value.replace(/&copy;/g, '©').replace(/&amp;/g, '&'); },
+  const long = 'a'.repeat(65534);
+  for (const [source, want] of [
+    ['![[foo]](/u)', '[foo]'],
+    ['![[foo][id] ![bar][]](/u)', '[foo][id] ![bar][]'],
+    ['![[foo][id] ![bar][]](/u)\n\n[id]: /v\n[bar]: /w', 'foo bar'],
+    ['![a ![b [c][id]][img] d](/u)', 'a ![b [c][id]][img] d'],
+    ['![a ![b [c][id]][img] d](/u)\n\n[id]: /v\n[img]: /w', 'a b c d'],
+    ['![`a\nb`](/u)', 'a b'],
+    [`![${long}&copy; \\&amp; \`&copy;\`](/u)`, long + '© &amp; &copy;'],
+    ['![&*copy;*](/u)', '&copy;'],
+  ]) {
+    const doc = parser.parse(source, Dialect.COMMONMARK);
+    const d = {
+      fieldsEnd(i) { return [...doc.children(i)][0] ?? doc.subtreeEnd(i); },
+      skip: i => doc.subtreeEnd(i), type: i => doc.type(i), level: i => doc.level(i),
+      off: i => doc.offset(i), len: i => doc.length(i), txt: i => doc.text(i), link: i => doc.link(i),
+    };
+    const definitionsPresent = source.includes('[id]:');
+    const alt = runInNewContext(webAlt + '\naltText(d, image)', {
+      d, image: first(doc, NodeType.IMAGE), T: NodeType, REF: ReferenceStyle, Join,
+      JOIN: ['', ' ', '\n'],
+      semanticText(s) { return s.replace(/&copy;/g, '©').replace(/&amp;/g, '&'); },
+      referenceLabelText: s => s,
+      resolveLink: () => definitionsPresent ? {} : null,
     });
-    return entityAttribute(node, tag);
-  }
-  const original = Object.getOwnPropertyDescriptor(globalThis, 'document');
-  Object.defineProperty(globalThis, 'document', {value: {createElement: element}, configurable: true});
-  try {
-    const long = 'a'.repeat(65534);
-    for (const [source, want] of [
-      ['![[foo]](/u)', '[foo]'],
-      ['![[foo][id] ![bar][]](/u)', '[foo][id] ![bar][]'],
-      ['![[foo][id] ![bar][]](/u)\n\n[id]: /v\n[bar]: /w', 'foo bar'],
-      ['![a ![b [c][id]][img] d](/u)', 'a ![b [c][id]][img] d'],
-      ['![a ![b [c][id]][img] d](/u)\n\n[id]: /v\n[img]: /w', 'a b c d'],
-      ['![`a\nb`](/u)', 'a b'],
-      [`![${long}&copy; \\&amp; \`&copy;\`](/u)`, long + '© &amp; &copy;'],
-      ['![&*copy;*](/u)', '&copy;'],
-    ]) {
-      const doc = parser.parse(source, Dialect.COMMONMARK), root = element('root');
-      renderToDom(doc, root);
-      assert.equal(root.parts[0].parts[0].attrs.alt, want, source.slice(0, 80));
-      const d = {
-        fieldsEnd(i) { return [...doc.children(i)][0] ?? doc.subtreeEnd(i); },
-        skip: i => doc.subtreeEnd(i), type: i => doc.type(i), level: i => doc.level(i),
-        off: i => doc.offset(i), len: i => doc.length(i), txt: i => doc.text(i), link: i => doc.link(i),
-      };
-      const definitionsPresent = source.includes('[id]:');
-      const alt = runInNewContext(webAlt + '\naltText(d, image)', {
-        d, image: first(doc, NodeType.IMAGE), T: NodeType, REF: ReferenceStyle, Join,
-        JOIN: ['', ' ', '\n'],
-        semanticText(s) { const area = element('textarea'); area.innerHTML = s; return area.value; },
-        referenceLabelText: s => s,
-        resolveLink: () => definitionsPresent ? {} : null,
-      });
-      assert.equal(alt, want, 'web: ' + source.slice(0, 80));
-    }
-  } finally {
-    if (original) Object.defineProperty(globalThis, 'document', original);
-    else delete globalThis.document;
+    assert.equal(alt, want, 'web: ' + source.slice(0, 80));
   }
 });
 

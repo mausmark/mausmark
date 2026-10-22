@@ -32,7 +32,7 @@
     "build:js": "./build.sh codegen && tsc -p tsconfig.json",
     "build": "npm run clean && npm run build:wasm && npm run build:js",
     "check:wasm-size": "node test/wasm_size.mjs",
-    "test:package": "node --test test/npm-package.test.mjs test/text-decoding.test.mjs test/webdriver.test.mjs test/wasm-size.test.mjs test/source-retention.test.mjs test/test-registration.test.mjs test/reference-matching.test.mjs",
+    "test:package": "node --test test/npm-package.test.mjs test/dom-example.test.mjs test/text-decoding.test.mjs test/webdriver.test.mjs test/wasm-size.test.mjs test/source-retention.test.mjs test/test-registration.test.mjs test/reference-matching.test.mjs",
     "test:types": "tsc -p tsconfig.test.json --noEmit && tsc -p tsconfig.references.json",
     "test:browser": "node test/browser/run.mjs",
     "setup:chrome": "node test/browser/setup-chrome.mjs",

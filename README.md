@@ -100,7 +100,8 @@ output images, you don't need to change anything.
     description with `joinedText(index)`.
 -   CommonMark image descriptions should be read the same way; they are
     plain text now. A reference inside one stays a LINK or IMAGE node
-    for your renderer to resolve; see `altText()` in `dom-example.js`.
+    for your renderer to resolve. The small DOM example only handles
+    descriptions without nested references.
 
 For more details, see the [release notes](RELEASE-NOTES.md).
 
@@ -147,13 +148,17 @@ HTML, custom nodes, list markers, and entity decoding:
     const parser = await createParser()
     console.log(plainText(parser.parse("# Hello\n\nA **wrapped** paragraph.")))
 
-For a complete renderer, the package includes `dom-example.js`. It
-builds DOM nodes directly: text goes in through text nodes and
-attributes through `setAttribute`, so it never has to escape HTML by
-hand. It covers every node type, including entity decoding, reference
-lookup, tight lists, fence info strings and image alt text, and it
-leaves raw HTML inert. It is an example, not an export: copy it and
-adapt it.
+For a small starting point, the package includes `dom-example.js`.
+Copy it and tweak its node-to-element switch; it is not a package export
+or a full-featured renderer. It uses `textContent` for code, text nodes
+for mixed content, and `setAttribute` for link/image fields.
+
+The example handles Unicode text, links, autolinks, simple image
+descriptions, lists and code blocks. Reference labels use a simple
+`toLowerCase()` lookup, with the first definition winning; missing references
+fall back to content without bracket reconstruction. Nested references in image
+descriptions are outside its scope. Empty and absent titles are both
+omitted. Add a URL-scheme policy before using it with untrusted input.
 
 Things to decide when building a richer renderer:
 

@@ -70,8 +70,10 @@ attempted, even after failures. With no drivers installed the default is a skip;
 use `npm run test:browser -- --require-browser` in CI to require at least one.
 Sessions, driver processes, and the HTTP server are closed after the run.
 
-The browser suite uses native DOM/entity decoding. Source-preservation fixtures
-are shared with Node tests in `test/text-decoding.test.mjs`.
+The browser suite exercises the starter renderer with the native DOM and simple
+Unicode input; it does not test HTML entity decoding. Renderer fixtures are
+shared with `test/dom-example.test.mjs`, and source-preservation fixtures with
+`test/text-decoding.test.mjs`.
 
 ## Build commands
 

@@ -67,7 +67,7 @@ function close(server) {
 // Explicit routes keep the server limited to this harness and shipped runtime.
 const files = new Map([
   ['/','test/browser/index.html'],
-  ...['test/browser/suite.js', 'test/browser/source-cases.js', 'dom-example.js',
+  ...['test/browser/suite.js', 'test/browser/source-cases.js', 'test/browser/dom-cases.js', 'dom-example.js',
     'reference-matching.js', 'dist/browser.js', 'dist/core.js', 'dist/abi.js', 'dist/mausmark.wasm']
     .map(path => [`/${path}`, path]),
 ]);
