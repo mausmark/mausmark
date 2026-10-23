@@ -1,0 +1,45 @@
+import {createWebRenderer} from '/web/renderer.js';
+
+export async function webCases(test, assert) {
+  const input = document.createElement('div');
+  input.contentEditable = 'true';
+  input.style.whiteSpace = 'pre-wrap';
+  const output = document.createElement('div');
+  document.body.append(input, output);
+  const renderer = await createWebRenderer({input, output, wasmURL: '/dist/mausmark.wasm'});
+  const html = source => {
+    const parent = document.createElement('div');
+    const doc = renderer.parse(source, 'commonmark', 1);
+    renderer.build(doc, 0, parent);
+    for (const el of parent.querySelectorAll('[data-node-index]')) el.removeAttribute('data-node-index');
+    return parent.innerHTML;
+  };
+  test('web renderer decodes entities and resolves references', () => {
+    assert.equal(html('[A &amp; B][id]\n\n[id]: /guide ""'), '<p><a href="/guide" title="">A &amp; B</a></p>');
+  });
+  test('web renderer builds nested inline HTML', () => {
+    assert.equal(html('hello<sup>[link](/guide)</sup>'), '<p>hello<sup><a href="/guide">link</a></sup></p>');
+  });
+  test('web renderer builds tight lists and chunked code', () => {
+    assert.equal(html('- **one**\n- `a\nb`'), '<ul><li><strong>one</strong></li><li><code>a b</code></li></ul>');
+  });
+  test('web demo update rebuilds source spans and preserves caret', () => {
+    input.textContent = '# Heading\n\n**Hello** world';
+    input.focus();
+    const range = document.createRange();
+    range.setStart(input.firstChild, 4);
+    range.collapse(true);
+    getSelection().removeAllRanges();
+    getSelection().addRange(range);
+    renderer.render();
+    assert.equal(output.textContent, 'HeadingHello world');
+    assert.equal(input.textContent, '# Heading\n\n**Hello** world');
+    assert.equal(input.querySelectorAll('span').length > 0, true);
+    const caret = getSelection().getRangeAt(0).cloneRange();
+    caret.selectNodeContents(input);
+    caret.setEnd(getSelection().anchorNode, getSelection().anchorOffset);
+    assert.equal(caret.toString().length, 4);
+  });
+  input.remove();
+  output.remove();
+}

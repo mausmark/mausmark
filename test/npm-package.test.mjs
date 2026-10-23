@@ -261,7 +261,7 @@ test('image alt joinedText keeps normalized code-span joins', () => {
 });
 
 test('web demo image alt resolves nested references and decodes whole text runs', async () => {
-  const page = await readFile(new URL('../web/index.html', import.meta.url), 'utf8');
+  const page = await readFile(new URL('../web/renderer.js', import.meta.url), 'utf8');
   const webAlt = page.slice(page.indexOf('function altText(d, i) {'), page.indexOf('// Void elements:'));
   const long = 'a'.repeat(65534);
   for (const [source, want] of [

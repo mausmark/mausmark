@@ -1,6 +1,7 @@
 import {createParser} from 'mausmark';
 import {sourceCases} from './source-cases.js';
 import {domCases} from './dom-cases.js';
+import {webCases} from './web-cases.js';
 
 export async function run() {
   const parser = await createParser();
@@ -23,5 +24,6 @@ export async function run() {
   }
   sourceCases(test, assert, parser);
   domCases(test, assert, parser);
+  await webCases(test, assert);
   return results;
 }

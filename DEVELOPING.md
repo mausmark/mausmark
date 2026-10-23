@@ -70,10 +70,44 @@ attempted, even after failures. With no drivers installed the default is a skip;
 use `npm run test:browser -- --require-browser` in CI to require at least one.
 Sessions, driver processes, and the HTTP server are closed after the run.
 
+Safari Technology Preview is a separate, opt-in target:
+
+```sh
+npm run test:browser -- --browsers=stp --require-browser
+npm run bench:browser -- --browsers=stp
+```
+
+`stp` uses `/Applications/Safari Technology Preview.app/Contents/MacOS/safaridriver`
+and requests `browserName: "Safari Technology Preview"`; it never falls back to
+regular Safari. `STPDRIVER` overrides only the STP driver. Enable remote automation
+in STP's own Developer settings. `--browsers=safari` selects regular Safari instead.
+STP is not added to default runs to avoid interrupting separate MCP/browser work.
+To capture driver diagnostics, prefix either command with `SAFARI_DIAGNOSE=1`;
+logs are saved under `~/Library/Logs/com.apple.WebDriver/`.
+
+If STP session creation times out while “Finding or launching a compatible local
+Safari and waiting for its RWIApplication to appear and become ready”, quit STP
+yourself with Cmd-Q, then rerun the command so its driver launches the automation
+instance. This resolved the timeout on macOS 27.0.1 with STP Release 255, with
+remote automation already enabled. Closing a window alone may leave STP running.
+Regular Safari can remain open. The harness never quits either browser application
+or stops unrelated MCP drivers; it only closes its own WebDriver session and
+driver process. Avoid concurrent STP MCP activity during WebDriver runs.
+
 The browser suite exercises the starter renderer with the native DOM and simple
-Unicode input; it does not test HTML entity decoding. Renderer fixtures are
+Unicode input, plus the web renderer's entity/reference handling and demo caret
+preservation. Starter-renderer fixtures are
 shared with `test/dom-example.test.mjs`, and source-preservation fixtures with
 `test/text-decoding.test.mjs`.
+
+### Browser benchmarks
+
+Run `npm run bench:browser -- --browsers=chrome` to build and measure the actual
+web renderer and `dom-example.js`. The harness reuses the browser setup above,
+but timing runs in the page, not across WebDriver requests. It reports parsing,
+detached DOM construction, attached output, forced layout, and full demo updates
+separately. See [methodology and options](benchmark/README.md#browser-benchmarks).
+Benchmarks are opt-in and do not impose performance thresholds on `npm test`.
 
 ## Build commands
 

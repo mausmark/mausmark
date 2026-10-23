@@ -27,7 +27,7 @@ test('WebDriver sends the W3C session, navigation, script and cleanup commands',
     return {value: null};
   });
   assert.deepEqual(await driver.status(), {ready: true});
-  await driver.start({browserName: 'chrome'});
+  assert.deepEqual(await driver.start({browserName: 'chrome'}), {browserName: 'chrome'});
   await driver.navigate('http://127.0.0.1:1234/');
   assert.deepEqual(await driver.executeAsync('arguments[1](arguments[0])', ['value']), {error: 'test fixture failure'});
   await driver.close();
@@ -63,4 +63,13 @@ test('a session can still be deleted if timeout configuration fails', async t =>
   await driver.close();
   assert.equal(deleted, true);
   assert.equal(driver.sessionId, null);
+});
+
+test('long-running benchmark scripts can override the HTTP timeout', async () => {
+  const driver = new WebDriver('http://localhost');
+  driver.sessionId = 'benchmark';
+  let observed;
+  driver.request = async (...args) => { observed = args; return 'result'; };
+  assert.equal(await driver.executeAsync('script', ['config'], 185000), 'result');
+  assert.deepEqual(observed, ['POST', '/session/benchmark/execute/async', {script: 'script', args: ['config']}, 185000]);
 });

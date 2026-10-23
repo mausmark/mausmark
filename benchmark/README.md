@@ -1,5 +1,72 @@
 # Native Parser Benchmark
 
+## Browser benchmarks
+
+```sh
+npm run setup:chrome                       # once, if Chrome is not installed
+npm run bench:browser -- --browsers=chrome   # builds both shipping WASM artifacts
+# Reuse existing builds, or select a short run:
+node benchmark/browser/run.mjs --browsers=chrome --workloads=small --samples=3
+```
+
+Chrome, Safari and Firefox use the same WebDriver infrastructure as browser tests;
+available browsers run sequentially. Explicit driver/binary environment overrides
+from `test:browser` also apply. With no selector, all available browsers run;
+finding no browser is an error. Safari needs Remote Automation enabled.
+Safari Technology Preview is opt-in with `--browsers=stp`, using its own bundled
+driver and explicit STP browser capability, not regular Safari. `STPDRIVER` selects
+a custom STP driver; `SAFARI_DIAGNOSE=1` enables diagnostic logs for either Safari.
+
+The primary target, `web`, is the actual renderer and editor-update implementation
+imported by `web/index.html`. `example` uses the public browser API and
+`dom-example.js`. Select with `--targets=web,example`. Both input dialects run,
+with Markdown reference matching for the web renderer. The full demo update uses
+the demo's fixed Markdown dialect only.
+
+Modes (`--modes=parse,dom,attached,layout,demo`):
+
+- `parse`: string → document, including encoding and reference preparation for
+  the web renderer, or owned snapshot creation for the public API.
+- `dom`: an already parsed document → fresh detached DOM. The web document is
+  borrowed WASM memory; it is not retained across parses.
+- `attached`: string → fresh DOM → replacement of attached output. No forced
+  layout or paint is included.
+- `layout`: the attached path plus a forced `offsetHeight` read each iteration.
+- `demo`: the real demo update: source `innerText` read, parsing, range building,
+  output replacement, source-span rebuilding and caret save/restore. Source
+  assignment and caret setup are outside timing. This is a repeated update of
+  the same text with a caret at the start, not simulated typing or paint latency.
+
+`small` is a checked-in shared-subset fixture, `medium` repeats it 64 times, and
+`mobydick` is the existing complete large document. Documents are not split into
+paragraph-sized operations. The small fixture has an exact DOM golden checked
+before timing; every workload also checks repeat-render determinism. Output
+signatures are reported per target, not assumed equal: these renderers have
+different semantics for raw HTML, entities, references and fenced info strings.
+The web renderer additionally emits source-index attributes. Do not interpret
+their timings as equivalent-work parser or renderer rankings.
+
+Each target/workload/dialect starts in a fresh page. Initialization (local HTTP
+fetch + WASM instantiation, not module import) and the first parse are reported
+separately; neither is a cold-network measurement. Each mode has a 300 ms warmup,
+calibrated batches aiming at 30 ms, and seven raw samples
+by default. Timing happens entirely in the browser, excluding WebDriver calls.
+Parse batches are capped at 65,536 documents; DOM batches at 4,096, reduced for
+larger sources using an 8 MiB input-volume budget (not a DOM memory estimate).
+GC is not forced or subtracted. The DOM mode includes allocation, but not
+guaranteed collection of all discarded nodes. Component timings are not additive.
+External image/media/frame loads are blocked; no untrusted corpus should be used.
+
+JSON defaults to ignored `benchmark/results/browser.json` (`--output=path`),
+including browser capabilities/versions, viewport, CPU/OS, Git status/revision,
+source and binary SHA-256 hashes, raw batches, medians and min/max variability.
+Keep the benchmark foregrounded and the machine idle; run independent passes
+and alternate candidate order before drawing conclusions. Results from different
+engines, headless/headed modes, machines or viewport sizes are not interchangeable.
+The manual **Browser benchmark** GitHub Actions workflow publishes Chrome results
+as an artifact; it deliberately has no performance threshold and is not part of
+`npm test`.
+
 ## Parser investigation
 
 `investigate.mjs` measures the local article (`grubs.text`, not redistributed),

@@ -29,19 +29,20 @@ export class WebDriver {
     this.sessionId = value.sessionId;
     if (!this.sessionId) throw new Error('WebDriver did not return a session ID');
     await this.command('POST', '/timeouts', {script: 30000, pageLoad: 30000, implicit: 0});
+    return value.capabilities;
   }
 
-  command(method, path, body) {
+  command(method, path, body, timeout) {
     if (!this.sessionId) throw new Error('WebDriver session has not started');
-    return this.request(method, `/session/${encodeURIComponent(this.sessionId)}${path}`, body);
+    return this.request(method, `/session/${encodeURIComponent(this.sessionId)}${path}`, body, timeout);
   }
 
   navigate(url) {
     return this.command('POST', '/url', {url});
   }
 
-  executeAsync(script, args = []) {
-    return this.command('POST', '/execute/async', {script, args});
+  executeAsync(script, args = [], timeout) {
+    return this.command('POST', '/execute/async', {script, args}, timeout);
   }
 
   async close() {

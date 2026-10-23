@@ -1,0 +1,21 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src 'none'; media-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'">
+<title>Mausmark browser benchmarks</title>
+<style>
+  body { font: 14px/1.5 system-ui, sans-serif; }
+  main { display: grid; grid-template-columns: 1fr 1fr; width: 1000px; }
+  #input { white-space: pre-wrap; font: 13px/1.5 monospace; }
+  #input, #output { padding: 12px; }
+</style>
+<script type="importmap">
+{"imports":{"mausmark":"/dist/browser.js","mausmark/references":"/reference-matching.js"}}
+</script>
+<script>
+window.browserBench = import('/benchmark/browser/suite.js');
+</script>
+<main>
+  <div id="input" contenteditable="true" spellcheck="false"></div>
+  <div id="output"></div>
+</main>
+<span id="stat"></span>
