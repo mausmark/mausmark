@@ -1,4 +1,6 @@
-// A small Unicode-text renderer. Copy it and tweak the node-to-element mapping.
+// A small DOM renderer showing how to walk the tree. It is a starting point,
+// not a package export or a complete renderer: copy it and tweak the
+// node-to-element switch.
 //
 //     import {createParser} from "mausmark"
 //     import {renderToDom} from "./dom-example.js"
@@ -6,10 +8,18 @@
 //     const parser = await createParser()
 //     renderToDom(parser.parse(markdown), document.querySelector("article"))
 //
-// Assumes simple text, links and images. Reference labels match with toLowerCase();
-// missing references fall back to content. Image descriptions should not contain references.
-// For untrusted input, add your own URL-scheme policy
-// before assigning href/src (javascript: is not blocked by this example).
+// Code goes in through textContent, mixed content through text nodes, and
+// link/image fields through setAttribute, so nothing is escaped by hand.
+//
+// Limitations:
+// - Reference labels match with toLowerCase(), not Unicode case folding and
+//   whitespace collapse; see normalizeReferenceLabel in mausmark/references.
+// - Image descriptions are read as plain text; a reference nested in one is
+//   not resolved.
+// - Empty and absent titles are both omitted.
+// - Entities and backslash escapes are not decoded.
+// - No URL-scheme policy: javascript: URLs pass through to href/src. Add one
+//   before rendering untrusted input.
 
 import {Join, ListFlags, NodeType, ReferenceStyle} from "mausmark";
 
@@ -24,7 +34,7 @@ import {Join, ListFlags, NodeType, ReferenceStyle} from "mausmark";
 export function renderToDom(doc, parent) {
     /** @type {Record<string, LinkFields>} */
     const references = Object.create(null);
-    for (let index = 0; index < doc.nodeCount; index++) {
+    for (let index = 0; index < doc.nodeCount; index += 1) {
         if (doc.type(index) !== NodeType.REF_DEF) continue;
         const link = doc.link(index);
         references[link.label.toLowerCase()] ??= link; // first definition wins
@@ -32,12 +42,16 @@ export function renderToDom(doc, parent) {
 
     /** @param {string} text @param {ParentNode} into */
     function text(text, into) {
-        if (text) into.appendChild(document.createTextNode(text));
+        if (text) {
+            into.appendChild(document.createTextNode(text));
+        }
     }
 
     /** @param {number} index @param {ParentNode} into */
     function children(index, into) {
-        for (const child of doc.children(index)) render(child, into);
+        for (const child of doc.children(index)) {
+            render(child, into);
+        }
     }
 
     /** @param {string} tag @param {number} index @param {ParentNode} into */
@@ -51,10 +65,12 @@ export function renderToDom(doc, parent) {
     /** @param {number} index @param {ParentNode} into */
     function render(index, into) {
         switch (doc.type(index)) {
+
         case NodeType.DOC:
         case NodeType.SPAN:
             children(index, into);
             return;
+
         case NodeType.BRACE_SPAN:
             // Omit the delimiters for a transparent container, or interpret
             // doc.text(index) yourself instead of traversing the children.
@@ -62,22 +78,29 @@ export function renderToDom(doc, parent) {
             children(index, into);
             text("}", into);
             return;
+
         case NodeType.PARAGRAPH:
             element("p", index, into);
             return;
+
         case NodeType.HEADING:
             element("h" + doc.level(index), index, into);
             return;
+
         case NodeType.BLOCKQUOTE:
             element("blockquote", index, into);
             return;
+
         case NodeType.LIST: {
-            const list = element(doc.flags(index) & ListFlags.ORDERED ? "ol" : "ul", index, into);
+            const list = element((doc.flags(index) & ListFlags.ORDERED) ? "ol" : "ul", index, into);
             // CommonMark ordered lists retain their starting digits.
             const start = doc.text(index);
-            if (start !== "" && Number(start) !== 1) list.setAttribute("start", String(Number(start)));
+            if (start !== "" && Number(start) !== 1) {
+                list.setAttribute("start", String(Number(start)));
+            }
             return;
         }
+
         case NodeType.LIST_ITEM: {
             const item = document.createElement("li");
             for (const child of doc.children(index)) {
@@ -91,66 +114,121 @@ export function renderToDom(doc, parent) {
             into.appendChild(item);
             return;
         }
+
         case NodeType.CODE_BLOCK: {
             const code = document.createElement("code");
+
             // A fenced block's leading LABEL field holds its info string.
-            const hasInfo = index + 1 < doc.subtreeEnd(index) && doc.type(index + 1) === NodeType.LABEL;
-            const language = hasInfo ? doc.joinedText(index + 1).trim().split(/\s+/)[0] : "";
-            if (language) code.className = "language-" + language;
+            {
+                const hasInfo = (index + 1 < doc.subtreeEnd(index)) && (doc.type(index + 1) === NodeType.LABEL);
+                const language = (
+                    hasInfo
+                    ? doc.joinedText(index + 1).trim().split(/\s+/)[0]
+                    : ""
+                );
+                if (language) {
+                    code.className = "language-" + language;
+                }
+            }
+
             code.textContent = doc.joinedText(index);
             const pre = document.createElement("pre");
             pre.appendChild(code);
             into.appendChild(pre);
             return;
         }
+
         case NodeType.CODE_SPAN: {
             const code = document.createElement("code");
             code.textContent = doc.joinedText(index);
             into.appendChild(code);
             return;
         }
+
         case NodeType.THEMATIC_BREAK:
             into.appendChild(document.createElement("hr"));
             return;
+
         case NodeType.EMPH:
             element("em", index, into);
             return;
+
         case NodeType.STRONG:
             element("strong", index, into);
             return;
+
         case NodeType.LINK:
         case NodeType.IMAGE: {
             const image = doc.type(index) === NodeType.IMAGE;
             const raw = doc.link(index);
             const {style} = raw;
             const isReference = style === ReferenceStyle.FULL || style === ReferenceStyle.COLLAPSED || style === ReferenceStyle.SHORTCUT;
-            const target = isReference ? references[raw.label.toLowerCase()] : raw;
+            const target = (
+                isReference
+                ? references[raw.label.toLowerCase()]
+                : raw
+            );
+
             if (!target) {
-                if (image) text(doc.joinedText(index), into);
-                else children(index, into);
+                // An undefined reference is not a link: put its brackets back as text.
+                if (image) {
+                    text("![" + doc.joinedText(index), into);
+                } else {
+                    text("[", into);
+                    children(index, into);
+                }
+                text(
+                    (
+                        style === ReferenceStyle.FULL
+                        ?  "][" + raw.label + "]"
+                        : (
+                            style === ReferenceStyle.COLLAPSED
+                            ? "][]"
+                            : "]"
+                        )
+                    ),
+                    into
+                );
                 return;
             }
+
             const {url, title} = target;
             const el = document.createElement(image ? "img" : "a");
-            el.setAttribute(image ? "src" : "href", style === ReferenceStyle.AUTOLINK_EMAIL ? "mailto:" + url : url);
+            el.setAttribute(
+                image ? "src" : "href",
+                (
+                    style === ReferenceStyle.AUTOLINK_EMAIL
+                    ? "mailto:" + url
+                    : url
+                )
+            );
+
             if (title) el.setAttribute("title", title);
-            if (image) el.setAttribute("alt", doc.joinedText(index));
-            else children(index, el);
+
+            if (image) {
+                el.setAttribute("alt", doc.joinedText(index));
+            } else {
+                children(index, el);
+            }
+
             into.appendChild(el);
             return;
         }
+
         case NodeType.HTML_BLOCK:
         case NodeType.HTML_INLINE:
         case NodeType.CUSTOM:
             // Other source-backed content stays text; customize as needed.
             text(doc.joinedText(index), into);
             return;
+
         case NodeType.TEXT:
         case NodeType.LITERAL_TEXT: {
             const join = doc.level(index);
-            text((join === Join.NL ? "\n" : join === Join.SPACE ? " " : "") + doc.text(index), into);
+            text((join === Join.NL ? "\n" : (join === Join.SPACE ? " " : "")) + doc.text(index), into);
             return;
         }
+
         case NodeType.HARD_BREAK:
             into.appendChild(document.createElement("br"));
             return;

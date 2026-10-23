@@ -56,9 +56,10 @@ export function domCases(test, assert, parser) {
         ['main', {}, ['p', {}, ['a', {href: '/a'}, 'x'], ' ', ['a', {href: '/b'}, 'y']]]);
     });
 
-    test(`DOM starter: missing reference forms fall back to content (dialect ${dialect})`, () => {
+    test(`DOM starter: missing reference forms keep their brackets (dialect ${dialect})`, () => {
       const root = render('[**x**][id] ![cat][id] [id][] [id]', dialect);
-      assert.deepEqual(snapshot(root), ['main', {}, ['p', {}, ['strong', {}, 'x'], ' ', 'cat', ' ', 'id', ' ', 'id']]);
+      assert.deepEqual(snapshot(root), ['main', {}, ['p', {},
+        '[', ['strong', {}, 'x'], '][id]', ' ', '![cat', '][id]', ' ', '[', 'id', '][]', ' ', '[', 'id', ']']]);
     });
 
     test(`DOM starter: reference links and images use lowercase labels (dialect ${dialect})`, () => {
@@ -78,7 +79,7 @@ export function domCases(test, assert, parser) {
 
     test(`DOM starter: reference table has no inherited keys (dialect ${dialect})`, () => {
       assert.deepEqual(snapshot(render('[x][constructor] [y][__proto__]\n\n[__proto__]: /safe', dialect)),
-        ['main', {}, ['p', {}, 'x', ' ', ['a', {href: '/safe'}, 'y']]]);
+        ['main', {}, ['p', {}, '[', 'x', '][constructor]', ' ', ['a', {href: '/safe'}, 'y']]]);
     });
 
     test(`DOM starter: autolinks (dialect ${dialect})`, () => {
