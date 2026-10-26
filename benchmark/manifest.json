@@ -1,6 +1,22 @@
 {
   "schema": 1,
   "dependencies": {
+    "ox-content": {
+      "version": "3.4.0",
+      "url": "https://static.crates.io/crates/ox_content_parser/ox_content_parser-3.4.0.crate",
+      "sha256": "e4fc91e19e7528ab84ef180cf6b8de0b884d295c62e29f71d3ac4c73e145fc7e",
+      "root": "ox_content_parser-3.4.0",
+      "license": "MIT",
+      "licenseUrl": "https://spdx.org/licenses/MIT.html"
+    },
+    "ferromark": {
+      "version": "3.6.0",
+      "url": "https://static.crates.io/crates/ferromark/ferromark-3.6.0.crate",
+      "sha256": "12915f738971d1d59add8ca4483f3e417d23965e546508d205b1028ab1dd9163",
+      "root": "ferromark-3.6.0",
+      "license": "MIT",
+      "licenseUrl": "https://spdx.org/licenses/MIT.html"
+    },
     "cmark": {
       "version": "0.31.2",
       "commit": "eec0eeba6d31189fd828314576494566d539b1e3",
@@ -243,6 +259,14 @@
     }
   },
   "knownGaps": {
+    "ox-content": [
+      "public AST omits ordered-list delimiter and retains only flattened image alt text",
+      "mdast Text combines softbreaks with literal newlines; adapter splits LF into softbreak records"
+    ],
+    "ferromark": [
+      "public AST omits ordered-list delimiter; image_alt_content is enabled to retain image children",
+      "mdast Text combines softbreaks with literal newlines; adapter splits LF into softbreak records"
+    ],
     "mausmark": [],
     "md4c": [
       "CommonMark 0.31.2 adapter rendering differs on three specification examples"

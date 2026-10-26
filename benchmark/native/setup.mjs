@@ -179,6 +179,22 @@ async function prepareRustCrates(download) {
     [`comrak-${manifest.dependencies.comrak.version}`]: manifest.dependencies.comrak,
     ...manifest.rustCrates,
   };
+  // New engines carry their complete registry dependency pins in checked-in
+  // Cargo locks. Vendor those exact archives into the same offline cache.
+  for (const engine of ["ox-content", "ferromark"]) {
+    const lock = await readFile(join(root, `benchmark/native/${engine}/Cargo.lock`), "utf8");
+    for (const block of lock.split("[[package]]").slice(1)) {
+      const field = (name) => new RegExp(`^${name} = "([^"]+)"$`, "m").exec(block)?.[1];
+      const source = field("source");
+      if (!source) continue;
+      const name = field("name"), version = field("version"), checksum = field("checksum");
+      if (source !== "registry+https://github.com/rust-lang/crates.io-index" || !name || !version || !/^[a-f0-9]{64}$/.test(checksum || ""))
+        throw new Error(`${engine}: unsupported or incomplete Cargo lock entry`);
+      const key = `${name}-${version}`;
+      if (crates[key] && crates[key].sha256 !== checksum) throw new Error(`${key}: conflicting checksum`);
+      crates[key] = { url: `https://static.crates.io/crates/${name}/${key}.crate`, sha256: checksum, root: key };
+    }
+  }
   for (const [name, item] of Object.entries(crates)) {
     const archive = await fetchVerified(name, {...item, version: name}, "crate", download);
     const target = join(vendor, item.root);

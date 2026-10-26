@@ -1,0 +1,16 @@
+[package]
+name = "mausmark-ferromark-benchmark"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.95"
+publish = false
+
+[dependencies]
+ferromark = { version = "=3.6.0", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

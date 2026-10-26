@@ -181,8 +181,8 @@ document without knowing Markdown.
 
 No implementation converts into another parser’s node tree to get there, so none
 is measured on its home ground. Each pays for its own representation -- cmark’s
-linked nodes, Comrak’s arena AST, Mausmark’s packed AST, MD4C’s callbacks,
-pulldown’s events -- plus the write into
+linked nodes, Comrak’s, Ox Content’s and Ferromark’s arena ASTs, Mausmark’s packed
+AST, MD4C’s callbacks, pulldown’s events -- plus the write into
 the shared encoding. Mausmark’s caller-owned arena is reused capacity, analogous
 to pages retained by a system allocator.
 
@@ -197,7 +197,7 @@ not change or feed the development performance table.
 
 - Node.js 22.14 or newer
 - a C11 compiler, `ar`, and `tar`
-- Rust 1.85 or newer (Comrak’s minimum), required only by `benchmark/`
+- Rust 1.95 or newer (both new engines’ minimum), required only by `benchmark/`
 - network access for `setup` only
 
 `CC`, `AR`, `CARGO`, and `MAUSMARK_BENCH_CACHE` override the corresponding tools
@@ -209,12 +209,52 @@ and the default `.benchmark-cache/` location.
 ./benchmark/bench.sh setup
 ./benchmark/bench.sh check
 ./benchmark/bench.sh run
+# Include the slower reference contender as well:
+./benchmark/bench.sh check --all
+./benchmark/bench.sh run --all
 ```
 
-`setup` downloads immutable, commit-addressed source archives, verifies their
+The default lineup is Mausmark, cmark, MD4C, pulldown-cmark, Ox Content, and
+Ferromark. Comrak remains available with `--all`, but is no longer built or timed
+by default: the five-round October 25, 2026 run placed it below cmark on both
+complete corpora and every non-empty size bucket (16–24% lower median throughput).
+Selection is explicit and stable, not a filter that hides slow rows after a run.
+
+`setup` downloads immutable, commit- or version-addressed source archives, verifies their
 SHA-256 digests, checks the complete selected-file manifests, and prepares a
 local Cargo vendor directory. `check` and `run` are offline. Both rebuild all
-runners from the verified source; `run` cannot time a binary left by `check`.
+selected runners from the verified source; `run` cannot time a binary left by
+`check`. `check` also runs the new arena-adapter unit tests. Ox Content and
+Ferromark transitive archives are pinned by their checked-in Cargo lockfiles and
+vendored into the same offline cache; no runtime/npm dependency is added.
+
+Ox Content uses `ParserOptions::default()` (all extensions off). Ferromark uses
+`ParserOptions::commonmark()` with `image_alt_content: true`, retaining parsed
+image children for the stream instead of taking a faster flattened-alt path.
+Both adapters use the shared C stream writers, and parser arena teardown is
+inside headline build time. Neither parses source again to recover omitted
+ordered-list delimiters. Ox Content exposes only flattened image alt text.
+Their mdast text nodes combine soft breaks with text; the adapter emits explicit
+softbreak records for LF. Buffer differences remain visible, even when HTML
+matches. Native diagnostics observe each retained AST outside timing and are
+not an equivalent-output ranking. Ferromark derives from Ox Content; these are
+related implementations, not independent parser designs.
+
+Initial local results (Apple M3 Pro, five rotating-order rounds, MiB/s):
+
+| Corpus | Mausmark | cmark | MD4C | pulldown | Ox Content | Ferromark | Comrak |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| curl | 483.7 | 157.0 | 335.9 | 362.6 | 401.6 | 375.7 | 119.1 |
+| tldr | 330.3 | 137.0 | 237.8 | 244.4 | 297.9 | 313.5 | 103.9 |
+
+These are source-to-retained-stream results, not Node/WASM or HTML throughput.
+On curl, MD4C, pulldown, Ox Content, and Ferromark produce different buffers from
+cmark; do not read those rows as an equivalent-output ranking. All tldr buffers
+match. Both new adapters pass 652/652 CommonMark HTML examples and 10/10 adapter
+fixtures. Curl samples were noisy; close differences need confirmation, and
+Mausmark vs Ferromark on tldr is inside the 8.5% inconclusive band. The full
+environment, raw samples, buckets, and agreement groups are in local ignored
+`benchmark/results/2026-10-25T23-00-22.583Z.json` (not shipped with the repository).
 
 The default setup obtains the permissively licensed curl headline corpus, the
 CC BY 4.0 tldr corpus, and the correctness fixtures. Pro Git is optional:
@@ -272,13 +312,16 @@ compliance gate and is untouched by this benchmark.
 | MD4C | release-0.5.3 | `472c417005c2c71b8617de4f7b8d6b30411d78f4` |
 | pulldown-cmark | 0.13.4 | `38e4d08f14ec4bd9783270e9623db7681ebed968` |
 | Comrak | 0.55.0 | `6fbe87fafde3953a9f3bc582804318593d703805` |
+| Ox Content | 3.4.0 | crates.io archive + Cargo lock SHA-256 pins |
+| Ferromark | 3.6.0 | crates.io archive + Cargo lock SHA-256 pins |
 | curl docs | curl-8_22_0 | `01346829096c61b372692f6dc43ffa778c6caccd` |
 | tldr pages | v2.3 | `3b17800dbd75c5e19287e2f955c5886c446d2ec3` |
 | Pro Git first edition | archived revision | `61833a527c6ac0c44cc40793c034b81599c25efc` |
 | CommonMark specification | 0.31.2 | `9103e341a973013013bb1a80e13567007c5cef6f` |
 
-All archive checksums, selected byte counts, and selection digests are in
-`benchmark/manifest.json`. `benchmark/manifests/` records every selected curl,
+Parser archive checksums, selected byte counts, and selection digests are in
+`benchmark/manifest.json`; the new engines' transitive archive checksums are in
+their Cargo lockfiles. `benchmark/manifests/` records every selected curl,
 tldr, and Pro Git file with its byte length and SHA-256. Setup rejects missing,
 added, or changed selected files.
 
@@ -296,7 +339,7 @@ target measures source to HTML.
 ## Licenses
 
 - cmark and Comrak: BSD-2-Clause, with bundled notices
-- MD4C and pulldown-cmark: MIT
+- MD4C, pulldown-cmark, Ox Content, and Ferromark: MIT
 - curl documentation: curl license
 - tldr pages: CC BY 4.0
 - CommonMark specification fixtures: CC BY-SA 4.0
