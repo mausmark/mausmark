@@ -4,8 +4,9 @@ This supersedes **decisions**, not raw measurements, in
 [`inline-parsing-results.md`](inline-parsing-results.md). A screen did not justify
 dropping a candidate; a shape-specific gain can matter even when its corpus
 average is small. No minimum percentage or requirement to win every runtime is
-used here. Production source is unchanged; the final decision and the reasons no
-candidate was adopted are in the [Decision](#decision) section.
+used here. The [Decision](#decision) section records the October 27 adoption of
+the original bitset plus align16 on native ARM64 only; earlier matrices and the
+superseded October 26 no-adopt decision remain below as historical evidence.
 
 ## Reproduction and boundaries
 
@@ -415,15 +416,16 @@ A clean A/A rerun on an otherwise idle machine gives five paired apparent
 changes of +5.01, −4.96, −1.29, −0.82, +0.49% for curl/Markdown; −1.00, −0.90,
 −0.70, −1.06, +0.38% for curl/CommonMark; +3.58, −2.29, −4.76, +0.94, −0.64% for
 tldr/Markdown; and −1.16, +2.88, −0.60, +1.11, −0.46% for tldr/CommonMark.
-The medians are −0.82%, −0.90%, −0.64%, −0.46%. The protocol therefore has both
-large individual swings and a small negative position/order bias. This is a
-control on interpretation, not a correction applied to candidate numbers.
+The medians are −0.82%, −0.90%, −0.64%, −0.46%. These observations show large
+individual swings and negative medians in this run, not a proven stable
+position/order bias. This is a control on interpretation, not a correction
+applied to candidate numbers.
 
 A dedicated five-pass A/A on the wrapped-prose document, added because several
 candidates show their largest loss there, gives +0.30, −3.44, +1.99, −6.97, −1.76%
 for Markdown (median −1.76%) and −2.96, −5.68, +2.13, −2.98, −0.90% for CommonMark
-(median −2.96%). The wrapped cell has a larger negative bias and swings than curl
-or tldr. Candidate wrapped figures are reported raw; the control is not
+(median −2.96%). Wrapped has more negative medians in this run, without proving
+a stable bias or explaining candidate losses. Candidate wrapped figures are reported raw; the control is not
 subtracted from them. Raw file: `aa-native-5-wrapped.json`.
 
 Node shape comparisons use the existing shipping-WASM core worker, 2,000-ms
@@ -716,8 +718,9 @@ Curl/CommonMark pairs are +4.32%, +3.33%, +2.23%, +2.75%, +2.24%; article/
 CommonMark is positive in every pass; tldr/Markdown is positive in every pass
 (+2.15%, +1.07%, +2.60%, +2.47%, +0.98%). Those are the strongest native target
 signals in the batch. Wrapped/CommonMark is the problem: +2.61%, −8.00%, +8.11%,
-−8.67%, −7.62%. The dedicated wrapped A/A above is −2.96% median, so part of the
-loss is protocol bias, but the candidate median is outside that control.
+−8.67%, −7.62%. The dedicated wrapped A/A above is −2.96% median. This suggests
+caution about variability, but does not establish protocol bias or explain any
+part of the candidate loss; the A/A median is not subtracted.
 
 A pinned-address build was used to test whether the wrapped loss is downstream
 placement. `resolve_tokens` is aligned to 4 KiB in both the baseline and bitset
@@ -730,21 +733,116 @@ bitset classifier are unchanged. Five passes give:
 | Pinned layout | +1.60 (4/5) / +0.59 (3/5) | −0.10 (2/5) / −0.78 (2/5) | −0.36 (2/5) / **+2.32 (3/5)** | −0.46 (2/5) / +1.78 (4/5) | −0.87 (2/5) / +0.28 (3/5) |
 
 The wrapped/CommonMark loss disappears under the pinned layout (+2.32%), while
-curl/CommonMark retains +1.78% (4/5). That is evidence that the shipping-layout
-loss is downstream code placement, not the bitset predicate. The hold numbers use
+curl/CommonMark retains +1.78% (4/5). This is a suggestive placement control,
+not proof that downstream placement causes the shipping-layout loss or that
+the predicate cannot contribute. The hold numbers use
 the shape driver (same AST timing loop, early return before the separate memcpy
 benchmark), so they are a layout control and are not pooled with the
 shipping-driver table above. It is **not** an adoption result: the 4 KiB alignment
 is an investigation build, not a shipping flag; the shipping bitset still slows
 wrapped prose; and the hold run has its own large outliers (wrapped MD −13.28%,
-tldr MD −15.07%). The report does not subtract the A/A bias or substitute the hold
+tldr MD −15.07%). The report does not subtract A/A observations or substitute the hold
 layout for the shipping binary. Raw files:
 `confirmation-native-5-bitset-full.json`,
 `confirmation-native-5-bitset-hold-full.json`.
 
 ## Decision
 
-No candidate from this batch is adopted. Production `src/parser.c` remains
+### Adopted October 27: native ARM64 original bitset + align16
+
+Adopt the original bitset CommonMark emphasis classification and explicit
+16-byte `resolve_tokens` alignment (declaration and definition), guarded by
+`defined(__aarch64__) && !defined(__wasm__)`. WASM and other native architectures
+retain the baseline source paths. This supersedes the earlier no-adopt decision
+for this combined candidate only. No LUT, run-counting refinement, diagnostic
+helper/counter, allocation or dialect change is included. Masked shifts avoid
+shift-width UB; the existing CommonMark Unicode fallback is preserved.
+
+Measured evidence is **reused, not new timing**. The following links point to
+local, untracked evidence; the shipping comparison summary is retained here so
+this decision remains readable without the benchmark cache:
+[balanced October 27 report](../.benchmark-cache/profiles/inline-bitset-balanced-20261027-01/report.md)
+and [shipping-baseline October 27 report](../.benchmark-cache/profiles/inline-bitset-shipping-20261027-01/report.md).
+The latter compares the exact combined candidate against the default shipping
+baseline: curl/CommonMark median +3.209%, 7/8 positive; baseline-first +3.247%
+(4/4), bitset-first +2.885% (3/4). No workload/dialect had substantial repeatable
+losses across both execution orders in that run. Wrapped losses remain observed,
+not explained or tuned: CommonMark median +0.212%, range −8.470% to +11.361%,
+4/8 positive; Markdown +2.118%, −2.812% to +24.542%, 5/8 positive. Adoption uses
+the authorized deferral of wrapped-prose optimization, not a universal-win claim.
+A/A and layout controls are suggestive; neither placement causality nor stable
+bias is established. No new long benchmark matrix was run.
+
+Eight balanced rounds against the default shipping baseline, median throughput
+change and positive pairs (not an aggregate across workloads):
+
+| Workload | Markdown | CommonMark |
+|---|---:|---:|
+| Article | +0.449% (5/8) | +1.581% (6/8) |
+| Prose | +1.807% (6/8) | +1.173% (5/8) |
+| Wrapped prose | +2.118% (5/8) | +0.212% (4/8) |
+| curl | +2.434% (7/8) | +3.209% (7/8) |
+| tldr | +1.277% (6/8) | +2.540% (7/8) |
+
+All ten medians are positive, but several cells have large swings. In particular,
+tldr/CommonMark includes a −22.516% pair; its other seven pairs and both order
+medians are positive. Wrapped order medians are +7.295% / −0.498% for Markdown
+and −1.433% / +0.746% for CommonMark. These observations support deferring wrapped
+optimization, not claiming a reliable wrapped gain. A/A observations are not
+subtracted from any figure.
+
+Integration evidence:
+[inline-bitset-integration-20261027-01](../.benchmark-cache/profiles/inline-bitset-integration-20261027-01/).
+Before modification, production parser bytes matched the frozen baseline
+(`76c860577027931a7902652e4c96a1ce50373a1f47d0c019a8812d8b31f42b57`).
+The integrated parser SHA-256 is
+`63c00a6df41eb622a82aeb7d6bed3ae3024b7079ed2d29768c9aa3da8db08c53`.
+The shipping native AST build used Apple clang 21.0.0 on the measured Darwin
+ARM64 target, exactly `clang -O2 -ffreestanding -Isrc test/bench_ast_batch.c -o native`
+inside an isolated production snapshot. It reproduced the **entire measured
+align16-bitset executable byte-for-byte**, SHA-256
+`fe030068b80d71a06e1c12846b90c0337949b14a32dd1c809332b23ff4086785`.
+Full `__text` bytes match: 146,512 bytes, SHA-256
+`281bb9ca0d2b60f270e04b2460f79f2c700f37f00432572b12f2909c6fe49731`.
+All linked text-symbol addresses and all segment/section sizes match;
+`scan_inline=0x100014754`, `resolve_tokens=0x1000158d0`,
+`emit_text_lines=0x100019a64`. See `codegen.json`, symbol listings,
+`production-inputs.json`, and `commands.jsonl`.
+
+Fresh correctness gates ran sequentially, with no timing:
+
+- Strict native ASan/UBSan parser suite: all tests passed.
+- Authorized evidence-local `inline-helper-check.c`: all 256 byte classes and
+  exhaustive actual scanner ASCII-neighbour flags for `*`/`_` in both dialects
+  passed under the established ASan/UBSan flags. Expected classifier/lexer
+  semantics are unchanged; `helper-adaptation.diff` records removal only of
+  unrelated experimental range/LUT/pair/run/SWAR dependencies and checks,
+  replacement of `exp_bitset` with the live `emphasis_ascii_class`, and updated
+  comments/PASS text. No experimental helper was added to production. Unchanged
+  run bounds/guard-page tests were not repeated in this classifier-only gate.
+- Established WASM byte-exact AST differential against frozen baseline: 38,163
+  synthetic/spec inputs per dialect and all 6,432 corpus documents per dialect
+  passed. This established differential is a WASM gate; native coverage is the
+  live-helper/scanner gate, sanitizer suite, spec/goldens and corpus signatures.
+- All 20 native AST corpus signature invocations (baseline/production, five
+  workloads, both dialects) matched.
+- Strict spec: unchanged 649/652 CommonMark, zero crashes; golden: 682 entries
+  unchanged. Strict WASM scalar/SIMD: 1,785/1,785 ASTs per dialect and DOM/reference
+  consumer checks passed.
+- Shipping AST-only `core.wasm`, built with existing `compile_wasm core.wasm -Os
+  on -msimd128 -DMAUSMARK_AST_ONLY`, is byte-identical to frozen baseline:
+  SHA-256 `59be20d0f0fe0144e1fe85c90d1fcebdb0119f9da78e4397b8ee4beb55d85607`.
+  The actual shipping WASM compiler defines `__wasm__` and not `__aarch64__`.
+
+Performance evidence remains specific to the measured native ARM64/compiler/build;
+the architecture guard is not a performance claim for every ARM64 system or
+compiler. Other native architectures were not freshly built or timed. Existing
+three CommonMark spec failures remain. All earlier matrices below are retained
+without pooling runtimes, layouts or workload/dialect cells.
+
+### Historical October 26 decision (superseded for the combined candidate)
+
+At that point no candidate from the batch was adopted. Production `src/parser.c` remained
 byte-identical to the frozen baseline; every measurement above comes from an
 isolated snapshot, and all snapshots that reached timing passed the correctness
 gates recorded in their own directories. This is not a claim that the mechanisms
@@ -755,14 +853,14 @@ shipping workload or runtime.
 | Candidate | Strongest measured gain | Checked cost or unresolved question | Decision |
 |---|---|---|---|
 | `range` | native curl MD +2.59% (4/5), CM +0.59% (3/5) | tldr CM −2.69% (0/5); Node flat/negative | Not adopted |
-| `bitset` | native 5-workload: curl CM +2.75% (5/5), article CM +1.89% (5/5), tldr MD +2.15% (5/5); pinned hold removes wrapped CM loss (+2.32%) | shipping wrapped CM −7.62% (2/5; wrapped A/A −2.96%); Node exercising shape −1.31% (1/3); no shipping-safe layout fix | Deferred; leading native candidate, blocked on layout |
+| `bitset` | native 5-workload: curl CM +2.75% (5/5), article CM +1.89% (5/5), tldr MD +2.15% (5/5); pinned hold wrapped CM +2.32% | historical shipping wrapped CM −7.62% (2/5; wrapped A/A −2.96%); Node exercising shape −1.31% (1/3); then-unresolved layout question | Historically deferred; superseded above by native ARM64 bitset+align16 adoption |
 | `lut` | native tldr MD +2.46% (3/3), tldr CM +1.37% (3/3), curl CM +1.63% (3/3); dense pinned target +6.72% (3/3) | Node article/prose −1.11%/−0.93% and CM −1.28%/−0.96%; no full native five-pass run; WASM four load sites | Not adopted |
 | `lut-once` | native curl CM +3.81% (3/3 quiet), dense pinned target +11.50% (3/3) | native curl MD −1.15% quiet (1/3) and −4.64% full (0/3), Bun curl MD −3.16% (0/3), Node tldr MD −2.01% (0/3) | Not adopted |
 | `pair-linear` / pair table | Bun local replay 1.267 vs 1.511 ns/event; Node shape +1.38% (3/3) | native replay slightly slower; Bun active shape −3.49% (0/3) | Not adopted |
 | `legacy-lut` | local 1.155 vs 2.397 ns/event native; tldr MD +2.85% (5/5) | whole curl negative; Bun active −0.40%, opposite −3.44% | Not adopted |
 | `run-short` | tldr CM shape +3.08% (3/3); local 1.011 vs 1.113 ns/event | original-driver curl negative; tldr whole-parser gain only +0.14% | Not adopted |
 | `run-wide` | tldr CM +3.86% (2/3) shape, +3.61% (4/5) original driver | 9,330 failed word probes on tldr and zero successful full-word advances; curl MD −2.31% | Rejected for eager entry |
-| `run-hybrid` / `hybrid-cold` | dense shape +5.24% / +7.09% (3/3) | pinned downstream placement removes most of it (+0.05% / +0.29%); original curl CM loses | Rejected as a placement benefit |
+| `run-hybrid` / `hybrid-cold` | dense shape +5.24% / +7.09% (3/3) | gains mostly absent under pinned downstream placement (+0.05% / +0.29%); original curl CM loses; causality unproven | Not adopted; placement control is suggestive |
 | `run-peel1` | tldr CM +5.96% (3/3) exercising shape, +3.87% (3/3) whole-tldr CM; local 1.010 ns/event | Node active +0.65% (2/3), Bun +0.15% (3/3); no original-driver five-workload run; large inert outliers | Deferred, simplest run candidate |
 | `ascii-guard` | native curl CM +1.72% (3/3) | native curl MD −0.76%; negligible WASM | Not adopted |
 | `lut-flag-call` | native curl CM **+2.05% (5/5, +1.59 to +2.55)**; curl MD −0.04% | prose MD −0.72% (0/5); tldr CM −1.02% (1/5); wrapped CM unstable; WASM flat/small loss | Deferred; native-only split not yet justified |
@@ -800,4 +898,3 @@ What would reopen the decision:
 HTML-inline and autolink work remains deferred to a later batch. Raw traces and
 extracted function listings are retained locally; they contain private article
 excerpts and are not redistributed.
-

@@ -121,6 +121,21 @@ static const u8 g_escapee_cm[256] = {
     ['{'] = 1, ['|'] = 1, ['}'] = 1, ['~'] = 1,
 };
 
+#if defined(__aarch64__) && !defined(__wasm__)
+// Emphasis neighbour bits: Markdown space, CommonMark space, punctuation, word.
+static inline u8 emphasis_ascii_class(u8 c) {
+    // NUL/tab..CR/space; CommonMark excludes vertical tab. Mask every shift.
+    u64 low = 0x0000000100003e01ULL;
+    b32 mdsp = c < 64 && ((low >> (c & 63)) & 1);
+    b32 cmsp = c < 64 && (((low & ~(1ULL << 11)) >> (c & 63)) & 1);
+    // ASCII punctuation in the low and high 64-byte halves.
+    u64 p0 = 0xfc00fffe00000000ULL, p1 = 0x78000001f8000001ULL;
+    b32 punct = c < 128 && (((c < 64 ? p0 : p1) >> (c & 63)) & 1);
+    return (u8)(mdsp | (cmsp << 1) | (punct << 2) |
+                ((c != 0 && c < 128 && !mdsp && !punct) << 3));
+}
+#endif
+
 // ASCII punctuation — flanking neighbour class.
 static inline b32 is_ascii_punct(u8 c) {
     return (c >= '!' && c <= '/') || (c >= ':' && c <= '@') ||
@@ -2393,7 +2408,11 @@ static void flatten_alt(Emit *e, MmNode *image) {
     e->a->ptr = (u8 *)(nodes + w);
 }
 
+#if defined(__aarch64__) && !defined(__wasm__)
+static __attribute__((aligned(16))) void resolve_tokens(Parser *p, MmNode *out, InlineTokens g, u32 mask);
+#else
 static void resolve_tokens(Parser *p, MmNode *out, InlineTokens g, u32 mask);
+#endif
 
 // Re-tokenize only this label, in the parent's byte store and coordinate system.
 // Its scratch frame starts after the live outer tokens, bitmap and joined view.
@@ -2432,7 +2451,11 @@ static int resolve_link_label(Parser *p, MmNode *link, InlineTokens parent,
 // nothing intermediate is allocated: the caller used to pass nothing and get back
 // a throwaway MM_NODE_SPAN root whose children it immediately re-parented, which
 // left one dead node per paragraph, header and link in the arena.
+#if defined(__aarch64__) && !defined(__wasm__)
+static __attribute__((aligned(16))) void resolve_tokens(Parser *p, MmNode *out, InlineTokens g, u32 mask) {
+#else
 static void resolve_tokens(Parser *p, MmNode *out, InlineTokens g, u32 mask) {
+#endif
     if (!out || g.n == 0) return;
     const u8 *D = g.D;
     const Token *tk = g.t;
@@ -3727,10 +3750,17 @@ static isize scan_inline(String input, isize off, isize len, const u64 *sp,
                 //   punctuation. right-flanking is the mirror.
                 u32 before = prev < 0x80 ? prev : cm_flank_before(input, p);
                 u32 after = next < 0x80 ? next : cm_flank_after(input, j);
+#if defined(__aarch64__) && !defined(__wasm__)
+                b32 nsp = after < 128 ? (emphasis_ascii_class((u8)after) & 2) != 0 : cm_flank_space(after);
+                b32 psp = before < 128 ? (emphasis_ascii_class((u8)before) & 2) != 0 : cm_flank_space(before);
+                b32 npu = !nsp && (after < 128 ? (emphasis_ascii_class((u8)after) & 4) != 0 : cm_flank_punct(after));
+                b32 ppu = !psp && (before < 128 ? (emphasis_ascii_class((u8)before) & 4) != 0 : cm_flank_punct(before));
+#else
                 b32 nsp = after == 0 || cm_flank_space(after);
                 b32 psp = before == 0 || cm_flank_space(before);
                 b32 npu = !nsp && cm_flank_punct(after);
                 b32 ppu = !psp && cm_flank_punct(before);
+#endif
                 b32 left = !nsp && (!npu || psp || ppu);
                 b32 right = !psp && (!ppu || nsp || npu);
                 if (ch == '_') {
