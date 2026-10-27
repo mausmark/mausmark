@@ -1,14 +1,25 @@
+# Mausmark v0.4.1
+
+-   Simplified the DOM renderer example and fixed rendering of email
+    autolinks and literal-text line joins.
+-   Fixed: Node and browser bindings preserve a leading UTF-8 BOM when
+    decoding source ranges instead of silently stripping it.
+-   Faster emphasis classification in native ARM64 builds.
+-   Added real-browser regression coverage and browser benchmark
+    tooling.
+-   Package exports and WASM ABI remain unchanged.
+
 # Mausmark v0.4.0
 
 -   Image descriptions are alt text, not inline formatting. CommonMark
-    keeps the text between the markup (`![a *b*](/i)` → `a b`);
-    Markdown keeps the literal source, one chunk per line. Reference nodes
-    remain until the renderer resolves them or restores literal brackets.
+    keeps the text between the markup (`![a *b*](/i)` → `a b`); Markdown
+    keeps the literal source, one chunk per line. Reference nodes remain
+    until the renderer resolves them or restores literal brackets.
 -   Image descriptions nested deeper than 32 levels now stay literal.
--   New `mausmark/references` export: `normalizeReferenceLabel(label,
-    'markdown' | 'commonmark')`.
--   DOM example: `renderToDom(doc, parent, {referenceMatching})`, explicit
-    empty titles, entities decoded in alt text.
+-   New `mausmark/references` export:
+    `normalizeReferenceLabel(label, 'markdown' | 'commonmark')`.
+-   DOM example: `renderToDom(doc, parent, {referenceMatching})`,
+    explicit empty titles, entities decoded in alt text.
 -   Fixed: CommonMark list markers indented four or more columns no
     longer interrupt a paragraph.
 -   Fixed: an HTML block or fence on a line without `>` ends the
