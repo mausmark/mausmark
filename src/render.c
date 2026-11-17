@@ -42,6 +42,13 @@ typedef struct {
     LinkRef *refs;  // link reference definitions, for resolving reference links
 } RenderSrc;
 
+// Normalized multiline metadata can live in the arena, outside the input.
+// Only source-backed slices have entries in the escape bitmap.
+static inline isize esc_offset(String s, const RenderSrc *src) {
+    if (!src->esc || s.len > src->len) return -1;
+    uintptr_t off = (uintptr_t)s.data - (uintptr_t)src->base;
+    return off <= (uintptr_t)(src->len - s.len) ? (isize)off : -1;
+}
 // Our lookup layouts, generated directly from HTML and Unicode standards.
 // These are renderer data: the
 // AST keeps entity spellings and reference labels as source slices, and the
@@ -405,21 +412,11 @@ static int entity_next(EntityIter *it) {
 // strings scan word/vector-at-a-time. keep_entities leaves complete HTML
 // entities untouched (text/attrs); code contexts pass 0.
 static void html_escape(Buf *hb, String s, const RenderSrc *src, int quote, int keep_entities) {
-    // Every caller passes an mm_slice_text result or a sub-slice of one, so the
-    // slice is inside [base, base+len) by construction and the bitmap is usable
-    // whenever it exists -- the containment test this used to re-derive per call
-    // could only ever fail via a NULL slice, which mm_slice_text pairs with a
-    // zero length, so the early return covers it. That return also drops the work
-    // for an absent title or empty url, which every link used to pay for.
-    //
-    // If a future caller hands this an arena-built string rather than a document
-    // slice, restore the containment test: indexing the bitmap by a bogus offset
-    // is silent wrong output, not a crash.
-    int use_bits = src->esc != NULL;
+    if (s.len <= 0) return;
+    isize base = esc_offset(s, src);
+    int use_bits = base >= 0;
     BSTAT(esc_calls, 1); BSTAT(esc_bytes, s.len);
     BSTAT(esc_bitmap, use_bits); BSTAT(esc_short, s.len < 16);
-    if (s.len <= 0) return;
-    isize base = use_bits ? s.data - src->base : 0;
     isize run = 0, i = 0;
     while (i < s.len) {
         if (use_bits) {
@@ -499,8 +496,8 @@ static void html_escape_cm(Buf *hb, String s, const RenderSrc *src, int quote) {
     if (s.len <= 0) return;
     isize run = 0;
     RenderSrc generated = {0};
-    const u64 *bits = src->esc;
-    isize base = bits ? s.data - src->base : 0;
+    isize base = esc_offset(s, src);
+    const u64 *bits = base >= 0 ? src->esc : NULL;
     for (isize i = 0; i < s.len;) {
         if (bits) {
             i = bits_next(bits, base + i, base + s.len) - base;

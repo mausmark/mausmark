@@ -1155,6 +1155,39 @@ TEST(parse_scratch_oom) {
     return 0;
 }
 
+// Lookahead must stay bounded on bracket, brace and unclosed-HTML-block
+// pile-ups. Before the recorded bracket pairs, the brace allowance and the
+// close-tag trace these took from seconds to longer than a test run: a hang
+// here is the failure.
+TEST(lookahead_bounded) {
+    static const struct { const char *unit, *tail; int tail_per_unit, units; } cases[] = {
+        {"![{", "", 0, 0}, {"{![", "", 0, 0},
+        {"![{", "}]}]}]", 0, 0}, {"{![", "}]}]}]", 0, 0},
+        {"![{", "]}", 1, 0}, {"[{", "]}", 1, 0},
+        {"[", "]", 1, 0}, {"[a ", "", 0, 0}, {"[a [b] ", "", 0, 0}, {"[a {b} ", "]", 0, 0},
+        {"*a ", "a*", 0, 0}, {"_a ", "a_", 0, 0},
+        {"<div>\n\n", "", 0, 40000}, {"<div>\n\n<p>\n\n", "", 0, 20000},
+        {"<div>\nx\n\n", "", 0, 40000},
+    };
+    static char arena[1 << 23];
+    enum { UNITS = 4000 };
+    for (isize c = 0; c < countof(cases); c += 1) {
+        isize n = 0;
+        String unit = str_from_cstr(cases[c].unit), tail = str_from_cstr(cases[c].tail);
+        int units = cases[c].units ? cases[c].units : UNITS;
+        for (int i = 0; i < units; i += 1) { mem_copy(g_big_in + n, unit.data, unit.len); n += unit.len; }
+        for (int i = 0; i < (cases[c].tail_per_unit ? units : 1); i += 1) {
+            mem_copy(g_big_in + n, tail.data, tail.len);
+            n += tail.len;
+        }
+        g_big_in[n++] = '\n';
+        for (int cm = 0; cm < 2; cm += 1)
+            ASSERT(mm_parse((String){(u8 *)g_big_in, n}, arena, sizeof arena,
+                            cm ? MM_DIALECT_COMMONMARK : MM_DIALECT_MARKDOWN) != NULL);
+    }
+    return 0;
+}
+
 TEST(repeated_render_refs) {
     char arena[16384], one[1024], two[1024];
     MmDoc *doc = mm_parse(S("[a][x]\n\n[x]: /u"), arena, sizeof arena, MM_DIALECT_MARKDOWN);
@@ -1176,6 +1209,60 @@ TEST(repeated_render_refs) {
     isize n2 = mm_render_html(doc, two, sizeof two, MM_HTML_FRAGMENT);
     ASSERT(n2 == n1 && str_eq((String){(u8 *)one, n1}, (String){(u8 *)two, n2}));
     ASSERT(a->ptr == after); // cached: the second render allocated nothing
+    return 0;
+}
+
+TEST(arena_title_escaping) {
+    char arena[16384], out[512];
+    MmDoc *doc = mm_parse(S("[r]: /u 'one\ntwo <&\"'\n\n[r] ![r]\n"),
+                          arena, sizeof arena, MM_DIALECT_COMMONMARK);
+    ASSERT(doc != NULL);
+    isize len = mm_render_html(doc, out, sizeof out, MM_HTML_FRAGMENT);
+    ASSERT(doc->esc_bits != NULL);
+    ASSERT(out_eq(out, len, "<p><a href=\"/u\" title=\"one\ntwo &lt;&amp;&quot;\">r</a> "
+                            "<img src=\"/u\" alt=\"r\" title=\"one\ntwo &lt;&amp;&quot;\" /></p>"));
+    return 0;
+}
+
+static char review_arena[1 << 23];
+
+TEST(consecutive_quoted_definitions) {
+    String unit = S("> [x]: /u\n");
+    enum { DEFS = 16000 };
+    for (int i = 0; i < DEFS; i++) mem_copy(g_big_in + i * unit.len, unit.data, unit.len);
+    MmDoc *doc = mm_parse((String){(u8 *)g_big_in, DEFS * unit.len}, review_arena, sizeof review_arena,
+                          MM_DIALECT_COMMONMARK);
+    ASSERT(doc != NULL);
+    int defs = 0;
+    for (isize i = 0; i < doc->node_count; i++) defs += doc->nodes[i].type == MM_NODE_REF_DEF;
+    ASSERT(defs == DEFS);
+    return 0;
+}
+
+TEST(format_unsafe_wrap_starts) {
+    enum { DASHES = 80000 };
+    isize n = 0;
+    g_big_in[n++] = 'a';
+    for (int i = 0; i < DASHES; i++) { g_big_in[n++] = ' '; g_big_in[n++] = '-'; }
+    g_big_in[n++] = '\n';
+    String input = {(u8 *)g_big_in, n};
+    for (int cm = 0; cm < 2; cm++) {
+        MmDoc *doc = mm_parse(input, review_arena, sizeof review_arena,
+                              cm ? MM_DIALECT_COMMONMARK : MM_DIALECT_MARKDOWN);
+        ASSERT(doc != NULL);
+        isize len = mm_render_fmt(doc, g_big_out, sizeof g_big_out);
+        ASSERT(len == n && str_eq(input, ((String){(u8 *)g_big_out, len})));
+    }
+    // Back up to the last safe start, keep the quote prefix, and preserve the hard break.
+#define TEN_DASHES " - - - - - - - - - -"
+#define FIFTY_DASHES TEN_DASHES TEN_DASHES TEN_DASHES TEN_DASHES TEN_DASHES
+    MmDoc *doc = mm_parse(S("> before safe" FIFTY_DASHES " end  \n> after\n"),
+                          review_arena, sizeof review_arena, MM_DIALECT_MARKDOWN);
+    ASSERT(doc != NULL);
+    isize len = mm_render_fmt(doc, g_big_out, sizeof g_big_out);
+    ASSERT(out_eq(g_big_out, len, "> before\n> safe" FIFTY_DASHES "\n> end  \n> after\n"));
+#undef FIFTY_DASHES
+#undef TEN_DASHES
     return 0;
 }
 
@@ -3067,6 +3154,26 @@ TEST(link_cm_inner_inline_deactivation) {
     return check_html("[a [b](/u) c](z)", "<p><a href=\"z\">a [b](/u) c</a></p>");
 }
 
+TEST(cm_inner_probe_reuse) {
+    if (check_commonmark("[[a `x` [b](/u)] tail](z)\n",
+        "<p>[[a <code>x</code> <a href=\"/u\">b</a>] tail](z)</p>\n")) return 1;
+    if (check_commonmark("[[a <b title=\"[x](/u)\"> [b](/u)] tail](z)\n",
+        "<p>[[a <b title=\"[x](/u)\"> <a href=\"/u\">b</a>] tail](z)</p>\n")) return 1;
+    if (check_commonmark("[[a `x` [b][r]][r]][r]\n\n[r]: /u\n",
+        "<p>[[a <code>x</code> <a href=\"/u\">b</a>]<a href=\"/u\">r</a>]<a href=\"/u\">r</a></p>\n")) return 1;
+    if (check_commonmark("[[a <b title=\"[x][r]\"> [b][r]][r]][r]\n\n[r]: /u\n",
+        "<p>[[a <b title=\"[x][r]\"> <a href=\"/u\">b</a>]<a href=\"/u\">r</a>]<a href=\"/u\">r</a></p>\n")) return 1;
+    if (check_commonmark("[[a `x [b](/u)`][r]][r]\n\n[r]: /u\n",
+        "<p>[<a href=\"/u\">a <code>x [b](/u)</code></a>]<a href=\"/u\">r</a></p>\n")) return 1;
+    if (check_commonmark("[[a ![x [b][r]](img)][r]][r]\n\n[r]: /u\n",
+        "<p>[[a <img src=\"img\" alt=\"x b\" />]<a href=\"/u\">r</a>]<a href=\"/u\">r</a></p>\n")) return 1;
+    // The positive reference witness is outside the later [b] query.
+    if (check_commonmark("[[a `x`][r] [b]][r]\n\n[r]: /u\n",
+        "<p>[<a href=\"/u\">a <code>x</code></a> [b]]<a href=\"/u\">r</a></p>\n")) return 1;
+    return check_commonmark("[[a [b](bad dest)][r]][r]\n\n[r]: /u\n",
+        "<p>[<a href=\"/u\">a [b](bad dest)</a>]<a href=\"/u\">r</a></p>\n");
+}
+
 TEST(linked_image_in_both_dialects) {
     if (check_commonmark("[a ![b](u) c](z)\n",
         "<p><a href=\"z\">a <img src=\"u\" alt=\"b\" /> c</a></p>\n")) return 1;
@@ -3187,7 +3294,7 @@ TEST(inline_copy_scratch_allocation_failures) {
         // Exact capacities: fail tokens, joined bytes, bitmap, or allow all three.
         Arena plan = *scratch;
         u8 *limits[4] = {plan.ptr};
-        ASSERT(arena_alloc_nozero(&plan, 14 * (isize)sizeof(Token)) != NULL);
+        ASSERT(arena_alloc_nozero(&plan, 7 * (isize)sizeof(Token)) != NULL);
         limits[1] = plan.ptr;
         ASSERT(arena_alloc_nozero(&plan, 5) != NULL);
         limits[2] = plan.ptr;
@@ -3214,7 +3321,7 @@ TEST(inline_copy_scratch_allocation_failures) {
 }
 
 TEST(contained_reference_probe_scratch_scope) {
-    const String sources[] = {S("> [a]: /u \"t\"\n>\n"), S("> [a]: <bad\n>\n")};
+    const String sources[] = {S("> [a]:\n> /u \"t\"\n>\n"), S("> [a]: <bad\n>\n")};
     Container quote = {.kind = C_QUOTE};
     for (isize s = 0; s < countof(sources); s += 1) {
         u64 newlines[1] = {0};
@@ -3231,9 +3338,10 @@ TEST(contained_reference_probe_scratch_scope) {
             Arena plan = *scratch;
             u8 *limits[3] = {mark};
             isize view_bytes = bits_next(newlines, 0, sources[s].len) + 1;
+            if (s == 0) view_bytes = bits_next(newlines, view_bytes, sources[s].len) + 1;
             ASSERT(arena_alloc_nozero(&plan, view_bytes) != NULL);
             limits[1] = plan.ptr;
-            ASSERT(arena_alloc_array_nozero(&plan, 1, sizeof(CmRefLine)) != NULL);
+            ASSERT(arena_alloc_array_nozero(&plan, s == 0 ? 2 : 1, sizeof(CmRefLine)) != NULL);
             limits[2] = plan.ptr;
             scratch->end = limits[stage < 3 ? stage : 2];
             scratch->oom = stage == 3; // an existing error must survive probing
@@ -3246,11 +3354,53 @@ TEST(contained_reference_probe_scratch_scope) {
             for (isize i = 0; i < 16; i += 1) ASSERT(live[i] == 0xA5);
             if (found) {
                 ASSERT(result.id.start == 3 && result.id.end == 4);
-                ASSERT(result.url.start == 7 && result.url.end == 9);
-                ASSERT(result.title.start == 11 && result.title.end == 12);
-                ASSERT(result.end == 14);
+                ASSERT(result.url.start == 9 && result.url.end == 11);
+                ASSERT(result.title.start == 13 && result.title.end == 14);
+                ASSERT(result.end == 16);
             }
         }
+    }
+    // A complete single-line definition needs no scratch, even with a title.
+    {
+        String source = S("> [a]: /u \"t\"\n>\n");
+        u64 newlines[1] = {(1ULL << 13) | (1ULL << 15)};
+        u8 buf[256];
+        Arena *scratch = arena_init(buf, sizeof(buf));
+        ASSERT(scratch != NULL);
+        u8 *mark = scratch->ptr;
+        scratch->end = mark;
+        scratch->oom = 1;
+        CmRefLocated result = {0};
+        ASSERT(scan_ref_def_contained(source, 0, 2, newlines, &quote, 1,
+                                      scratch, &g_cm_rules, &result));
+        ASSERT(scratch->ptr == mark && scratch->oom);
+        ASSERT(result.id.start == 3 && result.id.end == 4);
+        ASSERT(result.url.start == 7 && result.url.end == 9);
+        ASSERT(result.title.start == 11 && result.title.end == 12);
+        ASSERT(result.end == 14);
+    }
+    // A group can reuse one reconstruction for successive multiline probes.
+    {
+        String source = S("> [a]:\n> /a\n> [b]:\n> /b\n>\n");
+        u64 newlines[1] = {0};
+        for (isize i = 0; i < source.len; i += 1)
+            if (source.data[i] == '\n') newlines[0] |= 1ULL << i;
+        u8 buf[1024];
+        Arena *scratch = arena_init(buf, sizeof(buf));
+        ASSERT(scratch != NULL);
+        CmRefCache cache = {0};
+        CmRefLocated result = {0};
+        ASSERT(scan_ref_def_contained_cached(source, 0, 2, newlines, &quote, 1,
+                                             scratch, &g_cm_rules, &result, &cache));
+        ASSERT(cache.view && result.end == 12);
+        u8 *used = scratch->ptr;
+        scratch->end = used;
+        ASSERT(scan_ref_def_contained_cached(source, result.end, 2, newlines, &quote, 1,
+                                             scratch, &g_cm_rules, &result, &cache));
+        ASSERT(scratch->ptr == used && !scratch->oom);
+        ASSERT(result.id.start == 15 && result.id.end == 16);
+        ASSERT(result.url.start == 21 && result.url.end == 23);
+        ASSERT(result.end == 24);
     }
     return 0;
 }
@@ -3304,7 +3454,7 @@ TEST(nested_inline_scratch_lifetime) {
         mem_copy(joined, view.data, view.len);
         leaf_sp(joined, view.len, specials);
         isize count = scan_inline((String){joined, view.len}, 0, view.len, specials,
-                                  outer, 0, 0, g_cm_rules.inline_mask, &g_cm_rules, 0);
+                                  outer, 0, g_cm_rules.inline_mask, &g_cm_rules, 0);
         Token saved[32];
         ASSERT(count <= countof(saved));
         mem_copy(saved, outer, count * (isize)sizeof(Token));
@@ -3325,7 +3475,7 @@ TEST(nested_inline_scratch_lifetime) {
         parser.nest_depth = 3;
         if (stage == 0) scratch->end = mark; // nested token allocation fails
         if (stage == 1) main->end = main->ptr; // child emission fails
-        InlineTokens parent = {joined, view.len, outer, count, view.len, specials};
+        InlineTokens parent = {joined, 0, view.len, outer, count, view.len, specials};
         int ok = resolve_link_label(&parser, link, parent, 1, 6, g_cm_rules.inline_mask);
         ASSERT(ok == (stage == 2));
         ASSERT(scratch->ptr == mark && parser.no_inner_link == 0 && parser.nest_depth == 3);
@@ -4354,24 +4504,19 @@ TEST(inline_consumed_ranges) {
         isize count;
     } cases[] = {
         {"***a***", IM_ALL,
-         {{0, 3, TOK_EMPH, TOKF_CAN_OPEN | TOKF_AT_LINE_START, {0}},
-          {3, 1, TOK_TEXT, 0, {0}}, {4, 3, TOK_EMPH, TOKF_CAN_CLOSE, {0}}}, 3},
-        {"a *** b", IM_ALL, {{0, 7, TOK_TEXT, TOKF_AT_LINE_START, {0}}}, 1},
-        {"\\*x", IM_ALL, {{1, 2, TOK_TEXT, TOKF_AT_LINE_START, {0}}}, 1},
+         {{0, 3, TOK_EMPH, TOKF_CAN_OPEN, {0}, 0}, {4, 3, TOK_EMPH, TOKF_CAN_CLOSE, {0}, 0}}, 2},
+        {"a *** b", IM_ALL, {{0}}, 0},
+        {"\\*x", IM_ALL, {{0, 1, TOK_ESCAPE, 0, {0}, 0}}, 1},
         {"\\``x`", IM_ALL,
-         {{1, 2, TOK_CODE, TOKF_ESCAPED | TOKF_AT_LINE_START, {0}},
-          {3, 1, TOK_TEXT, 0, {0}}, {4, 1, TOK_CODE, 0, {0}}}, 3},
-        {"<a x='*[]'>t", IM_ALL,
-         {{0, 11, TOK_HTML_INLINE, TOKF_AT_LINE_START, {0}}, {11, 1, TOK_TEXT, 0, {0}}}, 2},
+         {{0, 1, TOK_ESCAPE, 0, {0}, 0}, {1, 2, TOK_CODE, TOKF_ESCAPED, {0}, 0},
+          {4, 1, TOK_CODE, 0, {0}, 0}}, 3},
+        {"<a x='*[]'>t", IM_ALL, {{0, 11, TOK_HTML_INLINE, 0, {0}, 0}}, 1},
         {"<a x='`*[]'>t", IM_ALL,
-         {{0, 12, TOK_HTML_INLINE, TOKF_AT_LINE_START, {0}},
-          {1, 5, TOK_TEXT, 0, {0}}, {6, 1, TOK_CODE, 0, {0}},
-          {7, 1, TOK_EMPH, TOKF_CAN_OPEN | TOKF_CAN_CLOSE, {0}},
-          {8, 1, TOK_LINK_OPEN, 0, {0}}, {9, 1, TOK_LINK_CLOSE, 0, {0}},
-          {10, 3, TOK_TEXT, 0, {0}}}, 7},
-        {"<a x='`*[]'>t", IM_ANGLE,
-         {{0, 12, TOK_HTML_INLINE, TOKF_AT_LINE_START, {0}}, {12, 1, TOK_TEXT, 0, {0}}}, 2},
-        {"***a***", 0, {{0, 7, TOK_TEXT, TOKF_AT_LINE_START, {0}}}, 1},
+         {{0, 12, TOK_HTML_INLINE, 0, {0}, 0}, {6, 1, TOK_CODE, 0, {0}, 0},
+          {7, 1, TOK_EMPH, TOKF_CAN_OPEN | TOKF_CAN_CLOSE, {0}, 0},
+          {8, 1, TOK_LINK_OPEN, 0, {0}, 0}, {9, 1, TOK_LINK_CLOSE, 0, {0}, 0}}, 5},
+        {"<a x='`*[]'>t", IM_ANGLE, {{0, 12, TOK_HTML_INLINE, 0, {0}, 0}}, 1},
+        {"***a***", 0, {{0}}, 0},
     };
     u8 memory[4096];
     for (isize c = 0; c < countof(cases); c += 1) {
@@ -4380,7 +4525,7 @@ TEST(inline_consumed_ranges) {
         ASSERT(ns.nl != NULL);
         for (int cm = 0; cm < 2; cm += 1) {
             Token tokens[32];
-            isize n = scan_inline(input, 0, input.len, ns.sp, tokens, 0, 1, cases[c].mask,
+            isize n = scan_inline(input, 0, input.len, ns.sp, tokens, 0, cases[c].mask,
                                  cm ? &g_cm_rules : &g_md_rules, 0);
             ASSERT(n == cases[c].count);
             for (isize i = 0; i < n; i += 1) {
@@ -4407,28 +4552,23 @@ TEST(inline_bitmap_boundaries) {
         NlStop ns = scan_nl_stop(input, arena_init(memory, (isize)sizeof(memory)));
         ASSERT(ns.nl != NULL);
         Token tokens[32];
-        isize n = scan_inline(input, 17, 131, ns.sp, tokens, 0, 1, IM_ALL, rules, 0);
-        ASSERT(n == 3);
+        isize n = scan_inline(input, 17, 131, ns.sp, tokens, 0, IM_ALL, rules, 0);
+        ASSERT(n == 2);
         ASSERT(tokens[0].kind == TOK_CODE && tokens[0].off == 17 && tokens[0].len == 65);
-        ASSERT(tokens[0].flags == TOKF_AT_LINE_START);
-        ASSERT(tokens[1].kind == TOK_TEXT && tokens[1].off == 82 && tokens[1].len == 1);
-        ASSERT(tokens[2].kind == TOK_CODE && tokens[2].off == 83 && tokens[2].len == 65);
-        ASSERT(tokens[1].flags == 0 && tokens[2].flags == 0);
+        ASSERT(tokens[1].kind == TOK_CODE && tokens[1].off == 83 && tokens[1].len == 65);
+        ASSERT(tokens[0].flags == 0 && tokens[1].flags == 0);
 
         for (isize i = 0; i < (isize)sizeof(data); i += 1) data[i] = '*';
         mem_copy(data, "a <i x=\"", 8);
         data[140] = '"'; data[141] = '>'; data[142] = 't'; data[143] = ' ';
         ns = scan_nl_stop(input, arena_init(memory, (isize)sizeof(memory)));
         ASSERT(ns.nl != NULL);
-        n = scan_inline(input, 0, 144, ns.sp, tokens, 0, 1, IM_ALL, rules, 0);
-        ASSERT(n == 3);
-        ASSERT(tokens[0].kind == TOK_TEXT && tokens[0].off == 0 && tokens[0].len == 2);
-        ASSERT(tokens[0].flags == TOKF_AT_LINE_START);
-        ASSERT(tokens[1].kind == TOK_HTML_INLINE && tokens[1].off == 2 && tokens[1].len == 140);
-        ASSERT(tokens[2].kind == TOK_TEXT && tokens[2].off == 142 && tokens[2].len == 2);
-        ASSERT(tokens[1].flags == 0 && tokens[2].flags == 0);
+        n = scan_inline(input, 0, 144, ns.sp, tokens, 0, IM_ALL, rules, 0);
+        ASSERT(n == 1);
+        ASSERT(tokens[0].kind == TOK_HTML_INLINE && tokens[0].off == 2 && tokens[0].len == 140);
+        ASSERT(tokens[0].flags == 0);
 
-        n = scan_inline(input, 64, 0, ns.sp, tokens, 0, 1, IM_ALL, rules, 0);
+        n = scan_inline(input, 64, 0, ns.sp, tokens, 0, IM_ALL, rules, 0);
         ASSERT(n == 0);
     }
     return 0;
@@ -5564,6 +5704,10 @@ int run_all_tests(void) {
     failed += test_deep_blockquote_nesting();
     failed += test_container_depth_limit();
     failed += test_parse_scratch_oom();
+    failed += test_lookahead_bounded();
+    failed += test_arena_title_escaping();
+    failed += test_consecutive_quoted_definitions();
+    failed += test_format_unsafe_wrap_starts();
     failed += test_repeated_render_refs();
     failed += test_parse_arena_too_small_for_result();
     failed += test_deep_emphasis_nesting();
@@ -5868,6 +6012,7 @@ int run_all_tests(void) {
     failed += test_nested_shortcut_label();
     failed += test_p7_ref_fields_source_backed();
     failed += test_link_cm_inner_inline_deactivation();
+    failed += test_cm_inner_probe_reuse();
     failed += test_linked_image_in_both_dialects();
     failed += test_link_cm_reference_label_escapes();
     failed += test_cm_reference_definitions_reject_invalid();

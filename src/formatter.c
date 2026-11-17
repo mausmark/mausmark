@@ -538,13 +538,16 @@ static void fmt_fill(Buf *out, const Para *p, String first, String cont) {
             String pf = line == 0 ? first : cont;
             buf_write(out, pf);
             isize col = fmt_cols(pf.data, pf.len), w = ATOM_W(i), j = i + 1;
+            isize last_safe = i;
             while (j <= m) {
                 isize wj = ATOM_W(j);
-                if (col + w + 1 + wj <= FMT_WIDTH) { w += 1 + wj; j += 1; continue; }
-                if (!ATOM_UNSAFE(j)) break;
-                isize k = j - 1;
-                while (k > i && ATOM_UNSAFE(k)) k -= 1;
-                if (k > i) { j = k; break; }
+                int safe = !ATOM_UNSAFE(j);
+                if (col + w + 1 + wj <= FMT_WIDTH) {
+                    if (safe) last_safe = j;
+                    w += 1 + wj; j += 1; continue;
+                }
+                if (safe) break;
+                if (last_safe > i) { j = last_safe; break; }
                 w += 1 + wj;
                 j += 1;
             }

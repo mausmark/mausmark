@@ -69,6 +69,11 @@ as an artifact; it deliberately has no performance threshold and is not part of
 
 ## Parser investigation
 
+For the small-document size/structure and code-span ablation experiment, see
+[size-investigation-results.md](size-investigation-results.md). Its script uses
+the already-built native retained-stream runners and preserves its generated
+fixtures and raw samples under `.benchmark-cache/size-investigation/`.
+
 `investigate.mjs` measures the local article (`grubs.text`, not redistributed),
 both Moby Dick fixtures, and the complete cached curl/tldr manifests, preserving
 document boundaries and running both dialects. Run from the repository root;
