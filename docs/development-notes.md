@@ -148,7 +148,7 @@ options, so their `O2` reference remains the non-LTO former default.
 
 `npm run check:wasm-size` validates `dist/mausmark.wasm` and checks its raw,
 gzip level 9 and Brotli quality 11 sizes against `test/wasm-size-budget.json`:
-80,000 / 32,000 / 27,000 bytes respectively. A missing/invalid artifact or any
+80,000 / 32,000 / 28,000 bytes respectively. A missing/invalid artifact or any
 exceeded budget fails the check. `npm test` runs it immediately after rebuilding,
 so CI and the existing `prepack` hook gate `npm pack` / publish as well.
 Budgets include modest growth headroom; change them only after reviewing a
