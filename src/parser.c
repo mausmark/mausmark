@@ -5119,7 +5119,9 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                         cursor = (IndentCursor){q, q, 0};
                         cursor_live = 1;
                     } else {
-                        if (i >= rest.len || (rest.data[i] != '\t' && rest.data[i] != '>')) break;
+                        // A tab here ends at column 4 or past it: too deep for a
+                        // marker, so only '>' followed by a tab reaches the scan.
+                        if (i >= rest.len || rest.data[i] != '>') break;
                         cursor = (IndentCursor){0};
                         cursor_live = 1;
                         q = scan_quote_cm(&cursor, line.data, line.len);
@@ -5166,16 +5168,20 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
         if (indent_cm && ((cursor_live && cursor.partial_tab) ||
                           (rcs < rest.len && rest.data[rcs] == '\t'))) {
             if (!cursor_live) { cursor = (IndentCursor){0}; cursor_live = 1; }
-            IndentCursor content_cursor = cursor;
-            isize start_column = content_cursor.column;
-            isize start_off = content_cursor.off;
-            if (!content_cursor.partial_tab) {
-                content_cursor.off += rcs;
-                content_cursor.column += rcs;
+            if (!cursor.partial_tab) {
+                // Whole tabs only: cm_cursor_indent's walk, without the call.
+                isize col = cursor.column + rcs;
+                while (rcs < rest.len && (rest.data[rcs] == ' ' || rest.data[rcs] == '\t')) {
+                    col += rest.data[rcs] == '\t' ? 4 - (col & 3) : 1;
+                    rcs += 1;
+                }
+                rcol = col - cursor.column;
+            } else {
+                IndentCursor content_cursor = cursor;
+                cm_cursor_indent(&content_cursor, line.data, line.len);
+                rcs = content_cursor.off - cursor.off;
+                rcol = content_cursor.column - cursor.column;
             }
-            cm_cursor_indent(&content_cursor, line.data, line.len);
-            rcs = content_cursor.off - start_off;
-            rcol = content_cursor.column - start_column;
             rcs_tab = 1;
         } else if (!indent_cm && rcs < rest.len && rest.data[rcs] == '\t') {
             rcs_tab = 1;
@@ -5228,7 +5234,14 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                 if (indent_cm && rcs_tab) {
                     if (!cursor_live) { cursor = (IndentCursor){0}; cursor_live = 1; }
                     IndentCursor code_cursor = cursor;
-                    (void)cm_cursor_columns(&code_cursor, line.data, line.len, 4);
+                    if (!code_cursor.partial_tab && (code_cursor.column & 3) == 0 &&
+                        code_cursor.off < line.len && line.data[code_cursor.off] == '\t') {
+                        // A tab on a tab stop is exactly the 4 columns to strip.
+                        code_cursor.off += 1;
+                        code_cursor.column += 4;
+                    } else {
+                        (void)cm_cursor_columns(&code_cursor, line.data, line.len, 4);
+                    }
                     residual = code_cursor.partial_tab;
                     j = pos + code_cursor.off + (residual ? 1 : 0);
                     while (residual-- > 0)
