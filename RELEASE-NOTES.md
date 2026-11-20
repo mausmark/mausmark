@@ -1,3 +1,7 @@
+# Mausmark v0.5.1
+
+-   Faster parsing of tab-indented CommonMark input.
+
 # Mausmark v0.5.0
 
 -   Both dialects now recognize pipe tables. Custom renderers can handle
