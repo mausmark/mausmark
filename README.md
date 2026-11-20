@@ -224,17 +224,18 @@ Things to decide when building a richer renderer:
 
 ## Performance
 
-The SIMD WebAssembly parser build is 74,348 bytes uncompressed or 26,982
+The SIMD WebAssembly parser build is 74,436 bytes uncompressed or 27,066
 bytes with Brotli (quality 11, offline precompression). Source-to-AST
-measurements on November 20, 2026, on an Apple M3 Pro, Node.js 26.3.1
-and Bun 1.4.2, compiled with Clang 22.1.7 at `-Os` with LTO:
+measurements for v0.5.1 on November 21, 2026, on an Apple M3 Pro,
+Node.js 26.3.1 and Bun 1.4.2, compiled with Clang 22.1.7 at `-Os` with
+LTO:
 
 | Input                  | Node (µs) | Bun (µs) | Node (GB/s) | Bun (GB/s) |
 | ---------------------- | --------: | -------: | ----------: | ---------: |
-| Moby-Dick (1.2 MB)     |    ~307   |  ~245    |        3.9  |       4.9  |
-| Line-wrapped Moby-Dick |    ~404   |  ~287    |        3    |       4.2  |
-| Pro Git chapters       |      34.2 |    27.3  |        1.63 |       2.04 |
-| tldr pages             |       1.4 |     1.23 |        0.4  |       0.46 |
+| Moby-Dick (1.2 MB)     |    304    |   245    |        3.96 |       4.92 |
+| Line-wrapped Moby-Dick |    400    |   296    |        2.98 |       4.03 |
+| Pro Git chapters       |     34.4  |    27.4  |        1.62 |       2.04 |
+| tldr pages             |      1.34 |     1.12 |        0.42 |       0.50 |
 
 These are warmed parser-export timings with preloaded UTF-8 input and a
 reused arena, including JavaScript iteration and export-call overhead.
