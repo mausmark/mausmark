@@ -15,12 +15,18 @@ static const Entry refs[] = { MM_REFERENCE_STYLES(REF_ENTRY) };
 #define JOIN_ENTRY(name, value) {#name, MM_JOIN_##name},
 static const Entry joins[] = { MM_JOINS(JOIN_ENTRY) };
 #undef JOIN_ENTRY
+#define TABLE_ALIGN_ENTRY(name, value) {#name, MM_TABLE_ALIGN_##name},
+static const Entry table_alignments[] = { MM_TABLE_ALIGNMENTS(TABLE_ALIGN_ENTRY) };
+#undef TABLE_ALIGN_ENTRY
 #define LIST_ENTRY(name, value) {#name, MM_AUX_##name},
 static const Entry flags[] = { MM_LIST_FLAGS(LIST_ENTRY) };
 #undef LIST_ENTRY
 #define DIALECT_ENTRY(name, value) {#name, MM_DIALECT_##name},
 static const Entry dialects[] = { MM_DIALECTS(DIALECT_ENTRY) };
 #undef DIALECT_ENTRY
+#define PARSE_ENTRY(name, value) {#name, MM_PARSE_##name},
+static const Entry parse_modes[] = { MM_PARSE_FLAGS(PARSE_ENTRY) };
+#undef PARSE_ENTRY
 #define HTML_ENTRY(name, value) {#name, MM_HTML_##name},
 static const Entry html_modes[] = { MM_HTML_MODES(HTML_ENTRY) };
 #undef HTML_ENTRY
@@ -30,7 +36,8 @@ static void emit(const char *name, const Entry *items, size_t count, int ts) {
     for (size_t i = 0; i < count; ++i)
         printf("  %s: %d,\n", items[i].name, items[i].value);
     printf("}%s);\n", ts ? " as const" : "");
-    if (ts) printf("export type %s = (typeof %s)[keyof typeof %s];\n", name, name, name);
+    if (ts && !strcmp(name, "ParseMode")) puts("export type ParseMode = number;");
+    else if (ts) printf("export type %s = (typeof %s)[keyof typeof %s];\n", name, name, name);
     putchar('\n');
 }
 
@@ -45,10 +52,12 @@ int main(int argc, char **argv) {
     EMIT("NodeType", nodes);
     EMIT("ReferenceStyle", refs);
     EMIT("Join", joins);
+    EMIT("TableAlignment", table_alignments);
     EMIT("ListFlags", flags);
     EMIT("Dialect", dialects);
+    EMIT("ParseMode", parse_modes);
     EMIT("HtmlMode", html_modes);
-    printf("export const NODE_TYPE_MAX = NodeType.BRACE_SPAN;\n");
+    printf("export const NODE_TYPE_MAX = NodeType.TABLE_CELL;\n");
     printf("export const NODE_SIZE = %zu;\n", sizeof(MmNode));
     printf("export const NodeLayout = Object.freeze({\n");
     printf("  TYPE: %zu, LEVEL: %zu, FLAGS: %zu, SUBTREE_END: %zu,\n",

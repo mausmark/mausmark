@@ -251,7 +251,7 @@ function humanReport(report) {
     "each of its flags either adds an extension or removes CommonMark behaviour), pulldown-cmark on",
      "Options::empty(), Comrak and Ox Content on default parser options, Ferromark on commonmark()",
      "with image_alt_content enabled, and Mausmark on",
-    "MD_DIALECT_COMMONMARK. No extension, dialect or permissive mode is enabled",
+    "MM_PARSE_COMMONMARK | MM_PARSE_NO_TABLE. No extension or permissive mode is enabled",
     "for any of them, so no row is handicapped by a setting this harness chose.",
     "", "Correctness (byte-exact cmark HTML rendered from each implementation's own stream)"];
   for (const [suite, implementations] of Object.entries(report.correctness)) {

@@ -1,7 +1,7 @@
 import { parserFromInstance } from './core.js';
 
 export {
-  ABI_VERSION, Dialect, HtmlMode, Join, ListFlags, NODE_SIZE, NODE_TYPE_MAX, NodeLayout, NodeType, ReferenceStyle,
+  ABI_VERSION, Dialect, HtmlMode, Join, ListFlags, NODE_SIZE, NODE_TYPE_MAX, NodeLayout, NodeType, ParseMode, ReferenceStyle, TableAlignment,
 } from './core.js';
 export type { LinkFields, MausmarkDocument, MausmarkParser } from './core.js';
 

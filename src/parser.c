@@ -674,6 +674,7 @@ typedef struct {
     u8 link_cm;           // inline destination/reference-label grammar and
                            // bracket deactivation follow CommonMark
     u8 escape_amp_raw;    // escaped '&' stays distinct from entity-decodable text
+    u8 table_cell;        // table syntax removes pipe escapes even in raw fields
 } ParseRules;
 
 // Original Markdown: 4-space indented code is the only code block there is, and
@@ -748,7 +749,15 @@ static inline __attribute__((always_inline)) MmNode *reserve_nodes(Emit *e, isiz
     return arena_alloc_array_nozero(e->a, count, sizeof(MmNode));
 }
 
-static inline __attribute__((always_inline)) MmNode *node_create(Emit *e, MmNodeType type) {
+// Repeating these helpers at all call sites exceeds the npm WASM budget.
+// Native builds keep their existing fast paths.
+#if defined(__wasm__) && defined(MAUSMARK_AST_ONLY)
+#define MM_PARSER_HOT __attribute__((noinline))
+#else
+#define MM_PARSER_HOT inline __attribute__((always_inline))
+#endif
+
+static MM_PARSER_HOT MmNode *node_create(Emit *e, MmNodeType type) {
     MmNode *n = reserve_nodes(e, 1);
     if (!n) return NULL;
     e->n += 1;
@@ -1878,7 +1887,7 @@ static void emit_slice_runs(Parser *p, isize ro, isize re, u8 type, u8 join) {
     seg_visit_runs(p->segs, p->nseg, ro, re, emit_chunk_cb, &e);
 }
 
-static inline __attribute__((always_inline)) void emit_slice_as(Parser *p, isize ro, isize re, u8 type, u8 join) {
+static MM_PARSER_HOT void emit_slice_as(Parser *p, isize ro, isize re, u8 type, u8 join) {
     if (re <= ro) return;
     if (!p->segs) { // zero-copy: inline run coordinates are already document offsets
         String s = {(u8 *)p->gd + ro, re - ro};
@@ -1897,18 +1906,50 @@ static inline __attribute__((always_inline)) void emit_slice(Parser *p, isize ro
     emit_slice_as(p, ro, re, (u8)MM_NODE_TEXT, join);
 }
 
+static int table_pipe_escape(const u8 *d, isize start, isize end, isize *pipe) {
+    for (isize i = start; i < end; i += 1) {
+        if (d[i] != '|') continue;
+        isize j = i;
+        while (j > start && d[j - 1] == '\\') j -= 1;
+        if ((i - j) & 1) { *pipe = i; return 1; }
+    }
+    return 0;
+}
+
+static void emit_table_unescaped(Parser *p, isize start, isize end, u8 type, u8 join) {
+    isize pos = start, pipe;
+    while (table_pipe_escape(p->gd, pos, end, &pipe)) {
+        if (pipe - 1 > pos) {
+            emit_slice_as(p, pos, pipe - 1, type, join);
+            join = MM_JOIN_NONE;
+        }
+        // Include the literal pipe in the following source slice.
+        pos = pipe;
+    }
+    if (pos < end) emit_slice_as(p, pos, end, type, join);
+}
+
 // Inline fields use the same source-backed chunk shape as reference definitions
 // when a joined-store slice crosses stripped container prefixes.
 static void emit_inline_link_field(Parser *p, MmNodeType type, String s, int keep_empty) {
     if (!s.data) return;
     String source = p_doc(p, s);
+    isize start = s.data - p->gd;
+    isize pipe;
+    if (p->dl->table_cell && table_pipe_escape(p->gd, start, start + s.len, &pipe)) {
+        MmNode *field = node_create(p->e, type);
+        if (!field) return;
+        emit_table_unescaped(p, s.data - p->gd, s.data - p->gd + s.len,
+                             (u8)MM_NODE_TEXT, MM_JOIN_NONE);
+        node_close(p->e, field);
+        return;
+    }
     if (source.data) {
         emit_link_field(p->e, type, source, keep_empty);
         return;
     }
     MmNode *field = node_create(p->e, type);
     if (!field) return;
-    isize start = s.data - p->gd;
     emit_slice_runs(p, start, start + s.len, MM_NODE_TEXT, MM_JOIN_NONE);
     node_close(p->e, field);
 }
@@ -1928,6 +1969,11 @@ static void emit_text_lines(Parser *p, const u8 *D, isize ro, isize re);
 static void set_image_alt(Parser *p, String alt) {
     if (alt.len == 0 || !alt.data) return;
     isize off = alt.data - p->gd;
+    isize pipe;
+    if (p->dl->table_cell && table_pipe_escape(p->gd, off, off + alt.len, &pipe)) {
+        emit_table_unescaped(p, off, off + alt.len, (u8)MM_NODE_TEXT, MM_JOIN_NONE);
+        return;
+    }
     emit_text_lines(p, p->gd, off, off + alt.len);
 }
 
@@ -2057,8 +2103,13 @@ static MmNode *angle_node(Parser *p, const u8 *D, u32 off, u32 len) {
     // values also mean "the url is on this node", not "look up a label".
     link->level = is_email ? MM_REF_AUTOLINK_EMAIL : MM_REF_AUTOLINK_URI;
     // The url child precedes the text child: field children lead.
-    emit_link_fields(p->e, doc_inside, (String){0}, (String){0});
-    node_create_text(p->e, doc_inside);
+    if (p->dl->table_cell) {
+        emit_inline_link_field(p, MM_NODE_URL, inside, 0);
+        emit_table_unescaped(p, off + 1, off + len - 1, MM_NODE_TEXT, MM_JOIN_NONE);
+    } else {
+        emit_link_fields(p->e, doc_inside, (String){0}, (String){0});
+        node_create_text(p->e, doc_inside);
+    }
     node_close(p->e, link); // close: the autolink's url and text children
     return link;
 }
@@ -2771,7 +2822,10 @@ static void resolve_tokens(Parser *p, MmNode *out, InlineTokens g, u32 mask) {
                     for (isize b = 0; b <= span.len; b += 1) {
                         b = p->multiline ? next_line_end(p, D, sbase + b, sbase + span.len) - sbase : span.len;
                         if (b > chunk_start) {
-                            emit_slice(p, sbase + chunk_start, sbase + b, join);
+                            if (p->dl->table_cell)
+                                emit_table_unescaped(p, sbase + chunk_start, sbase + b, MM_NODE_TEXT, join);
+                            else
+                                emit_slice(p, sbase + chunk_start, sbase + b, join);
                         } else if (join != MM_JOIN_NONE) {
                             // Empty piece between two seams: the join is the content.
                             node_create_join(p->e, (String){0}, join);
@@ -2796,7 +2850,18 @@ static void resolve_tokens(Parser *p, MmNode *out, InlineTokens g, u32 mask) {
         }
         case TOK_HTML_INLINE: {
             EMIT_TO(t.off);
-            emit_slice_as(p, t.off, t.off + t.len, (u8)MM_NODE_HTML_INLINE, MM_JOIN_NONE);
+            isize pipe;
+            if (p->dl->table_cell &&
+                table_pipe_escape(D, t.off, t.off + t.len, &pipe)) {
+                MmNode *html = node_create(p->e, MM_NODE_HTML_INLINE);
+                if (html) {
+                    emit_table_unescaped(p, t.off, t.off + t.len,
+                                         (u8)MM_NODE_TEXT, MM_JOIN_NONE);
+                    node_close(p->e, html);
+                }
+            } else {
+                emit_slice_as(p, t.off, t.off + t.len, (u8)MM_NODE_HTML_INLINE, MM_JOIN_NONE);
+            }
             SKIP_COVERED(t.off + t.len);
             break;
         }
@@ -3289,7 +3354,7 @@ static int quote_count(const Container *stk, int k) {
 
 // Match the open containers' line prefixes against a raw line; returns how many
 // levels matched and sets *off past the consumed prefix bytes.
-static inline __attribute__((always_inline)) int match_prefix(const Container *stk, int depth, String raw, isize *off) {
+static MM_PARSER_HOT int match_prefix(const Container *stk, int depth, String raw, isize *off) {
     isize o = 0;
     int m = 0;
     for (; m < depth; m += 1) {
@@ -3507,7 +3572,7 @@ static inline CmRefField cm_ref_source_field(String doc, String field) {
     return (CmRefField){start, start + field.len, 1};
 }
 
-static inline int scan_ref_def_located(String doc, isize start, isize first_off,
+static __attribute__((noinline)) int scan_ref_def_located(String doc, isize start, isize first_off,
                                      const u64 *nl, const Container *stk, int depth,
                                      Arena *scratch, const ParseRules *dl, CmRefLocated *out) {
     if (depth) return scan_ref_def_contained(doc, start, first_off, nl, stk, depth, scratch, dl, out);
@@ -3868,7 +3933,15 @@ static isize scan_inline(String input, isize off, isize len, const u64 *sp,
         u8 ch = d[p];
         switch (ch) {
         case '\\':
-            if (p + 1 < hi && dl->escapee[d[p + 1]]) {
+            for (;;) {
+                if (!(p + 1 < hi && dl->escapee[d[p + 1]])) {
+                    // A physical newline and a seam before another segment both
+                    // end a line; the paragraph's final backslash stays literal.
+                    if (dl->break_backslash &&
+                        ((p + 1 < hi && d[p + 1] == '\n') || (p + 1 == hi && seg_has_next)))
+                        NLR_PUSH(((Token){(u32)p, 1, (u8)TOK_BREAK, 0, {0}, 0}));
+                    break;
+                }
                 NLR_PUSH(((Token){(u32)p, 1, (u8)TOK_ESCAPE, 0, {0}, 0}));
                 // Unlike other escaped punctuation, '&' must retain its
                 // provenance: a renderer must not decode the following bytes
@@ -3880,27 +3953,13 @@ static isize scan_inline(String input, isize off, isize len, const u64 *sp,
                 // the delimiters, so the backslash belongs to that content. Left
                 // inert it would never become a token and the span could not
                 // close. Every other escapee is inert as before.
-                if (d[p + 1] == '`') escaped_tick = p + 1;
-                else inert_until = p + 2;
-            } else if (dl->break_backslash &&
-                       ((p + 1 < hi && d[p + 1] == '\n') ||
-                        (p + 1 == hi && seg_has_next))) {
-                // A bare backslash at a line ending is a hard break. Reaching
-                // this arm at all is the parity test: a backslash consumed as an
-                // escape's introducer never gets here (inert_until skips its
-                // target), so `foo\\\` arrives with only the third one live.
-                // '\n' is in no escapee table, which is why the branch above
-                // declines it rather than treating the newline as escaped.
-                //
-                // Two spellings of "at a line ending" because a inline run is scanned
-                // once per *segment*: contiguous prefix-free lines share one, so
-                // the '\n' is an interior byte, but a line whose indent or
-                // container prefix was stripped starts a new segment and its
-                // predecessor's '\n' sits at hi, carried by the seam token
-                // resolve_segs pushes. seg_has_next is what separates that from
-                // the paragraph's own end, where a trailing backslash is literal
-                // (#644).
-                NLR_PUSH(((Token){(u32)p, 1, (u8)TOK_BREAK, 0, {0}, 0}));
+                if (d[p + 1] == '`') { escaped_tick = p + 1; break; }
+#if defined(__wasm__)
+                // Adjacent escape pairs need no bitmap search between them.
+                if (p + 2 < hi && d[p + 2] == '\\') { p += 2; continue; }
+#endif
+                inert_until = p + 2;
+                break;
             }
             break;
         case '`': {
@@ -4262,6 +4321,20 @@ inline_done:
     sa->ptr = scratch_mark; // preserve sticky OOM while releasing transient bytes
 }
 
+static void table_cell_inline(Emit *e, MmNode *cell, String input, String content,
+                              Arena *a, Arena *scratch, const u64 *doc_sp,
+                              const u64 *nl, const u64 *wsnl, const ParseRules *dl) {
+    isize off = content.data - input.data;
+    if (content.len <= CHUNK_MAX &&
+        leaf_is_plain(input.data, doc_sp, off, off + content.len)) {
+        node_set_text(e, cell, content);
+        return;
+    }
+
+    Seg seg = {(u32)off, (u32)content.len};
+    resolve_segs(e, cell, input, &seg, 0, 1, 0, a, scratch, doc_sp, nl, wsnl, dl);
+}
+
 static inline __attribute__((always_inline)) int atx(String rest, int *level, isize *hs, isize *he, const ParseRules *dl) {
     isize i = 0;
     while (i < rest.len && i < 3 && rest.data[i] == ' ') i += 1; // <=3 lead spaces
@@ -4313,7 +4386,7 @@ typedef struct {
 // count, the number itself carries no meaning (Gruber: "the actual numbers
 // you use ... have no effect on the HTML output"), and a marker without
 // following whitespace does not make an empty item.
-static inline __attribute__((always_inline)) ListMarker list_marker(String content, const ParseRules *dl) {
+static MM_PARSER_HOT ListMarker list_marker(String content, const ParseRules *dl) {
     ListMarker m = {0};
     if (!content.len) return m;
     u8 f = content.data[0];
@@ -4564,9 +4637,152 @@ static inline void paragraph_extend(ParagraphState *paragraph, isize end) {
     last->len = (u32)(end - last->off);
 }
 
+// Pipe delimiters are structural before inlines, including inside backticks.
+// Cache the next boundary: checking whether a body line belongs to the table
+// also does the work of finding its first cell.
+typedef struct {
+    String line;
+    isize start, end;
+    b32 piped;
+} PipeRow;
+
+static isize pipe_boundary(String s, isize start) {
+    for (isize i = start; i < s.len; i++) {
+        if (s.data[i] != '|') continue;
+        isize j = i;
+        while (j > start && s.data[j - 1] == '\\') j--;
+        if (!((i - j) & 1)) return i;
+    }
+    return s.len;
+}
+
+static PipeRow pipe_row(String line) {
+    line = str_trim(line);
+    // A lone pipe is one empty cell, not a zero-column row.
+    isize start = line.len > 1 && line.data[0] == '|';
+    isize end = pipe_boundary(line, start);
+    return (PipeRow){line, start, end, start || end < line.len};
+}
+
+static b32 pipe_next(PipeRow *r, String *cell) {
+    if (r->start >= r->line.len) return 0;
+    *cell = str_trim((String){r->line.data + r->start, r->end - r->start});
+    r->start = r->end + 1;
+    r->end = pipe_boundary(r->line, r->start);
+    return 1;
+}
+
+static void pipe_emit_row(Emit *e, PipeRow row, PipeRow *divider, String input,
+        Arena *a, Arena *scratch, const u64 *sp, const u64 *nl, const u64 *wsnl,
+        const ParseRules *dl) {
+    MmNode *parent = node_create(e, MM_NODE_TABLE_ROW);
+    if (!parent) return;
+    String value;
+    while (pipe_next(&row, &value)) {
+        MmNode *cell = node_create(e, MM_NODE_TABLE_CELL);
+        if (!cell) break;
+        if (divider) {
+            String rule;
+            // pipe_table already validated one nonempty divider per header cell.
+            if (pipe_next(divider, &rule)) {
+                b32 left = rule.data[0] == ':', right = rule.data[rule.len - 1] == ':';
+                cell->level = left ? (right ? MM_TABLE_ALIGN_CENTER : MM_TABLE_ALIGN_LEFT)
+                                   : (right ? MM_TABLE_ALIGN_RIGHT : MM_TABLE_ALIGN_DEFAULT);
+            }
+        }
+        if (value.len) table_cell_inline(e, cell, input, value, a, scratch, sp, nl, wsnl, dl);
+        node_close(e, cell);
+    }
+    node_close(e, parent);
+}
+
+// Returns -1 without emitting anything on a false candidate. Only invoked
+// from the existing container-aware setext lookahead at a block boundary.
+static __attribute__((noinline)) isize pipe_table(Emit *e, String header, String rule,
+        String input, isize pos, const Container *stk, int depth, Arena *a, Arena *scratch,
+        const u64 *sp, const u64 *nl, const u64 *wsnl, const ParseRules *dl) {
+    u8 last = rule.data[rule.len - 1];
+    if (last != '|' && last != '-' && last != ':') return -1;
+    // Validate and count in one forward pass. A near miss is ordinary prose:
+    // do not run the general escaped-pipe splitter on every candidate cell.
+    isize i = rule.data[0] == '|', columns = 0;
+    while (i < rule.len) {
+        while (i < rule.len && (rule.data[i] == ' ' || rule.data[i] == '\t')) i++;
+        if (i < rule.len && rule.data[i] == ':') i++;
+        if (i == rule.len || rule.data[i] != '-') return -1;
+        do { i++; } while (i < rule.len && rule.data[i] == '-');
+        if (i < rule.len && rule.data[i] == ':') i++;
+        while (i < rule.len && (rule.data[i] == ' ' || rule.data[i] == '\t')) i++;
+        columns++;
+        if (i == rule.len) break;
+        if (rule.data[i++] != '|') return -1;
+    }
+    if (!columns) return -1;
+    if (header.data[0] == '#') {
+        int level; isize hs, he;
+        if (atx(header, &level, &hs, &he, dl)) return -1;
+    }
+    PipeRow head = pipe_row(header);
+    if (!head.piped && (columns != 1 || (rule.data[0] != '|' && last != '|'))) return -1;
+    PipeRow r = head;
+    while (r.start < r.line.len) {
+        if (!columns--) return -1;
+        r.start = r.end + 1;
+        r.end = pipe_boundary(r.line, r.start);
+    }
+    if (columns) return -1;
+
+    MmNode *table = node_create(e, MM_NODE_TABLE);
+    if (!table) return pos;
+    ParseRules table_rules = *dl;
+    u8 table_escapee[256];
+    __builtin_memcpy(table_escapee, dl->escapee, sizeof(table_escapee));
+    table_escapee['|'] = 1;
+    table_rules.escapee = table_escapee;
+    table_rules.table_cell = 1;
+    PipeRow divider = pipe_row(rule);
+    pipe_emit_row(e, head, &divider, input, a, scratch, sp, nl, wsnl, &table_rules);
+    while (pos < input.len && !a->oom && !scratch->oom) {
+        isize end = bits_next(nl, pos, input.len);
+        String line = {input.data + pos, end - pos};
+        IndentCursor cur = {0};
+        if (depth && (dl->indent_cm ? match_prefix_cm(stk, depth, line, &cur)
+                                    : match_prefix(stk, depth, line, &cur.off)) != depth) break;
+        isize column = cur.column;
+        cm_cursor_indent(&cur, line.data, line.len);
+        if (cur.column - column >= 4) break;
+        String text = {line.data + cur.off, line.len - cur.off};
+        PipeRow body = pipe_row(text);
+        if (!body.piped || body.start >= body.line.len) break;
+        // A Markdown block opener still opens a block if its text contains a
+        // pipe. An outer pipe makes the author's intent unambiguous.
+        u8 first = text.data[0];
+        if (first == '>' || (first == '<' && (dl->html_block_cm ? html_block_type_cm(text, 0)
+                                            : is_html_block_start(text.data, 0, text.len)))) break;
+        if (fence_opener(text, dl)) break;
+        if (first == '#') {
+            int lvl; isize hs, he;
+            if (atx(text, &lvl, &hs, &he, dl)) break;
+        }
+        if (first == '[' && dl->link_cm) {
+            CmRefLocated ref;
+            if (scan_ref_def_located(input, pos, cur.off, nl, stk, depth, scratch, dl, &ref)) break;
+        } else if (first == '[') {
+            String id, url, title; int used_next;
+            if (parse_link_def(text, (String){0}, &id, &url, &title, &used_next, dl)) break;
+        }
+        if ((first == '-' || first == '+' || first == '*' || (first >= '0' && first <= '9')) &&
+            list_marker(text, dl).len) break;
+        pipe_emit_row(e, body, NULL, input, a, scratch, sp, nl, wsnl, &table_rules);
+        pos = end < input.len ? end + 1 : end;
+    }
+    node_close(e, table);
+    return pos;
+}
+
 static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                            const u64 *doc_sp, const u64 *wsnl,
-                           Arena *a, Arena *scratch, const ParseRules *dl) {
+                           Arena *a, Arena *scratch, const ParseRules *dl, b32 tables) {
     const u8 *d = input.data;
     isize n = input.len;
     MmNode *doc = node_create(e, MM_NODE_DOC);
@@ -5341,10 +5557,11 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
     ordinary_line:
         // ---- setext underline: a fresh line plus its following underline -----
         // CommonMark's open paragraphs are converted by SETEXT_PARA instead.
-        // First-byte gate: an underline line can only start with '=', '-', ws
-        // (indent/prefix), or '>' (quoted). Anything else skips the lookahead.
+        // Underlines start with '='/'-', whitespace or a quote prefix.
+        // Markdown pipe dividers add only '|' and ':' to that lookahead gate.
         if (adv < n && (d[adv] == '=' || d[adv] == '-' || d[adv] == ' ' ||
-                        d[adv] == '\t' || d[adv] == '>') &&
+                        d[adv] == '\t' || d[adv] == '>' ||
+                        (tables && (d[adv] == '|' || d[adv] == ':'))) &&
             (!paragraph.node || !dl->para_interrupt_cm)) {
             isize le2 = bits_next(nl, adv, n);
             String l2 = {(u8 *)d + adv, le2 - adv};
@@ -5360,17 +5577,15 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
             }
             if (depth > 0) { memo_pos = adv; memo_matched = m2; memo_off = off2; }
             if (m2 == depth) {
-                String r2 = {l2.data + off2, l2.len - off2};
                 // An underline may be indented 0-3 columns; at 4 it is indented
                 // code / paragraph text, not an underline (cmark and Markdown.pl
                 // agree that `Foo\n    ---` stays a paragraph). Columns, not bytes:
                 // one tab also reaches 4. Same arithmetic as the indented-code path.
-                isize c2 = 0, col2 = 0;
-                while (c2 < r2.len && (r2.data[c2] == ' ' || r2.data[c2] == '\t')) {
-                    col2 += r2.data[c2] == '\t' ? 4 - (col2 & 3) : 1;
-                    c2 += 1;
-                }
-                String u2 = {r2.data + c2, r2.len - c2};
+                IndentCursor lead = depth && indent_cm ? memo_cursor : (IndentCursor){.off = off2};
+                isize column = lead.column;
+                cm_cursor_indent(&lead, l2.data, l2.len);
+                isize col2 = lead.column - column;
+                String u2 = {l2.data + lead.off, l2.len - lead.off};
                 while (u2.len > 0 && (u2.data[u2.len - 1] == ' ' || u2.data[u2.len - 1] == '\t')) u2.len -= 1;
                 int lvl = col2 >= 4 ? 0 : setext_underline(u2);
                 if (lvl > 0) {
@@ -5386,6 +5601,12 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                     }
                     pos = le2 < n ? le2 + 1 : n; // consume both lines
                     continue;
+                }
+                if (!paragraph.node && tables && col2 < 4 && u2.len &&
+                    (u2.data[0] == '|' || u2.data[0] == ':' || u2.data[0] == '-')) {
+                    isize end = pipe_table(e, content, u2, input, le2 < n ? le2 + 1 : n,
+                                           stk, depth, a, scratch, doc_sp, nl, wsnl, dl);
+                    if (end >= 0) { pos = end; continue; }
                 }
             }
         }
@@ -5547,7 +5768,7 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
 // their own scratch frames; peak scratch is one active phase (including any
 // nested label tokens), not the sum of successive phases.
 // ----------------------------------------------------------------------------
-MmDoc *mm_parse(String input, void *arena_buf, isize arena_size, MmDialect dialect) {
+MmDoc *mm_parse(String input, void *arena_buf, isize arena_size, MmParseMode parse_mode) {
     if (!arena_buf || arena_size <= 0) return NULL;
     // Signed 32-bit scanner lengths and packed-node counters need representable
     // source coordinates, plus headroom for bitmap rounding and inline seams.
@@ -5561,15 +5782,14 @@ MmDoc *mm_parse(String input, void *arena_buf, isize arena_size, MmDialect diale
     NlStop ns = scan_nl_stop(input, arena);
     if (!ns.nl) return NULL;
 
-    // One of two file-static const tables, chosen once. Nothing downstream
-    // branches on the enum -- the block pass reads fields off this pointer.
-    const ParseRules *d = dialect == MM_DIALECT_COMMONMARK ? &g_cm_rules : &g_md_rules;
+    const ParseRules *rules = parse_mode & MM_PARSE_COMMONMARK ? &g_cm_rules : &g_md_rules;
+    b32 tables = !(parse_mode & MM_PARSE_NO_TABLE);
 
     Emit em = {0};
     em.a = arena;
     em.doc = input.data;
     em.doc_len = input.len;
-    MmNode *root = parse_doc(&em, input, ns.nl, ns.stop, ns.sp, ns.wsnl, arena, scratch, d);
+    MmNode *root = parse_doc(&em, input, ns.nl, ns.stop, ns.sp, ns.wsnl, arena, scratch, rules, tables);
     if (!root || arena->oom || scratch->oom) return NULL;
 
     // The nodes ARE the result: they were written straight into the arena head,
@@ -5589,5 +5809,6 @@ MmDoc *mm_parse(String input, void *arena_buf, isize arena_size, MmDialect diale
 }
 
 #include "unicode_classification.inc"
+#undef MM_PARSER_HOT
 
 #endif // MM_PARSER_C

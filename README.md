@@ -72,6 +72,40 @@ the document so that you could reproduce it exactly (minus whitespace).
 Raw HTML is returned as `NodeType.HTML_BLOCK` or `NodeType.HTML_INLINE`;
 sanitize it when parsing untrusted input.
 
+Both Markdown and CommonMark support pipe tables starting at a block
+boundary with a header and a matching GFM-style divider row. Leave a
+blank line before a table that follows a paragraph. Colons on the
+divider set left, center, or right column alignment. Body rows must
+contain a structural pipe; HTML rendering treats missing cells as empty
+and ignores excess cells; the tree and formatter retain excess source
+cells. Escape a literal pipe within a table as `\|`, including inside
+code spans. Outside tables the Markdown dialect preserves the backslash
+in `\|`. A following line without a structural pipe ends the table and
+is parsed as ordinary block content. Valid Markdown block openers,
+including reference definitions, also take precedence. Use a leading `|`
+to keep definition-shaped text in a cell. Backtick fences open blocks in
+CommonMark; in the Markdown dialect a custom block opens with `{` alone
+on its line. Native HTML rendering emits alignment as `align`
+attributes. In right-aligned columns, the formatter lines up numeric
+body cells by decimal point, treating integers as having an implied
+point after the last digit. It measures the Markdown source, counting
+combining marks as zero columns and wide/fullwidth characters as two.
+Widths are per Unicode scalar; an editor that displays a multi-character
+emoji as one glyph can differ. This is a bounded subset, not full GFM or
+MultiMarkdown table support. Pass `--no-table` to disable recognition in
+either dialect (`--cm --no-table` for plain CommonMark). In JS use
+`ParseMode.NO_TABLE` alone for Markdown, or
+`ParseMode.COMMONMARK | ParseMode.NO_TABLE` for CommonMark. C uses the
+same bitmask: `MM_PARSE_COMMONMARK | MM_PARSE_NO_TABLE`.
+
+In the tree, a `TABLE` contains `TABLE_ROW` nodes, header first; rows
+contain `TABLE_CELL` nodes. Header cell `level()` records a
+`TableAlignment`: `DEFAULT` (0), `LEFT` (1), `CENTER` (2), or `RIGHT`
+(3). Body rows preserve their original cell counts, so renderers should
+apply the header width when presenting a rectangular table. A short
+plain cell stores its text directly on the cell node. For rich content,
+walk the cell's inline children.
+
 In the default Markdown dialect, `{text **bold** text}` is a
 `NodeType.BRACE_SPAN` with parsed inline children. `text(index)` returns
 the exact original interior, `text **bold** text`, excluding its outer
@@ -160,8 +194,10 @@ Things to decide when building a richer renderer:
     render arbitrary inline markup. In CommonMark, a `LITERAL_TEXT` leaf
     must not be entity-decoded with its neighboring `TEXT`.
 -   `link(index)` works on `LINK`, `IMAGE`, and `REF_DEF` and returns
-    **raw** URL, title, label, and `ReferenceStyle`. Destinations and
-    titles over 65,535 bytes are kept as field-child text chunks;
+    **raw** URL, title, label, and `ReferenceStyle`. In table cells the
+    table-syntax backslash before an escaped pipe is removed, including
+    in these fields; other escapes and entities remain raw. Destinations
+    and titles over 65,535 bytes are kept as field-child text chunks;
     `link()` joins them without truncation. Inline links and autolinks
     already have destinations; `FULL`, `COLLAPSED`, and `SHORTCUT` need
     a definition lookup. Scan all node indexes for `REF_DEF` (including
@@ -188,17 +224,17 @@ Things to decide when building a richer renderer:
 
 ## Performance
 
-The SIMD WebAssembly parser build is **76.2 KB**, uncompressed, or
-**26.2 KB with Brotli** (quality 11, offline precompression).
-Source-to-AST measurements on an Apple M3 Pro, Node.js 26.3.1 and
-Bun 1.4.2, compiled with Clang 22.1.7 at `-Os` with LTO:
+The SIMD WebAssembly parser build is 74,348 bytes uncompressed or 26,982
+bytes with Brotli (quality 11, offline precompression). Source-to-AST
+measurements on November 20, 2026, on an Apple M3 Pro, Node.js 26.3.1
+and Bun 1.4.2, compiled with Clang 22.1.7 at `-Os` with LTO:
 
 | Input                  | Node (µs) | Bun (µs) | Node (GB/s) | Bun (GB/s) |
 | ---------------------- | --------: | -------: | ----------: | ---------: |
-| Moby-Dick (1.2 MB)     |    ~287   |   ~242   |       ~4.2  |      ~5.0  |
-| Line-wrapped Moby-Dick |    ~413   |   ~287   |       ~2.9  |      ~4.2  |
-| Pro Git chapters       |      33.6 |     27.0 |        1.66 |       2.06 |
-| tldr pages             |       1.4 |      1.2 |        0.42 |       0.49 |
+| Moby-Dick (1.2 MB)     |    ~307   |  ~245    |        3.9  |       4.9  |
+| Line-wrapped Moby-Dick |    ~404   |  ~287    |        3    |       4.2  |
+| Pro Git chapters       |      34.2 |    27.3  |        1.63 |       2.04 |
+| tldr pages             |       1.4 |     1.23 |        0.4  |       0.46 |
 
 These are warmed parser-export timings with preloaded UTF-8 input and a
 reused arena, including JavaScript iteration and export-call overhead.
@@ -206,23 +242,23 @@ They exclude initialization, input encoding/copying, AST snapshot
 copying, and rendering; they are not end-to-end timings of the package’s
 `parse()` method. The corpus rows (Pro Git, tldr) report average time
 per document; figures are medians across three alternating passes, each
-with five timing samples. Pro Git uses Markdown, tldr uses CommonMark;
-Moby-Dick rounds the close results from both dialects. GB/s uses decimal
-bytes.
+with five timing samples. Both Moby-Dick inputs and Pro Git use
+Markdown; tldr uses CommonMark. GB/s uses decimal bytes.
 
 ## Notes
 
 -   Input is limited to 64 MiB; parser arena growth is limited to 512
     MiB.
--   Two input dialects. `Dialect.MARKDOWN` (the default) is original
-    Markdown; `Dialect.COMMONMARK` is based on CommonMark 0.31.2,
-    currently 649/652 (99.5%) of its spec suite byte-exact. Three
+-   Two input dialects. `Dialect.MARKDOWN` (the default) extends
+    original Markdown with brace syntax and pipe tables;
+    `Dialect.COMMONMARK` is based on CommonMark 0.31.2, currently
+    649/652 (99.5%) of its spec suite byte-exact. Three
     definition-dependent reference-link cases are intentionally
     unresolved.
 -   Unlike CommonMark, an image description is plain alt text, not
     inline content.
--   No GFM yet: no tables, strikethrough, task lists or autolink
-    literals.
+-   No full GFM dialect: strikethrough, task lists and autolink literals
+    are not supported.
 
 The npm package contains ESM bindings, TypeScript declarations,
 precompiled WebAssembly, and the renderer example. The implementation

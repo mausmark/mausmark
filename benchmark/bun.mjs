@@ -6,7 +6,7 @@ import { readFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { cpus, platform, release } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Dialect, HtmlMode } from '../js/abi.ts';
+import { ParseMode, HtmlMode } from '../js/abi.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const cache = process.env.MAUSMARK_BENCH_CACHE || join(root, '.benchmark-cache');
@@ -60,7 +60,7 @@ async function renderer(implementation, maxBytes) {
         const { read, written } = encoder.encodeInto(source, input);
         if (read !== source.length) throw new Error('Input buffer too small');
         const length = ex.mm_to_html(inputPtr, written, arenaPtr, arenaSize, outputPtr, outputSize,
-            HtmlMode.FRAGMENT | HtmlMode.COMMONMARK, Dialect.COMMONMARK);
+            HtmlMode.FRAGMENT | HtmlMode.COMMONMARK, ParseMode.COMMONMARK | ParseMode.NO_TABLE);
         if (length < 0) throw new Error('Mausmark parse/output buffer failure');
         return decoder.decode(new Uint8Array(ex.memory.buffer, outputPtr, length));
     };

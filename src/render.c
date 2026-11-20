@@ -850,7 +850,20 @@ static void chunk_run_from(const MmDoc *da, isize i, isize first, Buf *hb, const
     KIDS_FROM(da, i, j, first) {
         if (ND(da, j).level == MM_JOIN_SPACE) buf_byte(hb, ' ');
         else if (ND(da, j).level == MM_JOIN_NL) buf_byte(hb, '\n');
-        html_escape(hb, node_text(da, j), src, cm, 0);
+        String text = node_text(da, j);
+        // Consecutive code lines often still contain their join in the source.
+        // Don't copy through stripped indentation or a normalized line break.
+        while (text.len && ND(da, j).skip < j_end) {
+            isize next = ND(da, j).skip;
+            MmNode n = ND(da, next);
+            isize gap = n.level != MM_JOIN_NONE;
+            isize at = text.data - da->base + text.len;
+            if ((isize)n.text_off != at + gap || (isize)n.text_off > da->len - n.text_len) break;
+            if (gap && da->base[at] != (n.level == MM_JOIN_NL ? '\n' : ' ')) break;
+            text.len += gap + n.text_len;
+            j = next;
+        }
+        html_escape(hb, text, src, cm, 0);
     }
 }
 
@@ -963,6 +976,26 @@ static void render_raw(const MmDoc *doc, isize index, Buf *out) {
     }
 }
 
+static void render_table_cell(const MmDoc *da, isize i, Buf *hb, MmHtmlMode mode,
+                              const RenderSrc *src, int depth) {
+    if (ND(da, i).skip > i + 1) render_children(da, i, hb, mode, src, depth);
+    else if (mode & MM_HTML_COMMONMARK) html_escape_cm(hb, node_text(da, i), src, 1);
+    else html_escape(hb, node_text(da, i), src, 0, 1);
+}
+
+static void table_html_alignment(Buf *out, u8 align) {
+    if (align == MM_TABLE_ALIGN_LEFT) buf_write(out, S(" align=\"left\""));
+    else if (align == MM_TABLE_ALIGN_CENTER) buf_write(out, S(" align=\"center\""));
+    else if (align == MM_TABLE_ALIGN_RIGHT) buf_write(out, S(" align=\"right\""));
+}
+
+// The preceding table tag already ended its line. Keep the enclosing block
+// indent, including on closing tags, without changing root or CM output.
+static void table_line(Buf *out, int cm, int depth, String tag) {
+    if (!cm) for (int k = 0; k < depth; k++) buf_write(out, S("  "));
+    buf_write(out, tag);
+}
+
 static void render_node(const MmDoc *da, isize i, Buf *hb, MmHtmlMode mode, const RenderSrc *src, int depth) {
     int cm = mode & MM_HTML_COMMONMARK;
     MmNode nd = ND(da, i);
@@ -1006,6 +1039,50 @@ static void render_node(const MmDoc *da, isize i, Buf *hb, MmHtmlMode mode, cons
             buf_write(hb, S("</p>"));
             if (cm) buf_byte(hb, '\n');
             break;
+
+        case MM_NODE_TABLE: {
+            blk_cr(hb, cm, depth);
+            buf_write(hb, S("<table>\n"));
+            isize head = i + 1, end = nd.skip;
+            if (head < end) {
+                table_line(hb, cm, depth, S("<thead>\n"));
+                table_line(hb, cm, depth, S("<tr>\n"));
+                KIDS(da, head, cell) {
+                    if (hb->overflow) break;
+                    table_line(hb, cm, depth, S("<th"));
+                    table_html_alignment(hb, ND(da, cell).level);
+                    buf_byte(hb, '>');
+                    render_table_cell(da, cell, hb, mode, src, depth);
+                    buf_write(hb, S("</th>\n"));
+                }
+                table_line(hb, cm, depth, S("</tr>\n"));
+                table_line(hb, cm, depth, S("</thead>\n"));
+                isize row = ND(da, head).skip;
+                if (row < end) {
+                    table_line(hb, cm, depth, S("<tbody>\n"));
+                    for (; row < end && !hb->overflow; row = ND(da, row).skip) {
+                        table_line(hb, cm, depth, S("<tr>\n"));
+                        isize cell = row + 1;
+                        KIDS(da, head, column) {
+                            if (hb->overflow) break;
+                            table_line(hb, cm, depth, S("<td"));
+                            table_html_alignment(hb, ND(da, column).level);
+                            buf_byte(hb, '>');
+                            if (cell < ND(da, row).skip) {
+                                render_table_cell(da, cell, hb, mode, src, depth);
+                                cell = ND(da, cell).skip;
+                            }
+                            buf_write(hb, S("</td>\n"));
+                        }
+                        table_line(hb, cm, depth, S("</tr>\n"));
+                    }
+                    table_line(hb, cm, depth, S("</tbody>\n"));
+                }
+            }
+            table_line(hb, cm, depth, S("</table>"));
+            if (cm) buf_byte(hb, '\n');
+            break;
+        }
 
         case MM_NODE_HEADING:
             blk_cr(hb, cm, depth);

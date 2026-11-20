@@ -27,6 +27,9 @@ export const NodeType = Object.freeze({
   TITLE: 23,
   LABEL: 24,
   BRACE_SPAN: 25,
+  TABLE: 26,
+  TABLE_ROW: 27,
+  TABLE_CELL: 28,
 } as const);
 export type NodeType = (typeof NodeType)[keyof typeof NodeType];
 
@@ -47,6 +50,14 @@ export const Join = Object.freeze({
 } as const);
 export type Join = (typeof Join)[keyof typeof Join];
 
+export const TableAlignment = Object.freeze({
+  DEFAULT: 0,
+  LEFT: 1,
+  CENTER: 2,
+  RIGHT: 3,
+} as const);
+export type TableAlignment = (typeof TableAlignment)[keyof typeof TableAlignment];
+
 export const ListFlags = Object.freeze({
   ORDERED: 1,
   LOOSE: 2,
@@ -59,6 +70,13 @@ export const Dialect = Object.freeze({
 } as const);
 export type Dialect = (typeof Dialect)[keyof typeof Dialect];
 
+export const ParseMode = Object.freeze({
+  MARKDOWN: 0,
+  COMMONMARK: 1,
+  NO_TABLE: 2,
+} as const);
+export type ParseMode = number;
+
 export const HtmlMode = Object.freeze({
   FULL: 0,
   FRAGMENT: 1,
@@ -66,10 +84,10 @@ export const HtmlMode = Object.freeze({
 } as const);
 export type HtmlMode = (typeof HtmlMode)[keyof typeof HtmlMode];
 
-export const NODE_TYPE_MAX = NodeType.BRACE_SPAN;
+export const NODE_TYPE_MAX = NodeType.TABLE_CELL;
 export const NODE_SIZE = 16;
 export const NodeLayout = Object.freeze({
   TYPE: 0, LEVEL: 1, FLAGS: 2, SUBTREE_END: 4,
   OFFSET: 8, LENGTH: 12,
 });
-export const ABI_VERSION = 5;
+export const ABI_VERSION = 7;

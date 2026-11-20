@@ -1455,6 +1455,157 @@ static int check_html_cm(const char *in, const char *expected) {
     return check_dialect(in, expected, MM_DIALECT_COMMONMARK);
 }
 
+// Match HTML tokens without imposing a particular indentation policy.
+static b32 table_test_contains(String haystack, String needle) {
+    if (needle.len > haystack.len) return 0;
+    for (isize i = 0; i <= haystack.len - needle.len; i += 1)
+        if (str_eq(str_slice(haystack, i, needle.len), needle)) return 1;
+    return 0;
+}
+
+static int table_test_count(String haystack, String needle) {
+    int count = 0;
+    for (isize i = 0; i <= haystack.len - needle.len; i += 1)
+        if (str_eq(str_slice(haystack, i, needle.len), needle)) count += 1;
+    return count;
+}
+
+TEST(pipe_tables_render_and_round_trip) {
+    const String input = S("| Left | Mid | Right | Plain |\n"
+                           "| :--- | :---: | ---: | --- |\n"
+                           "| **bold** | a\\|b | `c\\|d` | x |\n"
+                           "| short | row |\n"
+                           "| 1 | 2 | 3 | 4 | discarded |\n"
+                           "after table\n");
+    u8 arena1[65536], arena2[65536];
+    char html1[8192], html2[8192], formatted[8192];
+    MmDoc *doc = mm_parse(input, arena1, sizeof arena1, MM_DIALECT_MARKDOWN);
+    ASSERT(doc != NULL);
+    isize n1 = mm_render_html(doc, html1, sizeof html1, MM_HTML_FRAGMENT);
+    ASSERT(n1 > 0);
+    String html = {(u8 *)html1, n1};
+    ASSERT(table_test_contains(html, S("<table>")));
+    ASSERT(table_test_contains(html, S("<thead>")));
+    ASSERT(table_test_contains(html, S("<tbody>")));
+    ASSERT(table_test_contains(html, S("align=\"left\"")));
+    ASSERT(table_test_contains(html, S("align=\"center\"")));
+    ASSERT(table_test_contains(html, S("align=\"right\"")));
+    ASSERT(table_test_contains(html, S("<strong>bold</strong>")));
+    ASSERT(table_test_contains(html, S("a|b")));
+    ASSERT(table_test_contains(html, S("<code>c|d</code>")));
+    ASSERT(table_test_count(html, S("<th")) == 5); // thead plus four headers
+    ASSERT(table_test_count(html, S("<td")) == 12); // missing padded, excess dropped
+    ASSERT(!table_test_contains(html, S("discarded")));
+    ASSERT(table_test_contains(html, S("<p>after table</p>")));
+
+    // A short destination must fail without writing beyond it; rendering the
+    // same document again must still succeed.
+    char small[18];
+    mem_zero(small, sizeof small);
+    small[16] = 'X';
+    small[17] = 'Y';
+    ASSERT(mm_render_html(doc, small, 16, MM_HTML_FRAGMENT) == -1);
+    ASSERT(small[16] == 'X' && small[17] == 'Y');
+    isize retry = mm_render_html(doc, html2, sizeof html2, MM_HTML_FRAGMENT);
+    ASSERT(retry == n1 && str_eq(html, ((String){(u8 *)html2, retry})));
+
+    isize nf = mm_render_fmt(doc, formatted, sizeof formatted);
+    ASSERT(nf > 0);
+    // The tree and formatter retain excess source cells even though HTML
+    // renders only the header width.
+    ASSERT(table_test_contains(((String){(u8 *)formatted, nf}), S("discarded")));
+    MmDoc *again = mm_parse((String){(u8 *)formatted, nf}, arena2, sizeof arena2,
+                            MM_DIALECT_MARKDOWN);
+    ASSERT(again != NULL);
+    isize n2 = mm_render_html(again, html2, sizeof html2, MM_HTML_FRAGMENT);
+    ASSERT(n2 == n1 && str_eq(html, ((String){(u8 *)html2, n2})));
+    return 0;
+}
+
+TEST(pipe_table_escaped_pipe_raw_fields) {
+    const String input = S("| Links | Images | HTML |\n"
+                           "| --- | --- | --- |\n"
+                           "| [a\\|b](u\\|v \"t\\|y\") | ![x\\|y](url) | <i title=\"r\\|s\">raw</i> |\n");
+    u8 arena[65536];
+    char html[4096];
+    MmDoc *doc = mm_parse(input, arena, sizeof arena, MM_DIALECT_MARKDOWN);
+    ASSERT(doc != NULL);
+    isize n = mm_render_html(doc, html, sizeof html, MM_HTML_FRAGMENT);
+    ASSERT(n > 0);
+    String out = {(u8 *)html, n};
+    ASSERT(table_test_contains(out, S("href=\"u%7Cv\"")));
+    ASSERT(table_test_contains(out, S("title=\"t|y\"")));
+    ASSERT(table_test_contains(out, S("alt=\"x|y\"")));
+    ASSERT(table_test_contains(out, S("<i title=\"r|s\">raw</i>")));
+    char formatted[4096], dump1[4096], dump2[4096];
+    isize nf = mm_render_fmt(doc, formatted, sizeof formatted);
+    ASSERT(nf > 0);
+    ASSERT(table_test_contains(((String){(u8 *)formatted, nf}), S("<i title=\"r\\|s\">raw</i>")));
+    u8 arena2[65536];
+    MmDoc *again = mm_parse((String){(u8 *)formatted, nf}, arena2, sizeof arena2,
+                            MM_DIALECT_MARKDOWN);
+    ASSERT(again != NULL);
+    isize nd1 = mm_ast_dump(doc, dump1, sizeof dump1);
+    isize nd2 = mm_ast_dump(again, dump2, sizeof dump2);
+    ASSERT(nd1 > 0 && nd1 == nd2 && str_eq(((String){(u8 *)dump1, nd1}),
+                                           ((String){(u8 *)dump2, nd2})));
+    return 0;
+}
+
+TEST(pipe_tables_recognition_and_dialects) {
+    const char *invalid[] = {
+        "a | b\n--- | --- | ---\n",
+        "a | b\n--- | nope\n",
+        "a | b\n---\n",
+        "not a table\n:---:\n",
+        "# heading | text\n--- | ---\n",
+    };
+    char out[4096];
+    for (isize i = 0; i < countof(invalid); i += 1) {
+        isize n = mm_to_html(str_from_cstr(invalid[i]), out, sizeof out,
+                             MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
+        ASSERT(n > 0 && !table_test_contains(((String){(u8 *)out, n}), S("<table>")));
+    }
+    const String input = S("a | b\n--- | ---\nx | y\n");
+    isize n = mm_to_html(input, out, sizeof out, MM_HTML_FRAGMENT, MM_DIALECT_COMMONMARK);
+    ASSERT(n > 0 && table_test_contains(((String){(u8 *)out, n}), S("<table>")));
+    for (MmParseMode d = MM_PARSE_MARKDOWN; d <= MM_PARSE_COMMONMARK; d++) {
+        n = mm_to_html(input, out, sizeof out, MM_HTML_FRAGMENT, d | MM_PARSE_NO_TABLE);
+        ASSERT(n > 0 && !table_test_contains(((String){(u8 *)out, n}), S("<table>")));
+    }
+    n = mm_to_html(S("- | h |\n  | - |\n  | body |\n  ~~~lang|x\n  code\n  ~~~\n"),
+                   out, sizeof out, MM_HTML_FRAGMENT, MM_DIALECT_COMMONMARK);
+    ASSERT(n > 0 && table_test_contains(((String){(u8 *)out, n}), S("<td>body</td>")));
+    ASSERT(table_test_contains(((String){(u8 *)out, n}), S("<pre><code")));
+    // An escaped pipe alone is not a structural pipe: it starts a paragraph.
+    n = mm_to_html(S("a | b\n--- | ---\nx\\|y\nnext\n"), out, sizeof out,
+                   MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
+    ASSERT(n > 0);
+    ASSERT(table_test_contains(((String){(u8 *)out, n}), S("</table>")));
+    ASSERT(table_test_contains(((String){(u8 *)out, n}), S("<p>x\\|y\nnext</p>")));
+    n = mm_to_html(S("| a |\n| - |\n# heading | text\n"), out, sizeof out,
+                   MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
+    ASSERT(n > 0 && table_test_contains(((String){(u8 *)out, n}), S("<h1>heading | text</h1>")));
+    if (check_html_cm("`a\\|b`", "<p><code>a\\|b</code></p>")) return 1;
+    const char *definitions[] = {
+        "[r]: /u|x\n--- | ---\n\n[r]",
+        "a | b\n--- | ---\n[r]: /u|x\n\n[r]",
+    };
+    for (isize i = 0; i < countof(definitions); i++) {
+        n = mm_to_html(str_from_cstr(definitions[i]), out, sizeof out,
+                       MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
+        ASSERT(n > 0 && table_test_contains(((String){(u8 *)out, n}), S("<a href=\"/u%7Cx\">r</a>")));
+    }
+    n = mm_to_html(S("[r]: /u | x\n--- | ---\n"), out, sizeof out,
+                   MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
+    ASSERT(n > 0 && table_test_contains(((String){(u8 *)out, n}), S("<th>[r]: /u</th>")));
+    n = mm_to_html(S("a | b\n--- | ---\n```x|y\n{\nraw | content\n}\n"), out, sizeof out,
+                   MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
+    ASSERT(n > 0 && table_test_contains(((String){(u8 *)out, n}), S("<td>```x</td>\n<td>y</td>")));
+    ASSERT(table_test_contains(((String){(u8 *)out, n}), S("</table>\n\nraw | content")));
+    return 0;
+}
+
 TEST(root_plain_dispatch_transitions) {
     // The direct root-text route must close indented code, retain setext
     // lookahead, and never steal content from an active raw block.
@@ -2361,6 +2512,59 @@ static int check_roundtrip(const char *in) {
         return 1;
     }
     return 0;
+}
+
+TEST(fmt_pipe_table_alignment_and_unicode_width) {
+    if (check_fmt("x | y\n---: | ---:\n~287 | ~4.2\n33.6 | 1.66\nn/a | 0.49\n",
+                  "|      x |     y |\n"
+                  "| -----: | ----: |\n"
+                  "| ~287   | ~4.2  |\n"
+                  "|   33.6 |  1.66 |\n"
+                  "|    n/a |  0.49 |\n")) return 1;
+    if (check_fmt("a | b\n---: | :---:\nx | y\n",
+                  "|    a |   b   |\n"
+                  "| ---: | :---: |\n"
+                  "|    x |   y   |\n")) return 1;
+    // Display width: the CJK character occupies two columns, the combining
+    // mark occupies none. Both fit the minimum three-column divider.
+    return check_fmt("界 | e\xCC\x81\n--- | ---\nx | y\n",
+                     "| 界  | e\xCC\x81   |\n"
+                     "| --- | --- |\n"
+                     "| x   | y   |\n");
+}
+
+TEST(fmt_pipe_table_semantic_roundtrips) {
+    const char *cases[] = {
+        "a | xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx | --- | --- |",
+        "a | xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx :--- | ---:",
+        "a | b\n--- | ---\nshort |\n1 | 2 | retained\n",
+        "| a |\n| - |\n|\n",
+        "a | b\n--- | ---\n`x\\|y` | a\\|b\n",
+        "> a | b\n> --- | ---\n> x | y\n",
+        "- a | b\n  --- | ---\n  x | y\n",
+    };
+    for (isize i = 0; i < countof(cases); i += 1)
+        if (check_roundtrip(cases[i])) return 1;
+    return 0;
+}
+
+TEST(pipe_table_containers_and_setext) {
+    char out[4096];
+    const char *cases[] = {
+        "> a | b\n> --- | ---\n> x | y\n",
+        "- a | b\n  --- | ---\n  x | y\n",
+    };
+    for (isize i = 0; i < countof(cases); i += 1) {
+        isize n = mm_to_html(str_from_cstr(cases[i]), out, sizeof out,
+                             MM_HTML_FRAGMENT, MM_DIALECT_MARKDOWN);
+        ASSERT(n > 0 && table_test_contains(((String){(u8 *)out, n}), S("<table>")));
+        String html = {(u8 *)out, n};
+        ASSERT(table_test_contains(html, i == 0 ? S("\n  <thead>\n  <tr>\n  <th>a</th>")
+                                                : S("\n    <thead>\n    <tr>\n    <th>a</th>")));
+        ASSERT(table_test_contains(html, i == 0 ? S("\n  </tbody>\n  </table>")
+                                                : S("\n    </tbody>\n    </table>")));
+    }
+    return check_html("original heading\n---\n", "<h2>original heading</h2>");
 }
 
 TEST(fmt_bullet_padded)   { return check_fmt("- a", "-   a\n"); }
@@ -5583,7 +5787,13 @@ TEST(generated_block_documents) {
 
 int run_all_tests(void) {
     int failed = 0;
-    
+
+    failed += test_pipe_tables_render_and_round_trip();
+    failed += test_pipe_table_escaped_pipe_raw_fields();
+    failed += test_pipe_tables_recognition_and_dialects();
+    failed += test_fmt_pipe_table_alignment_and_unicode_width();
+    failed += test_fmt_pipe_table_semantic_roundtrips();
+    failed += test_pipe_table_containers_and_setext();
     failed += test_special_set_consistency();
     failed += test_inline_consumed_ranges();
     failed += test_inline_bitmap_boundaries();

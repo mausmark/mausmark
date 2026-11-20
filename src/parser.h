@@ -30,17 +30,18 @@ typedef enum {
 // 1.0.2b7, COMMONMARK against the CommonMark 0.31.2 spec suite. A falling
 // CommonMark score for the Markdown dialect can be the correct outcome.
 //
-// mausmark's own `{...}` custom spans and blocks exist only in MARKDOWN; they
-// use the extension point original Markdown reserved. CommonMark treats the
-// braces as ordinary text.
-//
-// An enum rather than a bit field: GFM will be a third value on the CommonMark
-// side, not an independent axis.
-typedef enum {
-#define MM_DIALECT_ENTRY(name, value) MM_DIALECT_##name = value,
+// `{...}` constructs exist only in MARKDOWN. Both dialects support pipe
+// tables by default; OR in MM_PARSE_NO_TABLE to disable recognition.
+typedef u32 MmParseMode;
+typedef MmParseMode MmDialect; // Source-compatible name.
+enum {
+#define MM_PARSE_ENTRY(name, value) MM_PARSE_##name = value,
+    MM_PARSE_FLAGS(MM_PARSE_ENTRY)
+#undef MM_PARSE_ENTRY
+#define MM_DIALECT_ENTRY(name, value) MM_DIALECT_##name = MM_PARSE_##name,
     MM_DIALECTS(MM_DIALECT_ENTRY)
 #undef MM_DIALECT_ENTRY
-} MmDialect;
+};
 
 // =============================================================================
 // Document (opaque handle; layout below)
@@ -57,18 +58,18 @@ typedef struct MmDoc MmDoc;
 // output: pre-allocated output buffer
 // output_len: size of output buffer
 // mode: MM_HTML_FULL or MM_HTML_FRAGMENT, optionally | MM_HTML_COMMONMARK
-// dialect: which input language `input` is written in
+// parse_mode: input dialect and optional MM_PARSE_* flags
 // Returns: number of bytes written to output, or -1 on error / truncation.
-isize mm_to_html(String input, char *output, isize output_len, MmHtmlMode mode, MmDialect dialect);
+isize mm_to_html(String input, char *output, isize output_len, MmHtmlMode mode, MmParseMode parse_mode);
 
 // Parse markdown to the flat AST.
 // input: the markdown string. The document keeps no copy of these bytes and
 //        every text field is an offset into them, so `input` must outlive it.
 //        Length must be 0..INT32_MAX-64; a NULL source is valid only at length 0.
 // arena_buf/arena_size: all memory the parse and any later render will use.
-// dialect: which of the two input languages `input` is written in.
+// parse_mode: same flags as mm_to_html.
 // Returns: the document, or NULL on error.
-MmDoc *mm_parse(String input, void *arena_buf, isize arena_size, MmDialect dialect);
+MmDoc *mm_parse(String input, void *arena_buf, isize arena_size, MmParseMode parse_mode);
 
 // Render to a caller buffer. Returns the number of bytes written, or -1 if
 // the output did not fit or required arena allocations failed. Output is NOT
@@ -131,8 +132,9 @@ typedef struct {
 // An absent field has no node; an empty title is a zero-length MM_NODE_TITLE
 // leaf, distinguishing `[a](b "")` from `[a](b)`.
 
-// Block kinds precede inline kinds, followed by content leaves and leading
-// metadata fields. HTML_BLOCK is distinct from HTML_INLINE even in containers;
+// The original block kinds precede inline kinds, followed by content leaves and
+// leading metadata fields; table kinds are appended for ABI compatibility.
+// HTML_BLOCK is distinct from HTML_INLINE even in containers;
 // LITERAL_TEXT is source-backed text which must not be entity-decoded.
 // CUSTOM is a raw block with chunk children. BRACE_SPAN is a single-line inline
 // container: its own slice is the exact interior (excluding braces), overlapping
@@ -144,7 +146,18 @@ typedef enum {
 } MmNodeType;
 
 // Highest MmNodeType value for consumers validating a node's type.
-#define MM_NODE_TYPE_MAX MM_NODE_BRACE_SPAN
+#define MM_NODE_TYPE_MAX MM_NODE_TABLE_CELL
+
+// TABLE children are TABLE_ROW nodes, with the header row first. Each row's
+// TABLE_CELL children contain inline nodes, or a plain cell stores its text in
+// its own slice, equivalent to one TEXT child. Header cells carry column
+// alignment in level, using MM_TABLE_ALIGN_*.
+// Body rows may omit trailing cells or retain cells beyond the header width.
+enum {
+#define MM_TABLE_ALIGN_ENTRY(name, value) MM_TABLE_ALIGN_##name = value,
+    MM_TABLE_ALIGNMENTS(MM_TABLE_ALIGN_ENTRY)
+#undef MM_TABLE_ALIGN_ENTRY
+};
 
 // Reference style of a LINK/IMAGE, in the node's `level`. FULL, COLLAPSED and
 // SHORTCUT require matching the label child against the document's

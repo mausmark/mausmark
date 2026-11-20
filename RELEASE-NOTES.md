@@ -1,3 +1,30 @@
+# Mausmark v0.5.0
+
+-   Both dialects now recognize pipe tables. Custom renderers can handle
+    `TABLE`, `TABLE_ROW` and `TABLE_CELL`; header cells carry column
+    alignment.
+-   The formatter pads table columns to a common width, counting wide
+    characters as two columns and combining marks as zero. Numbers in
+    right-aligned columns line up on the decimal point.
+-   WASM ABI is now 7. Deploy the matching JS bindings and WASM
+    together. Node records remain 16 bytes.
+-   Faster WASM parsing of adjacent backslash escapes and faster
+    native/WASM HTML rendering of code chunks that are contiguous in the
+    source.
+-   Fixed native HTML escaping for multiline reference titles on links
+    and images when using the CommonMark parser with default HTML
+    output.
+-   Faster parsing of deeply nested brackets and consecutive quoted
+    reference definitions in CommonMark.
+-   Faster Markdown formatting for long paragraphs where wrapping would
+    turn text into a list or another block. Existing line breaks chosen
+    by the formatter are preserved.
+-   Migration: CommonMark input now parses a pipe header followed by a
+    divider row as a table, where v0.4 produced paragraphs. To keep the
+    previous output, use `ParseMode.COMMONMARK | ParseMode.NO_TABLE`, or
+    `--cm --no-table` in the CLI. Existing `Dialect` constants still
+    work.
+
 # Mausmark v0.4.1
 
 -   Simplified the DOM renderer example and fixed rendering of email

@@ -1,4 +1,4 @@
-import {Dialect} from '../../dist/abi.js';
+import {Dialect, NodeType} from '../../dist/abi.js';
 import {renderToDom} from '../../dom-example.js';
 
 // Shared with the Node smoke tests; browser runs exercise the native DOM.
@@ -6,7 +6,7 @@ export function domCases(test, assert, parser) {
   function snapshot(node) {
     if (node.nodeType === 3) return node.textContent;
     const attributes = {};
-    for (const name of ['href', 'src', 'title', 'alt', 'start', 'class']) {
+    for (const name of ['href', 'src', 'title', 'alt', 'start', 'class', 'align']) {
       const value = node.getAttribute(name);
       if (value !== null) attributes[name] = value;
     }
@@ -17,6 +17,27 @@ export function domCases(test, assert, parser) {
     renderToDom(parser.parse(source, dialect), root);
     return root;
   }
+
+  test('DOM starter: table cells, alignment and leaf text', () => {
+    const source = '| Left | Mid | Right |\n| :--- | :---: | ---: |\n| **bold** | x |\n| 1 | 2 | 3 | ignored |\n';
+    const doc = parser.parse(source, Dialect.MARKDOWN);
+    const table = [...doc.children(0)][0];
+    const header = [...doc.children(table)][0];
+    const cell = [...doc.children(header)][0];
+    assert.equal(doc.type(cell), NodeType.TABLE_CELL);
+    assert.equal(doc.subtreeEnd(cell), cell + 1);
+    assert.equal(doc.text(cell), 'Left');
+    assert.equal(doc.joinedText(cell), 'Left');
+    assert.deepEqual(snapshot(render(source, Dialect.MARKDOWN)), ['main', {},
+      ['table', {},
+        ['thead', {}, ['tr', {}, ['th', {align: 'left'}, 'Left'],
+          ['th', {align: 'center'}, 'Mid'], ['th', {align: 'right'}, 'Right']]],
+        ['tbody', {},
+          ['tr', {}, ['td', {align: 'left'}, ['strong', {}, 'bold']],
+            ['td', {align: 'center'}, 'x'], ['td', {align: 'right'}]],
+          ['tr', {}, ['td', {align: 'left'}, '1'], ['td', {align: 'center'}, '2'],
+            ['td', {align: 'right'}, '3']]]]]);
+  });
 
   for (const dialect of [Dialect.MARKDOWN, Dialect.COMMONMARK]) {
     test(`DOM starter: Unicode and mixed formatting (dialect ${dialect})`, () => {

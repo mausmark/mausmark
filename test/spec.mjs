@@ -102,7 +102,7 @@ function norm(s) {
 // The three combos MODES names, as CLI flags. Parse dialect and render
 // convention are separate axes, so `render` is the middle one: Markdown parse,
 // CommonMark HTML out.
-const FLAGS = { markdown: [], render: ['--cm-render'], cm: ['--cm'] };
+const FLAGS = { markdown: [], render: ['--cm-render'], cm: ['--cm', '--no-table'] };
 
 function run(mode, markdown) {
   return new Promise(resolve => {

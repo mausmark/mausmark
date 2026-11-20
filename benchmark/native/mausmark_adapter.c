@@ -550,7 +550,7 @@ static StreamResult mausmark_stream_build(const unsigned char *source, size_t le
   // same language. Parsing curl's fences as prose would measure a different
   // document and inflate the record count.
   MmDoc *doc = mm_parse((String){(u8 *)source, (isize)len}, maus_arena, maus_arena_size,
-                        MM_DIALECT_COMMONMARK);
+                        MM_PARSE_COMMONMARK | MM_PARSE_NO_TABLE);
   if (phases) {
     phases->native_seconds += monotonic_seconds() - parse_start;
     phases->native_capacity_bytes = (size_t)maus_arena_size;
@@ -600,7 +600,7 @@ NativeResult adapter_mausmark_native(const unsigned char *source, size_t len) {
   if (!maus_arena || len > (size_t)INTPTR_MAX) { result.error = 1; return result; }
   double started = monotonic_seconds();
   MmDoc *doc = mm_parse((String){(u8 *)source, (isize)len}, maus_arena, maus_arena_size,
-                        MM_DIALECT_COMMONMARK);
+                        MM_PARSE_COMMONMARK | MM_PARSE_NO_TABLE);
   result.seconds = monotonic_seconds() - started;
   if (!ast_valid(doc, NULL)) { result.error = 1; return result; }
   result.checksum = UINT64_C(1469598103934665603);

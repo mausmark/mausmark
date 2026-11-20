@@ -126,8 +126,7 @@ static int run_format(String prog, String path, MmDialect dialect) {
     if (arena_size < 64 * 1024 * 1024) arena_size = 64 * 1024 * 1024;
     char *out = os_alloc(out_cap);
     void *arena_a = os_alloc(arena_size);
-    void *arena_b = os_alloc(arena_size);
-    if (!out || !arena_a || !arena_b) {
+    if (!out || !arena_a) {
         eprint(prog);
         eprint(S(": out of memory\n"));
         return 1;
@@ -148,11 +147,12 @@ static int run_format(String prog, String path, MmDialect dialect) {
     }
 
     String formatted = {(u8 *)out, wrote};
-    if (dialect == MM_DIALECT_MARKDOWN) {
+    if (!(dialect & MM_PARSE_COMMONMARK)) {
         // Two dumps and a second format: each fits in what the output buffer's
         // sizing allows for.
         char *dump_a = os_alloc(out_cap), *dump_b = os_alloc(out_cap), *again = os_alloc(out_cap);
-        MmDoc *doc_b = mm_parse(formatted, arena_b, arena_size, MM_DIALECT_MARKDOWN);
+        void *arena_b = os_alloc(arena_size);
+        MmDoc *doc_b = arena_b ? mm_parse(formatted, arena_b, arena_size, dialect) : NULL;
         if (!dump_a || !dump_b || !again || !doc_b) {
             eprint(prog);
             eprint(S(": check failed to run\n"));
@@ -182,7 +182,7 @@ static int run_format(String prog, String path, MmDialect dialect) {
 
 // Input dialect and output convention are separate axes: --cm-parse says what
 // the source language is, --cm-render says which HTML serialization to write.
-// --cm sets both, which is what anyone comparing against cmark wants; the split
+// --cm sets both; add --no-table for a cmark comparison. The split
 // flags exist for deliberate mixing (reading CommonMark, writing Markdown.pl
 // conventions, or the reverse).
 static int parse_flags(String prog, int argc, char **argv, MmHtmlMode *mode, MmDialect *dialect,
@@ -197,17 +197,19 @@ static int parse_flags(String prog, int argc, char **argv, MmHtmlMode *mode, MmD
                 *mode = (MmHtmlMode)((unsigned)*mode & ~(unsigned)MM_HTML_FRAGMENT);
             } else if (str_eq(a, S("--cm"))) {
                 *mode = (MmHtmlMode)(*mode | MM_HTML_COMMONMARK);
-                *dialect = MM_DIALECT_COMMONMARK;
+                *dialect |= MM_PARSE_COMMONMARK;
             } else if (str_eq(a, S("--cm-parse"))) {
-                *dialect = MM_DIALECT_COMMONMARK;
+                *dialect |= MM_PARSE_COMMONMARK;
+            } else if (str_eq(a, S("--no-table"))) {
+                *dialect |= MM_PARSE_NO_TABLE;
             } else if (str_eq(a, S("--cm-render"))) {
                 *mode = (MmHtmlMode)(*mode | MM_HTML_COMMONMARK);
             } else {
                 eprint(S("usage: "));
                 eprint(prog);
-                eprint(S(" [--full] [--cm|--cm-parse|--cm-render] [file] | "));
+                eprint(S(" [--full] [--cm|--cm-parse|--cm-render] [--no-table] [file] | "));
                 eprint(prog);
-                eprint(S(" format [--cm-parse] [file]\n"));
+                eprint(S(" format [--cm-parse] [--no-table] [file]\n"));
                 return 2;
             }
         } else {

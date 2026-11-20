@@ -4,7 +4,7 @@ import test from 'node:test';
 import { execFileSync } from 'node:child_process';
 import { runInNewContext } from 'node:vm';
 import {
-  ABI_VERSION, Dialect, Join, ListFlags, NODE_SIZE, NODE_TYPE_MAX, NodeLayout, NodeType, ReferenceStyle, createParser,
+  ABI_VERSION, Dialect, Join, ListFlags, NODE_SIZE, NODE_TYPE_MAX, NodeLayout, NodeType, ParseMode, ReferenceStyle, createParser,
 } from '../dist/node.js';
 import * as demoABI from '../web/abi.js';
 import { referenceTable } from '../web/refs.js';
@@ -44,8 +44,11 @@ test('public constants expose the C wire values', () => {
   assert.equal(NODE_SIZE, 16);
   assert.deepEqual(NodeLayout, { TYPE: 0, LEVEL: 1, FLAGS: 2, SUBTREE_END: 4, OFFSET: 8, LENGTH: 12 });
   assert.equal(NodeType.BRACE_SPAN, 25);
-  assert.equal(NODE_TYPE_MAX, NodeType.BRACE_SPAN);
-  assert.equal(ABI_VERSION, 5);
+  assert.equal(NodeType.TABLE, 26);
+  assert.equal(NodeType.TABLE_ROW, 27);
+  assert.equal(NodeType.TABLE_CELL, 28);
+  assert.equal(NODE_TYPE_MAX, NodeType.TABLE_CELL);
+  assert.equal(ABI_VERSION, 7);
   assert.equal(ReferenceStyle.AUTOLINK_EMAIL, 4);
   assert.equal(ReferenceStyle.AUTOLINK_URI, 5);
   assert.equal(Join.NL, 2);
@@ -56,6 +59,20 @@ test('public constants expose the C wire values', () => {
   assert.deepEqual(demoABI.ReferenceStyle, ReferenceStyle);
   assert.deepEqual(demoABI.NodeLayout, NodeLayout);
   assert.equal(demoABI.ABI_VERSION, ABI_VERSION);
+});
+
+test('NO_TABLE disables tables without changing the input dialect', () => {
+  const source = 'a | b\n--- | ---\nx | y\n\n~~~\ncode\n~~~';
+  for (const dialect of [Dialect.MARKDOWN, Dialect.COMMONMARK]) {
+    for (const flag of [0, ParseMode.NO_TABLE]) {
+      const doc = parser.parse(source, dialect | flag);
+      const blocks = [...doc.children(0)].map(i => doc.type(i));
+      assert.deepEqual(blocks, [
+        flag ? NodeType.PARAGRAPH : NodeType.TABLE,
+        dialect === Dialect.COMMONMARK ? NodeType.CODE_BLOCK : NodeType.PARAGRAPH,
+      ]);
+    }
+  }
 });
 
 test('parses and traverses a Unicode document', () => {

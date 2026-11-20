@@ -3,6 +3,37 @@
 #ifndef MM_FORMAT_C
 #define MM_FORMAT_C
 
+#include "unicode_width.inc"
+
+// Monospace scalar widths, independent of the host locale. Ambiguous-width
+// characters are narrow. Invalid UTF-8 bytes each occupy one column.
+static isize table_display_width(String s) {
+    isize width = 0;
+    for (isize i = 0; i < s.len;) {
+        u32 c = s.data[i++];
+        if (c < 128) { width++; continue; }
+        int n = c >= 0xc2 && c < 0xe0 ? 1 : c >= 0xe0 && c < 0xf0 ? 2 :
+            c >= 0xf0 && c <= 0xf4 ? 3 : 0;
+        u32 cp = c & (u32)(0x7f >> (n + 1));
+        int j = 0;
+        while (j < n && i + j < s.len && (s.data[i + j] & 0xc0) == 0x80) {
+            cp = (cp << 6) | (s.data[i + j] & 63u);
+            j++;
+        }
+        if (!n || j != n || (n == 2 && cp < 0x800) || (n == 3 && cp < 0x10000) ||
+            (cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff) { width++; continue; }
+        i += n;
+        isize lo = 0, hi = countof(fmt_width_runs) - 1;
+        while (lo < hi) {
+            isize mid = (lo + hi) / 2;
+            if ((fmt_width_runs[mid] >> 2) < cp) lo = mid + 1;
+            else hi = mid;
+        }
+        width += fmt_width_runs[lo] & 3;
+    }
+    return width;
+}
+
 // Canonical Markdown output policy, not the input parser's selected dialect.
 static inline b32 fmt_escapee(u8 c) {
     static const u8 escapee[256] = {
@@ -401,6 +432,12 @@ static void p_inline(const MmDoc *doc, Para *p, isize j, isize end) {
     isize next = nd.skip;
     Buf *b = &p->b;
     switch (nd.type) {
+        case MM_NODE_TABLE_CELL:
+            if (nd.skip == j + 1 && nd.text_len)
+                p_text(p, node_text(doc, j), 0);
+            else
+                p_inlines(doc, p, j + 1, nd.skip);
+            break;
         case MM_NODE_TEXT:
         case MM_NODE_LITERAL_TEXT:
             if (nd.level != MM_JOIN_NONE) p_ws(p);
@@ -481,7 +518,13 @@ static void p_inline(const MmDoc *doc, Para *p, isize j, isize end) {
             break;
         case MM_NODE_HTML_INLINE:
             p_atom(p);
-            buf_write(b, node_text(doc, j));
+            if (nd.skip == j + 1) buf_write(b, node_text(doc, j));
+            else {
+                for (isize c = j + 1; c < nd.skip; c = ND(doc, c).skip) {
+                    if (ND(doc, c).level == MM_JOIN_NL) buf_byte(b, '\n');
+                    buf_write(b, node_text(doc, c));
+                }
+            }
             break;
         case MM_NODE_BRACE_SPAN:
             p_atom(p);
@@ -511,6 +554,14 @@ static int fmt_unsafe_start(const u8 *s, isize n) {
     if (n <= 0) return 0;
     u8 c = s[0];
     if (c == '>' || c == '#' || c == '=' || c == '-' || c == '+') return 1;
+    // A soft wrap must not turn the previous line into a pipe-table header.
+    // Reject divider prefixes without walking the rest of the paragraph.
+    if (c == ':') return n > 1 && s[1] == '-';
+    if (c == '|') {
+        isize j = 1;
+        while (j < n && (s[j] == ' ' || s[j] == '\t')) j++;
+        return j < n && (s[j] == '-' || (s[j] == ':' && j + 1 < n && s[j + 1] == '-'));
+    }
     isize i = 0;
     while (i < n && char_is_digit(s[i])) i += 1;
     return i > 0 && i < n && s[i] == '.';
@@ -712,12 +763,142 @@ static void fmt_list(Fmt *f, isize i, String first, String cont, int ldepth) {
     }
 }
 
+// Width from the decimal point to the end, zero for an integer, -1 for text.
+static isize fmt_decimal_tail(String s) {
+    isize i = 0;
+    if (i < s.len && s.data[i] == '~') i++;
+    if (i < s.len && (s.data[i] == '-' || s.data[i] == '+')) i++;
+    isize digits = i;
+    while (i < s.len && char_is_digit(s.data[i])) i++;
+    if (i == s.len) return i > digits ? 0 : -1;
+    if (s.data[i] != '.') return -1;
+    isize dot = i++;
+    while (i < s.len && char_is_digit(s.data[i])) i++;
+    return i == s.len && (dot > digits || i > dot + 1) ? i - dot : -1;
+}
+
+typedef struct { isize width, tail; } FmtCellSize;
+
+// Pipe escaping belongs to the table layer, including inside verbatim inlines.
+static isize fmt_table_cell(Fmt *f, isize cell, int emit, isize *tail) {
+    u8 *mark = f->a->end;
+    Para p;
+    isize width = 0;
+    if (fmt_build(f, &p, cell, ND(f->doc, cell).skip, 0)) {
+        if (!emit) width = table_display_width((String){p.b.data, p.b.len});
+        if (tail) *tail = fmt_decimal_tail((String){p.b.data, p.b.len});
+        isize slashes = 0;
+        for (isize k = 0; k < p.b.len; k += 1) {
+            u8 c = p.b.data[k];
+            if (c == '|' && !(slashes & 1)) {
+                if (emit) buf_byte(f->out, '\\');
+                width += 1;
+            }
+            if (emit) buf_byte(f->out, c);
+            slashes = c == '\\' ? slashes + 1 : 0;
+        }
+    }
+    f->a->end = mark;
+    return width;
+}
+
+static void fmt_table(Fmt *f, isize table, String first, String cont) {
+    const MmDoc *doc = f->doc;
+    isize cols = 0, header_cols = 0, cells = 0;
+    KIDS(doc, table, row) {
+        isize n = 0;
+        KIDS(doc, row, cell) n += 1;
+        cells += n;
+        if (row == table + 1) header_cols = n;
+        if (n > cols) cols = n;
+    }
+    if (!header_cols) { f->out->overflow = 1; return; }
+    isize *width = arena_alloc_tail_array_nozero(f->a, cols, sizeof(isize));
+    u8 *align = arena_alloc_tail_array_nozero(f->a, cols, sizeof(u8));
+    FmtCellSize *sizes = arena_alloc_tail_array_nozero(f->a, cells, sizeof(*sizes));
+    FmtCellSize *decimal = arena_alloc_tail_array_nozero(f->a, cols, sizeof(*decimal));
+    if (!width || !align || !sizes || !decimal) { f->out->overflow = 1; return; }
+    for (isize c = 0; c < cols; c += 1) {
+        width[c] = 3; align[c] = MM_TABLE_ALIGN_DEFAULT;
+        decimal[c] = (FmtCellSize){0};
+    }
+    isize measured = 0;
+    KIDS(doc, table, row) {
+        int header = row == table + 1;
+        isize c = 0;
+        KIDS(doc, row, cell) {
+            if (header) {
+                align[c] = ND(doc, cell).level;
+                width[c] = 3 + (align[c] == MM_TABLE_ALIGN_LEFT || align[c] == MM_TABLE_ALIGN_RIGHT ? 1 : align[c] == MM_TABLE_ALIGN_CENTER ? 2 : 0);
+            }
+            isize tail = -1;
+            isize n = fmt_table_cell(f, cell, 0, !header && align[c] == MM_TABLE_ALIGN_RIGHT ? &tail : NULL);
+            if (f->out->overflow) return;
+            sizes[measured++] = (FmtCellSize){n, tail};
+            if (tail >= 0) {
+                if (n - tail > decimal[c].width) decimal[c].width = n - tail;
+                if (tail > decimal[c].tail) decimal[c].tail = tail;
+            }
+            if (n > width[c]) width[c] = n;
+            c += 1;
+        }
+    }
+    measured = 0;
+    for (isize c = 0; c < header_cols; c++) {
+        isize n = decimal[c].width + decimal[c].tail;
+        if (n > width[c]) width[c] = n;
+    }
+    KIDS(doc, table, row) {
+        int header = row == table + 1;
+        if (!header) buf_byte(f->out, '\n');
+        buf_write(f->out, header ? first : cont);
+        buf_byte(f->out, '|');
+        isize c = 0;
+        KIDS(doc, row, cell) {
+            if (f->out->overflow) return;
+            buf_byte(f->out, ' ');
+            FmtCellSize size = sizes[measured++];
+            isize padding = width[c] - size.width;
+            isize before = align[c] == MM_TABLE_ALIGN_RIGHT ? padding : align[c] == MM_TABLE_ALIGN_CENTER ? padding / 2 : 0;
+            if (size.tail >= 0) before -= decimal[c].tail - size.tail;
+            for (isize k = 0; k < before; k += 1) buf_byte(f->out, ' ');
+            fmt_table_cell(f, cell, 1, NULL);
+            for (isize k = before; k < padding; k += 1) buf_byte(f->out, ' ');
+            buf_write(f->out, S(" |"));
+            c += 1;
+        }
+        for (; c < header_cols; c += 1) {
+            if (f->out->overflow) return;
+            buf_byte(f->out, ' ');
+            for (isize k = 0; k < width[c]; k += 1) buf_byte(f->out, ' ');
+            buf_write(f->out, S(" |"));
+        }
+        if (header) {
+            buf_byte(f->out, '\n');
+            buf_write(f->out, cont);
+            buf_byte(f->out, '|');
+            for (c = 0; c < header_cols; c += 1) {
+                int left = align[c] == MM_TABLE_ALIGN_LEFT || align[c] == MM_TABLE_ALIGN_CENTER;
+                int right = align[c] == MM_TABLE_ALIGN_CENTER || align[c] == MM_TABLE_ALIGN_RIGHT;
+                buf_byte(f->out, ' ');
+                if (left) buf_byte(f->out, ':');
+                for (isize k = left + right; k < width[c]; k += 1) buf_byte(f->out, '-');
+                if (right) buf_byte(f->out, ':');
+                buf_write(f->out, S(" |"));
+            }
+        }
+    }
+}
+
 static void fmt_block(Fmt *f, isize i, String first, String cont, int ldepth) {
     const MmDoc *doc = f->doc;
     Buf *out = f->out;
     MmNode nd = ND(doc, i);
     u8 *mark = f->a->end;
     switch (nd.type) {
+        case MM_NODE_TABLE:
+            fmt_table(f, i, first, cont);
+            break;
         case MM_NODE_PARAGRAPH: {
             Para p;
             if (fmt_build(f, &p, i + 1, nd.skip, 1)) fmt_fill(out, &p, first, cont);

@@ -66,6 +66,9 @@ if (files.length === 0) {
 
 let allOk = true;
 const inputs = files.map(f => ({ name: f, bytes: enc.encode(readFileSync(resolve(__dirname, '..', f), 'utf8')) }));
+inputs.push({name: 'pipe table across chunk and bitmap boundaries', poison: true, bytes: enc.encode(
+    '| value | text |\n| --: | :--- |\n| ' + '界'.repeat(22000) +
+    ' | `a\\|b` |\n| [x](a\\|b) | plain | excess |\nprose\\|continues\n')});
 for (const source of [
     '`{{arg}} [x](/u) *em* <b>`', '`a\\`', '`a\nb`', '`a` *b* `c`', '``a`b``',
     '`a'.padEnd(65538, 'a') + '`', '`' + '😀'.repeat(17000) + '`',

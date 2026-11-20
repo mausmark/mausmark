@@ -6,6 +6,11 @@ Local run on 2026-10-12, Apple M3 Pro (arm64), Bun **1.4.2**
 
 ## Markdown string → HTML string
 
+On November 20, 2026 (`a93ef41`, same machine and Bun version), curl measured
+16.07 µs/doc for Bun and 5.79 for Mausmark (2.78×); tldr measured 4.55 and
+2.09 µs/doc (2.18×). Output agreement stayed at 908/910 and 5,519/5,519.
+The October measurements below are retained for comparison.
+
 Both implementations run in Bun. Mausmark uses its freshly built SIMD WASM
 **C HTML renderer**, not the npm package's AST API. Its input UTF-8 encoding and
 copy into WASM, parsing, rendering, and output decoding into a JS string are all

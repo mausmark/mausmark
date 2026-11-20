@@ -1,11 +1,13 @@
-import { ABI_VERSION, Dialect, Join, NODE_SIZE, NODE_TYPE_MAX, NodeLayout, NodeType } from './abi.js';
+import { ABI_VERSION, Join, NODE_SIZE, NODE_TYPE_MAX, NodeLayout, NodeType, ParseMode } from './abi.js';
 import type { ReferenceStyle } from './abi.js';
-export { ABI_VERSION, Dialect, HtmlMode, Join, ListFlags, NODE_SIZE, NODE_TYPE_MAX, NodeLayout, NodeType, ReferenceStyle } from './abi.js';
+export { ABI_VERSION, Dialect, HtmlMode, Join, ListFlags, NODE_SIZE, NODE_TYPE_MAX, NodeLayout, NodeType, ParseMode, ReferenceStyle, TableAlignment } from './abi.js';
 
-/** Raw, unresolved LINK/IMAGE/REF_DEF fields. Absent and empty fields are `''`;
- * a leading TITLE node distinguishes an explicit empty title from no title. */
+/** Raw, unresolved LINK/IMAGE/REF_DEF fields. In table cells the table-syntax
+ * backslash before an escaped pipe is removed, including in these fields.
+ * Absent and empty fields are `''`; a leading TITLE node distinguishes an
+ * explicit empty title from no title. */
 export interface LinkFields {
-  /** Destination as written: backslash escapes and entities are not processed. */
+  /** Destination as written: other backslash escapes and entities are not processed. */
   readonly url: string;
   /** Title as written, without its quotes. */
   readonly title: string;
@@ -65,7 +67,8 @@ export interface MausmarkDocument {
   type(index: number): NodeType;
   /**
    * Type-specific value: the heading level on HEADING, the `ReferenceStyle` on
-   * LINK and IMAGE, the `Join` code on TEXT/LITERAL_TEXT, the marker on LIST.
+   * LINK and IMAGE, the `Join` code on TEXT/LITERAL_TEXT, the marker on LIST,
+   * or `TableAlignment` on a header TABLE_CELL.
    */
   level(index: number): number;
   /** `ListFlags` bits on LIST and LIST_ITEM. Other bits and nodes are internal. */
@@ -233,8 +236,8 @@ class PackedDocument implements MausmarkDocument {
 
 /** A synchronously usable parser after its WASM module has initialized. */
 export interface MausmarkParser {
-  /** Parse `markdown`, written in `dialect` (default `Dialect.MARKDOWN`). */
-  parse(markdown: string, dialect?: Dialect): MausmarkDocument;
+  /** Parse `markdown` with combinable ParseMode flags (default: Markdown). */
+  parse(markdown: string, mode?: ParseMode): MausmarkDocument;
 }
 
 class WasmParser implements MausmarkParser {
@@ -246,7 +249,7 @@ class WasmParser implements MausmarkParser {
     this.#createSourceDecoder = createDecoder;
   }
 
-  parse(markdown: string, dialect: Dialect = Dialect.MARKDOWN): MausmarkDocument {
+  parse(markdown: string, mode: ParseMode = ParseMode.MARKDOWN): MausmarkDocument {
     if (typeof markdown !== 'string') throw new TypeError('mausmark: markdown must be a string');
     const source = new TextEncoder().encode(markdown);
     if (source.byteLength > MAX_INPUT_BYTES) {
@@ -261,7 +264,7 @@ class WasmParser implements MausmarkParser {
       const required = checkedAdd(arenaPointer, arenaSize, 'input and arena exceed the WASM address limit');
       this.ensureMemory(required);
       new Uint8Array(this.#wasm.memory.buffer, inputPointer, source.byteLength).set(source);
-      const headerPointer = this.#wasm.parseDom(inputPointer, source.byteLength, arenaPointer, arenaSize, dialect);
+      const headerPointer = this.#wasm.parseDom(inputPointer, source.byteLength, arenaPointer, arenaSize, mode);
       if (headerPointer >= 0) return this.copyDocument(source, headerPointer);
       if (arenaSize >= MAX_ARENA_BYTES) {
         throw new RangeError(`mausmark: parsing requires more than the ${MAX_ARENA_BYTES / 1024 / 1024} MiB arena limit`);

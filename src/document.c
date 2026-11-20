@@ -320,6 +320,16 @@ static void dump_field(Buf *b, String name, String v) {
     buf_byte(b, '"');
 }
 
+static void dump_inline_text(String s, DumpInl *d) {
+    for (isize k = 0; k < s.len; k += 1) {
+        u8 c = s.data[k];
+        if (char_is_space(c)) { di_ws(d); continue; }
+        di_content(d);
+        if (c == '\\') buf_byte(d->b, '\\');
+        buf_byte(d->b, c);
+    }
+}
+
 static void dump_inlines(const MmDoc *doc, isize first, isize end, DumpInl *d) {
     Buf *b = d->b;
     for (isize j = first; j < end;) {
@@ -328,14 +338,7 @@ static void dump_inlines(const MmDoc *doc, isize first, isize end, DumpInl *d) {
             case MM_NODE_TEXT:
             case MM_NODE_LITERAL_TEXT: {
                 if (nd.level != MM_JOIN_NONE) di_ws(d);
-                String s = node_text(doc, j);
-                for (isize k = 0; k < s.len; k += 1) {
-                    u8 c = s.data[k];
-                    if (char_is_space(c)) { di_ws(d); continue; }
-                    di_content(d);
-                    if (c == '\\') buf_byte(b, '\\');
-                    buf_byte(b, c);
-                }
+                dump_inline_text(node_text(doc, j), d);
                 break;
             }
             case MM_NODE_EMPH:
@@ -389,7 +392,12 @@ static void dump_inlines(const MmDoc *doc, isize first, isize end, DumpInl *d) {
                 di_content(d);
                 buf_write(b, S("\\H\""));
                 while (j < end && ND(doc, j).type == MM_NODE_HTML_INLINE) {
-                    dump_quoted(b, node_text(doc, j));
+                    MmNode raw = ND(doc, j);
+                    if (raw.skip == j + 1) dump_quoted(b, node_text(doc, j));
+                    else {
+                        for (isize c = j + 1; c < raw.skip; c = ND(doc, c).skip)
+                            dump_quoted(b, node_text(doc, c));
+                    }
                     j = ND(doc, j).skip;
                 }
                 buf_byte(b, '"');
@@ -426,11 +434,50 @@ static void dump_line_inlines(const MmDoc *doc, isize i, Buf *b) {
     dump_inlines(doc, i + 1, ND(doc, i).skip, &d);
 }
 
+static void dump_table(const MmDoc *doc, isize i, Buf *b, int depth) {
+    isize header = i + 1, end = ND(doc, i).skip;
+    buf_write(b, S("TABLE\n"));
+    if (header >= end) return;
+    isize header_end = ND(doc, header).skip;
+    for (isize row = header; row < end; row = ND(doc, row).skip) {
+        for (int k = 0; k < depth + 1; k += 1) buf_write(b, S("  "));
+        buf_write(b, row == header ? S("HEADER\n") : S("ROW\n"));
+        isize cell = row + 1, cell_end = ND(doc, row).skip;
+        isize column = header + 1;
+        while (cell < cell_end || column < header_end) {
+            if (b->overflow) return;
+            for (int k = 0; k < depth + 2; k += 1) buf_write(b, S("  "));
+            buf_write(b, S("CELL"));
+            if (row == header) {
+                buf_byte(b, ' ');
+                buf_byte(b, (u8)('0' + ND(doc, cell).level));
+            }
+            if (cell < cell_end) {
+                if (ND(doc, cell).skip == cell + 1) {
+                    DumpInl d = {b, 0, 0, -1, 0};
+                    buf_byte(b, ' ');
+                    dump_inline_text(node_text(doc, cell), &d);
+                } else {
+                    dump_line_inlines(doc, cell, b);
+                }
+                cell = ND(doc, cell).skip;
+            } else {
+                buf_byte(b, ' ');
+            }
+            buf_byte(b, '\n');
+            if (column < header_end) column = ND(doc, column).skip;
+        }
+    }
+}
+
 static void dump_block(const MmDoc *doc, isize i, Buf *b, int depth) {
     MmNode nd = ND(doc, i);
     if (nd.type == MM_NODE_REF_DEFS) return;
     for (int k = 0; k < depth; k += 1) buf_write(b, S("  "));
     switch (nd.type) {
+        case MM_NODE_TABLE:
+            dump_table(doc, i, b, depth);
+            return;
         case MM_NODE_PARAGRAPH:
             buf_byte(b, 'P');
             dump_line_inlines(doc, i, b);

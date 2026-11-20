@@ -23,6 +23,13 @@ export async function webCases(test, assert) {
   test('web renderer builds tight lists and chunked code', () => {
     assert.equal(html('- **one**\n- `a\nb`'), '<ul><li><strong>one</strong></li><li><code>a b</code></li></ul>');
   });
+  test('web renderer builds tables with aligned, missing and excess cells', () => {
+    const parent = document.createElement('div');
+    const doc = renderer.parse('| A | B |\n| :--- | ---: |\n| **bold** |\n| x | y | ignored |\n', 'markdown', 0);
+    renderer.build(doc, 0, parent);
+    for (const el of parent.querySelectorAll('[data-node-index]')) el.removeAttribute('data-node-index');
+    assert.equal(parent.innerHTML, '<table><thead><tr><th align="left">A</th><th align="right">B</th></tr></thead><tbody><tr><td align="left"><strong>bold</strong></td><td align="right"></td></tr><tr><td align="left">x</td><td align="right">y</td></tr></tbody></table>');
+  });
   test('web demo update rebuilds source spans and preserves caret', () => {
     input.textContent = '# Heading\n\n**Hello** world';
     input.focus();

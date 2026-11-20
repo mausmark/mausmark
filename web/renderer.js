@@ -227,6 +227,13 @@ function children(d, i, parent) {
   }
 }
 
+const tableAlign = ['', 'left', 'center', 'right'];
+
+function tableCellContent(d, i, parent) {
+  if (d.skip(i) > i + 1) children(d, i, parent);
+  else parent.appendChild(document.createTextNode(semanticText(d.txt(i))));
+}
+
 // Build node i and append it to `parent`. Mirrors render_node's element mapping.
 function build(d, i, parent) {
   const t = d.type(i);
@@ -302,6 +309,52 @@ function build(d, i, parent) {
       code.appendChild(document.createTextNode(d.skip(i) > i + 1 ? chunkText(d, i) : d.txt(i)));
       pre.appendChild(code);
       parent.appendChild(pre);
+      return;
+    }
+    case T.TABLE: {
+      const table = document.createElement('table');
+      table.dataset.nodeIndex = i;
+      const head = i + 1;
+      if (head < d.skip(i)) {
+        const columns = [];
+        for (let c = head + 1; c < d.skip(head); c = d.skip(c)) columns.push(c);
+        const section = document.createElement('thead');
+        const row = document.createElement('tr');
+        row.dataset.nodeIndex = head;
+        for (const c of columns) {
+          const cell = document.createElement('th');
+          cell.dataset.nodeIndex = c;
+          const align = tableAlign[d.level(c)];
+          if (align) cell.setAttribute('align', align);
+          tableCellContent(d, c, cell);
+          row.appendChild(cell);
+        }
+        section.appendChild(row);
+        table.appendChild(section);
+        let r = d.skip(head);
+        if (r < d.skip(i)) {
+          const body = document.createElement('tbody');
+          for (; r < d.skip(i); r = d.skip(r)) {
+            const tr = document.createElement('tr');
+            tr.dataset.nodeIndex = r;
+            let c = r + 1;
+            for (const column of columns) {
+              const cell = document.createElement('td');
+              const align = tableAlign[d.level(column)];
+              if (align) cell.setAttribute('align', align);
+              if (c < d.skip(r)) {
+                cell.dataset.nodeIndex = c;
+                tableCellContent(d, c, cell);
+                c = d.skip(c);
+              }
+              tr.appendChild(cell);
+            }
+            body.appendChild(tr);
+          }
+          table.appendChild(body);
+        }
+      }
+      parent.appendChild(table);
       return;
     }
     case T.HTML_INLINE:

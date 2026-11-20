@@ -23,6 +23,8 @@
 
 import {Join, ListFlags, NodeType, ReferenceStyle} from "mausmark";
 
+const tableAlign = ["", "left", "center", "right"];
+
 /** @import {MausmarkDocument} from "mausmark" */
 /** @import {LinkFields} from "mausmark" */
 
@@ -52,6 +54,12 @@ export function renderToDom(doc, parent) {
         for (const child of doc.children(index)) {
             render(child, into);
         }
+    }
+
+    /** @param {number} index @param {ParentNode} into */
+    function tableCellContent(index, into) {
+        if (doc.subtreeEnd(index) > index + 1) children(index, into);
+        else text(doc.text(index), into);
     }
 
     /** @param {string} tag @param {number} index @param {ParentNode} into */
@@ -90,6 +98,47 @@ export function renderToDom(doc, parent) {
         case NodeType.BLOCKQUOTE:
             element("blockquote", index, into);
             return;
+
+        case NodeType.TABLE: {
+            const table = document.createElement("table");
+            const rows = doc.children(index)[Symbol.iterator]();
+            const first = rows.next();
+            if (!first.done) {
+                const columns = Array.from(doc.children(first.value));
+                const head = document.createElement("thead");
+                const header = document.createElement("tr");
+                for (const column of columns) {
+                    const cell = document.createElement("th");
+                    const align = tableAlign[doc.level(column)];
+                    if (align) cell.setAttribute("align", align);
+                    tableCellContent(column, cell);
+                    header.appendChild(cell);
+                }
+                head.appendChild(header);
+                table.appendChild(head);
+                let row = rows.next();
+                if (!row.done) {
+                    const body = document.createElement("tbody");
+                    do {
+                        const tr = document.createElement("tr");
+                        const cells = doc.children(row.value)[Symbol.iterator]();
+                        for (const column of columns) {
+                            const cell = document.createElement("td");
+                            const align = tableAlign[doc.level(column)];
+                            if (align) cell.setAttribute("align", align);
+                            const source = cells.next();
+                            if (!source.done) tableCellContent(source.value, cell);
+                            tr.appendChild(cell);
+                        }
+                        body.appendChild(tr);
+                        row = rows.next();
+                    } while (!row.done);
+                    table.appendChild(body);
+                }
+            }
+            into.appendChild(table);
+            return;
+        }
 
         case NodeType.LIST: {
             const list = element((doc.flags(index) & ListFlags.ORDERED) ? "ol" : "ul", index, into);

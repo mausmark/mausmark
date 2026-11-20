@@ -27,6 +27,9 @@ export const NodeType = Object.freeze({
   TITLE: 23,
   LABEL: 24,
   BRACE_SPAN: 25,
+  TABLE: 26,
+  TABLE_ROW: 27,
+  TABLE_CELL: 28,
 });
 
 export const ReferenceStyle = Object.freeze({
@@ -44,6 +47,13 @@ export const Join = Object.freeze({
   NL: 2,
 });
 
+export const TableAlignment = Object.freeze({
+  DEFAULT: 0,
+  LEFT: 1,
+  CENTER: 2,
+  RIGHT: 3,
+});
+
 export const ListFlags = Object.freeze({
   ORDERED: 1,
   LOOSE: 2,
@@ -54,16 +64,22 @@ export const Dialect = Object.freeze({
   COMMONMARK: 1,
 });
 
+export const ParseMode = Object.freeze({
+  MARKDOWN: 0,
+  COMMONMARK: 1,
+  NO_TABLE: 2,
+});
+
 export const HtmlMode = Object.freeze({
   FULL: 0,
   FRAGMENT: 1,
   COMMONMARK: 2,
 });
 
-export const NODE_TYPE_MAX = NodeType.BRACE_SPAN;
+export const NODE_TYPE_MAX = NodeType.TABLE_CELL;
 export const NODE_SIZE = 16;
 export const NodeLayout = Object.freeze({
   TYPE: 0, LEVEL: 1, FLAGS: 2, SUBTREE_END: 4,
   OFFSET: 8, LENGTH: 12,
 });
-export const ABI_VERSION = 5;
+export const ABI_VERSION = 7;

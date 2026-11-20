@@ -41,7 +41,7 @@ test('core includes only its own lower layers and freestanding headers', async (
     'document.c': [],
     'parser.c': ['unicode_classification.inc'],
     'render.c': ['html_entities.inc', 'unicode_fold.inc'],
-    'formatter.c': [],
+    'formatter.c': ['unicode_width.inc'],
     'os.h': [],
     'os.c': ['sys/mman.h', 'sys/stat.h', 'fcntl.h', 'unistd.h', 'errno.h'],
   };
