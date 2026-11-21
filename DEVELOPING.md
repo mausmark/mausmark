@@ -243,6 +243,117 @@ or applies NFC. Native Unicode folding uses pinned standards data; the JS
 implementation depends on runtime Unicode support and is compared with it in
 tests. See [Writing a renderer](README.md#writing-a-renderer) for the public JS API.
 
+## Design decisions
+
+Standing decisions and their reasons. Change one deliberately, not as a side
+effect of other work.
+
+### Source availability
+
+The native source opens at 1.0. Until then the design forms without outside
+influence. Only binaries are public (the npm WASM package); anything published
+before 1.0 links a prebuilt artifact, not source.
+
+### Parser scope: Markdown only
+
+The parser marks up input by recognising Markdown syntax. It is not HTML-aware:
+embedded foreign syntax (HTML today, possibly math later) passes through without
+validation or repair. Only symbols Markdown itself defines as special are the
+parser's business. Anything more works with the tree, which is why time to AST
+is the main goal.
+
+For a conformance gap, ask what the parser must recognise versus what a consumer
+must process. Entity resolution is a consumer's job; fields are verbatim source
+slices. For an info string or a title, the parser marks the extent and the
+renderer names and escapes it. For HTML blocks, the parser finds the extent so it
+is not inline-parsed. Still open: raw inline HTML, where choosing pass-through
+versus escape needs some recognition.
+
+### Renderers own output encoding
+
+Each renderer prepares content for its target. The HTML-string renderer must emit
+a valid string, with escaping and URL percent-encoding; a DOM renderer passes raw
+values. Test for a mode flag: would a DOM renderer do this too? If not, it is the
+string renderer's unconditional job, and its cost is an optimization problem, not
+a reason for a flag. Mode bits are for genuine dialect choices: block separation,
+escape set, intraword emphasis.
+
+### Conformance
+
+- `--cm` takes what the spec says. CommonMark work does not change the default
+  dialect's output; porting behaviour to the default dialect is a separate step
+  after full compliance.
+- The spec suite measures; it does not decide. Judge each candidate on a concrete
+  example with three outputs: `cmark --unsafe`, Markdown.pl, and mausmark. Common
+  sense decides: keep original Markdown's intent without its bugs. Treat the Perl
+  implementation's regexes, not the syntax page's examples, as the authority.
+- A spec-suite scan proves no exactness regression, not no dialect regression.
+  Markdown.pl agreement can be parity by absence: it has no fenced code.
+- Order work by real-world incidence from a corpus diff, not by spec example
+  count. HTML-block work goes last.
+- Conformance is not taken at any cost. An item that measurably slows rendering
+  can be deferred on that evidence.
+- Brace spans are a deliberate divergence: original Markdown reserved braces, so
+  mausmark claims them. They are not a CommonMark question. Personal-style
+  features follow the same template and use only symbols Markdown defines as
+  special.
+
+### Block architecture
+
+One stateful pass owns block structure. Block tokenization is not separable from
+block parsing — which blocks are open decides how a line is classified — so a
+block-level lexer duplicates container logic. The earlier lexer/parser split had
+two container models, and they diverged on glued marker lines. The pipeline is:
+
+1. A stateless SIMD substrate: newline, stop (non-boring line starts) and special
+   character bitmaps in one sweep (`scan_nl_stop`).
+2. A single line-driven block pass that jumps letter-start continuation lines via
+   the stop map.
+3. Bounded per-leaf inline tokenizing against the shared bitmaps, zero-copy
+   across line seams.
+
+Gate whole-line scans behind a cheap first-byte test.
+
+### Text is per line
+
+An inline TEXT slice never holds a newline; a soft break is `MM_JOIN_NL` on the
+following chunk. A per-line tree does not oblige a per-line consumer: chunks stay
+contiguous in the source, so the renderer merges them into one escape call when
+`MM_TEXT_NO_WS_NL` allows. Hard breaks are found by test-on-hit
+(`range_has_hard_break` walks whitespace line ends), not by a dedicated bitmap:
+another bitmap costs every document, while trailing whitespace is rare in real
+input.
+
+### Platform layer API
+
+No NUL-terminated strings or raw descriptors in APIs. Paths are `String`,
+converted to a C string inside `os.c` just before the syscall. Descriptors are
+wrapped as `File` (`{ u64 v }`, zero is invalid, stores fd + 1).
+
+### Integration: renderers over plugins
+
+Use original Markdown syntax and put customization in document structure. Parse
+once into a lossless tree and write small renderers per use. A renderer cannot
+regress parse speed, memory, or the tree other consumers see; a parser plugin
+can. When legacy content does not fit, first ask whether a renderer can recognise
+it without hints in the source, before proposing notation. Upgrades are tree-shape
+changes, translated in each renderer or in one adapter. Change the parser only
+for a measured reason.
+
+### Performance goal
+
+Aspirational: source to HTML within 10x of L1-resident `memcpy`. Existing parsers
+are not the ceiling. Closing the gap is expected to need architectural change,
+not tuning. When article-shaped input and soft-wrapped prose conflict, optimize
+for articles (the README article row).
+
+### README audience
+
+The README serves library and CLI users: what it is, why use it, how, whether it
+is maintained. Its performance section shows to-AST and to-HTML throughput and the
+`memcpy` ratio. Internals and tooling belong here, in benchmark docs, or in code
+comments.
+
 ## Correctness gates
 
 Run builds **sequentially**: ABI generation and output paths are shared.
