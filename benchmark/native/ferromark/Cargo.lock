@@ -38,9 +38,9 @@ dependencies = [
 
 [[package]]
 name = "ferromark"
-version = "3.6.0"
+version = "4.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12915f738971d1d59add8ca4483f3e417d23965e546508d205b1028ab1dd9163"
+checksum = "477bc427a958ee44596d14e1fc006a52a2b0ac48db618a475e3f2dd95f73d29d"
 dependencies = [
  "bumpalo",
  "compact_str",

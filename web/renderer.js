@@ -31,19 +31,21 @@ const ex = (await load()).exports;
 if (ex.mm_abi_version() !== ABI_VERSION) throw new Error('mausmark: unsupported WASM ABI version');
 const heapBase = ex.__heap_base.value;
 const enc = new TextEncoder();
-const dec = new TextDecoder();
+const dec = new TextDecoder('utf-8', {ignoreBOM: true});
 const align = n => (n + 15) & ~15;
 
 // The ABI vocabulary is generated from the C definitions by build.sh codegen.
 // A link's parts are the leading children of its LINK / IMAGE / REF_DEF node, so
 // every walk that wants content children starts past them (d.fieldsEnd).
 const isField = t => t === T.URL || t === T.TITLE || t === T.LABEL;
+const hasBlockRange = t => (t >= T.PARAGRAPH && t <= T.REF_DEF) ||
+  t === T.CUSTOM || t === T.TABLE || t === T.TABLE_ROW;
 
 // Parse `md` and return accessors over the flat AST, or null on failure.
 //
 // MmDoc header: two i32 (nodes ptr, node count). There is no second array -- a
 // link's url/title/label are child nodes. MmNode is a packed 16-byte record:
-//   0 u8 type | 1 u8 level | 2 i16 aux | 4 i32 skip | 8 u32 text_off | 12 u16 text_len
+//   0 u8 type | 1 u8 level | 2 i16 aux | 4 i32 skip | 8 u32 offset | 12 u32 length or block end
 // Offsets are relative to the input buffer, so they survive any arena move and
 // need no base subtraction to become source positions.
 function parse(md, referenceMatching = 'markdown', dialect = 0) {
@@ -67,17 +69,31 @@ function parse(md, referenceMatching = 'markdown', dialect = 0) {
   const b16 = new Int16Array(buf, nodesPtr, n * NODE_SIZE / 2);
   const b32 = new Int32Array(buf, nodesPtr, n * NODE_SIZE / 4);
   const u32 = new Uint32Array(buf, nodesPtr, n * NODE_SIZE / 4);
-  const u16 = new Uint16Array(buf, nodesPtr, n * NODE_SIZE / 2);
 
   const d = {
     n, inPtr, inLen, referenceMatching,
-    src: bytes,  // UTF-8 source bytes (JS-side copy), for line-start scans
+    start: i => u32[i * NODE_SIZE / 4 + NodeLayout.OFFSET / 4],
+    blockEnd: i => u32[i * NODE_SIZE / 4 + NodeLayout.BLOCK_END / 4],
     type: i => b8[i * NODE_SIZE + NodeLayout.TYPE],
     level: i => b8[i * NODE_SIZE + NodeLayout.LEVEL],
     aux:  i => b16[i * NODE_SIZE / 2 + NodeLayout.FLAGS / 2],
     skip: i => b32[i * NODE_SIZE / 4 + NodeLayout.SUBTREE_END / 4],
-    off:  i => u32[i * NODE_SIZE / 4 + NodeLayout.OFFSET / 4],
-    len:  i => u16[i * NODE_SIZE / 2 + NodeLayout.LENGTH / 2],
+    off: i => {
+      const off = d.start(i);
+      if (d.type(i) !== T.HTML_BLOCK) return off;
+      const aux = d.aux(i);
+      return aux < 0 ? 0 : off + (aux & 3);
+    },
+    len:  i => {
+      const type = d.type(i);
+      if (type === T.HTML_BLOCK) {
+        const aux = d.aux(i);
+        return aux < 0 ? 0 : d.blockEnd(i) - d.off(i) + (aux >> 2) - 1;
+      }
+      if (type === T.LIST) return d.aux(i) >>> 2;
+      if (hasBlockRange(type)) return 0;
+      return u32[i * NODE_SIZE / 4 + NodeLayout.LENGTH / 4];
+    },
   };
   d.txt = i => slice(inPtr + d.off(i), d.len(i));
   d.fieldText = i => {
@@ -229,11 +245,6 @@ function children(d, i, parent) {
 
 const tableAlign = ['', 'left', 'center', 'right'];
 
-function tableCellContent(d, i, parent) {
-  if (d.skip(i) > i + 1) children(d, i, parent);
-  else parent.appendChild(document.createTextNode(semanticText(d.txt(i))));
-}
-
 // Build node i and append it to `parent`. Mirrors render_node's element mapping.
 function build(d, i, parent) {
   const t = d.type(i);
@@ -326,7 +337,7 @@ function build(d, i, parent) {
           cell.dataset.nodeIndex = c;
           const align = tableAlign[d.level(c)];
           if (align) cell.setAttribute('align', align);
-          tableCellContent(d, c, cell);
+          children(d, c, cell);
           row.appendChild(cell);
         }
         section.appendChild(row);
@@ -344,7 +355,7 @@ function build(d, i, parent) {
               if (align) cell.setAttribute('align', align);
               if (c < d.skip(r)) {
                 cell.dataset.nodeIndex = c;
-                tableCellContent(d, c, cell);
+                children(d, c, cell);
                 c = d.skip(c);
               }
               tr.appendChild(cell);
@@ -403,47 +414,27 @@ function build(d, i, parent) {
   parent.appendChild(el);
 }
 
-// Block-level nodes whose range is extended left to the start of their first
-// line, so the line-leading marker/indent is highlighted too (header '# ',
-// blockquote '> ', list bullet/number, code-block indentation) — and, for a
-// paragraph, any inline delimiter that opens it (a leading '[', '*' or '`',
-// which would otherwise sit before the first content byte). A mid-line delimiter
-// is already covered as interior bare text inside the block's span. Inline nodes
-// (emph/strong/code/link) stay content-only.
-const BLOCK_PREFIX = new Set([T.PARAGRAPH, T.HEADING, T.BLOCKQUOTE, T.LIST_ITEM, T.CODE_BLOCK]);
-
-// Per-node source byte ranges [off, off+len) into the input, plus each node's
-// parent index. A node's range is its own text slice (leaf) unioned with its
-// children's ranges; block nodes are then extended to their first line's start.
-// Content-only otherwise, so ranges still nest. Copy-path leaves (raw_text points
-// into the parse arena, not the input: multi-line code spans / links) fall outside
-// [0,inLen) and get no range (-1) — they can't be highlighted. TODO: to cover
-// them, track explicit source offsets in the C flatten step.
+// Blocks carry exact syntax extents. For inlines use the envelope of their
+// content slices, skipping metadata such as a link's destination.
 function buildRanges(d) {
   const rangeOff = new Int32Array(d.n).fill(-1);
   const rangeLen = new Int32Array(d.n).fill(-1);
   const parent   = new Int32Array(d.n).fill(-1);
   function walk(i) {
     let lo = Infinity, hi = -Infinity;
-    // text_off is already a source offset, for every node: the parser resolves
-    // its multi-line copy buffer back to document coordinates at emit time. The
-    // old columns held raw pointers, some into the parse arena, and those leaves
-    // (multi-line code spans and links) had to be dropped from the ranges --
-    // which is why they could not be highlighted.
-    if (d.len(i) > 0) { lo = d.off(i); hi = lo + d.len(i); }
-    // Field children are skipped, so a link's range stays its text rather than
-    // widening over its destination -- the same ranges as before they were nodes.
+    const block = hasBlockRange(d.type(i));
+    if (block) { lo = d.start(i); hi = d.blockEnd(i); }
+    else if (d.len(i) > 0) { lo = d.off(i); hi = lo + d.len(i); }
     for (let j = d.fieldsEnd(i); j < d.skip(i); j = d.skip(j)) {
       parent[j] = i;
-      const r = walk(j);
-      if (r) { if (r[0] < lo) lo = r[0]; if (r[1] > hi) hi = r[1]; }
+      walk(j);
+      if (!block && rangeOff[j] >= 0) {
+        lo = Math.min(lo, rangeOff[j]);
+        hi = Math.max(hi, rangeOff[j] + rangeLen[j]);
+      }
     }
-    if (lo === Infinity) return null;
-    if (BLOCK_PREFIX.has(d.type(i))) {          // extend to start of the first line
-      while (lo > 0 && d.src[lo - 1] !== 10) lo--;
-    }
+    if (lo === Infinity) return;
     rangeOff[i] = lo; rangeLen[i] = hi - lo;
-    return [lo, hi];
   }
   walk(0);
   return { rangeOff, rangeLen, parent };
@@ -460,19 +451,20 @@ let inputSpans = [];
 
 // Emit source bytes [from,to) into `parent`, wrapping each ranged child of node i
 // in a <span> (recorded in inputSpans[j]) and recursing. Nesting is well-defined
-// because content-only ranges nest; bytes between/around children stay bare.
+// within the parent's syntax; bytes between/around children stay bare.
 function emitChildren(d, r, i, from, to, parent) {
   let cur = from;
   for (let j = d.fieldsEnd(i); j < d.skip(i); j = d.skip(j)) {
-    const off = r.rangeOff[j];
-    if (off < 0 || off < cur) continue;
-    const len = r.rangeLen[j];
+    // A payload may retain a line ending excluded from its block's syntax.
+    const off = Math.max(r.rangeOff[j], cur);
+    const end = Math.min(r.rangeOff[j] + r.rangeLen[j], to);
+    if (off >= end) continue;
     if (off > cur) parent.appendChild(srcText(d, cur, off - cur));
     const span = document.createElement('span');
     inputSpans[j] = span;
-    emitChildren(d, r, j, off, off + len, span);
+    emitChildren(d, r, j, off, end, span);
     parent.appendChild(span);
-    cur = off + len;
+    cur = end;
   }
   if (to > cur) parent.appendChild(srcText(d, cur, to - cur));
 }

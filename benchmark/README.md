@@ -77,12 +77,6 @@ performance threshold and is not part of `npm test`.
 
 ## Parser investigation
 
-For the small-document size/structure and code-span ablation experiment,
-see [size-investigation-results.md](size-investigation-results.md). Its
-script uses the already-built native retained-stream runners and
-preserves its generated fixtures and raw samples under
-`.benchmark-cache/size-investigation/`.
-
 `investigate.mjs` measures the local article (`grubs.text`, not
 redistributed), both Moby Dick fixtures, and the complete cached
 curl/tldr manifests, preserving document boundaries and running both
@@ -109,14 +103,6 @@ timings are not equivalent work on parsers without tables.
     ./build.sh bench-ast-batch -- --samples test/cases/mobydick.md
     ./mausmark_bench_ast_batch --samples .benchmark-cache/pipe-tables/misleading.md
     ./mausmark_bench_ast_batch --samples .benchmark-cache/pipe-tables/dense.md
-
-In an alternating native A/B against `a94b3e3`, Moby Dick took 176.3 µs
-before and 170.7 µs after; table-free article prose took 14.8 and 14.6
-µs. These small differences are within typical run variation. The
-all-near-miss fixture took 69.2 and 89.8 µs respectively; its AST
-matched. The 75,850-byte dense fixture took 87.2 µs (829 MiB/s) with
-tables enabled. Numbers are the midpoints of two five-sample medians per
-build, without rendering.
 
 Native results include raw samples and an untimed logical AST hash. WASM
 results separate the public Node entry-point API (string to owned
@@ -201,14 +187,11 @@ The script builds temporary SIMD AST-only binaries using the same
 compiler recipe as shipping WASM, and cleans them up afterward.
 `WASM_BENCH_PASSES=1` screens instead of the default three alternating
 passes; `WASM_BENCH_JSON=path` saves hashes, sizes and timing samples.
-These are measurement-harness settings, not shipping build flags. See
-[historical methodology](../docs/development-notes.md) for boundaries
-and caveats; results are not public-JS-API latency.
+These timings cover the parser export with preloaded input, not public-JS-API latency.
 
 ## Native retained-stream comparison
 
-For Bun's built-in Markdown API, see [the separate HTML-string
-comparison](bun-results.md). Run it with `bun benchmark/bun.mjs` after
+For Bun's built-in Markdown API, run `bun benchmark/bun.mjs` after
 corpus setup. It rebuilds the SIMD WASM C renderer and measures Markdown
 string → HTML string in Bun, including WASM input encoding and output
 decoding. It does **not** measure the npm AST API or join the native
@@ -272,8 +255,8 @@ archives, verifies their SHA-256 digests, checks the complete
 selected-file manifests, and prepares a local Cargo vendor directory.
 `check` and `run` are offline. Both rebuild all selected runners from
 the verified source; `run` cannot time a binary left by `check`. `check`
-also runs the new arena-adapter unit tests. Ox Content and Ferromark
-transitive archives are pinned by their checked-in Cargo lockfiles and
+also runs the arena-adapter unit tests. All four Rust runners' transitive
+archives are pinned by their checked-in Cargo lockfiles and
 vendored into the same offline cache; no runtime/npm dependency is
 added.
 
@@ -291,36 +274,7 @@ retained AST outside timing and are not an equivalent-output ranking.
 Ferromark derives from Ox Content; these are related implementations,
 not independent parser designs.
 
-Initial local results (Apple M3 Pro, five rotating-order rounds, MiB/s):
-
-| Corpus | Mausmark | cmark |  MD4C | pulldown | Ox Content | Ferromark | Comrak |
-| ------ | -------: | ----: | ----: | -------: | ---------: | --------: | -----: |
-| curl   |    483.7 | 157.0 | 335.9 |    362.6 |      401.6 |     375.7 |  119.1 |
-| tldr   |    330.3 | 137.0 | 237.8 |    244.4 |      297.9 |     313.5 |  103.9 |
-
-These are source-to-retained-stream results, not Node/WASM or HTML
-throughput. On curl, MD4C, pulldown, Ox Content, and Ferromark produce
-different buffers from cmark; do not read those rows as an
-equivalent-output ranking. All tldr buffers match. Both new adapters
-pass 652/652 CommonMark HTML examples and 10/10 adapter fixtures. Curl
-samples were noisy; close differences need confirmation, and Mausmark vs
-Ferromark on tldr is inside the 8.5% inconclusive band. The full
-environment, raw samples, buckets, and agreement groups are in local
-ignored `benchmark/results/2026-10-25T23-00-22.583Z.json` (not shipped
-with the repository).
-
-November 20, 2026 rerun (`a93ef41`, same M3 Pro, MiB/s):
-
-| Corpus       | Mausmark | cmark |  MD4C | pulldown | Ox Content | Ferromark | Comrak |
-| ------------ | -------: | ----: | ----: | -------: | ---------: | --------: | -----: |
-| curl         |    537.7 | 159.2 | 340.2 |    364.5 |      412.0 |     424.0 |  130.4 |
-| tldr         |    363.3 | 141.6 | 239.4 |    245.3 |      302.8 |     322.3 |  105.2 |
-| Pro Git bulk |   1094.1 | 374.6 | 635.9 |    785.7 |     1060.1 |    1122.9 |  331.1 |
-
-Mausmark had the highest median on curl and tldr; the curl buffer
-differences above still apply. On Pro Git, Mausmark, Ox Content and
-Ferromark produced identical streams and their differences fall within
-the 8.5% inconclusive band.
+The Pro Git replay traced a parse-time regression to HTML delimiter scanning and tab-width handling in blockquote prefixes. Use the parse-only benchmark to check parser changes independently of retained-stream conversion.
 
 The default setup obtains the permissively licensed curl headline
 corpus, the CC BY 4.0 tldr corpus, and the correctness fixtures. Pro Git
@@ -379,18 +333,18 @@ by this benchmark.
 | Input                    | Release           | Commit                                      |
 | ------------------------ | ----------------- | ------------------------------------------- |
 | cmark                    | 0.31.2            | `eec0eeba6d31189fd828314576494566d539b1e3`  |
-| MD4C                     | release-0.5.3     | `472c417005c2c71b8617de4f7b8d6b30411d78f4`  |
-| pulldown-cmark           | 0.13.4            | `38e4d08f14ec4bd9783270e9623db7681ebed968`  |
-| Comrak                   | 0.55.0            | `6fbe87fafde3953a9f3bc582804318593d703805`  |
-| Ox Content               | 3.4.0             | crates.io archive + Cargo lock SHA-256 pins |
-| Ferromark                | 3.6.0             | crates.io archive + Cargo lock SHA-256 pins |
+| MD4C                     | v0.6.0            | `7fc1815a5eeba2af7d6120a76202bf59f3b6e6e4`  |
+| pulldown-cmark           | 0.13.6            | `014b61d38d235f382935bb676bab872b7680afa2`  |
+| Comrak                   | 1.2.0             | `d9cf1705672f5a34e959a8db7c388a998c5d1b6b`  |
+| Ox Content               | 3.9.0             | crates.io archive + Cargo lock SHA-256 pins |
+| Ferromark                | 4.1.0             | crates.io archive + Cargo lock SHA-256 pins |
 | curl docs                | curl-8\_22\_0     | `01346829096c61b372692f6dc43ffa778c6caccd`  |
 | tldr pages               | v2.3              | `3b17800dbd75c5e19287e2f955c5886c446d2ec3`  |
 | Pro Git first edition    | archived revision | `61833a527c6ac0c44cc40793c034b81599c25efc`  |
 | CommonMark specification | 0.31.2            | `9103e341a973013013bb1a80e13567007c5cef6f`  |
 
 Parser archive checksums, selected byte counts, and selection digests
-are in `benchmark/manifest.json`; the new engines' transitive archive
+are in `benchmark/manifest.json`; the Rust engines' transitive archive
 checksums are in their Cargo lockfiles. `benchmark/manifests/` records
 every selected curl, tldr, and Pro Git file with its byte length and
 SHA-256. Setup rejects missing, added, or changed selected files.
@@ -480,11 +434,12 @@ path.
 Mausmark’s producer walks the packed AST directly. It decodes CommonMark
 entities, strips punctuation escapes, resolves references with Unicode
 case folding from `src/unicode_fold.inc`, rebuilds explicit
-soft/hard-break records, joins chunked literals, and inserts the
-paragraph cmark keeps inside a tight list item. It intentionally reports
-the current packed AST’s missing ordered-list start, fence info string,
-and empty-versus-absent title rather than inventing values; the JSON
-report lists these as known gaps.
+soft/hard-break records, and joins chunked literals. Tight and loose
+items both retain paragraph nodes. The converter reads ordered-list
+digits through the payload accessor, fence info from the leading label,
+and title presence from the title field. Image descriptions preserve
+text and joins but flatten inline formatting, so their stream can differ
+from cmark even when the rendered alt text matches.
 
 MD4C attributes and callback fragments are decoded before callback
 storage expires. Pulldown-cmark strings are copied before parser storage
@@ -496,8 +451,8 @@ cmark’s stream producer includes cmark’s private `node.h` and uses
 its 0.31.2 layout to read node fields. This coupling is deliberate and
 covered by the source checksums in the manifest.
 
-Comrak 0.55.0 is the parser version used by MDN’s Rari at the inspected
-revision. It is built with `default-features = false` and parsed with
+The benchmark now pins Comrak 1.2.0; MDN’s Rari used 0.55.0 at the
+inspected revision. The benchmark builds with `default-features = false` and parses with
 `Options::default()`: no GFM tables/autolinks, smart typography, or
 other extensions. This compares CommonMark interpretation, not MDN’s
 full rendering pipeline. Its adapter walks the public AST iteratively
@@ -507,7 +462,7 @@ exposes ordered-list delimiters, but conflates absent and explicitly
 empty link titles. The adapter leaves that limitation visible in buffer
 identity scores, without reparsing source or dropping examples.
 
-Both Rust runners use committed Cargo lockfiles and the
+All Rust runners use committed Cargo lockfiles and the
 checksum-verified local vendor directory. Setup pins Comrak’s
 transitive/build dependencies as well; `check` and `run` build with
 `--locked --offline`. Comrak adapter unit tests can be run after a

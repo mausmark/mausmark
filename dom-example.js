@@ -56,12 +56,6 @@ export function renderToDom(doc, parent) {
         }
     }
 
-    /** @param {number} index @param {ParentNode} into */
-    function tableCellContent(index, into) {
-        if (doc.subtreeEnd(index) > index + 1) children(index, into);
-        else text(doc.text(index), into);
-    }
-
     /** @param {string} tag @param {number} index @param {ParentNode} into */
     function element(tag, index, into) {
         const el = document.createElement(tag);
@@ -111,7 +105,7 @@ export function renderToDom(doc, parent) {
                     const cell = document.createElement("th");
                     const align = tableAlign[doc.level(column)];
                     if (align) cell.setAttribute("align", align);
-                    tableCellContent(column, cell);
+                    children(column, cell);
                     header.appendChild(cell);
                 }
                 head.appendChild(header);
@@ -127,7 +121,7 @@ export function renderToDom(doc, parent) {
                             const align = tableAlign[doc.level(column)];
                             if (align) cell.setAttribute("align", align);
                             const source = cells.next();
-                            if (!source.done) tableCellContent(source.value, cell);
+                            if (!source.done) children(source.value, cell);
                             tr.appendChild(cell);
                         }
                         body.appendChild(tr);

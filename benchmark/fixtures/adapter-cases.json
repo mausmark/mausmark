@@ -45,6 +45,11 @@
     "html": "<p><img src=\"/image?q=1&amp;x=2\" alt=\"a &amp; b\" title=\"title\" /></p>\n"
   },
   {
+    "name": "multiline-image-code-alt",
+    "markdown": "![`a\n&amp;`](/u)\n",
+    "html": "<p><img src=\"/u\" alt=\"a &amp;amp;\" /></p>\n"
+  },
+  {
     "name": "raw-html",
     "markdown": "<div>raw</div>\n\ntext <i>x</i>\n",
     "html": "<div>raw</div>\n<p>text <i>x</i></p>\n"

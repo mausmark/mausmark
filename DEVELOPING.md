@@ -2,7 +2,6 @@
 
 Contributor entry point for the native core, CLI, WASM adapter, and JS package.
 Run commands from the repository root. The npm usage/API guide is [README.md](README.md).
-Detailed rationale and dated experiments live in [development notes](docs/development-notes.md).
 
 ## First build
 
@@ -349,10 +348,9 @@ for articles (the README article row).
 
 ### README audience
 
-The README serves library and CLI users: what it is, why use it, how, whether it
-is maintained. Its performance section shows to-AST and to-HTML throughput and the
-`memcpy` ratio. Internals and tooling belong here, in benchmark docs, or in code
-comments.
+The README serves package users. Its performance table measures the shipping
+WASM parser from preloaded UTF-8 input to AST in Node and Bun. Native HTML
+throughput, `memcpy` comparisons, and build details belong in benchmark docs.
 
 ## Correctness gates
 
@@ -392,12 +390,11 @@ is not vendored; fetch the reference archive from
 when doing differential work. When comparing against the cmark CLI, use
 `cmark --unsafe` so raw HTML is not silently suppressed.
 
-CommonMark currently matches **649/652** suite examples; the three failures
-are unresolved reference-definedness cases.
-`./build.sh spec -- --failures` gives current results; the
-[exception notes](docs/development-notes.md#commonmark-scope-and-known-exceptions)
-explain the parser/renderer implications. A passing golden gate does not erase
-these exceptions.
+CommonMark currently matches **649/652** suite examples. In #523, #569 and
+#571, the required inline tree depends on whether a reference is defined
+later in the document. The parser emits inline children at paragraph close;
+renderers resolve the labels but cannot change bracket or emphasis precedence.
+`./build.sh spec -- --failures` lists the current differences.
 
 ## Generated data and explicit network setup
 
@@ -460,5 +457,4 @@ checkout or a cross-platform validation.
 For performance work start with [benchmark documentation](benchmark/README.md).
 Name the measured boundary (AST, HTML, or public API), keep dialects/runtimes
 separate, and validate output before interpreting timing. Historical samples and
-local-only article fixtures are not reproducible dependencies of a fresh checkout;
-see [the archived notes](docs/development-notes.md) for their context.
+local-only article fixtures are not reproducible dependencies of a fresh checkout.

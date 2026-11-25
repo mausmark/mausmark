@@ -433,10 +433,7 @@ static void p_inline(const MmDoc *doc, Para *p, isize j, isize end) {
     Buf *b = &p->b;
     switch (nd.type) {
         case MM_NODE_TABLE_CELL:
-            if (nd.skip == j + 1 && nd.text_len)
-                p_text(p, node_text(doc, j), 0);
-            else
-                p_inlines(doc, p, j + 1, nd.skip);
+            p_inlines(doc, p, j + 1, nd.skip);
             break;
         case MM_NODE_TEXT:
         case MM_NODE_LITERAL_TEXT:
@@ -636,10 +633,11 @@ static int fmt_build(Fmt *f, Para *p, isize first, isize end, int line_state) {
     const MmDoc *doc = f->doc;
     isize lo = doc->len, hi = 0;
     for (isize j = first; j < end; j += 1) {
-        MmNode nd = ND(doc, j);
-        if (!nd.text_len) continue;
-        if ((isize)nd.text_off < lo) lo = nd.text_off;
-        if ((isize)nd.text_off + nd.text_len > hi) hi = (isize)nd.text_off + nd.text_len;
+        MmSlice payload = mm_node_payload(&ND(doc, j));
+        if (!payload.len) continue;
+        if ((isize)payload.off < lo) lo = payload.off;
+        isize stop = (isize)payload.off + (isize)payload.len;
+        if (stop > hi) hi = stop;
     }
     isize span = hi > lo ? hi - lo : 0, nodes = end - first;
     isize cap = arena_size_sum(arena_size_sum(arena_array_size(span, 2),

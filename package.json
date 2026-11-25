@@ -1,6 +1,6 @@
 {
   "name": "mausmark",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "A fast, dependency-free Markdown parser compiled to WebAssembly",
   "type": "module",
   "exports": {

@@ -2,18 +2,18 @@
   "schema": 1,
   "dependencies": {
     "ox-content": {
-      "version": "3.4.0",
-      "url": "https://static.crates.io/crates/ox_content_parser/ox_content_parser-3.4.0.crate",
-      "sha256": "e4fc91e19e7528ab84ef180cf6b8de0b884d295c62e29f71d3ac4c73e145fc7e",
-      "root": "ox_content_parser-3.4.0",
+      "version": "3.9.0",
+      "url": "https://static.crates.io/crates/ox_content_parser/ox_content_parser-3.9.0.crate",
+      "sha256": "4944ea3babf55af1dcb2797b53f15cb76fde1b8435b2753bfb04da15479fd058",
+      "root": "ox_content_parser-3.9.0",
       "license": "MIT",
       "licenseUrl": "https://spdx.org/licenses/MIT.html"
     },
     "ferromark": {
-      "version": "3.6.0",
-      "url": "https://static.crates.io/crates/ferromark/ferromark-3.6.0.crate",
-      "sha256": "12915f738971d1d59add8ca4483f3e417d23965e546508d205b1028ab1dd9163",
-      "root": "ferromark-3.6.0",
+      "version": "4.1.0",
+      "url": "https://static.crates.io/crates/ferromark/ferromark-4.1.0.crate",
+      "sha256": "477bc427a958ee44596d14e1fc006a52a2b0ac48db618a475e3f2dd95f73d29d",
+      "root": "ferromark-4.1.0",
       "license": "MIT",
       "licenseUrl": "https://spdx.org/licenses/MIT.html"
     },
@@ -35,33 +35,33 @@
       }
     },
     "md4c": {
-      "version": "release-0.5.3",
-      "commit": "472c417005c2c71b8617de4f7b8d6b30411d78f4",
-      "url": "https://codeload.github.com/mity/md4c/tar.gz/472c417005c2c71b8617de4f7b8d6b30411d78f4",
-      "sha256": "ecbd85292465df929839897e314d809b5c8b267e20c4e5e24d51a1602d16d99a",
-      "root": "md4c-472c417005c2c71b8617de4f7b8d6b30411d78f4",
+      "version": "v0.6.0",
+      "commit": "7fc1815a5eeba2af7d6120a76202bf59f3b6e6e4",
+      "url": "https://codeload.github.com/mity/md4c/tar.gz/7fc1815a5eeba2af7d6120a76202bf59f3b6e6e4",
+      "sha256": "924d9a5443b7fa44a341feb027ae7bfd5db7696278920b17474799dce06ed959",
+      "root": "md4c-7fc1815a5eeba2af7d6120a76202bf59f3b6e6e4",
       "license": "MIT",
       "licenseUrl": "https://spdx.org/licenses/MIT.html",
       "files": {
-        "src/md4c.h": "4efd19bf7ec270691d5b4189f496886e421768a814b5e817eb945aa85e859f18",
-        "src/md4c.c": "f12907817a17ae7d0f6c8d18770df839f187cad5649dd36a475dba0675c5c1f8"
+        "src/md4c.h": "d0c14762f1eac3cd9d1c08c3a287b61d93ee2382e5a22ee48f5a6f3ad2c2349d",
+        "src/md4c.c": "b9102e0ddfdfd494fdda903f79c554ffaab7e87b4eeb85b4c113057dee3e0728"
       }
     },
     "comrak": {
-      "version": "0.55.0",
-      "commit": "6fbe87fafde3953a9f3bc582804318593d703805",
-      "url": "https://static.crates.io/crates/comrak/comrak-0.55.0.crate",
-      "sha256": "daa3d1ea6b01ce72405fa3f826768f51c7a44917527c89b37856ffdd17ee57e4",
-      "root": "comrak-0.55.0",
+      "version": "1.2.0",
+      "commit": "d9cf1705672f5a34e959a8db7c388a998c5d1b6b",
+      "url": "https://static.crates.io/crates/comrak/comrak-1.2.0.crate",
+      "sha256": "a253d04a12dff46b9ff641890e76bad5f6475afa891faac93d736a04fed5804e",
+      "root": "comrak-1.2.0",
       "license": "BSD-2-Clause",
       "licenseUrl": "https://spdx.org/licenses/BSD-2-Clause.html"
     },
     "pulldown-cmark": {
-      "version": "0.13.4",
-      "commit": "38e4d08f14ec4bd9783270e9623db7681ebed968",
-      "url": "https://static.crates.io/crates/pulldown-cmark/pulldown-cmark-0.13.4.crate",
-      "sha256": "e9f068eba8e7071c5f9511831b44f32c740d5adf574e990f946ddb53db2f314e",
-      "root": "pulldown-cmark-0.13.4",
+      "version": "0.13.6",
+      "commit": "014b61d38d235f382935bb676bab872b7680afa2",
+      "url": "https://static.crates.io/crates/pulldown-cmark/pulldown-cmark-0.13.6.crate",
+      "sha256": "3db2be46835f013dd3f4fa7f5f7402c537787b54ebb6fe2b94bbdd7e2669bb7b",
+      "root": "pulldown-cmark-0.13.6",
       "license": "MIT",
       "licenseUrl": "https://spdx.org/licenses/MIT.html"
     }
@@ -131,133 +131,6 @@
       "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0/"
     }
   },
-  "rustCrates": {
-    "bitflags-2.11.1": {
-      "url": "https://static.crates.io/crates/bitflags/bitflags-2.11.1.crate",
-      "sha256": "c4512299f36f043ab09a583e57bceb5a5aab7a73db1805848e8fef3c9e8c78b3",
-      "root": "bitflags-2.11.1"
-    },
-    "memchr-2.8.0": {
-      "url": "https://static.crates.io/crates/memchr/memchr-2.8.0.crate",
-      "sha256": "f8ca58f447f06ed17d5fc4043ce1b10dd205e060fb3ce5b979b8ed8e59ff3f79",
-      "root": "memchr-2.8.0"
-    },
-    "caseless-0.2.2": {
-      "url": "https://static.crates.io/crates/caseless/caseless-0.2.2.crate",
-      "sha256": "8b6fd507454086c8edfd769ca6ada439193cdb209c7681712ef6275cccbfe5d8",
-      "root": "caseless-0.2.2"
-    },
-    "entities-1.0.1": {
-      "url": "https://static.crates.io/crates/entities/entities-1.0.1.crate",
-      "sha256": "b5320ae4c3782150d900b79807611a59a99fc9a1d61d686faafc24b93fc8d7ca",
-      "root": "entities-1.0.1"
-    },
-    "fastrand-2.5.0": {
-      "url": "https://static.crates.io/crates/fastrand/fastrand-2.5.0.crate",
-      "sha256": "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223",
-      "root": "fastrand-2.5.0"
-    },
-    "finl_unicode-1.5.0": {
-      "url": "https://static.crates.io/crates/finl_unicode/finl_unicode-1.5.0.crate",
-      "sha256": "80bb028c8b4148c9ee0cca68fcd9add6044e81d3619f48577ddf13a263d047a2",
-      "root": "finl_unicode-1.5.0"
-    },
-    "jetscii-0.5.3": {
-      "url": "https://static.crates.io/crates/jetscii/jetscii-0.5.3.crate",
-      "sha256": "47f142fe24a9c9944451e8349de0a56af5f3e7226dc46f3ed4d4ecc0b85af75e",
-      "root": "jetscii-0.5.3"
-    },
-    "phf-0.13.1": {
-      "url": "https://static.crates.io/crates/phf/phf-0.13.1.crate",
-      "sha256": "c1562dc717473dbaa4c1f85a36410e03c047b2e7df7f45ee938fbef64ae7fadf",
-      "root": "phf-0.13.1"
-    },
-    "phf_codegen-0.13.1": {
-      "url": "https://static.crates.io/crates/phf_codegen/phf_codegen-0.13.1.crate",
-      "sha256": "49aa7f9d80421bca176ca8dbfebe668cc7a2684708594ec9f3c0db0805d5d6e1",
-      "root": "phf_codegen-0.13.1"
-    },
-    "phf_generator-0.13.1": {
-      "url": "https://static.crates.io/crates/phf_generator/phf_generator-0.13.1.crate",
-      "sha256": "135ace3a761e564ec88c03a77317a7c6b80bb7f7135ef2544dbe054243b89737",
-      "root": "phf_generator-0.13.1"
-    },
-    "phf_shared-0.13.1": {
-      "url": "https://static.crates.io/crates/phf_shared/phf_shared-0.13.1.crate",
-      "sha256": "e57fef6bc5981e38c2ce2d63bfa546861309f875b8a75f092d1d54ae2d64f266",
-      "root": "phf_shared-0.13.1"
-    },
-    "proc-macro2-1.0.107": {
-      "url": "https://static.crates.io/crates/proc-macro2/proc-macro2-1.0.107.crate",
-      "sha256": "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9",
-      "root": "proc-macro2-1.0.107"
-    },
-    "quote-1.0.47": {
-      "url": "https://static.crates.io/crates/quote/quote-1.0.47.crate",
-      "sha256": "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001",
-      "root": "quote-1.0.47"
-    },
-    "rustc-hash-2.1.3": {
-      "url": "https://static.crates.io/crates/rustc-hash/rustc-hash-2.1.3.crate",
-      "sha256": "6b1e7f9a428571be2dc5bc0505c13fb6bf936822b894ec87abf8a08a4e51742d",
-      "root": "rustc-hash-2.1.3"
-    },
-    "serde-1.0.229": {
-      "url": "https://static.crates.io/crates/serde/serde-1.0.229.crate",
-      "sha256": "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba",
-      "root": "serde-1.0.229"
-    },
-    "serde_core-1.0.229": {
-      "url": "https://static.crates.io/crates/serde_core/serde_core-1.0.229.crate",
-      "sha256": "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48",
-      "root": "serde_core-1.0.229"
-    },
-    "serde_derive-1.0.229": {
-      "url": "https://static.crates.io/crates/serde_derive/serde_derive-1.0.229.crate",
-      "sha256": "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348",
-      "root": "serde_derive-1.0.229"
-    },
-    "siphasher-1.0.4": {
-      "url": "https://static.crates.io/crates/siphasher/siphasher-1.0.4.crate",
-      "sha256": "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256",
-      "root": "siphasher-1.0.4"
-    },
-    "smallvec-1.16.2": {
-      "url": "https://static.crates.io/crates/smallvec/smallvec-1.16.2.crate",
-      "sha256": "f9395f0f0eee849a9b707b2f06bb92a6a422090e2123bb2ef8e87a0e61892a8e",
-      "root": "smallvec-1.16.2"
-    },
-    "syn-3.0.6": {
-      "url": "https://static.crates.io/crates/syn/syn-3.0.6.crate",
-      "sha256": "8593e8e72159ed2257d083c7a454a85cbf854f37a0966d8d483aff8c8a3ebcee",
-      "root": "syn-3.0.6"
-    },
-    "tinyvec-1.13.3": {
-      "url": "https://static.crates.io/crates/tinyvec/tinyvec-1.13.3.crate",
-      "sha256": "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee",
-      "root": "tinyvec-1.13.3"
-    },
-    "typed-arena-2.0.2": {
-      "url": "https://static.crates.io/crates/typed-arena/typed-arena-2.0.2.crate",
-      "sha256": "6af6ae20167a9ece4bcb41af5b80f8a1f1df981f6391189ce00fd257af04126a",
-      "root": "typed-arena-2.0.2"
-    },
-    "unicode-ident-1.0.26": {
-      "url": "https://static.crates.io/crates/unicode-ident/unicode-ident-1.0.26.crate",
-      "sha256": "d245f478577f809a851594d02313b640fb437e0bb33866753cff937863096954",
-      "root": "unicode-ident-1.0.26"
-    },
-    "unicode-normalization-0.1.25": {
-      "url": "https://static.crates.io/crates/unicode-normalization/unicode-normalization-0.1.25.crate",
-      "sha256": "5fd4f6878c9cb28d874b009da9e8d183b5abc80117c40bbd187a1fde336be6e8",
-      "root": "unicode-normalization-0.1.25"
-    },
-    "unicase-2.9.0": {
-      "url": "https://static.crates.io/crates/unicase/unicase-2.9.0.crate",
-      "sha256": "dbc4bc3a9f746d862c45cb89d705aa10f187bb96c76001afab07a0d35ce60142",
-      "root": "unicase-2.9.0"
-    }
-  },
   "knownGaps": {
     "ox-content": [
       "public AST omits ordered-list delimiter and retains only flattened image alt text",
@@ -267,9 +140,11 @@
       "public AST omits ordered-list delimiter; image_alt_content is enabled to retain image children",
       "mdast Text combines softbreaks with literal newlines; adapter splits LF into softbreak records"
     ],
-    "mausmark": [],
+    "mausmark": [
+      "image descriptions retain text and joins, not the original inline formatting nodes"
+    ],
     "md4c": [
-      "CommonMark 0.31.2 adapter rendering differs on three specification examples"
+      "multiline raw HTML may be emitted in multiple stream records"
     ],
     "comrak": [
       "public AST reports absent and explicitly empty link titles as the same empty string"

@@ -6,7 +6,7 @@ rust-version = "1.95"
 publish = false
 
 [dependencies]
-ferromark = { version = "=3.6.0", default-features = false }
+ferromark = { version = "=4.1.0", default-features = false }
 
 [profile.release]
 opt-level = 3

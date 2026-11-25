@@ -274,8 +274,8 @@ function humanReport(report) {
     "  pulldown-cmark  its public events do not expose a list's ')' vs '.' delimiter (3 spec examples)",
     "  comrak          its public AST conflates absent and explicitly empty link titles",
     "  md4c            it delivers a raw HTML tag spanning a newline as fragments; this harness emits each as its",
-    "                  own record where cmark has one node. That is the adapter's gap, not MD4C's (6 of its 11)",
-    "  mausmark        remaining parse gaps, chiefly list content-column arithmetic and looseness",
+    "                  own record where cmark has one node. That is the adapter's gap, not MD4C's",
+    "  mausmark        flattened image descriptions omit inline formatting; list parsing also differs on some inputs",
     "  ox-content      public AST omits ordered-list delimiter and nested image-alt structure",
     "  ferromark       public AST omits ordered-list delimiter; image-alt children explicitly retained");
   lines.push("");

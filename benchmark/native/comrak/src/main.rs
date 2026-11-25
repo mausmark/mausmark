@@ -112,7 +112,7 @@ fn emit_node<'a>(stream: &mut Stream, node: &'a AstNode<'a>, entering: bool) -> 
         return match data.value {
             NodeValue::Document | NodeValue::Paragraph | NodeValue::Heading(_)
             | NodeValue::BlockQuote | NodeValue::List(_) | NodeValue::Item(_)
-            | NodeValue::Emph | NodeValue::Strong | NodeValue::Link(_) | NodeValue::Image(_) =>
+            | NodeValue::Emph(_) | NodeValue::Strong(_) | NodeValue::Link(_) | NodeValue::Image(_) =>
                 ck(unsafe { stream_close(stream) }),
             _ => Ok(()),
         };
@@ -137,7 +137,7 @@ fn emit_node<'a>(stream: &mut Stream, node: &'a AstNode<'a>, entering: bool) -> 
         NodeValue::HtmlBlock(html) => ck(unsafe {
             stream_text(stream, S_HTML_BLOCK, html.literal.as_ptr(), html.literal.len())
         }),
-        NodeValue::ThematicBreak => ck(unsafe { stream_leaf(stream, S_THEMATIC_BREAK) }),
+        NodeValue::ThematicBreak(_) => ck(unsafe { stream_leaf(stream, S_THEMATIC_BREAK) }),
         NodeValue::Text(text) => ck(unsafe { stream_text_append(stream, text.as_ptr(), text.len()) }),
         NodeValue::SoftBreak => ck(unsafe { stream_leaf(stream, S_SOFTBREAK) }),
         NodeValue::LineBreak => ck(unsafe { stream_leaf(stream, S_LINEBREAK) }),
@@ -145,8 +145,8 @@ fn emit_node<'a>(stream: &mut Stream, node: &'a AstNode<'a>, entering: bool) -> 
             stream_text(stream, S_CODE, code.literal.as_ptr(), code.literal.len())
         }),
         NodeValue::HtmlInline(html) => ck(unsafe { stream_text(stream, S_HTML_INLINE, html.as_ptr(), html.len()) }),
-        NodeValue::Emph => ck(unsafe { stream_open(stream, S_EMPH) }),
-        NodeValue::Strong => ck(unsafe { stream_open(stream, S_STRONG) }),
+        NodeValue::Emph(_) => ck(unsafe { stream_open(stream, S_EMPH) }),
+        NodeValue::Strong(_) => ck(unsafe { stream_open(stream, S_STRONG) }),
         NodeValue::Link(link) | NodeValue::Image(link) => {
             let kind = if matches!(data.value, NodeValue::Image(_)) { S_IMAGE } else { S_LINK };
             let flags = S_LINK_HAS_URL | if link.title.is_empty() { 0 } else { S_LINK_HAS_TITLE };

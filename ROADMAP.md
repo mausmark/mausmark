@@ -1,6 +1,6 @@
 # Roadmap: Mausmark in real projects
 
-Updated 2026-10-22. Working direction, not release commitments.
+Working direction, not release commitments.
 
 ## Direction
 
@@ -19,7 +19,7 @@ burdensome when a real project adopts Mausmark?
 
 ## Current baseline
 
--   The repository is at 0.4.0: an AST-only WASM package, JS/TS bindings,
+-   The v0.6 package includes an AST-only WASM parser, JS/TS bindings,
     a reference-label helper, and a DOM renderer example. Native HTML
     conversion and formatting exist through `build.sh cli`.
 -   Preserve the freestanding core, explicit memory ownership, unity
@@ -149,18 +149,13 @@ bounded implementation scope, or the candidate is deferred with a reason.
     results. Verify Node and Electron integration, WASM asset loading,
     initialization cost, and bundle size. Defer GFM comparisons until the
     required syntax is supported. Treat upstream inclusion as subject to
-    maintainer interest in this Inkdrop-specific experiment. Gap
-    inventory: [what is missing for MDAST](docs/mdast-gaps.md).
+    maintainer interest.
 
 -   Publish usable capabilities with entry-point documentation, examples,
     support scope, and release notes. Make source publication a bounded
     task with explicit remaining blockers.
 -   Keep fresh-checkout builds and correctness gates reproducible. Extend
     platform coverage when choosing supported integration targets.
--   Preserve the freeCodeCamp experiment as a substantial case study:
-    pipeline, replacement, equal-output checks, measurements, limitations,
-    and reproducible evidence. Check upstream status before making public
-    claims about adoption or endorsement.
 -   Document subsequent migrations in the same spirit, including failed
     approaches and the amount of custom glue required.
 -   Revisit positioning and artifact choices as use cases provide
@@ -179,30 +174,19 @@ bounded implementation scope, or the candidate is deferred with a reason.
 
 -   [ ] **Inline code-span performance in Markdown and CommonMark.**
     Profile recognition, shared resolution/node emission, and stream
-    conversion separately. Follow up on the tldr backtick-ablation result
-    in [the size investigation](benchmark/size-investigation-results.md).
-    The ablation changes semantics; it identifies a research target, not
-    an achievable speedup. Check output preservation and measure gains in
+    conversion separately. Check output preservation and measure gains in
     both dialects, distinguishing core parser improvements from adapter-only
     improvements.
 
 ## Evidence and retained decisions
 
--   [Contributor guide](DEVELOPING.md) and
-    [development notes](docs/development-notes.md): build instructions,
-    design rationale, completed reviews, and historical experiments.
--   [Release notes](RELEASE-NOTES.md): changes delivered in 0.4.0.
--   [Benchmark notes](benchmark/README.md): measurement methods and
-    experimental evidence. The block-planner experiment was concluded on
-    2026-10-19 and is not pursued as a successor to `parse_doc`; retain the
-    branch and ledger as evidence.
--   [freeCodeCamp experiment](docs/freecodecamp-experiment.md) and
-    [post outline](docs/freecodecamp-post-outline.md): starting material
-    for follow-up work and publication.
+-   [Contributor guide](DEVELOPING.md): build instructions and design decisions.
+-   [Release notes](RELEASE-NOTES.md): delivered changes and migration notes.
+-   [Benchmark notes](benchmark/README.md): measurement methods and commands.
 -   [Markdown syntax coverage](test/markdown-syntax.md): existing cases
     and the limits of their compatibility claims.
 
-Deferred proposals—including block line ranges, region reparsing,
+Deferred proposals—including region reparsing,
 additional syntax, and extra shipping artifacts—should return when a
 real integration gives them a concrete purpose. Preserve useful evidence;
 do not turn every experimental possibility into a roadmap commitment.

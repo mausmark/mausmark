@@ -723,7 +723,7 @@ TEST(html_table_block) {
     ASSERT(doc->node_count == 2);
     ASSERT(doc->nodes[1].type == MM_NODE_HTML_BLOCK && doc->nodes[1].skip == 2);
     ASSERT(str_eq(mm_slice_text(doc->base, doc->len,
-                                 (MmSlice){doc->nodes[1].text_off, doc->nodes[1].text_len}),
+                                 mm_node_payload(&doc->nodes[1])),
                   input));
     if (check_both(S("before\n\n<table>\n<tr><td>x</td></tr>\n</table>\n\nafter"),
                    "<p>before</p>\n\n<table>\n<tr><td>x</td></tr>\n</table>\n\n<p>after</p>")) return 1;
@@ -1699,6 +1699,21 @@ TEST(cm_indent_cursor) {
     return 0;
 }
 
+TEST(cm_quote_tab_columns) {
+    static const u8 line[] = "\t>\tX";
+    // A root tab puts '>' at column four, too deep; failure preserves the cursor.
+    IndentCursor c = {0};
+    ASSERT(!scan_quote_cm(&c, line, sizeof(line) - 1));
+    ASSERT(c.off == 0 && c.column == 0 && c.partial_tab == 0);
+
+    // In a container only three columns of that same tab may remain.
+    c = (IndentCursor){0, 1, 3};
+    ASSERT(scan_quote_cm(&c, line, sizeof(line) - 1));
+    // Before '>' the entire tab is indent; after '>' only one column is padding.
+    ASSERT(c.off == 2 && c.column == 6 && c.partial_tab == 2);
+    return 0;
+}
+
 TEST(indented_code_blank_keeps_residual_ws) {
     // A whitespace-only line inside indented code keeps what it has past the
     // 4-column strip; the run is still dropped when it ends the block.
@@ -2311,6 +2326,8 @@ TEST(fenced_code_tilde) {
 }
 
 TEST(fenced_code_closer_must_match_char) { // a '~~~' block is not closed by backticks
+    if (check_commonmark("1. ~~~\r\n   ~~~ \t\r\n\nnext",
+        "<ol>\n<li>\n<pre><code></code></pre>\n</li>\n</ol>\n<p>next</p>\n")) return 1;
     return check_html_cm("~~~\na\n```\nb\n~~~", "<pre><code>a\n```\nb\n</code></pre>");
 }
 
@@ -3230,13 +3247,40 @@ TEST(html_block_cm_trailing_raw_blanks) {
     return check_commonmark("<!--\n \n", "<!--\n \n");
 }
 
+TEST(html_block_cm_delimiter_ranges) {
+    static char arena[1 << 16];
+    String cases[] = {
+        S("<!--\n-\n--\n---x---->\na"),
+        S("<?\r\n?\r\n?x?" "?>\r\na"),
+        S("<![CDATA[\n]x]]]]>\na"),
+        S("<!X>\na"),
+        S("<!--\n0123456789abcdef--x-"),
+    };
+    for (isize i = 0; i < countof(cases); i++) {
+        String input = cases[i];
+        MmDoc *doc = mm_parse(input, arena, sizeof(arena), MM_PARSE_COMMONMARK | MM_PARSE_NO_TABLE);
+        ASSERT(doc && doc->nodes[1].type == MM_NODE_HTML_BLOCK);
+        MmNode html = doc->nodes[1];
+        isize end = input.len;
+        if (input.data[end - 1] == 'a') {
+            end -= 2;
+            if (input.data[end - 1] == '\r') end--;
+            ASSERT(html.skip < doc->node_count && doc->nodes[html.skip].type == MM_NODE_PARAGRAPH);
+        } else {
+            ASSERT(html.skip == doc->node_count);
+        }
+        ASSERT(html.text_off == 0 && html.block_end == end);
+    }
+    return 0;
+}
+
 TEST(html_block_cm_container_source_slices) {
     static char arena_buf[1 << 16];
     String input = S(">   <div>\n> foo\n> </div>\n\nbar");
     MmDoc *doc = mm_parse(input, arena_buf, (isize)sizeof(arena_buf), MM_DIALECT_COMMONMARK);
     ASSERT(doc && doc->nodes[1].type == MM_NODE_BLOCKQUOTE);
     ASSERT(doc->nodes[2].type == MM_NODE_HTML_BLOCK && doc->nodes[2].skip == 6);
-    ASSERT(doc->nodes[2].text_len == 0);
+    ASSERT(mm_node_payload(&doc->nodes[2]).len == 0);
     ASSERT(str_eq(node_text(doc, 3), S("  <div>\n")));
     ASSERT(str_eq(node_text(doc, 4), S("foo\n")));
     ASSERT(str_eq(node_text(doc, 5), S("</div>")));
@@ -3244,22 +3288,22 @@ TEST(html_block_cm_container_source_slices) {
 }
 
 TEST(html_block_cm_container_long_line) {
-    static char input[CHUNK_MAX + 128], arena_buf[1 << 20], output[CHUNK_MAX + 128];
+    static char input[65535 + 128], arena_buf[1 << 20], output[65535 + 128];
     String prefix = S("> <div>\n> ");
     mem_copy(input, prefix.data, prefix.len);
-    for (isize i = 0; i < CHUNK_MAX + 10; i += 1) input[prefix.len + i] = 'x';
+    for (isize i = 0; i < 65535 + 10; i += 1) input[prefix.len + i] = 'x';
     String suffix = S("\n\nend");
-    mem_copy(input + prefix.len + CHUNK_MAX + 10, suffix.data, suffix.len);
-    String in = {(u8 *)input, prefix.len + CHUNK_MAX + 10 + suffix.len};
+    mem_copy(input + prefix.len + 65535 + 10, suffix.data, suffix.len);
+    String in = {(u8 *)input, prefix.len + 65535 + 10 + suffix.len};
     MmDoc *doc = mm_parse(in, arena_buf, (isize)sizeof(arena_buf), MM_DIALECT_COMMONMARK);
     ASSERT(doc && doc->nodes[2].type == MM_NODE_HTML_BLOCK);
     ASSERT(doc->nodes[3].type == MM_NODE_TEXT && doc->nodes[3].text_len == 6);
-    ASSERT(doc->nodes[4].text_len == CHUNK_MAX && doc->nodes[5].text_len == 10);
-    ASSERT(doc->nodes[4].text_off + CHUNK_MAX == doc->nodes[5].text_off);
+    ASSERT(doc->nodes[4].text_len == 65535 + 10);
+    ASSERT(doc->nodes[2].skip == 5);
     isize len = mm_render_html(doc, output, (isize)sizeof(output),
                                (MmHtmlMode)(MM_HTML_FRAGMENT | MM_HTML_COMMONMARK));
     String head = S("<blockquote>\n<div>\n"), tail = S("\n</blockquote>\n<p>end</p>\n");
-    ASSERT(len == head.len + CHUNK_MAX + 10 + tail.len);
+    ASSERT(len == head.len + 65535 + 10 + tail.len);
     ASSERT(str_eq((String){(u8 *)output, head.len}, head));
     ASSERT(str_eq((String){(u8 *)output + len - tail.len, tail.len}, tail));
     return 0;
@@ -3517,8 +3561,10 @@ TEST(inline_copy_scratch_allocation_failures) {
         } else {
             ASSERT(!scratch->oom && emit.n > 1);
             const MmNode *nodes = (const MmNode *)main->base;
-            for (isize i = 0; i < emit.n; i += 1)
-                ASSERT((isize)nodes[i].text_off + nodes[i].text_len <= source.len);
+            for (isize i = 0; i < emit.n; i += 1) {
+                MmSlice payload = mm_node_payload(&nodes[i]);
+                ASSERT((isize)payload.off + payload.len <= source.len);
+            }
         }
     }
     return 0;
@@ -3714,7 +3760,7 @@ TEST(emphasis_placeholder_promotion) {
     Emit emit = {.a = arena, .doc = source.data, .doc_len = source.len};
     MmNode *root = node_create(&emit, MM_NODE_DOC);
     MmNode *emphasis = node_create(&emit, MM_NODE_EMPH);
-    MmNode *text = node_create_text(&emit, str_slice(source, 3, 1));
+    MmNode *text = emit_one(&emit, str_slice(source, 3, 1), MM_NODE_TEXT, MM_JOIN_NONE);
     node_close(&emit, emphasis);
     node_close(&emit, root);
     ASSERT(root != NULL && emphasis != NULL && text != NULL);
@@ -4182,6 +4228,9 @@ TEST(cm_list_content_column_and_tabs) {
 }
 
 TEST(cm_list_empty_item_blank_prefix) {
+    if (check_commonmark("003.\r\n\r\n", "<ol start=\"3\">\n<li></li>\n</ol>\n")) return 1;
+    if (check_commonmark("+\r\n+ \t\r\n", "<ul>\n<li></li>\n<li></li>\n</ul>\n")) return 1;
+    if (check_commonmark("> 003)\r\n", "<blockquote>\n<ol start=\"3\">\n<li></li>\n</ol>\n</blockquote>\n")) return 1;
     if (check_commonmark("-\n\n  foo\n",
         "<ul>\n<li></li>\n</ul>\n<p>foo</p>\n")) return 1;
     if (check_commonmark("-\n  \n  foo\n", "<ul>\n<li>foo</li>\n</ul>\n")) return 1;
@@ -4275,34 +4324,34 @@ TEST(cm_entities_in_link_fields) {
 }
 
 TEST(cm_entity_crosses_text_chunk) {
-    static char input[CHUNK_MAX + 16];
-    for (isize i = 0; i < CHUNK_MAX - 1; i += 1) input[i] = 'a';
+    static char input[65535 + 16];
+    for (isize i = 0; i < 65535 - 1; i += 1) input[i] = 'a';
     String entity = S("&copy;\n");
-    for (isize i = 0; i < entity.len; i += 1) input[CHUNK_MAX - 1 + i] = (char)entity.data[i];
-    isize len = mm_to_html((String){(u8 *)input, CHUNK_MAX - 1 + entity.len},
+    for (isize i = 0; i < entity.len; i += 1) input[65535 - 1 + i] = (char)entity.data[i];
+    isize len = mm_to_html((String){(u8 *)input, 65535 - 1 + entity.len},
                            g_big_out, sizeof(g_big_out),
                            (MmHtmlMode)(MM_HTML_FRAGMENT | MM_HTML_COMMONMARK), MM_DIALECT_MARKDOWN);
-    ASSERT(len == CHUNK_MAX + 9);
-    ASSERT(g_big_out[CHUNK_MAX + 2] == (char)0xC2);
-    ASSERT(g_big_out[CHUNK_MAX + 3] == (char)0xA9);
-    ASSERT(str_eq((String){(u8 *)g_big_out + CHUNK_MAX + 4, 5}, S("</p>\n")));
+    ASSERT(len == 65535 + 9);
+    ASSERT(g_big_out[65535 + 2] == (char)0xC2);
+    ASSERT(g_big_out[65535 + 3] == (char)0xA9);
+    ASSERT(str_eq((String){(u8 *)g_big_out + 65535 + 4, 5}, S("</p>\n")));
     return 0;
 }
 
 TEST(cm_entity_crosses_alt_chunk) {
-    static char input[CHUNK_MAX + 32];
+    static char input[65535 + 32];
     isize n = 0;
     input[n++] = '!'; input[n++] = '[';
-    for (isize i = 0; i < CHUNK_MAX - 1; i += 1) input[n++] = 'a';
+    for (isize i = 0; i < 65535 - 1; i += 1) input[n++] = 'a';
     String tail = S("&copy;](/u)\n");
     for (isize i = 0; i < tail.len; i += 1) input[n++] = (char)tail.data[i];
     isize len = mm_to_html((String){(u8 *)input, n}, g_big_out, sizeof(g_big_out),
                            (MmHtmlMode)(MM_HTML_FRAGMENT | MM_HTML_COMMONMARK), MM_DIALECT_COMMONMARK);
     String prefix = S("<p><img src=\"/u\" alt=\"");
     String suffix = S("\" /></p>\n");
-    ASSERT(len == prefix.len + CHUNK_MAX - 1 + 2 + suffix.len);
+    ASSERT(len == prefix.len + 65535 - 1 + 2 + suffix.len);
     ASSERT(str_eq((String){(u8 *)g_big_out, prefix.len}, prefix));
-    ASSERT(str_eq((String){(u8 *)g_big_out + prefix.len + CHUNK_MAX - 1, 2}, S("\xC2\xA9")));
+    ASSERT(str_eq((String){(u8 *)g_big_out + prefix.len + 65535 - 1, 2}, S("\xC2\xA9")));
     ASSERT(str_eq((String){(u8 *)g_big_out + len - suffix.len, suffix.len}, suffix));
     return 0;
 }
@@ -4806,7 +4855,8 @@ static int da_check_range(MmDoc *da, isize doc_len, isize lo, isize hi, int pare
         ASSERT(nd->skip > i);
         ASSERT(nd->skip <= hi);
         ASSERT(nd->type <= MM_NODE_TYPE_MAX);
-        ASSERT((isize)nd->text_off + nd->text_len <= doc_len);
+        MmSlice payload = mm_node_payload(nd);
+        ASSERT((isize)payload.off + payload.len <= doc_len);
         switch (nd->type) {
             case MM_NODE_BRACE_SPAN:
                 ASSERT(nd->text_off > 0);
@@ -4834,8 +4884,45 @@ static int da_check_range(MmDoc *da, isize doc_len, isize lo, isize hi, int pare
                 }
                 ASSERT(nd->aux == 0);
                 break;
-            case MM_NODE_LIST: case MM_NODE_LIST_ITEM:
+            case MM_NODE_LIST:
+                ASSERT(nd->text_off < nd->block_end && nd->block_end <= doc_len);
+                ASSERT(payload.len <= 9 && payload.len <= nd->block_end - nd->text_off);
+                seen_content = 1;
+                break;
+            case MM_NODE_LIST_ITEM:
+                ASSERT(nd->text_off < nd->block_end && nd->block_end <= doc_len);
                 ASSERT(((int)nd->aux & ~3) == 0);
+                seen_content = 1;
+                break;
+            case MM_NODE_BLOCKQUOTE:
+                ASSERT(nd->text_off < nd->block_end && nd->block_end <= doc_len);
+                ASSERT(da->base[nd->text_off] == '>' && payload.len == 0 && nd->aux == 0);
+                seen_content = 1;
+                break;
+            case MM_NODE_HTML_BLOCK:
+                ASSERT(nd->text_off < nd->block_end && nd->block_end <= doc_len);
+                ASSERT(nd->skip == i + 1 ? payload.len > 0 : nd->aux == -1 && payload.len == 0);
+                seen_content = 1;
+                break;
+            case MM_NODE_REF_DEFS:
+            case MM_NODE_REF_DEF:
+                ASSERT(nd->text_off < nd->block_end && nd->block_end <= doc_len);
+                ASSERT(da->base[nd->text_off] == '[' && payload.len == 0);
+                if (nd->type == MM_NODE_REF_DEF) ASSERT(parent_type == MM_NODE_REF_DEFS);
+                else {
+                    ASSERT(i + 1 < nd->skip && nd->text_off == ND(da, i + 1).text_off);
+                    for (isize j = i + 1; j < nd->skip; j = ND(da, j).skip) {
+                        ASSERT(ND(da, j).type == MM_NODE_REF_DEF);
+                        ASSERT(ND(da, j).block_end <= nd->block_end);
+                        if (ND(da, j).skip == nd->skip) ASSERT(ND(da, j).block_end == nd->block_end);
+                    }
+                }
+                seen_content = 1;
+                break;
+            case MM_NODE_CUSTOM:
+            case MM_NODE_CODE_BLOCK:
+                ASSERT(nd->text_off < nd->block_end && nd->block_end <= doc_len);
+                ASSERT(payload.len == 0 && nd->aux == 0);
                 seen_content = 1;
                 break;
             case MM_NODE_TEXT:
@@ -5006,7 +5093,7 @@ TEST(da_custom_block) { // block form: content in chunk children, like a code
     }
     ASSERT(cn >= 0);
     ASSERT(da->nodes[cn].skip > cn + 1);
-    ASSERT(da->nodes[cn].text_len == 0);
+    ASSERT(mm_node_payload(&da->nodes[cn]).len == 0);
     isize nchunk = 0;
     for (isize j = cn + 1; j < da->nodes[cn].skip; j = da->nodes[j].skip) {
         ASSERT(da->nodes[j].type == MM_NODE_TEXT);
@@ -5200,17 +5287,7 @@ static int da_check_fixture(const char *path) {
 TEST(da_fixture_mobydick)      { return da_check_fixture("test/cases/mobydick.md"); }
 TEST(da_fixture_mobydick_hard) { return da_check_fixture("test/cases/mobydick-hard.md"); }
 
-// Long-text split: a real parse, not a hand-built tree. The fenced code block
-// stores content as per-line children, so at 80 cols/line none of them exceed a
-// flat node's 16-bit text_len -- the block is here for node-count/invariant
-// coverage, not the split. The single-line, no-newline paragraph IS one ~70000-
-// byte run, so that is what gets chunked.
-//
-// The chunking happens in the *parser* now (emit_capped), not during flattening,
-// which is what makes the flat conversion 1:1 -- so node counts match exactly,
-// and skip survives the conversion untouched. Were flatten still inserting
-// nodes, every index after a split would shift.
-TEST(da_long_text_split) {
+TEST(da_wide_text) {
     isize code_n = 150000; // fenced code block: 'x', newline every 80 cols
     isize para_n = 70000;  // one long single-line paragraph
     isize cap = code_n + para_n + 8192;
@@ -5240,68 +5317,13 @@ TEST(da_long_text_split) {
     ASSERT(check_arena_invariants(doc, input.len) == 0);
     ASSERT(skip_check(doc, 0));
 
-    // The over-long paragraph is present as several chunks, each addressable.
-    isize big = 0;
-    for (isize i = 0; i < doc->node_count; i += 1) {
-        ASSERT(doc->nodes[i].text_len <= 65535);
-        if (doc->nodes[i].text_len == 65535) big += 1;
-    }
-    ASSERT(big >= 1); // a full-width chunk means the 70000-byte run was split
+    MmNode last = doc->nodes[doc->node_count - 1];
+    ASSERT(last.type == MM_NODE_TEXT && last.text_len == (u32)para_n);
 
     os_free(arena_buf, arena_size);
     os_free(buf, cap);
     return 0;
 }
-
-TEST(da_utf8_chunk_split) {
-    static u8 input[CHUNK_MAX * 3 + 16];
-    static u8 exact_cap[CHUNK_MAX];
-    static u8 arena_buf[4096];
-    const String characters[] = {S("\xC3\xA9"), S("\xE4\xB8\x96"), S("\xF0\x9F\x98\x80")};
-    for (isize c = 0; c < countof(characters); c += 1) {
-        String character = characters[c];
-        for (isize split = 0; split <= character.len; split += 1) {
-            isize before = CHUNK_MAX - split;
-            for (isize i = 0; i < before; i += 1) input[i] = 'a';
-            for (isize i = 0; i < character.len; i += 1) input[before + i] = character.data[i];
-            input[before + character.len] = 'z';
-            String source = {input, before + character.len + 1};
-            isize expected = split > 0 && split < character.len ? before : CHUNK_MAX;
-            ASSERT(capped_chunk_size(source) == expected);
-            Emit e = {.a = arena_init(arena_buf, sizeof arena_buf), .doc = input, .doc_len = source.len};
-            emit_capped(&e, source, MM_NODE_TEXT, MM_JOIN_NL);
-            ASSERT(e.n == 2 && !e.a->oom);
-            MmNode *nodes = (MmNode *)e.a->base;
-            ASSERT(nodes[0].text_len == expected && nodes[0].level == MM_JOIN_NL);
-            ASSERT(nodes[1].text_off == (u32)expected && nodes[1].level == MM_JOIN_NONE);
-            ASSERT((isize)nodes[1].text_len + expected == source.len);
-        }
-    }
-    // Malformed continuation runs must not cause an unbounded backward walk,
-    // repair bytes, or stop the emitter making progress.
-    for (isize i = 0; i < CHUNK_MAX + 8; i += 1) input[i] = 0x80;
-    ASSERT(capped_chunk_size((String){input, CHUNK_MAX + 8}) == CHUNK_MAX);
-    for (isize i = 0; i < CHUNK_MAX; i += 1) input[i] = 'a';
-    const String invalid[] = {S("\xF0\x80\x80\x80"), S("\xED\xA0\x80"), S("\xF4\x90\x80\x80"), S("\xF0\x9F\x98")};
-    for (isize c = 0; c < countof(invalid); c += 1) {
-        for (isize i = 0; i < invalid[c].len; i += 1) input[CHUNK_MAX - 1 + i] = invalid[c].data[i];
-        String source = {input, CHUNK_MAX - 1 + invalid[c].len};
-        ASSERT(capped_chunk_size(source) == CHUNK_MAX);
-        Emit e = {.a = arena_init(arena_buf, sizeof arena_buf), .doc = input, .doc_len = source.len};
-        emit_capped(&e, source, MM_NODE_TEXT, MM_JOIN_NONE);
-        MmNode *nodes = (MmNode *)e.a->base;
-        ASSERT(e.n == 2 && nodes[0].text_len == CHUNK_MAX);
-        ASSERT(nodes[1].text_off == CHUNK_MAX);
-        ASSERT((isize)nodes[0].text_len + nodes[1].text_len == source.len);
-    }
-    // Exact-cap input may end at an allocation boundary: do not peek past it.
-    ASSERT(capped_chunk_size((String){exact_cap, sizeof exact_cap}) == CHUNK_MAX);
-    return 0;
-}
-
-// =============================================================================
-// Test Runner
-// =============================================================================
 
 TEST(da_long_link_fields) {
     static u8 arena_a[32 << 20], arena_b[32 << 20], expected[1 << 20];
@@ -5313,7 +5335,7 @@ TEST(da_long_link_fields) {
     String url = {source.data + url_start, source.len - url_start};
     buf_write(&source, S(" \""));
     isize title_start = source.len;
-    for (isize i = 0; i < CHUNK_MAX - 1; i += 1) buf_byte(&source, 'b');
+    for (isize i = 0; i < 65535 - 1; i += 1) buf_byte(&source, 'b');
     buf_write(&source, S("\xF0\x9F\x98\x80"));
     String title = {source.data + title_start, source.len - title_start};
     buf_write(&source, S("\")"));
@@ -5333,9 +5355,9 @@ TEST(da_long_link_fields) {
         ASSERT(fields.url.data == url.data && fields.title.data == title.data);
         ASSERT(doc->arena->end == arena_end); // contiguous fields need no copy
         ASSERT(str_eq(node_text(doc, content), S("x")));
-        ASSERT(ND(doc, link + 1).type == MM_NODE_URL && ND(doc, link + 1).text_len == 0);
+        ASSERT(ND(doc, link + 1).type == MM_NODE_URL && ND(doc, link + 1).text_len == (u32)url.len);
         isize title_field = ND(doc, link + 1).skip;
-        ASSERT(ND(doc, title_field).type == MM_NODE_TITLE && ND(doc, title_field).text_len == 0);
+        ASSERT(ND(doc, title_field).type == MM_NODE_TITLE && ND(doc, title_field).text_len == (u32)title.len);
 
         Buf want = buf_make(expected, sizeof expected);
         buf_write(&want, S("<p><a href=\"")); buf_write(&want, url);
@@ -5395,8 +5417,8 @@ TEST(image_alt_line_chunks_markdown) {
 //     `>[\n- ]`); a lazy `=` after a hard break becomes an underline
 //     (`>d  \n=`).
 enum { GEN_BIG = 16 << 20, GEN_SMALL = 65536, OUT_GEN = 1 << 20 };
-enum { GEN_KNOWN_FORMAT = 2946 };
-static const u32 GEN_KNOWN_FORMAT_FP = 1198703665u;
+enum { GEN_KNOWN_FORMAT = 1893 };
+static const u32 GEN_KNOWN_FORMAT_FP = 303731860u;
 
 typedef struct {
     void *big, *small, *again;
@@ -5619,7 +5641,7 @@ static void gen_html_definitions(GenRun *g) {
     };
     static const char *prefixes[] = {"", "> ", "- ", "  ", "    ", "  > ", "  - ", "> - ", "- > "};
     gen_prefixed(g, 0x3a8fe17, 4000, "", prefixes, countof(prefixes), content, countof(content));
-    // Bodies past one node's 16-bit slice.
+    // Bodies past the former 16-bit slice limit.
     static u8 large[80000];
     String open = S("<div>\n"), close = S("\n</div>\n[id]: /url\n");
     isize len = 0;
@@ -5923,6 +5945,7 @@ int run_all_tests(void) {
     failed += test_deep_emphasis_nesting();
     failed += test_cm_escaped_ampersand_provenance();
     failed += test_cm_indent_cursor();
+    failed += test_cm_quote_tab_columns();
     failed += test_cm_logical_indent_examples();
     failed += test_cm_partial_tab_code_ast();
 
@@ -6139,6 +6162,7 @@ int run_all_tests(void) {
     failed += test_html_block_cm_paragraph_interrupt();
     failed += test_html_block_cm_in_containers();
     failed += test_html_block_cm_trailing_raw_blanks();
+    failed += test_html_block_cm_delimiter_ranges();
     failed += test_html_block_cm_container_source_slices();
     failed += test_html_block_cm_container_long_line();
     failed += test_code_block_escapes();
@@ -6255,8 +6279,7 @@ int run_all_tests(void) {
     failed += test_da_deep_nested_list();
     failed += test_da_fixture_mobydick();
     failed += test_da_fixture_mobydick_hard();
-    failed += test_da_long_text_split();
-    failed += test_da_utf8_chunk_split();
+    failed += test_da_wide_text();
     failed += test_da_long_link_fields();
     failed += test_generated_block_documents();
 

@@ -121,14 +121,13 @@ isize mm_ast_dump(MmDoc *doc, char *output, isize output_len);
 
 typedef struct {
     u32 off;   // offset into the *document's own* byte buffer (not a copy)
-    u16 len;   // max 65535 bytes; split-eligible runs keep valid UTF-8 whole
+    u32 len;
 } MmSlice;
 
 // Every slice emitted by the parser points into the caller's document bytes.
 // Synthetic spaces/newlines are encoded as MM_JOIN_* on chunk children. This
 // also covers reference-definition fields spanning container-prefixed lines.
-// Oversized URL/title/label fields have no own slice and carry UTF-8-safe TEXT
-// children instead; the enclosing field node remains a single leading child.
+// Contiguous fields have their own slice regardless of length.
 // An absent field has no node; an empty title is a zero-length MM_NODE_TITLE
 // leaf, distinguishing `[a](b "")` from `[a](b)`.
 
@@ -149,8 +148,8 @@ typedef enum {
 #define MM_NODE_TYPE_MAX MM_NODE_TABLE_CELL
 
 // TABLE children are TABLE_ROW nodes, with the header row first. Each row's
-// TABLE_CELL children contain inline nodes, or a plain cell stores its text in
-// its own slice, equivalent to one TEXT child. Header cells carry column
+// TABLE_CELL children contain inline nodes; an empty cell has none.
+// Header cells carry column
 // alignment in level, using MM_TABLE_ALIGN_*.
 // Body rows may omit trailing cells or retain cells beyond the header width.
 enum {
@@ -247,12 +246,7 @@ enum {
 //
 // Consecutive same-type sibling chunks concatenate back to one logical run, and
 // a consumer should treat them that way rather than as distinct content. They
-// arise two ways: a run longer than text_len's 16 bits, split into byte-
-// contiguous pieces; and a run crossing a soft-wrap seam, whose pieces are NOT
-// contiguous (the stripped continuation prefix sits in the gap). So contiguity
-// identifies the first kind but its absence does not rule out a run -- which is
-// harmless, since consecutive same-type chunks are concatenation-equivalent
-// everywhere (rendering, mm_ast_equal), modulo each chunk's JOIN_* code.
+// may cross source lines with stripped continuation prefixes.
 typedef struct {
     u8  type;      // offset 0  - MmNodeType
     u8  level;     // offset 1  - heading level / delim char / REF_* / list bullet,
@@ -263,9 +257,34 @@ typedef struct {
     i16 aux;       // offset 2  - MM_AUX_* for lists/items; MM_TEXT_NO_WS_NL for TEXT
     i32 skip;      // offset 4  - one past this node's subtree end (preorder)
     u32 text_off;  // offset 8  - offset into the document's bytes
-    u16 text_len;  // offset 12
-    u16 _pad;      // offset 14
+    union {
+        u32 text_len; // offset 12 on payload-bearing nodes
+        u32 block_end; // exclusive syntax end on kinds accepted by mm_has_block_range
+    };
 } MmNode;
+
+static inline int mm_has_block_range(u8 type) {
+    return (type >= MM_NODE_PARAGRAPH && type <= MM_NODE_REF_DEF) || type == MM_NODE_CUSTOM ||
+           type == MM_NODE_TABLE || type == MM_NODE_TABLE_ROW;
+}
+
+// CommonMark ordered-list digits start at the marker itself. The upper aux
+// bits store their count; a zero count preserves the absent payload at (0,0).
+static inline MmSlice mm_node_payload(const MmNode *n) {
+    if (n->type == MM_NODE_LIST) {
+        u16 digits = (u16)((u16)n->aux >> 2);
+        return (MmSlice){digits ? n->text_off : 0, digits};
+    }
+    // HTML leaves: low two bits skip Markdown indentation, upper bits encode
+    // (payload end - syntax end + 1). CRLF can add two bytes; EOF can omit one.
+    // Negative aux marks container HTML with its payload in TEXT children.
+    if (n->type == MM_NODE_HTML_BLOCK && n->aux >= 0) {
+        u32 off = n->text_off + ((u32)n->aux & 3);
+        return (MmSlice){off, n->block_end - off + ((u32)n->aux >> 2) - 1};
+    }
+    if (mm_has_block_range(n->type)) return (MmSlice){0};
+    return (MmSlice){n->text_off, n->text_len};
+}
 
 _Static_assert(sizeof(MmNode) == 16, "MmNode is a 16-byte wire record");
 
@@ -285,7 +304,7 @@ struct MmDoc {
 // owns no bytes, so every text read goes through this. An out-of-range slice
 // returns an empty String.
 static inline String mm_slice_text(const u8 *doc_base, isize doc_len, MmSlice s) {
-    if ((isize)s.off + s.len > doc_len) return (String){0};
+    if ((u64)s.off + s.len > (u64)doc_len) return (String){0};
     return (String){(u8 *)doc_base + s.off, s.len};
 }
 

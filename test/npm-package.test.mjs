@@ -11,6 +11,23 @@ import { referenceTable } from '../web/refs.js';
 
 const parser = await createParser();
 
+test('CommonMark hard breaks have the same payload and structure across LF and CRLF', () => {
+  const trace = source => {
+    const doc = parser.parse(source, ParseMode.COMMONMARK | ParseMode.NO_TABLE);
+    return Array.from({length: doc.nodeCount}, (_, i) => [doc.type(i), doc.text(i)]);
+  };
+  for (const marker of ['\\', '  ']) {
+    for (const [before, after] of [['a', 'b'], ['> a', '> b']]) {
+      const lf = trace(before + marker + '\n' + after);
+      assert.ok(lf.some(([type]) => type === NodeType.HARD_BREAK));
+      assert.deepEqual(trace(before + marker + '\r\n' + after), lf);
+    }
+  }
+  for (const source of ['a\\\\\r\nb', 'a\\\r\n', 'a \r\nb', '`a\\\r\nb`']) {
+    assert.ok(!trace(source).some(([type]) => type === NodeType.HARD_BREAK));
+  }
+});
+
 test('packed package includes the Unicode and HTML data notices', async () => {
   const report = JSON.parse(execFileSync('npm', ['pack', '--dry-run', '--ignore-scripts', '--json'], {
     cwd: new URL('../', import.meta.url), encoding: 'utf8',
@@ -35,6 +52,310 @@ function first(document, type) {
   throw new Error(`missing node type ${type}`);
 }
 
+test('list ranges cover syntax independently of the start-number payload', () => {
+  const prefix = 'é\n\n> ';
+  const raw = '003) ' + '猫'.repeat(24000);
+  const doc = parser.parse(prefix + raw + '\r\n\r\nnext', Dialect.COMMONMARK);
+  const list = first(doc, NodeType.LIST);
+  const start = Buffer.byteLength(prefix);
+  assert.deepEqual(doc.blockRange(list), {start, end: start + Buffer.byteLength(raw)});
+  assert.equal(doc.offset(list), start);
+  assert.equal(doc.text(list), '003');
+  assert.equal(doc.flags(list), ListFlags.ORDERED);
+  assert.equal(doc.blockRange(0), undefined);
+  for (const [tail, end] of [['> next', 10], ['- next', 10], ['# next', 9], ['* * *', 9]]) {
+    const d = parser.parse('003. ```\n\n' + tail, Dialect.COMMONMARK);
+    assert.deepEqual(d.blockRange(first(d, NodeType.LIST)), {start: 0, end});
+  }
+  // Keep spaces on the last content line; discard trailing whitespace-only
+  // lines unless the fenced body owns them.
+  for (const [body, extent] of [
+    ['1. x  \r\n \t\r\n\r\n', '1. x  '],
+    ['1. ```\r\n   x\r\n \t\r\n', '1. ```\r\n   x\r\n \t'],
+  ]) {
+    const d = parser.parse(body + '# next', Dialect.COMMONMARK);
+    assert.deepEqual(d.blockRange(first(d, NodeType.LIST)), {start: 0, end: extent.length});
+  }
+  const md = parser.parse('é\n\n003. x');
+  const i = first(md, NodeType.LIST);
+  assert.deepEqual(md.blockRange(i), {start: 4, end: 10});
+  assert.equal(md.offset(i), 0);
+  assert.equal(md.text(i), '');
+});
+
+test('block ranges include heading and break markers but exclude the line ending', () => {
+  const source = 'é\n\n>  ## 猫 ##  \r\n\nA\nB\n===\n\n  * * *  \n';
+  const bytes = Buffer.from(source);
+  const doc = parser.parse(source, Dialect.COMMONMARK);
+  const spans = [];
+  for (let i = 0; i < doc.nodeCount; i++) {
+    const range = doc.blockRange(i);
+    if (!range) continue;
+    spans.push(bytes.subarray(range.start, range.end).toString());
+    assert.equal(doc.text(i), '');
+    assert.equal(doc.offset(i), 0);
+    assert.equal(doc.length(i), 0);
+  }
+  assert.deepEqual(spans, ['é', '>  ## 猫 ##  ', '## 猫 ##  ', 'A\nB\n===', '* * *  ']);
+});
+
+test('paragraph ranges slice physical source through wraps and container prefixes', () => {
+  for (const mode of [Dialect.MARKDOWN, Dialect.COMMONMARK]) {
+    for (const [source, expected] of [
+      ['  猫\nsecond\nthird  \n\nnext', ['猫\nsecond\nthird  ', 'next']],
+      ['> - café\r\n>   continued\r\nlazy\r\n\r\nafter', ['café\r\n>   continued\r\nlazy', 'after']],
+      ['x'.repeat(70000) + '\n\n', ['x'.repeat(70000)]],
+    ]) {
+      const doc = parser.parse(source, mode);
+      const bytes = Buffer.from(source);
+      const slices = [];
+      for (let i = 0; i < doc.nodeCount; i++) {
+        if (doc.type(i) !== NodeType.PARAGRAPH) continue;
+        const {start, end} = doc.blockRange(i);
+        slices.push(bytes.subarray(start, end).toString());
+        assert.equal(doc.text(i), '');
+      }
+      assert.deepEqual(slices, expected);
+    }
+  }
+});
+
+test('list item extents include markers and nested content but exclude sibling separators', () => {
+  for (const [source, expected] of [
+    ['> 003)\r\n> 004) 猫', ['003)', '004) 猫']],
+    ['- outer\n  - inner\n- sibling', ['- outer\n  - inner', '- inner', '- sibling']],
+    ['- - x  \r\n \t\r\n\r\n', ['- - x  ', '- x  ']],
+    ['- - ```\r\n    x\r\n    \r\n# next', ['- - ```\r\n    x\r\n    ', '- ```\r\n    x\r\n    ']],
+    ['- one  \r\n \t\r\n- two\n\nnext', ['- one  ', '- two']],
+  ]) {
+    const doc = parser.parse(source, Dialect.COMMONMARK);
+    const bytes = Buffer.from(source);
+    const items = [];
+    for (let i = 0; i < doc.nodeCount; i++) {
+      if (doc.type(i) !== NodeType.LIST_ITEM) continue;
+      const {start, end} = doc.blockRange(i);
+      items.push(bytes.subarray(start, end).toString());
+      assert.equal(doc.text(i), '');
+    }
+    assert.deepEqual(items, expected);
+  }
+});
+
+test('blockquote ranges start at their own markers and stop at the last owned line', () => {
+  const prefix = '猫\n\n';
+  for (const mode of [Dialect.MARKDOWN, Dialect.COMMONMARK]) {
+    for (const [body, expected] of [
+      ['  > quoted\ncontinued\n\noutside', ['> quoted\ncontinued']],
+      ['> > inner\r\n>   \r\n\r\n', ['> > inner\r\n>   ', '> inner']],
+      ['>\ttext\r\n', ['>\ttext']],
+      ['>', ['>']],
+      ['> >\r\n', ['> >', '>']],
+      ['> -  \r\n', ['> -  ']],
+      ['- > ```\n  > x\n\noutside', ['> ```\n  > x']],
+    ]) {
+      const doc = parser.parse(prefix + body, mode);
+      const ranges = [];
+      for (let i = 0; i < doc.nodeCount; i++) {
+        if (doc.type(i) !== NodeType.BLOCKQUOTE) continue;
+        ranges.push(doc.blockRange(i));
+        assert.equal(doc.offset(i), 0);
+        assert.equal(doc.length(i), 0);
+        assert.equal(doc.text(i), '');
+      }
+      let marker = -1;
+      assert.deepEqual(ranges, expected.map(slice => {
+        marker = body.indexOf(slice, marker + 1);
+        assert.notEqual(marker, -1);
+        const start = Buffer.byteLength(prefix + body.slice(0, marker));
+        return {start, end: start + Buffer.byteLength(slice)};
+      }));
+    }
+  }
+});
+
+test('code ranges cover syntax independently of code text and fence info', () => {
+  const prefix = '猫\n\n';
+  const cases = [
+    ['  ~~~~js extra\r\n  β\r\n   ~~~~~ \t\r\n', '~~~~js extra\r\n  β\r\n   ~~~~~ \t', 'β\r\n', 'js extra'],
+    ['```\n```', '```\n```', '', ''],
+    ['````\n```\n~~~~\n````x\n    ````\n````\n', '````\n```\n~~~~\n````x\n    ````\n````', '```\n~~~~\n````x\n    ````\n', ''],
+    ['```js\nx\n\n', '```js\nx\n\n', 'x\n\n', 'js'],
+    ['> ```\n> x\noutside', '```\n> x', 'x\n', ''],
+    ['- ```\n  x\n- next', '```\n  x', 'x\n', ''],
+    ['> ```\n> x\n', '```\n> x', 'x\n', ''],
+    ['>\t\tfoo\n', '\tfoo', '  foo\n', null],
+    ['    one\n\n    two  \r\n    \r\n\nend', '    one\n\n    two  ', 'one\n\ntwo  \r\n', null],
+    ['\tend', '\tend', 'end\n', null],
+  ];
+  for (const [body, syntax, payload, info] of cases) {
+    const source = prefix + body;
+    const modes = info === null && !body.startsWith('>') ? [Dialect.MARKDOWN, Dialect.COMMONMARK] : [Dialect.COMMONMARK];
+    for (const mode of modes) {
+      const doc = parser.parse(source, mode);
+      const code = first(doc, NodeType.CODE_BLOCK);
+      const start = Buffer.byteLength(source.slice(0, source.indexOf(syntax)));
+      assert.deepEqual(doc.blockRange(code), {start, end: start + Buffer.byteLength(syntax)});
+      assert.deepEqual([doc.offset(code), doc.length(code), doc.text(code)], [0, 0, '']);
+      assert.equal(doc.joinedText(code), payload);
+      if (info) assert.equal(doc.text(first(doc, NodeType.LABEL)), info);
+    }
+  }
+});
+
+test('HTML block ranges cover physical syntax without changing raw text slices', () => {
+  const prefix = '猫\n\n';
+  const wide = '<div>' + 'é'.repeat(35000) + '</div>';
+  for (const [mode, body, syntax, own, joined] of [
+    [Dialect.MARKDOWN, '   <div>猫</div>\r\nnext', '   <div>猫</div>', '<div>猫</div>\r'],
+    [Dialect.MARKDOWN, '<!--open\n\n', '<!--open\n', '<!--open\n'],
+    [Dialect.COMMONMARK, '   <div>猫</div>\r\n\r\nnext', '   <div>猫</div>', '   <div>猫</div>\r'],
+    [Dialect.COMMONMARK, '<!--open\r\n\r\n', '<!--open\r\n\r\n', '<!--open\r\n\r\n'],
+    [Dialect.COMMONMARK, '  <pre>\nx</STYLE> tail  \nnext', '  <pre>\nx</STYLE> tail  ', '  <pre>\nx</STYLE> tail  '],
+    [Dialect.COMMONMARK, '>   <div>\r\n> β\r\n\r\noutside', '  <div>\r\n> β', '', '  <div>\r\nβ\r'],
+    [Dialect.COMMONMARK, '<style>\r\nx\r\n', '<style>\r\nx\r\n', '<style>\r\nx\r'],
+    [Dialect.COMMONMARK, '- <!--open\n  x\n', '<!--open\n  x\n', '', '<!--open\nx'],
+    [Dialect.COMMONMARK, '> <!--open\n>\nnext', '<!--open\n>', '', '<!--open\n\n'],
+    [Dialect.COMMONMARK, '- <?pi?>\n- next', '<?pi?>', '', '<?pi?>'],
+    [Dialect.MARKDOWN, wide, wide, wide],
+  ]) {
+    const doc = parser.parse(prefix + body, mode);
+    const i = first(doc, NodeType.HTML_BLOCK);
+    const start = Buffer.byteLength(prefix + body.slice(0, body.indexOf(syntax)));
+    assert.deepEqual(doc.blockRange(i), {start, end: start + Buffer.byteLength(syntax)});
+    assert.equal(doc.text(i), own);
+    assert.equal(doc.length(i), Buffer.byteLength(own));
+    assert.equal(doc.offset(i), own ? Buffer.byteLength(prefix + body.slice(0, body.indexOf(own))) : 0);
+    assert.equal(doc.joinedText(i), joined ?? own);
+    assert.equal(doc.flags(i), 0);
+    assert.equal(doc.subtreeEnd(i) === i + 1, !!own);
+  }
+});
+
+test('custom block ranges follow the braces, container boundary, or EOF', () => {
+  const prefix = '猫\n\n';
+  for (const [body, syntax, content] of [
+    ['{\n}', '{\n}', ''],
+    ['{ \t\nβ\n   } \t\nnext', '{ \t\nβ\n   } \t', 'β\n'],
+    ['> {\n> α\nnext', '{\n> α', 'α\n'],
+    ['> {\n> x\n', '{\n> x', 'x\n'],
+    ['- {\n  x\n  }\n- after', '{\n  x\n  }', 'x\n'],
+    ['{\nx\n', '{\nx\n', 'x\n'],
+    ['{\r\nx\r\n}\r\nnext', '{\r\nx\r\n}', 'x\r\n'],
+  ]) {
+    const doc = parser.parse(prefix + body, Dialect.MARKDOWN);
+    const i = first(doc, NodeType.CUSTOM);
+    const start = Buffer.byteLength(prefix + body.slice(0, body.indexOf('{')));
+    assert.deepEqual(doc.blockRange(i), {start, end: start + Buffer.byteLength(syntax)});
+    assert.equal(doc.text(i), '');
+    assert.equal(doc.offset(i), 0);
+    assert.equal(doc.length(i), 0);
+    assert.equal(doc.joinedText(i), content);
+  }
+});
+
+test('reference definition and group ranges cover physical syntax in UTF-8 bytes', () => {
+  const prefix = '猫\n\n';
+  for (const [mode, body, groups] of [
+    ...[Dialect.MARKDOWN, Dialect.COMMONMARK].map(mode => [mode,
+      '  [α]: <x>  \n [β]: /u\n  ""  \n\n [α]: /again',
+      [['[α]: <x>  ', '[β]: /u\n  ""  '], ['[α]: /again']]]),
+    [Dialect.MARKDOWN, '> [a]: /a\n> "title"\n> [b]: /b\nnext',
+      [['[a]: /a\n> "title"', '[b]: /b']]],
+    [Dialect.COMMONMARK, '> [a\n> b]:\n> /dest\n> "t\n> u"  \n> [c]: <>\nnext',
+      [['[a\n> b]:\n> /dest\n> "t\n> u"  ', '[c]: <>']]],
+    [Dialect.COMMONMARK, '> [a]:\nout\n', [['[a]:\nout']]],
+    [Dialect.COMMONMARK, '[x]: /a\n"unterminated\nnext', [['[x]: /a']]],
+    [Dialect.MARKDOWN, '[]: /a\r\n[b]: /b\r\n', [['[]: /a', '[b]: /b']]],
+  ]) {
+    const bytes = Buffer.from(prefix + body), doc = parser.parse(prefix + body, mode);
+    const expected = [];
+    let cursor = 0;
+    for (const group of groups) {
+      const children = group.map(syntax => {
+        const start = bytes.indexOf(syntax, cursor);
+        assert.notEqual(start, -1);
+        cursor = start + Buffer.byteLength(syntax);
+        return [NodeType.REF_DEF, {start, end: cursor}];
+      });
+      expected.push([NodeType.REF_DEFS, {start: children[0][1].start, end: cursor}], ...children);
+    }
+    const actual = [];
+    for (let i = 0; i < doc.nodeCount; i++) {
+      if (![NodeType.REF_DEFS, NodeType.REF_DEF].includes(doc.type(i))) continue;
+      actual.push([doc.type(i), doc.blockRange(i)]);
+      assert.equal(doc.offset(i), 0);
+      assert.equal(doc.length(i), 0);
+      assert.equal(doc.text(i), '');
+    }
+    assert.deepEqual(actual, expected);
+  }
+});
+
+test('table and row ranges include physical pipes; only the table owns its divider', () => {
+  const prefix = '猫\n\n';
+  const long = 'é'.repeat(35000) + '|z';
+  // [source, table syntax, row syntax in physical order]
+  const fixtures = [
+    ['   | a | b | \t\n  | :- | -: |  \t\n', '| a | b | \t\n  | :- | -: |  \t', ['| a | b | \t']],
+    ['>  a | b \n> - | -\n>   | β | \t\r\n> next', 'a | b \n> - | -\n>   | β | \t', ['a | b ', '| β | \t']],
+    ['- a | b\n  - | -\n  x | y\n', 'a | b\n  - | -\n  x | y', ['a | b', 'x | y']],
+    ['a\\|x|b\r\n-|-\n||x|y\n# end | here', 'a\\|x|b\r\n-|-\n||x|y', ['a\\|x|b', '||x|y']],
+    ['one\n|-|\n|\n', 'one\n|-|\n|', ['one', '|']],
+    ['a|b\n-|-\n' + long, 'a|b\n-|-\n' + long, ['a|b', long]],
+  ];
+  for (const mode of [Dialect.MARKDOWN, Dialect.COMMONMARK]) {
+    for (const [source, syntax, rows] of fixtures) {
+      const bytes = Buffer.from(prefix + source);
+      const doc = parser.parse(prefix + source, mode);
+      const table = first(doc, NodeType.TABLE);
+      const start = bytes.indexOf(syntax);
+      assert.deepEqual(doc.blockRange(table), {start, end: start + Buffer.byteLength(syntax)});
+      let cursor = start, n = 0;
+      for (let i = table; i < doc.subtreeEnd(table); i++) {
+        if (doc.type(i) === NodeType.TABLE_CELL) assert.equal(doc.blockRange(i), undefined);
+        if (doc.type(i) !== NodeType.TABLE_ROW && i !== table) continue;
+        assert.equal(doc.text(i), '');
+        assert.equal(doc.offset(i), 0);
+        assert.equal(doc.length(i), 0);
+        if (i === table) continue;
+        const row = rows[n++];
+        const at = bytes.indexOf(row, cursor);
+        cursor = at + Buffer.byteLength(row);
+        assert.deepEqual(doc.blockRange(i), {start: at, end: cursor});
+        // After the header, skip the physical delimiter, even for a lone-pipe body.
+        if (n === 1) cursor = bytes.indexOf(10, bytes.indexOf(10, cursor) + 1) + 1;
+      }
+      assert.equal(n, rows.length);
+    }
+  }
+});
+
+test('LF and CRLF preserve block boundaries and raw HTML indentation', () => {
+  for (const nl of ['\n', '\r\n']) {
+    for (const [mode, lines, type] of [
+      [Dialect.COMMONMARK, ['  <!-- note -->'], NodeType.HTML_BLOCK],
+      [Dialect.COMMONMARK, ['   <!--', '', 'body', '-->'], NodeType.HTML_BLOCK],
+      [Dialect.COMMONMARK, ['  <?work?>'], NodeType.HTML_BLOCK],
+      ...[Dialect.COMMONMARK, Dialect.MARKDOWN].flatMap(mode => [
+        [mode, ['a', '===  '], NodeType.HEADING],
+        [mode, ['|a|b|', '-|-', '|x|y|'], NodeType.TABLE],
+      ]),
+    ]) {
+      const block = lines.join(nl);
+      const doc = parser.parse(block + nl + '# next', mode);
+      const roots = [...doc.children(0)];
+      assert.deepEqual(roots.map(i => doc.type(i)), [type, NodeType.HEADING]);
+      assert.deepEqual(doc.blockRange(roots[0]), {start: 0, end: block.length});
+      if (type === NodeType.HEADING) assert.equal(doc.joinedText(roots[0]), 'a');
+      if (type === NodeType.TABLE) {
+        assert.deepEqual([...doc.children(roots[0])].map(row =>
+          [...doc.children(row)].map(cell => doc.joinedText(cell))), [['a', 'b'], ['x', 'y']]);
+      }
+      if (type === NodeType.HTML_BLOCK) assert.equal(doc.text(roots[0]), block + (nl === '\r\n' ? '\r' : ''));
+    }
+  }
+});
+
 test('public constants expose the C wire values', () => {
   assert.equal(NodeType.DOC, 0);
   assert.equal(NodeType.HTML_BLOCK, 7);
@@ -42,13 +363,13 @@ test('public constants expose the C wire values', () => {
   assert.equal(NodeType.LABEL, 24);
   assert.equal(NodeType.HEADING, 2);
   assert.equal(NODE_SIZE, 16);
-  assert.deepEqual(NodeLayout, { TYPE: 0, LEVEL: 1, FLAGS: 2, SUBTREE_END: 4, OFFSET: 8, LENGTH: 12 });
+  assert.deepEqual(NodeLayout, { TYPE: 0, LEVEL: 1, FLAGS: 2, SUBTREE_END: 4, OFFSET: 8, LENGTH: 12, BLOCK_END: 12 });
   assert.equal(NodeType.BRACE_SPAN, 25);
   assert.equal(NodeType.TABLE, 26);
   assert.equal(NodeType.TABLE_ROW, 27);
   assert.equal(NodeType.TABLE_CELL, 28);
   assert.equal(NODE_TYPE_MAX, NodeType.TABLE_CELL);
-  assert.equal(ABI_VERSION, 7);
+  assert.equal(ABI_VERSION, 8);
   assert.equal(ReferenceStyle.AUTOLINK_EMAIL, 4);
   assert.equal(ReferenceStyle.AUTOLINK_URI, 5);
   assert.equal(Join.NL, 2);
@@ -114,11 +435,10 @@ test('unresolved reference labels and image descriptions retain raw chunks', () 
   for (const dialect of [Dialect.MARKDOWN, Dialect.COMMONMARK]) {
     const link = parser.parse(`[x][${label}]`, dialect);
     assert.equal(link.link(first(link, NodeType.LINK)).label, label);
-    assert.ok([...link.children(first(link, NodeType.LABEL))].length > 1);
+    assert.equal(link.text(first(link, NodeType.LABEL)), label);
     const image = parser.parse(`![${alt}][missing]`, dialect);
     assert.equal(image.joinedText(first(image, NodeType.IMAGE)),
       dialect === Dialect.COMMONMARK ? 'x &amp; <b> ' + label : alt);
-    assert.ok([...image.children(first(image, NodeType.IMAGE))].length > 1);
   }
 });
 
@@ -195,7 +515,7 @@ test('brace recognition respects inline tokens, dialect, line and slice limits',
   }
 });
 
-test('oversized text and code chunks preserve UTF-8 characters at every cap seam', () => {
+test('wide text and code preserve UTF-8 across the former limit', () => {
   for (const dialect of [Dialect.MARKDOWN, Dialect.COMMONMARK]) {
     for (const character of ['é', '世', '😀']) {
       const width = new TextEncoder().encode(character).length;
@@ -210,23 +530,50 @@ test('oversized text and code chunks preserve UTF-8 characters at every cap seam
           const index = first(doc, type);
           assert.ok(doc.joinedText(index) === expected, `dialect=${dialect}, type=${type}, width=${width}, before=${before}`);
           for (const child of doc.children(index)) {
-            assert.ok(doc.length(child) <= 65535);
+            assert.equal(doc.length(child), Buffer.byteLength(expected));
             assert.ok(!doc.text(child).includes('\uFFFD'));
           }
         }
       }
     }
-    // Several consecutive splits, rather than only the first chunk boundary.
     const text = '😀'.repeat(50000);
     const doc = parser.parse(text, dialect);
-    assert.ok(doc.joinedText(first(doc, NodeType.PARAGRAPH)) === text, `repeated paragraph splits, dialect=${dialect}`);
-    assert.ok([...doc.children(1)].length > 2);
+    assert.ok(doc.joinedText(first(doc, NodeType.PARAGRAPH)) === text, `wide paragraph, dialect=${dialect}`);
+    assert.equal([...doc.children(1)].length, 1);
     const fenced = parser.parse('```\n' + text + '\n```', Dialect.COMMONMARK);
-    assert.ok(fenced.joinedText(first(fenced, NodeType.CODE_BLOCK)) === text + '\n', 'repeated fenced-code splits');
+    assert.ok(fenced.joinedText(first(fenced, NodeType.CODE_BLOCK)) === text + '\n', 'wide fenced code');
     const html = '<div>' + text + '</div>';
     const raw = parser.parse(html, dialect);
-    assert.ok(raw.joinedText(first(raw, NodeType.HTML_BLOCK)) === html, `repeated HTML splits, dialect=${dialect}`);
+    assert.equal(raw.text(first(raw, NodeType.HTML_BLOCK)), html);
   }
+});
+
+test('wide plain cells and physical soft lines retain one record per piece', () => {
+  for (const mode of [Dialect.MARKDOWN, Dialect.COMMONMARK]) {
+    for (const length of [65535, 65536, 65537, 200000]) {
+      const text = 'a'.repeat(length);
+      const table = parser.parse('| head |\n| --- |\n| ' + text + ' |', mode);
+      const cell = table.nodeCount - 2;
+      assert.equal(table.type(cell), NodeType.TABLE_CELL);
+      assert.deepEqual([...table.children(cell)], [cell + 1]);
+      assert.equal(table.type(cell + 1), NodeType.TEXT);
+      assert.equal(table.text(cell + 1), text);
+      const doc = parser.parse(text + '\n' + text, mode);
+      const children = [...doc.children(1)];
+      assert.deepEqual(children.map(i => [doc.offset(i), doc.length(i), doc.level(i)]),
+        [[0, length, Join.NONE], [length + 1, length, Join.NL]]);
+    }
+  }
+});
+
+test('a wide reference title preserves its quoted continuation gap', () => {
+  const line = '猫'.repeat(22000);
+  const doc = parser.parse('> [r]: /u "' + line + '\n> tail"\n', Dialect.COMMONMARK);
+  const title = first(doc, NodeType.TITLE);
+  assert.equal(doc.length(title), 0);
+  assert.deepEqual([...doc.children(title)].map(i => [doc.offset(i), doc.length(i), doc.level(i)]),
+    [[11, 66000, Join.NONE], [66014, 4, Join.NL]]);
+  assert.equal(doc.link(first(doc, NodeType.REF_DEF)).title, line + '\ntail');
 });
 
 test('exposes current list flags', () => {
@@ -396,13 +743,10 @@ test('oversized link and image metadata is complete and UTF-8-safe', () => {
         const titleField = doc.subtreeEnd(urlField);
         assert.equal(doc.type(urlField), NodeType.URL);
         assert.equal(doc.type(titleField), NodeType.TITLE);
-        for (const field of [urlField, titleField]) {
-          assert.equal(doc.text(field), '');
-          assert.ok([...doc.children(field)].length > 1);
-          for (const chunk of doc.children(field)) {
-            assert.ok(doc.length(chunk) <= 65535);
-            assert.ok(!doc.text(chunk).includes('\uFFFD'));
-          }
+        for (const [field, value] of [[urlField, url], [titleField, title]]) {
+          assert.equal(doc.text(field), value);
+          assert.equal(doc.length(field), Buffer.byteLength(value));
+          assert.equal(doc.subtreeEnd(field), field + 1);
         }
       }
       const reference = parser.parse(`[long]: ${url} "${title}"\n\n[x][long]`, dialect);

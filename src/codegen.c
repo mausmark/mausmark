@@ -63,8 +63,8 @@ int main(int argc, char **argv) {
     printf("  TYPE: %zu, LEVEL: %zu, FLAGS: %zu, SUBTREE_END: %zu,\n",
            offsetof(MmNode, type), offsetof(MmNode, level),
            offsetof(MmNode, aux), offsetof(MmNode, skip));
-    printf("  OFFSET: %zu, LENGTH: %zu,\n});\n",
-           offsetof(MmNode, text_off), offsetof(MmNode, text_len));
+    printf("  OFFSET: %zu, LENGTH: %zu, BLOCK_END: %zu,\n});\n",
+           offsetof(MmNode, text_off), offsetof(MmNode, text_len), offsetof(MmNode, block_end));
     printf("export const ABI_VERSION = %d;\n", MM_ABI_VERSION);
     return 0;
 }

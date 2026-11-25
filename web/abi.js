@@ -80,6 +80,6 @@ export const NODE_TYPE_MAX = NodeType.TABLE_CELL;
 export const NODE_SIZE = 16;
 export const NodeLayout = Object.freeze({
   TYPE: 0, LEVEL: 1, FLAGS: 2, SUBTREE_END: 4,
-  OFFSET: 8, LENGTH: 12,
+  OFFSET: 8, LENGTH: 12, BLOCK_END: 12,
 });
-export const ABI_VERSION = 7;
+export const ABI_VERSION = 8;

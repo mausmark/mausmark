@@ -36,7 +36,7 @@ function layout(inLen) {
 // -- a link's url/title/label are child nodes. MmNode is a packed 16-byte record;
 // read each field with a strided typed-array view rather than unpacking into
 // columns.
-//   0 u8 type | 1 u8 level | 2 i16 aux | 4 i32 skip | 8 u32 text_off | 12 u16 text_len
+//   0 u8 type | 1 u8 level | 2 i16 aux | 4 i32 skip | 8 u32 text_off | 12 u32 text_len
 function dom(md, dialect = 0, referenceMatching = 'markdown') {
   const bytes = enc.encode(md), inLen = bytes.length;
   const L = layout(inLen);
@@ -50,12 +50,26 @@ function dom(md, dialect = 0, referenceMatching = 'markdown') {
   const i16 = new Int16Array(buf, nodesPtr, n * NODE_SIZE / 2);
   const i32 = new Int32Array(buf, nodesPtr, n * NODE_SIZE / 4);
   const u32 = new Uint32Array(buf, nodesPtr, n * NODE_SIZE / 4);
-  const u16 = new Uint16Array(buf, nodesPtr, n * NODE_SIZE / 2);
   const d = {
     n, inPtr: L.inPtr, inLen, referenceMatching,
     type: i => b[i * NODE_SIZE + NodeLayout.TYPE], level: i => b[i * NODE_SIZE + NodeLayout.LEVEL],
     aux:  i => i16[i * NODE_SIZE / 2 + NodeLayout.FLAGS / 2], skip: i => i32[i * NODE_SIZE / 4 + NodeLayout.SUBTREE_END / 4],
-    off:  i => u32[i * NODE_SIZE / 4 + NodeLayout.OFFSET / 4], len:  i => u16[i * NODE_SIZE / 2 + NodeLayout.LENGTH / 2],
+    off: i => {
+      const off = u32[i * NODE_SIZE / 4 + NodeLayout.OFFSET / 4];
+      if (d.type(i) !== T.HTML_BLOCK) return off;
+      const aux = d.aux(i);
+      return aux < 0 ? 0 : off + (aux & 3);
+    },
+    len:  i => {
+      const type = d.type(i);
+      if (type === T.HTML_BLOCK) {
+        const aux = d.aux(i);
+        return aux < 0 ? 0 : u32[i * NODE_SIZE / 4 + NodeLayout.BLOCK_END / 4] - d.off(i) + (aux >> 2) - 1;
+      }
+      if (type === T.LIST) return d.aux(i) >>> 2;
+      if ((type >= T.PARAGRAPH && type <= T.REF_DEF) || type === T.CUSTOM || type === T.TABLE || type === T.TABLE_ROW) return 0;
+      return u32[i * NODE_SIZE / 4 + NodeLayout.LENGTH / 4];
+    },
   };
   d.txt = i => sl(L.inPtr + d.off(i), d.len(i));
   d.fieldText = i => {

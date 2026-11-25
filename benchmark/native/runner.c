@@ -240,25 +240,17 @@ static int correctness(StreamAdapter adapter, Document *markdown, Document *expe
 }
 
 static int native_sample(NativeAdapter adapter, Document *documents, size_t count, double target, const char *implementation) {
-  long iterations = 1;
   double seconds = 0;
   uint64_t checksum = 0, records = 0;
   size_t payload = 0;
-  do {
-    seconds = 0;
-    for (size_t i = 0; i < count; i++) {
-      NativeResult result = adapter(documents[i].data, documents[i].len);
-      if (result.error) return 0;
-      seconds += result.seconds;
-      checksum ^= result.checksum + UINT64_C(0x9e3779b97f4a7c15) + (checksum << 6) + (checksum >> 2);
-      records += result.records;
-      if (result.payload_bytes > payload) payload = result.payload_bytes;
-    }
-    if (seconds < 0.05) iterations *= 2;
-  } while (seconds < 0.05 && iterations < (1L << 20));
-  iterations = seconds > 0 ? (long)(target / seconds) + 1 : 1;
+  for (size_t i = 0; i < count; i++) {
+    NativeResult result = adapter(documents[i].data, documents[i].len);
+    if (result.error) return 0;
+    seconds += result.seconds;
+  }
+  long iterations = seconds > 0 ? (long)(target / seconds) + 1 : 1;
   if (iterations < 1) iterations = 1;
-  seconds = 0; checksum = 0; records = 0; payload = 0;
+  seconds = 0;
   for (long iteration = 0; iteration < iterations; iteration++) {
     for (size_t i = 0; i < count; i++) {
       NativeResult result = adapter(documents[i].data, documents[i].len);
@@ -346,15 +338,9 @@ int main(int argc, char **argv) {
     Cycle sum = {0};
     long iterations = 0;
     if (has_phases) {
-      Cycle warmup;
       StreamPhases phases = {0};
-      iterations = 1;
-      do {
-        phases = (StreamPhases){0};
-        warmup = run_cycle(NULL, stream_diagnostic, documents, count, &phases);
-        if (warmup.failed) { status = 1; break; }
-        if (warmup.build < 0.05) iterations *= 2;
-      } while (warmup.build < 0.05 && iterations < (1L << 20));
+      Cycle warmup = run_cycle(NULL, stream_diagnostic, documents, count, &phases);
+      if (warmup.failed) status = 1;
       if (!status && warmup.build > 0) {
         iterations = (long)(target / warmup.build) + 1;
         if (iterations < 1) iterations = 1;
@@ -381,12 +367,8 @@ int main(int argc, char **argv) {
   } else if (!strcmp(argv[2], "sample")) {
     double target = argc > 4 ? strtod(argv[4], NULL) / 1000.0 : 0.25;
     long iterations = 1;
-    Cycle warmup;
-    do {
-      warmup = run_cycle(stream_adapter, NULL, documents, count, NULL);
-      if (warmup.failed) { status = 1; break; }
-      if (warmup.build < 0.05) iterations *= 2;
-    } while (warmup.build < 0.05 && iterations < (1L << 20));
+    Cycle warmup = run_cycle(stream_adapter, NULL, documents, count, NULL);
+    if (warmup.failed) status = 1;
     if (!status && warmup.build > 0) {
       iterations = (long)(target / warmup.build) + 1;
       if (iterations < 1) iterations = 1;

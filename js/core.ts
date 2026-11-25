@@ -24,6 +24,11 @@ const MAX_ARENA_BYTES = 512 * 1024 * 1024;
 const MAX_WASM_ADDRESS = 0x7fffffff;
 const decoder = new TextDecoder('utf-8', {ignoreBOM: true});
 
+function hasBlockRange(type: number): boolean {
+  return (type >= NodeType.PARAGRAPH && type <= NodeType.REF_DEF) || type === NodeType.CUSTOM ||
+    type === NodeType.TABLE || type === NodeType.TABLE_ROW;
+}
+
 type SourceDecoder = (offset: number, length: number) => string;
 type SourceDecoderFactory = (source: Uint8Array) => SourceDecoder;
 
@@ -79,6 +84,8 @@ export interface MausmarkDocument {
   offset(index: number): number;
   /** UTF-8 byte length of the node's text slice. */
   length(index: number): number;
+  /** Complete syntax for paragraphs, headings, thematic breaks, quotes, lists/items, code, HTML, custom blocks, reference definitions/groups and tables/rows; UTF-8 bytes, end exclusive. */
+  blockRange(index: number): {start: number; end: number} | undefined;
   /**
    * The node's own source slice. On BRACE_SPAN this is the exact raw interior,
    * excluding its braces and overlapping its parsed children's source ranges.
@@ -100,14 +107,12 @@ export interface MausmarkDocument {
 class PackedDocument implements MausmarkDocument {
   readonly #source: Uint8Array;
   readonly #decodeSource: SourceDecoder | undefined;
-  readonly #nodes: Uint8Array;
   readonly #view: DataView;
   readonly #nodeCount: number;
 
   constructor(source: Uint8Array, nodes: Uint8Array, nodeCount: number, decodeSource: SourceDecoder | undefined) {
     this.#source = source;
     this.#decodeSource = decodeSource;
-    this.#nodes = nodes;
     this.#view = new DataView(nodes.buffer, nodes.byteOffset, nodes.byteLength);
     this.#nodeCount = nodeCount;
     this.validateTable();
@@ -129,7 +134,9 @@ class PackedDocument implements MausmarkDocument {
 
   flags(index: number): number {
     this.checkIndex(index);
-    return this.#view.getInt16(index * NODE_SIZE + NodeLayout.FLAGS, true);
+    const bits = this.#view.getInt16(index * NODE_SIZE + NodeLayout.FLAGS, true);
+    const type = this.type(index);
+    return type === NodeType.HTML_BLOCK ? 0 : type === NodeType.LIST ? bits & 3 : bits;
   }
 
   subtreeEnd(index: number): number {
@@ -139,12 +146,34 @@ class PackedDocument implements MausmarkDocument {
 
   offset(index: number): number {
     this.checkIndex(index);
+    const type = this.type(index);
+    if (type === NodeType.HTML_BLOCK) {
+      const base = index * NODE_SIZE, aux = this.#view.getInt16(base + NodeLayout.FLAGS, true);
+      return aux < 0 ? 0 : this.#view.getUint32(base + NodeLayout.OFFSET, true) + (aux & 3);
+    }
+    if (hasBlockRange(type) && (type !== NodeType.LIST || !this.length(index))) return 0;
     return this.#view.getUint32(index * NODE_SIZE + NodeLayout.OFFSET, true);
   }
 
   length(index: number): number {
     this.checkIndex(index);
-    return this.#view.getUint16(index * NODE_SIZE + NodeLayout.LENGTH, true);
+    const type = this.type(index);
+    if (type === NodeType.LIST) return this.#view.getUint16(index * NODE_SIZE + NodeLayout.FLAGS, true) >>> 2;
+    if (type === NodeType.HTML_BLOCK) {
+      const base = index * NODE_SIZE, aux = this.#view.getInt16(base + NodeLayout.FLAGS, true);
+      return aux < 0 ? 0 : this.#view.getUint32(base + NodeLayout.BLOCK_END, true) -
+        this.#view.getUint32(base + NodeLayout.OFFSET, true) - (aux & 3) + (aux >> 2) - 1;
+    }
+    if (hasBlockRange(type)) return 0;
+    return this.#view.getUint32(index * NODE_SIZE + NodeLayout.LENGTH, true);
+  }
+
+  blockRange(index: number): {start: number; end: number} | undefined {
+    const type = this.type(index);
+    if (!hasBlockRange(type)) return undefined;
+    const base = index * NODE_SIZE;
+    return {start: this.#view.getUint32(base + NodeLayout.OFFSET, true),
+      end: this.#view.getUint32(base + NodeLayout.BLOCK_END, true)};
   }
 
   text(index: number): string {
@@ -216,18 +245,40 @@ class PackedDocument implements MausmarkDocument {
   }
 
   private validateTable(): void {
-    if (!Number.isInteger(this.nodeCount) || this.nodeCount < 0 || this.#nodes.byteLength !== this.nodeCount * NODE_SIZE) {
+    const count = this.#nodeCount;
+    const view = this.#view;
+    const sourceLength = this.#source.byteLength;
+    if (!Number.isInteger(count) || count < 0 || view.byteLength !== count * NODE_SIZE) {
       throw new Error('mausmark: malformed AST node table');
     }
-    for (let index = 0; index < this.nodeCount; index += 1) {
-      const type = this.type(index);
-      const end = this.subtreeEnd(index);
-      if (type < NodeType.DOC || type > NODE_TYPE_MAX || end <= index || end > this.nodeCount) {
+    for (let index = 0; index < count; index += 1) {
+      const base = index * NODE_SIZE;
+      const type = view.getUint8(base + NodeLayout.TYPE);
+      const end = view.getInt32(base + NodeLayout.SUBTREE_END, true);
+      if (type < NodeType.DOC || type > NODE_TYPE_MAX || end <= index || end > count) {
         throw new Error(`mausmark: malformed AST node ${index}`);
       }
-      const offset = this.offset(index);
-      const length = this.length(index);
-      if (offset > this.#source.byteLength || length > this.#source.byteLength - offset) {
+      const offset = view.getUint32(base + NodeLayout.OFFSET, true);
+      if (hasBlockRange(type)) {
+        const blockEnd = view.getUint32(base + NodeLayout.BLOCK_END, true);
+        if (blockEnd > sourceLength || offset >= blockEnd) {
+          throw new Error(`mausmark: malformed block range on node ${index}`);
+        }
+        if (type === NodeType.HTML_BLOCK) {
+          const aux = view.getInt16(base + NodeLayout.FLAGS, true);
+          // Most leaves have exactly the syntax extent; only adjusted slices need bounds checks.
+          const payloadEnd = blockEnd + (aux >> 2) - 1;
+          const valid = end === index + 1 ? aux === 4 || (aux >= 0 && aux <= 15 &&
+            offset + (aux & 3) < payloadEnd && payloadEnd <= sourceLength) : aux === -1;
+          if (!valid) throw new Error(`mausmark: malformed HTML payload on node ${index}`);
+        } else if (type === NodeType.LIST) {
+          const digits = view.getUint16(base + NodeLayout.FLAGS, true) >>> 2;
+          if (digits > 9 || digits > blockEnd - offset) throw new Error(`mausmark: malformed block range on node ${index}`);
+        }
+        continue;
+      }
+      const length = view.getUint32(base + NodeLayout.LENGTH, true);
+      if (offset > sourceLength || length > sourceLength - offset) {
         throw new Error(`mausmark: malformed text range on node ${index}`);
       }
     }

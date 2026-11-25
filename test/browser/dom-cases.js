@@ -25,8 +25,10 @@ export function domCases(test, assert, parser) {
     const header = [...doc.children(table)][0];
     const cell = [...doc.children(header)][0];
     assert.equal(doc.type(cell), NodeType.TABLE_CELL);
-    assert.equal(doc.subtreeEnd(cell), cell + 1);
-    assert.equal(doc.text(cell), 'Left');
+    const [leaf] = doc.children(cell);
+    assert.equal(doc.type(leaf), NodeType.TEXT);
+    assert.equal(doc.text(leaf), 'Left');
+    assert.equal(doc.text(cell), '');
     assert.equal(doc.joinedText(cell), 'Left');
     assert.deepEqual(snapshot(render(source, Dialect.MARKDOWN)), ['main', {},
       ['table', {},

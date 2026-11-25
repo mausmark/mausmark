@@ -32,7 +32,8 @@ static u64 ast_hash(const Input *in, isize count, void *arena, isize size, MmDia
             const MmNode *node = d->nodes + k;
             // Hash logical fields, not potentially unspecified struct padding.
             u64 fields[] = {node->type, node->level, (u16)node->aux,
-                            (u32)node->skip, node->text_off, node->text_len};
+                            (u32)node->skip, node->text_off,
+                            mm_has_block_range(node->type) ? node->block_end : node->text_len};
             for (isize f = 0; f < countof(fields); ++f)
                 hash = (hash ^ fields[f]) * 1099511628211ULL;
         }

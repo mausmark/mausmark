@@ -8,8 +8,7 @@
 // so its check is the semantic dump below, not this.
 //
 // MmNode boundaries inside a run of consecutive same-type chunks are NOT
-// significant: the parser splits a run at a soft-wrap seam or a 65535-byte
-// boundary, and re-parsing the formatter's output may split it differently. So
+// significant: the parser splits a run at a soft-wrap seam, and re-parsing the formatter's output may split it differently. So
 // runs of TEXT compare as concatenated *logical* bytes, where a chunk's logical
 // bytes are its join byte (JOIN_*) followed by its slice -- "code" plus a
 // MM_JOIN_NL chunk must equal a single "code\n".
@@ -66,8 +65,8 @@ static int mm_children_eq(MmDoc *da, isize pa, MmDoc *db, isize pb) {
 static int mm_node_eq(MmDoc *da, isize ia, MmDoc *db, isize ib) {
     MmNode *a = &da->nodes[ia], *b = &db->nodes[ib];
     if (a->type != b->type || a->level != b->level) return 0;
-    if (!str_eq(mm_slice_text(da->base, da->len, (MmSlice){a->text_off, a->text_len}),
-                mm_slice_text(db->base, db->len, (MmSlice){b->text_off, b->text_len}))) return 0;
+    if (!str_eq(mm_slice_text(da->base, da->len, mm_node_payload(a)),
+                mm_slice_text(db->base, db->len, mm_node_payload(b)))) return 0;
     if (a->type == MM_NODE_LIST || a->type == MM_NODE_LIST_ITEM) {
         if ((a->aux & (MM_AUX_ORDERED | MM_AUX_LOOSE)) !=
             (b->aux & (MM_AUX_ORDERED | MM_AUX_LOOSE))) return 0;
@@ -109,24 +108,7 @@ typedef struct {
 // Both renderers resolve text and link fields the same way, against the document
 // bytes the offsets were carved from.
 static inline String node_text(const MmDoc *doc, isize index) {
-    return mm_slice_text(doc->base, doc->len,
-                         (MmSlice){ND(doc, index).text_off, ND(doc, index).text_len});
-}
-
-// Oversized inline fields have contiguous, join-free TEXT chunks. Recover the
-// whole source slice without allocating. Multi-line/container-prefixed fields
-// may have joins or gaps; those need scratch reconstruction instead.
-static __attribute__((noinline, cold)) String node_contiguous_field(const MmDoc *doc, isize field) {
-    isize first = field + 1, end = ND(doc, field).skip;
-    if (first >= end) return (String){0};
-    isize offset = ND(doc, first).text_off, at = offset;
-    KIDS(doc, field, child) {
-        MmNode n = ND(doc, child);
-        if (n.type != MM_NODE_TEXT || n.level != MM_JOIN_NONE || (isize)n.text_off != at) return (String){0};
-        at += n.text_len;
-    }
-    if (offset > doc->len || at > doc->len) return (String){0};
-    return (String){(u8 *)doc->base + offset, at - offset};
+    return mm_slice_text(doc->base, doc->len, mm_node_payload(&ND(doc, index)));
 }
 
 // A link's url/title/label, read off its leading children. A part the source did
@@ -147,23 +129,18 @@ static LinkData node_link(const MmDoc *da, isize i, isize *content_out) {
     isize end = ND(da, i).skip, j = i + 1;
     for (; j < end; j = ND(da, j).skip) {
         MmNode nd = ND(da, j);
+        if (nd.type != MM_NODE_URL && nd.type != MM_NODE_TITLE && nd.type != MM_NODE_LABEL) break;
         String s = mm_slice_text(da->base, da->len, (MmSlice){nd.text_off, nd.text_len});
-        if (!nd.text_len && nd.skip > j + 1 &&
-            (nd.type == MM_NODE_URL || nd.type == MM_NODE_TITLE || nd.type == MM_NODE_LABEL)) {
-            s = node_contiguous_field(da, j);
-            if (!s.data) s = node_field_chunks(da, j);
-        }
+        if (nd.skip > j + 1) s = node_field_chunks(da, j);
         if (nd.type == MM_NODE_URL)        ld.url = s;
         else if (nd.type == MM_NODE_TITLE) ld.title = s;
-        else if (nd.type == MM_NODE_LABEL) ld.label = s;
-        else break; // past the leading field run
+        else ld.label = s;
     }
     if (content_out) *content_out = j;
     return ld;
 }
 
-// Materialize only discontinuous fields. Contiguous oversized fields still
-// borrow the source through node_contiguous_field.
+// Materialize fields with joins or gaps in the source.
 static __attribute__((noinline, cold)) String node_field_chunks(
         const MmDoc *da, isize field) {
     isize size = 0;
@@ -453,13 +430,7 @@ static void dump_table(const MmDoc *doc, isize i, Buf *b, int depth) {
                 buf_byte(b, (u8)('0' + ND(doc, cell).level));
             }
             if (cell < cell_end) {
-                if (ND(doc, cell).skip == cell + 1) {
-                    DumpInl d = {b, 0, 0, -1, 0};
-                    buf_byte(b, ' ');
-                    dump_inline_text(node_text(doc, cell), &d);
-                } else {
-                    dump_line_inlines(doc, cell, b);
-                }
+                dump_line_inlines(doc, cell, b);
                 cell = ND(doc, cell).skip;
             } else {
                 buf_byte(b, ' ');

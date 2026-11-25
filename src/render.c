@@ -744,10 +744,6 @@ static void blk_cr(Buf *b, int cm, int depth) {
 // through untouched -- an inline node never starts a line, so it never indents.
 static void render_node(const MmDoc *da, isize i, Buf *hb, MmHtmlMode mode, const RenderSrc *src, int depth);
 
-// Consecutive source-contiguous TEXT leaves are one logical run split only by
-// the node's 16-bit length cap. Render them as one range so a construct such as
-// an entity can straddle that storage boundary. Noncontiguous seam chunks stay
-// separate because their source gap is not content.
 // Does a soft line break sit at `next`? The break is the following chunk's
 // MM_JOIN_NL, so this is what a consumer reads instead of scanning for a '\n'.
 static inline int soft_break_at(const MmDoc *da, isize next, isize end) {
@@ -858,7 +854,7 @@ static void chunk_run_from(const MmDoc *da, isize i, isize first, Buf *hb, const
             MmNode n = ND(da, next);
             isize gap = n.level != MM_JOIN_NONE;
             isize at = text.data - da->base + text.len;
-            if ((isize)n.text_off != at + gap || (isize)n.text_off > da->len - n.text_len) break;
+            if ((isize)n.text_off != at + gap || (u64)n.text_off + n.text_len > (u64)da->len) break;
             if (gap && da->base[at] != (n.level == MM_JOIN_NL ? '\n' : ' ')) break;
             text.len += gap + n.text_len;
             j = next;
@@ -976,13 +972,6 @@ static void render_raw(const MmDoc *doc, isize index, Buf *out) {
     }
 }
 
-static void render_table_cell(const MmDoc *da, isize i, Buf *hb, MmHtmlMode mode,
-                              const RenderSrc *src, int depth) {
-    if (ND(da, i).skip > i + 1) render_children(da, i, hb, mode, src, depth);
-    else if (mode & MM_HTML_COMMONMARK) html_escape_cm(hb, node_text(da, i), src, 1);
-    else html_escape(hb, node_text(da, i), src, 0, 1);
-}
-
 static void table_html_alignment(Buf *out, u8 align) {
     if (align == MM_TABLE_ALIGN_LEFT) buf_write(out, S(" align=\"left\""));
     else if (align == MM_TABLE_ALIGN_CENTER) buf_write(out, S(" align=\"center\""));
@@ -1052,7 +1041,7 @@ static void render_node(const MmDoc *da, isize i, Buf *hb, MmHtmlMode mode, cons
                     table_line(hb, cm, depth, S("<th"));
                     table_html_alignment(hb, ND(da, cell).level);
                     buf_byte(hb, '>');
-                    render_table_cell(da, cell, hb, mode, src, depth);
+                    render_children(da, cell, hb, mode, src, depth);
                     buf_write(hb, S("</th>\n"));
                 }
                 table_line(hb, cm, depth, S("</tr>\n"));
@@ -1069,7 +1058,7 @@ static void render_node(const MmDoc *da, isize i, Buf *hb, MmHtmlMode mode, cons
                             table_html_alignment(hb, ND(da, column).level);
                             buf_byte(hb, '>');
                             if (cell < ND(da, row).skip) {
-                                render_table_cell(da, cell, hb, mode, src, depth);
+                                render_children(da, cell, hb, mode, src, depth);
                                 cell = ND(da, cell).skip;
                             }
                             buf_write(hb, S("</td>\n"));

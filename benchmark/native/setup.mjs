@@ -174,14 +174,8 @@ async function prepareProgit(item, source) {
 async function prepareRustCrates(download) {
   const vendor = join(cache, "cargo/vendor");
   await mkdir(vendor, { recursive: true });
-  const crates = {
-    [`pulldown-cmark-${manifest.dependencies["pulldown-cmark"].version}`]: manifest.dependencies["pulldown-cmark"],
-    [`comrak-${manifest.dependencies.comrak.version}`]: manifest.dependencies.comrak,
-    ...manifest.rustCrates,
-  };
-  // New engines carry their complete registry dependency pins in checked-in
-  // Cargo locks. Vendor those exact archives into the same offline cache.
-  for (const engine of ["ox-content", "ferromark"]) {
+  const crates = {};
+  for (const engine of ["pulldown", "comrak", "ox-content", "ferromark"]) {
     const lock = await readFile(join(root, `benchmark/native/${engine}/Cargo.lock`), "utf8");
     for (const block of lock.split("[[package]]").slice(1)) {
       const field = (name) => new RegExp(`^${name} = "([^"]+)"$`, "m").exec(block)?.[1];

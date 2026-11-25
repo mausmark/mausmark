@@ -5,7 +5,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
-pulldown-cmark = { version = "=0.13.4", default-features = false }
+pulldown-cmark = { version = "=0.13.6", default-features = false }
 
 [profile.release]
 opt-level = 3

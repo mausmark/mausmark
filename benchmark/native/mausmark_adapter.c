@@ -54,16 +54,13 @@ static int bytes_write(Bytes *bytes, const void *data, size_t len) {
 
 static int bytes_byte(Bytes *bytes, unsigned char byte) { return bytes_write(bytes, &byte, 1); }
 
-static String maus_text(MmDoc *doc, isize index) {
-  MmNode node = doc->nodes[index];
-  return mm_slice_text(doc->base, doc->len, (MmSlice){node.text_off, node.text_len});
-}
-
 static int ast_valid_node(MmDoc *doc, isize index, isize parent_end, uint64_t *checksum) {
   if (index < 0 || index >= doc->node_count) return 0;
   MmNode node = doc->nodes[index];
   if (node.type > MM_NODE_TYPE_MAX || node.skip <= index || node.skip > parent_end) return 0;
-  if (node.text_len && ((isize)node.text_off > doc->len || (isize)node.text_len > doc->len - (isize)node.text_off)) return 0;
+  MmSlice payload = mm_node_payload(&node);
+  if ((isize)payload.off + payload.len > doc->len) return 0;
+  if (mm_has_block_range(node.type) && (node.block_end > doc->len || node.text_off >= node.block_end)) return 0;
   if (checksum) *checksum = *checksum * UINT64_C(1099511628211) ^ (uint64_t)node.type;
   for (isize child = index + 1; child < node.skip; child = doc->nodes[child].skip) {
     if (!ast_valid_node(doc, child, node.skip, checksum)) return 0;
@@ -112,10 +109,6 @@ static int semantic_text_write(String input, unsigned char *output, size_t *writ
   return 1;
 }
 
-static LinkData link_fields(MmDoc *doc, isize index, isize *content) {
-  return node_link(doc, index, content);
-}
-
 int adapter_mausmark_prepare(size_t largest_input) {
   if (largest_input > (size_t)(INTPTR_MAX / 128 - 65536)) return 0;
   isize need = (isize)largest_input * 128 + 65536;
@@ -143,10 +136,6 @@ void adapter_mausmark_decommit(void) {
 // decoding and escape stripping), the JOIN_* chunk join, lookup_ref_cm --
 // because that work is Mausmark's, not a representation choice.
 //
-// All three gaps this header used to list are closed: an ordered list's start
-// number and ')' delimiter, a fenced block's info string, and an empty title
-// versus an absent one. The packed AST carries each of them now, so an
-// `identical` miss against cmark is a parse difference and nothing else.
 // =============================================================================
 
 typedef struct {
@@ -159,7 +148,7 @@ typedef struct {
   // allocates -- cmark and pulldown hand these fields over as pointers into
   // storage they already own, and a per-link malloc here would be this
   // adapter's artifact rather than the parser's cost.
-  Bytes url, title, info, literal, logical;
+  Bytes url, title, info, literal;
   int failed;
 } StreamConvert;
 
@@ -200,7 +189,7 @@ static int maus_stream_logical(StreamConvert *convert, isize parent, isize first
   MmNode parent_node = doc->nodes[parent];
   out->len = 0;
   if (parent_node.skip == parent + 1) {
-    String text = maus_text(doc, parent);
+    String text = node_text(doc, parent);
     return bytes_write(out, text.data, (size_t)text.len) ? 1 : (convert->failed = 1, 0);
   }
   for (isize child = first; child < parent_node.skip; child = doc->nodes[child].skip) {
@@ -208,24 +197,10 @@ static int maus_stream_logical(StreamConvert *convert, isize parent, isize first
     if (node.type != MM_NODE_TEXT) return convert->failed = 1, 0;
     if (node.level == MM_JOIN_SPACE && !bytes_byte(out, ' ')) return convert->failed = 1, 0;
     if (node.level == MM_JOIN_NL && !bytes_byte(out, '\n')) return convert->failed = 1, 0;
-    String text = maus_text(doc, child);
+    String text = node_text(doc, child);
     if (!bytes_write(out, text.data, (size_t)text.len)) return convert->failed = 1, 0;
   }
   return 1;
-}
-
-// Inside a list item, inline content needs the paragraph cmark keeps even in a
-// tight list; mausmark, like MD4C, signals tightness by omitting it.
-static int maus_stream_is_block(u8 type) {
-  switch (type) {
-  case MM_NODE_PARAGRAPH: case MM_NODE_HEADING: case MM_NODE_BLOCKQUOTE:
-  case MM_NODE_LIST: case MM_NODE_LIST_ITEM: case MM_NODE_THEMATIC_BREAK:
-  case MM_NODE_CODE_BLOCK: case MM_NODE_HTML_BLOCK: case MM_NODE_CUSTOM:
-  case MM_NODE_REF_DEFS: case MM_NODE_REF_DEF:
-    return 1;
-  default:
-    return 0;
-  }
 }
 
 static int maus_stream_walk(StreamConvert *convert, isize first, isize end, int block_context);
@@ -260,7 +235,9 @@ static int maus_stream_text_run(StreamConvert *convert, isize *at, isize end, in
     if (node.skip != i + 1) break;
     if (node.type != MM_NODE_TEXT) break;
 
-    if (node.level == MM_JOIN_NL) {
+    if (node.level == MM_JOIN_SPACE) {
+      if (!stream_text_append(stream, (const unsigned char *)" ", 1)) return convert->failed = 1, 0;
+    } else if (node.level == MM_JOIN_NL) {
       // A hard break already carries its newline as a LINEBREAK record, so the
       // break the parser left after it is not a second one.
       if (*consume_nl) *consume_nl = 0;
@@ -279,7 +256,7 @@ static int maus_stream_text_run(StreamConvert *convert, isize *at, isize end, in
       MmNode after = doc->nodes[node.skip];
       if (after.skip == node.skip + 1
           && after.type == MM_NODE_TEXT && after.level == MM_JOIN_NL)
-        while (len && data[len - 1] >= '\t' && data[len - 1] <= ' ') len -= 1;
+        while (len && (data[len - 1] == ' ' || (data[len - 1] >= '\t' && data[len - 1] <= '\r'))) len -= 1;
     }
 
     if (len) {
@@ -332,7 +309,7 @@ static int maus_stream_literal_ref(StreamConvert *convert, isize index, LinkData
 static int maus_stream_link(StreamConvert *convert, isize index) {
   MmNode source = convert->doc->nodes[index];
   isize content = 0;
-  LinkData fields = link_fields(convert->doc, index, &content);
+  LinkData fields = node_link(convert->doc, index, &content);
   if (mm_ref_needs_lookup(source.level)) {
     LinkRef *reference = lookup_ref_cm(convert->refs, fields.label);
     if (!reference) return maus_stream_literal_ref(convert, index, fields, content);
@@ -370,7 +347,7 @@ static int maus_stream_leaf_literal(StreamConvert *convert, isize index, StreamK
   const unsigned char *info_data = empty;
   size_t info_len = 0;
   if (kind == STREAM_CODE_BLOCK) {
-    LinkData fields = link_fields(convert->doc, index, &content);
+    LinkData fields = node_link(convert->doc, index, &content);
     // An info string is stored raw, like a link's url and title, so it takes the
     // same semantic pass -- `c &amp; x` is the info `c & x`.
     if (fields.label.len > 0) {
@@ -386,7 +363,7 @@ static int maus_stream_leaf_literal(StreamConvert *convert, isize index, StreamK
   int add_nl = kind == STREAM_HTML_BLOCK;
   if (node.skip == content && !add_nl) {
     // One chunk, or none: the bytes are contiguous in the document already.
-    String text = node.skip == index + 1 ? maus_text(convert->doc, index) : (String){0};
+    String text = node.skip == index + 1 ? node_text(convert->doc, index) : (String){0};
     const unsigned char *data = text.len > 0 ? text.data : empty;
     size_t len = text.len > 0 ? (size_t)text.len : 0;
     int ok = kind == STREAM_CODE_BLOCK
@@ -406,36 +383,6 @@ static int maus_stream_leaf_literal(StreamConvert *convert, isize index, StreamK
              : stream_text(convert->stream, kind, data, literal->len);
   }
   return ok ? 1 : (convert->failed = 1, 0);
-}
-
-// A list item's children, wrapping each inline run in a paragraph.
-static int maus_stream_item(StreamConvert *convert, isize first, isize end) {
-  int consume_nl = 0, paragraph = 0;
-  for (isize index = first; index < end;) {
-    MmNode source = convert->doc->nodes[index];
-    int block = maus_stream_is_block(source.type);
-    if (block && paragraph) {
-      paragraph = 0;
-      if (!stream_close(convert->stream)) return convert->failed = 1, 0;
-    } else if (!block && !paragraph) {
-      paragraph = 1;
-      if (!stream_open(convert->stream, STREAM_PARAGRAPH)) return convert->failed = 1, 0;
-    }
-    if (source.type == MM_NODE_TEXT) {
-      if (!maus_stream_text_run(convert, &index, end, &consume_nl)) return 0;
-      continue;
-    }
-    if (source.type == MM_NODE_HARD_BREAK) {
-      stream_text_trim_trailing_space(convert->stream);
-      if (!stream_leaf(convert->stream, STREAM_LINEBREAK)) return convert->failed = 1, 0;
-      consume_nl = 1;
-    } else if (!maus_stream_one(convert, index, 1)) {
-      return 0;
-    }
-    index = source.skip;
-  }
-  if (paragraph && !stream_close(convert->stream)) return convert->failed = 1, 0;
-  return 1;
 }
 
 static int maus_stream_one(StreamConvert *convert, isize index, int block_context) {
@@ -462,7 +409,7 @@ static int maus_stream_one(StreamConvert *convert, isize index, int block_contex
     // which is the point of storing a slice.
     unsigned start = ordered ? 1u : 0u;
     if (ordered) {
-      String digits = maus_text(convert->doc, index);
+      String digits = node_text(convert->doc, index);
       if (digits.len > 0) {
         start = 0;
         for (isize k = 0; k < digits.len; k += 1) start = start * 10u + (unsigned)(digits.data[k] - '0');
@@ -475,8 +422,8 @@ static int maus_stream_one(StreamConvert *convert, isize index, int block_contex
   }
   case MM_NODE_LIST_ITEM:
     if (!stream_open(convert->stream, STREAM_ITEM)) return convert->failed = 1, 0;
-    if (!maus_stream_item(convert, index + 1, source.skip)) return 0;
-    return stream_close(convert->stream) ? 1 : (convert->failed = 1, 0);
+    children_block = 1;
+    break;
   case MM_NODE_THEMATIC_BREAK:
     return stream_leaf(convert->stream, STREAM_THEMATIC_BREAK) ? 1 : (convert->failed = 1, 0);
   case MM_NODE_EMPH:
@@ -503,7 +450,12 @@ static int maus_stream_one(StreamConvert *convert, isize index, int block_contex
   // an entity together with the chunk after it, so it bypasses the text run's
   // decoder and joins the surrounding text record as it is.
   case MM_NODE_LITERAL_TEXT: {
-    String text = maus_text(convert->doc, index);
+    // Flattened image alt retains the join of the original code-span chunk.
+    if (source.level == MM_JOIN_SPACE && !stream_text_append(convert->stream, (const unsigned char *)" ", 1))
+      return convert->failed = 1, 0;
+    if (source.level == MM_JOIN_NL && !stream_leaf(convert->stream, STREAM_SOFTBREAK))
+      return convert->failed = 1, 0;
+    String text = node_text(convert->doc, index);
     return stream_text_append(convert->stream, text.data, (size_t)text.len) ? 1 : (convert->failed = 1, 0);
   }
   case MM_NODE_SPAN: return maus_stream_walk(convert, index + 1, source.skip, block_context);
@@ -575,7 +527,7 @@ static StreamResult mausmark_stream_build(const unsigned char *source, size_t le
   double convert_start = phases ? monotonic_seconds() : 0;
   StreamConvert convert = {.stream = &result.stream, .doc = doc, .refs = collect_refs(doc, doc->arena)};
   if (!stream_open(&result.stream, STREAM_DOCUMENT) ||
-      !maus_stream_walk(&convert, 1, doc->nodes[0].skip, 1) || !stream_close(&result.stream) || convert.failed) {
+      !maus_stream_walk(&convert, 1, doc->nodes[0].skip, 1) || !stream_close(&result.stream) || convert.failed || doc->arena->oom) {
     result.error = 1;
   }
   if (phases) phases->conversion_seconds += monotonic_seconds() - convert_start;
@@ -583,7 +535,6 @@ static StreamResult mausmark_stream_build(const unsigned char *source, size_t le
   free(convert.title.data);
   free(convert.info.data);
   free(convert.literal.data);
-  free(convert.logical.data);
   return result;
 }
 

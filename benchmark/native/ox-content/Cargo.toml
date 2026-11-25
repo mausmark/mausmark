@@ -6,9 +6,9 @@ rust-version = "1.95"
 publish = false
 
 [dependencies]
-ox_content_parser = "=3.4.0"
-ox_content_ast = "=3.4.0"
-ox_content_allocator = "=3.4.0"
+ox_content_parser = "=3.9.0"
+ox_content_ast = "=3.9.0"
+ox_content_allocator = "=3.9.0"
 
 [profile.release]
 opt-level = 3
