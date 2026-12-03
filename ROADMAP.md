@@ -116,6 +116,10 @@ sets. Do not treat the initial subset as full support for either dialect.
 Consider multiline cells, merged cells, captions, alternative authoring
 syntax, and richer consumer examples only with an explicit use case.
 
+-   [ ] A table cannot interrupt a paragraph: `para` / `| a |` / `| - |`
+    stays one paragraph. GFM (cmark-gfm) is believed to take the
+    paragraph's last line as the header; confirm before deciding.
+
 ## 3. Explore formatting and linting through real workflows
 
 Use the freeCodeCamp findings and subsequent migrations to establish
@@ -169,6 +173,52 @@ bounded implementation scope, or the candidate is deferred with a reason.
 3.  Validate the table subset against real examples from the selected
     corpus and prioritize any demonstrated gaps.
 4.  Attempt the migration and prioritize implementation from its findings.
+
+## Open dialect decisions
+
+-   [ ] **Default-dialect paragraph interruption versus Markdown.pl
+    1.0.2b7.** Measured 2026-11-27. Markdown.pl treats root paragraphs and
+    blockquote paragraphs alike; mausmark does not, and each side matches
+    Markdown.pl in different places:
+
+    | Input | Markdown.pl | mausmark |
+    | ----- | ----------- | -------- |
+    | `a` / `***`, `a` / `# h`, `a` / `b` / `===` at root | paragraph, then rule / heading | one paragraph |
+    | same inside `>` | paragraph, then rule / heading | matches Markdown.pl |
+    | `a` / `2. b` at root | one paragraph | matches Markdown.pl |
+    | `> a` / `> 2. b` | one paragraph | paragraph, then list |
+    | `a` / `[x]: /u` at root | definition stripped, even mid-paragraph | paragraph text |
+    | `> a` / `> [x]: /u` | paragraph text (definitions are stripped from root text only) | definition |
+    | `- a` / `  ***` | list ends, rule after it | rule inside the item |
+    | `- a` / `  # h` | item text | heading inside the item |
+
+    The root-paragraph comment in `parse_doc` calls the root behaviour
+    Markdown.pl's; it is not. Questions: (1) should root paragraphs yield to
+    headings, rules and setext underlines as Markdown.pl's do (needs a
+    corpus diff first, as it changes real output); (2) should a container
+    paragraph stop starting lists on `2.` (a container fix toward
+    Markdown.pl); (3) definitions: follow Markdown.pl (root only,
+    mid-paragraph allowed) or keep the current rule. Markdown.pl's
+    list-item results look like its own bugs, not intent. CommonMark
+    already follows cmark here.
+
+## Web demo renderer
+
+`web/renderer.js` is the demo's own renderer, not the shipped API. Bring it
+to parity when the demo work starts (found in the 2026-11 review):
+
+-   [ ] Output differs from the C renderer: no `<ol start>`, no
+    `language-x` class, no percent-encoding of destinations, lenient entity
+    decoding (`&copy x` shows ©), backslash escapes stripped from unresolved
+    full labels in every dialect, and a `dialect` argument that is accepted
+    but ignored.
+-   [ ] CUSTOM blocks may get the wrong final newline; probably fixed by the
+    CRLF work, unverified in a browser.
+-   [ ] Robustness: arena-size arithmetic wraps above ~16 MiB of input, a
+    failed `memory.grow` is not caught, and the next `parse()` silently
+    invalidates the previously returned document.
+-   [ ] Payload/aux decoding is hand-copied from `parser.h`; generate it
+    with the codegen like `js/core.ts` will be.
 
 ## Future research
 

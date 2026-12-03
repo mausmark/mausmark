@@ -33,13 +33,18 @@ const heapBase = ex.__heap_base.value;
 const enc = new TextEncoder();
 const dec = new TextDecoder('utf-8', {ignoreBOM: true});
 const align = n => (n + 15) & ~15;
+const maxArena = 512 * 1024 * 1024;
+function ensureMemory(needed) {
+  const have = ex.memory.buffer.byteLength;
+  if (needed > have) ex.memory.grow(Math.ceil((needed - have) / 65536));
+}
 
 // The ABI vocabulary is generated from the C definitions by build.sh codegen.
 // A link's parts are the leading children of its LINK / IMAGE / REF_DEF node, so
 // every walk that wants content children starts past them (d.fieldsEnd).
 const isField = t => t === T.URL || t === T.TITLE || t === T.LABEL;
 const hasBlockRange = t => (t >= T.PARAGRAPH && t <= T.REF_DEF) ||
-  t === T.CUSTOM || t === T.TABLE || t === T.TABLE_ROW;
+  t === T.CUSTOM || t === T.TABLE || t === T.TABLE_ROW || t === T.TABLE_CELL;
 
 // Parse `md` and return accessors over the flat AST, or null on failure.
 //
@@ -52,15 +57,17 @@ function parse(md, referenceMatching = 'markdown', dialect = 0) {
   const bytes = enc.encode(md);
   const inLen = bytes.length;
   const inPtr = align(heapBase);
-  const pSize = Math.max(inLen * 128 + 65536, 64 * 1024 * 1024); // parse arena
+  if (inLen > 64 * 1024 * 1024) return null;
+  let pSize = Math.min(maxArena, Math.max(65536, inLen * 8 + 4096));
   const pPtr = align(inPtr + inLen);
-  const needed = pPtr + pSize;
-  const have = ex.memory.buffer.byteLength;
-  if (needed > have) ex.memory.grow(Math.ceil((needed - have) / 65536));
-
+  ensureMemory(pPtr + pSize);
   new Uint8Array(ex.memory.buffer, inPtr, inLen).set(bytes);
-  const h = ex.mm_parse_dom(inPtr, inLen, pPtr, pSize, dialect);
-  if (h < 0) return null;
+  let h;
+  while ((h = ex.mm_parse_dom(inPtr, inLen, pPtr, pSize, dialect)) < 0) {
+    if (pSize === maxArena) return null;
+    pSize = Math.min(maxArena, pSize * 2);
+    ensureMemory(pPtr + pSize);
+  }
 
   const buf = ex.memory.buffer;
   const hdr = new Int32Array(buf, h, 2);
@@ -82,13 +89,13 @@ function parse(md, referenceMatching = 'markdown', dialect = 0) {
       const off = d.start(i);
       if (d.type(i) !== T.HTML_BLOCK) return off;
       const aux = d.aux(i);
-      return aux < 0 ? 0 : off + (aux & 3);
+      return aux < 0 ? 0 : off + aux;
     },
     len:  i => {
       const type = d.type(i);
       if (type === T.HTML_BLOCK) {
         const aux = d.aux(i);
-        return aux < 0 ? 0 : d.blockEnd(i) - d.off(i) + (aux >> 2) - 1;
+        return aux < 0 ? 0 : d.blockEnd(i) - d.off(i); // off skips the indent
       }
       if (type === T.LIST) return d.aux(i) >>> 2;
       if (hasBlockRange(type)) return 0;
@@ -219,7 +226,14 @@ function children(d, i, parent) {
   for (let j = d.fieldsEnd(i); j < d.skip(i); j = d.skip(j)) {
     const top = stack[stack.length - 1];
     if ((d.type(j) === T.HTML_INLINE || d.type(j) === T.HTML_BLOCK) && d.skip(j) === j + 1) {
-      const raw = d.txt(j);
+      // A tag spanning lines is one chunk per line, later ones led by JOIN_NL.
+      const first = j;
+      let raw = d.txt(j);
+      while (d.type(j) === T.HTML_INLINE && d.skip(j) < d.skip(i) && d.type(d.skip(j)) === T.HTML_INLINE &&
+             d.skip(d.skip(j)) === d.skip(j) + 1 && d.level(d.skip(j)) === Join.NL) {
+        j = d.skip(j);
+        raw += '\n' + d.txt(j);
+      }
       let m;
       if ((m = /^<\/([a-zA-Z][a-zA-Z0-9-]*)\s*>$/.exec(raw))) {
         // Pop only a matching open; a stray close tag is dropped (as innerHTML would).
@@ -232,11 +246,17 @@ function children(d, i, parent) {
         tpl.innerHTML = raw;
         const el = tpl.content.firstElementChild;
         if (el) {
-          el.dataset.nodeIndex = j;
+          el.dataset.nodeIndex = first;
           top.appendChild(el);
           stack.push(el);
           continue;
         }
+      }
+      if (j !== first) {
+        const tpl = document.createElement('template');
+        tpl.innerHTML = raw;
+        top.append(...tpl.content.childNodes);
+        continue;
       }
     }
     build(d, j, top);
@@ -317,7 +337,8 @@ function build(d, i, parent) {
       const pre = document.createElement('pre');
       pre.dataset.nodeIndex = i;
       const code = document.createElement('code');
-      code.appendChild(document.createTextNode(d.skip(i) > i + 1 ? chunkText(d, i) : d.txt(i)));
+      // Lines carry no ending; the last one's is implied.
+      code.appendChild(document.createTextNode(d.skip(i) > d.fieldsEnd(i) ? chunkText(d, i) + '\n' : ''));
       pre.appendChild(code);
       parent.appendChild(pre);
       return;
@@ -380,7 +401,7 @@ function build(d, i, parent) {
     case T.REF_DEF:
       return; // non-visual: definitions produce no output
     case T.CUSTOM:
-      if (d.len(i) > 0) parent.appendChild(document.createTextNode(d.txt(i)));
+      if (d.skip(i) > i + 1) parent.appendChild(document.createTextNode(chunkText(d, i) + '\n'));
       return;
   }
   // Container elements with a wrapping tag.
@@ -533,7 +554,7 @@ function render() {
   buildInput(d, ranges);
   restoreCaret(caret);
   const ms = (performance.now() - t).toFixed(2);
-  if (statEl) statEl.textContent = `${src.length} B · ${d.n} nodes · ${ms} ms`;
+  if (statEl) statEl.textContent = `${d.inLen} B · ${d.n} nodes · ${ms} ms`;
 }
 
 if (inEl && outEl) {

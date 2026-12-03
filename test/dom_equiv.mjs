@@ -58,16 +58,16 @@ function dom(md, dialect = 0, referenceMatching = 'markdown') {
       const off = u32[i * NODE_SIZE / 4 + NodeLayout.OFFSET / 4];
       if (d.type(i) !== T.HTML_BLOCK) return off;
       const aux = d.aux(i);
-      return aux < 0 ? 0 : off + (aux & 3);
+      return aux < 0 ? 0 : off + aux;
     },
     len:  i => {
       const type = d.type(i);
       if (type === T.HTML_BLOCK) {
         const aux = d.aux(i);
-        return aux < 0 ? 0 : u32[i * NODE_SIZE / 4 + NodeLayout.BLOCK_END / 4] - d.off(i) + (aux >> 2) - 1;
+        return aux < 0 ? 0 : u32[i * NODE_SIZE / 4 + NodeLayout.BLOCK_END / 4] - d.off(i); // off skips the indent
       }
       if (type === T.LIST) return d.aux(i) >>> 2;
-      if ((type >= T.PARAGRAPH && type <= T.REF_DEF) || type === T.CUSTOM || type === T.TABLE || type === T.TABLE_ROW) return 0;
+      if ((type >= T.PARAGRAPH && type <= T.REF_DEF) || type === T.CUSTOM || type === T.TABLE || type === T.TABLE_ROW || type === T.TABLE_CELL) return 0;
       return u32[i * NODE_SIZE / 4 + NodeLayout.LENGTH / 4];
     },
   };
@@ -253,7 +253,7 @@ function emit(d, i, out, refs, depth = 0) {
       if (r.titlePresent) out.push('" title="'+esc(r.title,true));
       out.push('" />'); return; }
     case T.THEMATIC_BREAK: blkCr(out, depth); out.push('<hr />'); return;
-    case T.CODE_BLOCK: { const txt = d.skip(i) > i+1 ? chunks(d,i) : d.txt(i);
+    case T.CODE_BLOCK: { const txt = d.skip(i) > d.fieldsEnd(i) ? chunks(d,i) + '\n' : '';
       blkCr(out, depth); // open tag only: the body is verbatim
       out.push('<pre><code>'+escCode(txt)+'</code></pre>'); return; }
     case T.BLOCKQUOTE: blkCr(out, depth);
@@ -276,12 +276,12 @@ function emit(d, i, out, refs, depth = 0) {
       }
       if (blockChild) blkCr(out, depth);
       out.push('</li>'); return; }
-    case T.HTML_INLINE: case T.HTML_BLOCK: { if (d.skip(i) > i+1) for (let j=i+1;j<d.skip(i);j=d.skip(j)) out.push(d.txt(j));
-      else out.push(d.txt(i)); return; }
+    case T.HTML_INLINE: case T.HTML_BLOCK: { if (d.skip(i) > i+1) out.push(chunks(d,i));
+      else out.push(JOIN[d.level(i)] + d.txt(i)); return; }
     case T.HARD_BREAK: out.push('<br />'); return;
     case T.SPAN: kids(out); return;
     case T.BRACE_SPAN: out.push('{'); kids(out); out.push('}'); return;
-    case T.CUSTOM: if (d.len(i) > 0) out.push(d.txt(i)); return;
+    case T.CUSTOM: if (d.skip(i) > i+1) out.push(chunks(d,i) + '\n'); return;
     case T.REF_DEFS: case T.REF_DEF: return; // produce no HTML
   }
 }
@@ -367,8 +367,8 @@ for (const [name, md, want] of [
   // source-backed lines with the container prefix removed (not inline HTML).
   const d = dom('>   <div>\n> foo\n> </div>\n', 1);
   const ok = d && d.type(1) === T.BLOCKQUOTE && d.type(2) === T.HTML_BLOCK &&
-    d.skip(2) === 6 && d.txt(3) === '  <div>\n' &&
-    d.txt(4) === 'foo\n' && d.txt(5) === '</div>';
+    d.skip(2) === 6 && d.txt(3) === '  <div>' && d.level(3) === Join.NONE &&
+    d.txt(4) === 'foo' && d.level(4) === Join.NL && d.txt(5) === '</div>' && d.level(5) === Join.NL;
   if (ok) console.log('cm-container-html-slices: PASS');
   else { fail++; console.log('cm-container-html-slices: FAIL'); }
 }

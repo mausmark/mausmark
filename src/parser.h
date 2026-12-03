@@ -33,7 +33,6 @@ typedef enum {
 // `{...}` constructs exist only in MARKDOWN. Both dialects support pipe
 // tables by default; OR in MM_PARSE_NO_TABLE to disable recognition.
 typedef u32 MmParseMode;
-typedef MmParseMode MmDialect; // Source-compatible name.
 enum {
 #define MM_PARSE_ENTRY(name, value) MM_PARSE_##name = value,
     MM_PARSE_FLAGS(MM_PARSE_ENTRY)
@@ -53,21 +52,12 @@ typedef struct MmDoc MmDoc;
 // Public API
 // =============================================================================
 
-// Parse markdown to HTML.
-// input: the markdown string (not null-terminated)
-// output: pre-allocated output buffer
-// output_len: size of output buffer
-// mode: MM_HTML_FULL or MM_HTML_FRAGMENT, optionally | MM_HTML_COMMONMARK
-// parse_mode: input dialect and optional MM_PARSE_* flags
-// Returns: number of bytes written to output, or -1 on error / truncation.
-isize mm_to_html(String input, char *output, isize output_len, MmHtmlMode mode, MmParseMode parse_mode);
-
 // Parse markdown to the flat AST.
 // input: the markdown string. The document keeps no copy of these bytes and
 //        every text field is an offset into them, so `input` must outlive it.
 //        Length must be 0..INT32_MAX-64; a NULL source is valid only at length 0.
 // arena_buf/arena_size: all memory the parse and any later render will use.
-// parse_mode: same flags as mm_to_html.
+// parse_mode: input dialect and optional MM_PARSE_* flags.
 // Returns: the document, or NULL on error.
 MmDoc *mm_parse(String input, void *arena_buf, isize arena_size, MmParseMode parse_mode);
 
@@ -85,10 +75,15 @@ isize mm_render_html(MmDoc *doc, char *output, isize output_len, MmHtmlMode mode
 // The output is always the MARKDOWN dialect, whichever dialect the input was.
 // Thus what survives depends on the input dialect:
 //
-//   MM_DIALECT_MARKDOWN   -- meaning-preserving. Re-parsing the output as
-//                            MARKDOWN yields a document with the same
-//                            mm_ast_dump, and formatting that again yields the
-//                            same bytes.
+//   MM_DIALECT_MARKDOWN   -- meant to preserve meaning: re-parsing the output
+//                            as MARKDOWN should yield the same mm_ast_dump, and
+//                            formatting that again the same bytes. Not checked
+//                            at runtime; `fmt-check` holds it over the spec
+//                            examples, test/cases and the corpora. Known gaps:
+//                            adversarial generated documents (counted by
+//                            GEN_KNOWN_FORMAT in test/test.c), and an undefined
+//                            label switching between `[x]` and `[x][]`, which
+//                            mm_ast_dump cannot see (TODO in formatter.c).
 //   MM_DIALECT_COMMONMARK -- conversion, and lossy where Markdown has no way to
 //                            say it: a fenced block becomes 4-space indented
 //                            code and its info string is dropped.
@@ -265,7 +260,7 @@ typedef struct {
 
 static inline int mm_has_block_range(u8 type) {
     return (type >= MM_NODE_PARAGRAPH && type <= MM_NODE_REF_DEF) || type == MM_NODE_CUSTOM ||
-           type == MM_NODE_TABLE || type == MM_NODE_TABLE_ROW;
+           type == MM_NODE_TABLE || type == MM_NODE_TABLE_ROW || type == MM_NODE_TABLE_CELL;
 }
 
 // CommonMark ordered-list digits start at the marker itself. The upper aux
@@ -275,12 +270,12 @@ static inline MmSlice mm_node_payload(const MmNode *n) {
         u16 digits = (u16)((u16)n->aux >> 2);
         return (MmSlice){digits ? n->text_off : 0, digits};
     }
-    // HTML leaves: low two bits skip Markdown indentation, upper bits encode
-    // (payload end - syntax end + 1). CRLF can add two bytes; EOF can omit one.
-    // Negative aux marks container HTML with its payload in TEXT children.
+    // HTML leaves: aux (0-3) is the Markdown indentation the payload skips;
+    // the payload ends where the syntax does. Negative aux marks container
+    // HTML with its payload in TEXT children.
     if (n->type == MM_NODE_HTML_BLOCK && n->aux >= 0) {
-        u32 off = n->text_off + ((u32)n->aux & 3);
-        return (MmSlice){off, n->block_end - off + ((u32)n->aux >> 2) - 1};
+        u32 off = n->text_off + (u32)n->aux;
+        return (MmSlice){off, n->block_end - off};
     }
     if (mm_has_block_range(n->type)) return (MmSlice){0};
     return (MmSlice){n->text_off, n->text_len};
@@ -297,7 +292,7 @@ struct MmDoc {
     Arena *arena;                    // parse arena, reused for render scratch
     const u64 *esc_bits;             // HTML escape-candidate bitmap; built lazily
     struct LinkRef *refs;            // reference table; built lazily, cached here
-    int has_refs;                    // >=1 reference definition present
+    int ref_def_count;               // includes nested and duplicate definitions
 };
 
 // Resolve a MmSlice against the document bytes it was carved from. The document

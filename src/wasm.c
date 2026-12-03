@@ -43,7 +43,7 @@ int mm_abi_version(void) {
 __attribute__((export_name("mm_parse_dom")))
 int mm_parse_dom(char *in, int in_len, void *p_arena, int p_size, int dialect) {
     String input = {(u8 *)in, (isize)in_len};
-    MmDoc *doc = mm_parse(input, p_arena, (isize)p_size, (MmDialect)dialect);
+    MmDoc *doc = mm_parse(input, p_arena, (isize)p_size, (MmParseMode)dialect);
     if (!doc) return -1;
     return (int)(isize)doc; // wasm32: pointer == offset into linear memory
 }
@@ -58,7 +58,7 @@ __attribute__((export_name("mm_to_html")))
 int mm_wasm_to_html(char *in, int in_len, void *p_arena, int p_size,
                char *out, int out_len, int mode, int dialect) {
     String input = {(u8 *)in, (isize)in_len};
-    MmDoc *doc = mm_parse(input, p_arena, (isize)p_size, (MmDialect)dialect);
+    MmDoc *doc = mm_parse(input, p_arena, (isize)p_size, (MmParseMode)dialect);
     if (!doc) return -1;
     return (int)mm_render_html(doc, out, (isize)out_len, (MmHtmlMode)mode);
 }

@@ -174,7 +174,16 @@ export function renderToDom(doc, parent) {
                 }
             }
 
-            code.textContent = doc.joinedText(index);
+            // Lines carry no line ending; the last one's is implied.
+            let content = "";
+            let lines = false;
+            for (const child of doc.children(index)) {
+                if (doc.type(child) === NodeType.LABEL) continue;
+                const join = doc.level(child);
+                content += (join === Join.NL ? "\n" : (join === Join.SPACE ? " " : "")) + doc.text(child);
+                lines = true;
+            }
+            code.textContent = lines ? content + "\n" : "";
             const pre = document.createElement("pre");
             pre.appendChild(code);
             into.appendChild(pre);
@@ -260,9 +269,13 @@ export function renderToDom(doc, parent) {
 
         case NodeType.HTML_BLOCK:
         case NodeType.HTML_INLINE:
+            // Other source-backed content stays text; customize as needed. A
+            // tag spanning lines is one chunk per line, later ones led by Join.NL.
+            text((doc.level(index) === Join.NL ? "\n" : "") + doc.joinedText(index), into);
+            return;
         case NodeType.CUSTOM:
-            // Other source-backed content stays text; customize as needed.
-            text(doc.joinedText(index), into);
+            // Lines carry no line ending; the last one's is implied.
+            text(doc.subtreeEnd(index) > index + 1 ? doc.joinedText(index) + "\n" : "", into);
             return;
 
         case NodeType.TEXT:

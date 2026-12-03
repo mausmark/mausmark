@@ -48,8 +48,9 @@ static inline b32 fmt_escapee(u8 c) {
 // Canonical format -- one spelling per element, whatever the source wrote.
 //
 // Output is the Markdown dialect and a function of what the document means
-// (mm_ast_dump), never of how it was spelled: re-parsing it gives the same dump,
-// and formatting that again gives the same bytes. `format` checks both.
+// (mm_ast_dump), never of how it was spelled: re-parsing it should give the same
+// dump, and formatting that again the same bytes. `fmt-check` tests both; the
+// known gaps are listed at mm_render_fmt in parser.h.
 //
 // Content is either canonicalized -- container syntax, and TEXT in paragraphs,
 // headings, emphasis and inline/full link text: escaped, whitespace normalized,
@@ -276,7 +277,9 @@ static void p_close(Para *p) {
 
 // Decoded TEXT. `bang_link`: a link follows, so a final '!' must not become an
 // image opener.
-static void p_text(Para *p, String s, int bang_link) {
+// glued: the next node's output starts with a non-space byte right after s, so
+// a period ending s is not followed by a space.
+static void p_text(Para *p, String s, int bang_link, int glued) {
     for (isize i = 0; i < s.len; i += 1) {
         u8 c = s.data[i];
         if (char_is_space(c)) { p_ws(p); continue; }
@@ -291,9 +294,9 @@ static void p_text(Para *p, String s, int bang_link) {
             p->line_state = char_is_digit(c) ? 2 : 0;
         } else if (p->line_state == 2) {
             if (c == '.') {
-                // The period may end this chunk; the space after it would
-                // then open the next one, so escape either way.
-                if (i + 1 == s.len || char_is_space(s.data[i + 1])) esc = 1;
+                // Decided by the next output byte, not by where this chunk
+                // ends: an escape splits chunks differently on re-parse.
+                if (i + 1 == s.len ? !glued : char_is_space(s.data[i + 1])) esc = 1;
                 p->line_state = 0;
             } else if (!char_is_digit(c)) {
                 p->line_state = 0;
@@ -413,6 +416,19 @@ static int fmt_short_needs_brackets(const MmDoc *doc, isize next, isize end) {
 
 static void p_inlines(const MmDoc *doc, Para *p, isize first, isize end);
 
+// Whether node next's output begins with a non-space byte glued to what precedes
+// it. Wrappers written with p_open (emphasis, bracket links, brace spans) are
+// excluded: whitespace inside the opener is hoisted before it.
+static int fmt_glued(const MmDoc *doc, isize next, isize end) {
+    if (next >= end) return 0;
+    MmNode nd = ND(doc, next);
+    if (nd.type == MM_NODE_TEXT || nd.type == MM_NODE_LITERAL_TEXT) {
+        String s = node_text(doc, next);
+        return nd.level == MM_JOIN_NONE && s.len > 0 && !char_is_space(s.data[0]);
+    }
+    return nd.type == MM_NODE_CODE_SPAN || nd.type == MM_NODE_IMAGE || nd.type == MM_NODE_HTML_INLINE;
+}
+
 static void p_emph(const MmDoc *doc, Para *p, isize j, int strong) {
     p_flush(p);
     u8 d = (p->emph_depth & 1) ? '_' : '*';
@@ -438,7 +454,7 @@ static void p_inline(const MmDoc *doc, Para *p, isize j, isize end) {
         case MM_NODE_TEXT:
         case MM_NODE_LITERAL_TEXT:
             if (nd.level != MM_JOIN_NONE) p_ws(p);
-            p_text(p, node_text(doc, j), next < end && is_bracket_link(ND(doc, next)));
+            p_text(p, node_text(doc, j), next < end && is_bracket_link(ND(doc, next)), fmt_glued(doc, next, end));
             break;
         case MM_NODE_EMPH:
         case MM_NODE_STRONG:
@@ -458,6 +474,11 @@ static void p_inline(const MmDoc *doc, Para *p, isize j, isize end) {
                 buf_byte(b, '>');
                 break;
             }
+            // TODO: collapsed <-> shortcut is meaning-preserving only for a defined
+            // label. Undefined, `[x][]` -> `[x]` and `[x]:` -> `[x][]:` change the
+            // rendered text, and mm_ast_dump (collapsed == shortcut) cannot tell.
+            // Candidate: label lookup in document.c, canonicalize resolved refs only,
+            // dump unresolved ones as literal text.
             if ((nd.level == MM_REF_SHORTCUT || nd.level == MM_REF_COLLAPSED) && ld.label.data) {
                 // The text is the label, matched by its bytes: send it verbatim.
                 int brackets = str_find_char(ld.label, '[') >= 0 || str_find_char(ld.label, ']') >= 0
@@ -515,6 +536,7 @@ static void p_inline(const MmDoc *doc, Para *p, isize j, isize end) {
             break;
         case MM_NODE_HTML_INLINE:
             p_atom(p);
+            if (nd.level == MM_JOIN_NL) buf_byte(b, '\n');
             if (nd.skip == j + 1) buf_write(b, node_text(doc, j));
             else {
                 for (isize c = j + 1; c < nd.skip; c = ND(doc, c).skip) {
@@ -659,7 +681,9 @@ static int fmt_build(Fmt *f, Para *p, isize first, isize end, int line_state) {
 
 // A leaf block's content as one logical run: its chunk children with their
 // join bytes, or its own slice. Off the arena tail; the caller rewinds.
-static String fmt_logical(Fmt *f, isize i, isize first) {
+// `lines`: code and custom blocks, whose lines carry no endings; the last
+// line's is implied and spelled out here.
+static String fmt_logical(Fmt *f, isize i, isize first, int lines) {
     const MmDoc *doc = f->doc;
     if (ND(doc, i).skip == i + 1) return node_text(doc, i);
     isize size = 0;
@@ -670,6 +694,7 @@ static String fmt_logical(Fmt *f, isize i, isize first) {
     if (!mem) { f->out->overflow = 1; return (String){0}; }
     Buf b = buf_make(mem, size);
     p_chunks(doc, first, ND(doc, i).skip, &b);
+    if (lines && first < ND(doc, i).skip) buf_byte(&b, '\n');
     return (String){mem, b.len};
 }
 
@@ -933,16 +958,16 @@ static void fmt_block(Fmt *f, isize i, String first, String cont, int ldepth) {
             // input), which Markdown cannot say and is dropped.
             isize content = i + 1;
             node_link(doc, i, &content);
-            fmt_lines(out, fmt_logical(f, i, content), first, cont, S("    "));
+            fmt_lines(out, fmt_logical(f, i, content, 1), first, cont, S("    "));
             break;
         }
         case MM_NODE_HTML_BLOCK:
-            fmt_lines(out, fmt_logical(f, i, i + 1), first, cont, S(""));
+            fmt_lines(out, fmt_logical(f, i, i + 1, 0), first, cont, S(""));
             break;
         case MM_NODE_CUSTOM: {
             buf_write(out, first);
             buf_byte(out, '{');
-            String s = fmt_logical(f, i, i + 1);
+            String s = fmt_logical(f, i, i + 1, 1);
             if (s.len) {
                 buf_byte(out, '\n');
                 fmt_lines(out, s, cont, cont, S(""));
@@ -1032,9 +1057,20 @@ isize mm_render_fmt(MmDoc *doc, char *output, isize output_len) {
     Arena *a = doc->arena;
     u8 *scratch_mark = a->end;
 
-    isize t = 0, n = 0;
+    Fmt f = {doc, &b, a};
+    isize n = doc->ref_def_count;
+    if (!n) {
+        KIDS(doc, 0, c) {
+            if (c != 1) buf_write(&b, S("\n\n"));
+            fmt_block(&f, c, S(""), S(""), 0);
+            if (a->oom || b.overflow) goto fmt_done;
+        }
+        if (ND(doc, 0).skip > 1) buf_byte(&b, '\n');
+        goto fmt_done;
+    }
+
+    isize t = 0;
     KIDS(doc, 0, c) t += 1;
-    for (isize i = 0; i < doc->node_count; i += 1) n += doc->nodes[i].type == MM_NODE_REF_DEF;
     isize *tstart = arena_alloc_tail_array_nozero(a, t + 1, sizeof(isize));
     LinkData *ld = arena_alloc_tail_array_nozero(a, n + 1, sizeof(LinkData));
     isize *dnode = arena_alloc_tail_array_nozero(a, n + 1, sizeof(isize));
@@ -1069,8 +1105,7 @@ isize mm_render_fmt(MmDoc *doc, char *output, isize output_len) {
     // First reference per winner, in document order.
     for (isize i = 0; i < doc->node_count && n > 0; i += 1) {
         MmNode nd = doc->nodes[i];
-        int ref = (nd.type == MM_NODE_LINK && mm_ref_needs_lookup(nd.level))
-               || (nd.type == MM_NODE_IMAGE && nd.level != MM_REF_INLINE);
+        int ref = (nd.type == MM_NODE_LINK || nd.type == MM_NODE_IMAGE) && mm_ref_needs_lookup(nd.level);
         if (!ref) continue;
         String label = node_link(doc, i, NULL).label;
         if (a->oom) goto fmt_done;
@@ -1105,7 +1140,6 @@ isize mm_render_fmt(MmDoc *doc, char *output, isize output_len) {
     for (isize k = 0; k < n; k += 1) order[k] = k;
     mm_sort_idx(order, tmp, n, def_place_cmp, &plan);
 
-    Fmt f = {doc, &b, a};
     isize next = 0;
     int wrote = 0;
     for (isize top = -1; top < t; top += 1) {

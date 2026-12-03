@@ -18,10 +18,10 @@ Browser bundlers must emit the package-relative `.wasm` asset.
 ## Usage
 
     import {createParser, NodeType} from "mausmark";
-
+    
     const parser = await createParser();
     const doc = parser.parse("# Hello\n\nThis is **Mausmark**.");
-
+    
     for (let i = 0; i < doc.nodeCount; i++) {
         if (doc.type(i) === NodeType.HEADING) {
             console.log(doc.joinedText(i)); // "Hello"
@@ -68,7 +68,8 @@ numeric values.
     breaks. For nested markup, walk the children instead.
 -   `blockRange(index)` gives the source range of the whole block,
     including its Markdown syntax. The end is exclusive. Nodes without a
-    block range return `undefined`.
+    block range return `undefined`. Table cell ranges exclude delimiter
+    pipes and surrounding whitespace but include inline Markdown syntax.
 -   `link(index)` returns the raw URL, title, label, and reference style
     for a link, image, or reference definition.
 -   `level(index)` carries type-specific values such as heading depth,

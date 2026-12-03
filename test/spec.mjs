@@ -140,6 +140,10 @@ const MODES = ['markdown', 'render', 'cm'];
 // a report built from norm failures misattributes the spread between them (6
 // examples at the 443/449 baseline, all in HTML blocks and Code spans).
 const stats = {};       // mode -> {exact, norm, crashes, failExact:[], failNorm:[]}
+// Line endings: CRLF and bare CR inputs must render exactly like LF, whatever
+// the conformance verdict on the LF run.
+const EOLS = { crlf: '\r\n', cr: '\r' };
+const eolFail = {};     // `${mode}.${eol}` -> [example numbers]
 for (const mode of MODES) {
   const got = await pool(examples, 16, e => run(mode, e.markdown));
   const s = { exact: 0, norm: 0, crashes: 0, failExact: [], failNorm: [] };
@@ -150,6 +154,13 @@ for (const mode of MODES) {
     if (exact) s.exact += 1; else s.failExact.push(e);
     if (normOk) s.norm += 1; else s.failNorm.push(e);
   });
+  for (const [eol, sep] of Object.entries(EOLS)) {
+    const alt = await pool(examples, 16, e => run(mode, e.markdown.replaceAll('\n', sep)));
+    eolFail[`${mode}.${eol}`] = examples.filter((e, i) => {
+      if (alt[i].crashed) s.crashes += 1;
+      return alt[i].out !== got[i].out;
+    }).map(e => e.example);
+  }
   stats[mode] = s;
 }
 
@@ -173,6 +184,12 @@ for (const mode of MODES) {
   process.stdout.write(`    ${LABEL[mode].padEnd(27)}`);
   process.stdout.write(`${pad(`${s.exact} (${pct(s.exact)})`, 13)}${pad(`${s.norm} (${pct(s.norm)})`, 13)}`);
   process.stdout.write(`${pad(s.crashes, 9)}\n`);
+}
+process.stdout.write('\n');
+process.stdout.write(`    line endings differing from LF:\n`);
+for (const [key, nums] of Object.entries(eolFail)) {
+  process.stdout.write(`      ${key.padEnd(14)}${pad(nums.length, 4)}`);
+  process.stdout.write(showFailures && nums.length ? `  ${nums.join(' ')}\n` : '\n');
 }
 process.stdout.write('\n');
 
@@ -234,6 +251,12 @@ for (const [key, want] of Object.entries(BASELINE)) {
     regressed = true;
   } else if (got > want) {
     process.stdout.write(`\n    improved ${key}: ${got} > ${want} — raise the baseline in test/spec.mjs\n`);
+  }
+}
+for (const [key, nums] of Object.entries(eolFail)) {
+  if (nums.length) {
+    process.stdout.write(`\n    REGRESSION ${key}: ${nums.length} examples differ from LF (baseline 0)\n`);
+    regressed = true;
   }
 }
 for (const mode of MODES) {

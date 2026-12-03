@@ -1,22 +1,46 @@
-# Mausmark v0.6.0
+# v0.7.0
 
-- `blockRange(index)` returns the complete syntax of supported blocks, including
-  lists and list items, as a half-open UTF-8 byte range. `text(list)` still
-  returns the CommonMark starting digits, including leading zeroes.
-- Migration for table renderers: walk `children(cell)` for both plain and rich
-  cells. `text(cell)` is now empty; plain text lives in a `TEXT` child.
-- Contiguous text and metadata no longer split at 65,535 bytes. Line joins and
-  discontinuous fields still use chunks.
-- WASM ABI is **8**. Deploy the JS bindings and WASM together. Records remain
-  16 bytes; the last word is now a 32-bit payload length or exclusive block end.
-- Fixed indented CommonMark HTML block termination and CRLF handling for list
-  markers, fences, setext headings, table delimiters and Markdown custom blocks.
+-   `blockRange(cell)` now covers the trimmed cell syntax, excluding
+    delimiter pipes. An empty cell has a zero-length range.
+-   CRLF and bare CR are parsed like LF. Source ranges still address the
+    original UTF-8 bytes.
+-   Renderer migration: code and custom block lines no longer include
+    their line endings. Join their content chunks and append a final
+    newline if there was at least one content line. Multiline HTML
+    blocks may now have empty `text(index)`; use `joinedText(index)`.
+    Multiline inline HTML uses sibling chunks with `Join.NL` on
+    continuation lines.
+-   WASM ABI is 9 now. Deploy the matching JS bindings and WASM
+    together.
+-   Native C callers: use `MmParseMode` in place of `MmDialect`, and
+    `mm_parse` followed by `mm_render_html` in place of the native
+    `mm_to_html` helper.
+-   The CLI `format` command no longer reparses its output to check for
+    changes in meaning or formatting stability before emitting it.
 
-# Mausmark v0.5.1
+# v0.6.0
+
+-   `blockRange(index)` returns the complete syntax of supported blocks,
+    including lists and list items, as a half-open UTF-8 byte range.
+    `text(list)` still returns the CommonMark starting digits, including
+    leading zeroes.
+-   Migration for table renderers: walk `children(cell)` for both plain
+    and rich cells. `text(cell)` is now empty; plain text lives in a
+    `TEXT` child.
+-   Contiguous text and metadata no longer split at 65,535 bytes. Line
+    joins and discontinuous fields still use chunks.
+-   WASM ABI is **8**. Deploy the JS bindings and WASM together. Records
+    remain 16 bytes; the last word is now a 32-bit payload length or
+    exclusive block end.
+-   Fixed indented CommonMark HTML block termination and CRLF handling
+    for list markers, fences, setext headings, table delimiters and
+    Markdown custom blocks.
+
+# v0.5.1
 
 -   Faster parsing of tab-indented CommonMark input.
 
-# Mausmark v0.5.0
+# v0.5.0
 
 -   Both dialects now recognize pipe tables. Custom renderers can handle
     `TABLE`, `TABLE_ROW` and `TABLE_CELL`; header cells carry column
@@ -43,7 +67,7 @@
     `--cm --no-table` in the CLI. Existing `Dialect` constants still
     work.
 
-# Mausmark v0.4.1
+# v0.4.1
 
 -   Simplified the DOM renderer example and fixed rendering of email
     autolinks and literal-text line joins.
@@ -54,7 +78,7 @@
     tooling.
 -   Package exports and WASM ABI remain unchanged.
 
-# Mausmark v0.4.0
+# v0.4.0
 
 -   Image descriptions are alt text, not inline formatting. CommonMark
     keeps the text between the markup (`![a *b*](/i)` → `a b`); Markdown

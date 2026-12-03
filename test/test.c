@@ -25,7 +25,7 @@ static b32 out_eq(const char *out, isize len, const char *expected) {
 // Test driver: parse + render. The core renderer returns a length and does NOT
 // terminate; a NUL is written here (scaffolding) only so the failure-path
 // diagnostics can print the buffer with eprint_cstr. Comparisons use out_eq.
-isize mm_to_html(String input, char *output, isize output_len, MmHtmlMode mode, MmDialect dialect) {
+isize mm_to_html(String input, char *output, isize output_len, MmHtmlMode mode, MmParseMode dialect) {
     isize floor_size = (isize)64 * 1024 * 1024;
     isize arena_size = input.len * 128 + (64 * 1024);
     if (arena_size < floor_size) arena_size = floor_size;
@@ -319,7 +319,7 @@ TEST(parse_invalid_source_arguments) {
 TEST(arena_head_is_nodes_only) {
     static char arena_buf[1 << 22];
     String input = S(
-        "# h\n\n"
+        "# h\r\n\n"
         "para with *emph* and `code` and [a](/u \"t\") and ![alt](/i)\n\n"
         "> quote\n> - item one\n>   - nested\n\n"
         "    indented code\n\n"
@@ -335,7 +335,10 @@ TEST(arena_head_is_nodes_only) {
     ASSERT(head % (isize)sizeof(MmNode) == 0);
     // 1:1 conversion, so the head's node count is exactly the document's.
     ASSERT(head / (isize)sizeof(MmNode) == doc->node_count);
-    ASSERT(a->end < a->base + a->size); // the tail really is in use
+    // The normalized input, EOL map, scan bitmaps and segments are dead.
+    // Only the header and the tail allocator's alignment padding remain.
+    isize tail = a->base + a->size - a->end;
+    ASSERT(tail >= (isize)sizeof(MmDoc) && tail < (isize)sizeof(MmDoc) + 16);
     return 0;
 }
 
@@ -697,15 +700,18 @@ TEST(html_inline_continuation_indent) {
     ASSERT(doc->node_count >= 3);
     ASSERT(doc->nodes[1].type == MM_NODE_PARAGRAPH);
 
+    // The tag spans lines: one content-only chunk per line, joined by MM_JOIN_NL.
+    static const char *lines[] = {"<img", "\twidth = 500", "  />"};
     int img_spans = 0;
     for (isize i = 2; i < doc->nodes[1].skip; i = doc->nodes[i].skip) {
-        if (doc->nodes[i].type != MM_NODE_HTML_INLINE) continue;
-        String text = mm_slice_text(doc->base, doc->len,
-                                     (MmSlice){doc->nodes[i].text_off, doc->nodes[i].text_len});
-        if (str_starts_with(text, S("<img"))) {
-            img_spans += 1;
-            ASSERT(str_eq(text, S("<img\n\twidth = 500\n  />")));
+        if (doc->nodes[i].type != MM_NODE_HTML_INLINE || !str_eq(node_text(doc, i), S("<img"))) continue;
+        img_spans += 1;
+        for (int k = 0; k < 3; k += 1, i = doc->nodes[i].skip) {
+            ASSERT(doc->nodes[i].type == MM_NODE_HTML_INLINE);
+            ASSERT(doc->nodes[i].level == (k ? MM_JOIN_NL : MM_JOIN_NONE));
+            ASSERT(str_eq(node_text(doc, i), str_from_cstr(lines[k])));
         }
+        break;
     }
     ASSERT(img_spans == 1);
     return 0;
@@ -720,11 +726,13 @@ TEST(html_table_block) {
 
     MmDoc *doc = mm_parse(input, arena_buf, (isize)sizeof(arena_buf), MM_DIALECT_MARKDOWN);
     ASSERT(doc != NULL);
-    ASSERT(doc->node_count == 2);
-    ASSERT(doc->nodes[1].type == MM_NODE_HTML_BLOCK && doc->nodes[1].skip == 2);
-    ASSERT(str_eq(mm_slice_text(doc->base, doc->len,
-                                 mm_node_payload(&doc->nodes[1])),
-                  input));
+    // A multi-line block holds its lines as content-only chunks.
+    ASSERT(doc->node_count == 5);
+    ASSERT(doc->nodes[1].type == MM_NODE_HTML_BLOCK && doc->nodes[1].skip == 5);
+    ASSERT(mm_node_payload(&doc->nodes[1]).len == 0);
+    ASSERT(str_eq(node_text(doc, 2), S("<table>")) && doc->nodes[2].level == MM_JOIN_NONE);
+    ASSERT(str_eq(node_text(doc, 3), S("<tr><td>x</td></tr>")) && doc->nodes[3].level == MM_JOIN_NL);
+    ASSERT(str_eq(node_text(doc, 4), S("</table>")) && doc->nodes[4].level == MM_JOIN_NL);
     if (check_both(S("before\n\n<table>\n<tr><td>x</td></tr>\n</table>\n\nafter"),
                    "<p>before</p>\n\n<table>\n<tr><td>x</td></tr>\n</table>\n\n<p>after</p>")) return 1;
     return 0;
@@ -1235,7 +1243,7 @@ TEST(consecutive_quoted_definitions) {
     ASSERT(doc != NULL);
     int defs = 0;
     for (isize i = 0; i < doc->node_count; i++) defs += doc->nodes[i].type == MM_NODE_REF_DEF;
-    ASSERT(defs == DEFS);
+    ASSERT(defs == DEFS && doc->ref_def_count == defs);
     return 0;
 }
 
@@ -1364,6 +1372,24 @@ TEST(format_and_dump_failure_scopes_preserve_caches) {
     return 0;
 }
 
+// Every too-small buffer, NULL included, fails cleanly: after an overflow the
+// whitespace-hoisting path must not index before the buffer's start.
+TEST(dump_too_small_buffer_fails_cleanly) {
+    static u8 arena[1 << 16];
+    static char full[1024], small[1024];
+    const char *inputs[] = {"a *b* [ c](/u) **d**\n", "x _ y_\n"};
+    for (isize k = 0; k < 2; k += 1) {
+        MmDoc *doc = mm_parse(str_from_cstr(inputs[k]), arena, sizeof(arena), MM_DIALECT_MARKDOWN);
+        ASSERT(doc != NULL);
+        isize len = mm_ast_dump(doc, full, sizeof(full));
+        ASSERT(len > 0);
+        ASSERT(mm_ast_dump(doc, NULL, 0) == -1);
+        for (isize cap = 0; cap < len; cap += 1) ASSERT(mm_ast_dump(doc, small, cap) == -1);
+        ASSERT(mm_ast_dump(doc, small, len) == len);
+    }
+    return 0;
+}
+
 TEST(dump_without_definitions_needs_no_sorting_scratch) {
     u8 arena[4096];
     char one[256], two[256];
@@ -1428,7 +1454,7 @@ TEST(deep_emphasis_nesting) { // "*a"*10k + "*": no per-level recursion
 // =============================================================================
 
 // The Markdown dialect, which is what almost every test here pins.
-static int check_dialect(const char *in, const char *expected, MmDialect dialect) {
+static int check_dialect(const char *in, const char *expected, MmParseMode dialect) {
     char output[4096];
     String input = str_from_cstr(in);
     isize len = mm_to_html(input, output, sizeof(output), MM_HTML_FRAGMENT, dialect);
@@ -1619,7 +1645,7 @@ TEST(root_plain_dispatch_transitions) {
     for (int dialect = MM_DIALECT_MARKDOWN; dialect <= MM_DIALECT_COMMONMARK; dialect += 1) {
         for (isize c = 0; c < countof(cases); c += 1) {
             if (cases[c].cm_only && dialect != MM_DIALECT_COMMONMARK) continue;
-            MmDoc *doc = mm_parse(str_from_cstr(cases[c].source), arena, sizeof arena, (MmDialect)dialect);
+            MmDoc *doc = mm_parse(str_from_cstr(cases[c].source), arena, sizeof arena, (MmParseMode)dialect);
             ASSERT(doc != NULL);
             ASSERT(doc->node_count > 1);
             ASSERT(doc->nodes[1].type == cases[c].first);
@@ -2531,6 +2557,15 @@ static int check_roundtrip(const char *in) {
     return 0;
 }
 
+// A period after line-start digits is escaped by what follows it in the output,
+// not by where its chunk ends: "1.*" re-parses as chunks "1." and "*".
+TEST(fmt_period_after_digits_is_stable) {
+    const char *cases[] = {"1.*\n", "1.* x\n", "1.*a*\n", "1.\n", "12.`c`\n", "a\n1.\\*b\n"};
+    for (isize i = 0; i < (isize)(sizeof cases / sizeof *cases); i += 1)
+        if (check_roundtrip(cases[i])) return 1;
+    return check_fmt("1.*\n", "1.\\*\n");
+}
+
 TEST(fmt_pipe_table_alignment_and_unicode_width) {
     if (check_fmt("x | y\n---: | ---:\n~287 | ~4.2\n33.6 | 1.66\nn/a | 0.49\n",
                   "|      x |     y |\n"
@@ -2885,7 +2920,7 @@ TEST(p7_ref_fields_source_backed) {
     static const char explicit_ref[] = "[foo *bar [baz][ref]*][ref]\n\n[ref]: /uri\n";
     char arena[65536];
     for (int dialect = MM_DIALECT_MARKDOWN; dialect <= MM_DIALECT_COMMONMARK; dialect += 1) {
-        MmDoc *doc = mm_parse(str_from_cstr(nested), arena, sizeof arena, (MmDialect)dialect);
+        MmDoc *doc = mm_parse(str_from_cstr(nested), arena, sizeof arena, (MmParseMode)dialect);
         ASSERT(doc != NULL);
         isize link = 0;
         while (link < doc->node_count && doc->nodes[link].type != MM_NODE_LINK) link += 1;
@@ -2895,7 +2930,7 @@ TEST(p7_ref_fields_source_backed) {
         ASSERT(doc->base + label->text_off == (const u8 *)nested + 2);
         ASSERT(str_eq((String){(u8 *)doc->base + label->text_off, label->text_len}, S("*foo* bar")));
 
-        doc = mm_parse(str_from_cstr(explicit_ref), arena, sizeof arena, (MmDialect)dialect);
+        doc = mm_parse(str_from_cstr(explicit_ref), arena, sizeof arena, (MmParseMode)dialect);
         ASSERT(doc != NULL);
         link = 0;
         while (link < doc->node_count && doc->nodes[link].type != MM_NODE_LINK) link += 1;
@@ -3281,9 +3316,9 @@ TEST(html_block_cm_container_source_slices) {
     ASSERT(doc && doc->nodes[1].type == MM_NODE_BLOCKQUOTE);
     ASSERT(doc->nodes[2].type == MM_NODE_HTML_BLOCK && doc->nodes[2].skip == 6);
     ASSERT(mm_node_payload(&doc->nodes[2]).len == 0);
-    ASSERT(str_eq(node_text(doc, 3), S("  <div>\n")));
-    ASSERT(str_eq(node_text(doc, 4), S("foo\n")));
-    ASSERT(str_eq(node_text(doc, 5), S("</div>")));
+    ASSERT(str_eq(node_text(doc, 3), S("  <div>")) && doc->nodes[3].level == MM_JOIN_NONE);
+    ASSERT(str_eq(node_text(doc, 4), S("foo")) && doc->nodes[4].level == MM_JOIN_NL);
+    ASSERT(str_eq(node_text(doc, 5), S("</div>")) && doc->nodes[5].level == MM_JOIN_NL);
     return 0;
 }
 
@@ -3297,7 +3332,7 @@ TEST(html_block_cm_container_long_line) {
     String in = {(u8 *)input, prefix.len + 65535 + 10 + suffix.len};
     MmDoc *doc = mm_parse(in, arena_buf, (isize)sizeof(arena_buf), MM_DIALECT_COMMONMARK);
     ASSERT(doc && doc->nodes[2].type == MM_NODE_HTML_BLOCK);
-    ASSERT(doc->nodes[3].type == MM_NODE_TEXT && doc->nodes[3].text_len == 6);
+    ASSERT(doc->nodes[3].type == MM_NODE_TEXT && doc->nodes[3].text_len == 5);
     ASSERT(doc->nodes[4].text_len == 65535 + 10);
     ASSERT(doc->nodes[2].skip == 5);
     isize len = mm_render_html(doc, output, (isize)sizeof(output),
@@ -3489,7 +3524,7 @@ TEST(inline_segment_source_mapping) {
             ASSERT(p_doc(&parser, (String){0}).data == NULL);
             for (isize end = start; end <= total; end += 1) {
                 SegMapCheck check = {0};
-                seg_visit_runs(segs, 4, start, end, seg_map_check_cb, &check);
+                seg_visit_runs(&parser, start, end, seg_map_check_cb, &check);
                 ASSERT(check.count == end - start && !check.unmerged);
                 for (isize i = 0; i < check.count; i += 1)
                     ASSERT(check.offsets[i] == expected[start + i]);
@@ -3526,6 +3561,21 @@ TEST(copied_inline_empty_field_coordinates) {
         }
     }
     ASSERT(urls == 0 && titles == 1); // empty URLs have no field node
+    return 0;
+}
+
+TEST(sparse_inline_tokens_in_small_arena) {
+    static u8 source[65536], arena[sizeof(source) * 8];
+    String escapes = S("\\&\\&");
+    for (isize i = 0; i < (isize)sizeof(source); i++) source[i] = 'x';
+    mem_copy(source + sizeof(source) - escapes.len, escapes.data, escapes.len);
+    MmDoc *doc = mm_parse((String){source, sizeof(source)}, arena, sizeof(arena), MM_DIALECT_COMMONMARK);
+    ASSERT(doc != NULL && skip_check(doc, 0));
+    ASSERT(doc->node_count == 5 && doc->nodes[2].text_len == sizeof(source) - 4);
+    for (int i = 3; i <= 4; i++) {
+        ASSERT(doc->nodes[i].type == MM_NODE_LITERAL_TEXT && doc->nodes[i].text_len == 1);
+        ASSERT(source[doc->nodes[i].text_off] == '&');
+    }
     return 0;
 }
 
@@ -3596,8 +3646,8 @@ TEST(contained_reference_probe_scratch_scope) {
             scratch->end = limits[stage < 3 ? stage : 2];
             scratch->oom = stage == 3; // an existing error must survive probing
             CmRefLocated result = {0};
-            int found = scan_ref_def_contained(sources[s], 0, 2, newlines, &quote, 1,
-                                               scratch, &g_cm_rules, &result);
+            int found = scan_ref_def_located(sources[s], 0, 2, newlines, &quote, 1,
+                                             scratch, &g_cm_rules, &result, NULL);
             ASSERT(scratch->ptr == mark);
             ASSERT(scratch->oom == (stage < 2 || stage == 3));
             ASSERT(found == (stage >= 2 && s == 0));
@@ -3621,8 +3671,8 @@ TEST(contained_reference_probe_scratch_scope) {
         scratch->end = mark;
         scratch->oom = 1;
         CmRefLocated result = {0};
-        ASSERT(scan_ref_def_contained(source, 0, 2, newlines, &quote, 1,
-                                      scratch, &g_cm_rules, &result));
+        ASSERT(scan_ref_def_located(source, 0, 2, newlines, &quote, 1,
+                                    scratch, &g_cm_rules, &result, NULL));
         ASSERT(scratch->ptr == mark && scratch->oom);
         ASSERT(result.id.start == 3 && result.id.end == 4);
         ASSERT(result.url.start == 7 && result.url.end == 9);
@@ -3640,12 +3690,12 @@ TEST(contained_reference_probe_scratch_scope) {
         ASSERT(scratch != NULL);
         CmRefCache cache = {0};
         CmRefLocated result = {0};
-        ASSERT(scan_ref_def_contained_cached(source, 0, 2, newlines, &quote, 1,
+        ASSERT(scan_ref_def_located(source, 0, 2, newlines, &quote, 1,
                                              scratch, &g_cm_rules, &result, &cache));
         ASSERT(cache.view && result.end == 12);
         u8 *used = scratch->ptr;
         scratch->end = used;
-        ASSERT(scan_ref_def_contained_cached(source, result.end, 2, newlines, &quote, 1,
+        ASSERT(scan_ref_def_located(source, result.end, 2, newlines, &quote, 1,
                                              scratch, &g_cm_rules, &result, &cache));
         ASSERT(scratch->ptr == used && !scratch->oom);
         ASSERT(result.id.start == 15 && result.id.end == 16);
@@ -3666,7 +3716,7 @@ TEST(inline_scratch_reused_before_reference_probe) {
     buf_write(&input, S("\n>\n> [x]\n"));
     ASSERT(!input.overflow);
     MmDoc *doc = mm_parse((String){(u8 *)source, input.len}, arena, sizeof(arena), MM_DIALECT_COMMONMARK);
-    ASSERT(doc != NULL && doc->has_refs && skip_check(doc, 0));
+    ASSERT(doc != NULL && doc->ref_def_count == 1 && skip_check(doc, 0));
     // Overwrite the scratch quarter: the emitted code/definition/link fields
     // must still be slices of source, not the reclaimed scanner views.
     mem_zero(arena + sizeof(arena) * 3 / 4, sizeof(arena) / 4);
@@ -3704,7 +3754,7 @@ TEST(nested_inline_scratch_lifetime) {
         mem_copy(joined, view.data, view.len);
         leaf_sp(joined, view.len, specials);
         isize count = scan_inline((String){joined, view.len}, 0, view.len, specials,
-                                  outer, 0, g_cm_rules.inline_mask, &g_cm_rules, 0);
+                                  outer, 0, g_cm_rules.inline_mask, &g_cm_rules, 0, 0);
         Token saved[32];
         ASSERT(count <= countof(saved));
         mem_copy(saved, outer, count * (isize)sizeof(Token));
@@ -3787,7 +3837,7 @@ TEST(emphasis_placeholder_promotion) {
 
 TEST(cm_nested_inline_copied_labels) {
     if (check_commonmark("> [![*a\n> b*](/i)](/u)\n",
-        "<blockquote>\n<p><a href=\"/u\"><img src=\"/i\" alt=\"a\nb\" /></a></p>\n</blockquote>\n")) return 1;
+        "<blockquote>\n<p><a href=\"/u\"><img src=\"/i\" alt=\"a b\" /></a></p>\n</blockquote>\n")) return 1;
     return check_commonmark("> [*a\n> b*](/u) and [**c**](/v)\n",
         "<blockquote>\n<p><a href=\"/u\"><em>a\nb</em></a> and <a href=\"/v\"><strong>c</strong></a></p>\n</blockquote>\n");
 }
@@ -3804,7 +3854,7 @@ TEST(cm_reference_definitions_multiline) {
     for (isize c = 0; c < countof(groups); c += 1) {
         u8 arena[65536];
         MmDoc *doc = mm_parse(str_from_cstr(groups[c]), arena, sizeof(arena), MM_DIALECT_COMMONMARK);
-        ASSERT(doc != NULL && doc->has_refs);
+        ASSERT(doc != NULL && doc->ref_def_count == 3);
         ASSERT(skip_check(doc, 0));
         isize group_count = 0, def_count = 0;
         for (isize i = 0; i < doc->node_count; i += 1) {
@@ -3838,6 +3888,94 @@ TEST(cm_reference_definitions_multiline) {
         "<ul>\n<li><a href=\"/url\" title=\"title\">foo</a></li>\n</ul>\n")) return 1;
     return check_commonmark("> [foo]: /url \"a\n> b\"\n>\n> [foo]\n",
         "<blockquote>\n<p><a href=\"/url\" title=\"a\nb\">foo</a></p>\n</blockquote>\n");
+}
+
+// A container paragraph ends where a root one would (cmark output).
+TEST(cm_container_paragraph_interruption) {
+    if (check_commonmark("> a\n> 2. b\n", "<blockquote>\n<p>a\n2. b</p>\n</blockquote>\n")) return 1;
+    if (check_commonmark("> a\n> [x]: /u\n", "<blockquote>\n<p>a\n[x]: /u</p>\n</blockquote>\n")) return 1;
+    if (check_commonmark("- a\n  [x]: /u\n", "<ul>\n<li>a\n[x]: /u</li>\n</ul>\n")) return 1;
+    if (check_commonmark("> a\n> ***\n", "<blockquote>\n<p>a</p>\n<hr />\n</blockquote>\n")) return 1;
+    return check_commonmark("> a\n> ===\n", "<blockquote>\n<h1>a</h1>\n</blockquote>\n");
+}
+
+// A definition's continuation line must be one its paragraph would take, and a
+// lazy line keeps only what follows the prefixes it matched (cmark output).
+TEST(cm_definition_continuation_lines) {
+    if (check_commonmark("[foo]:\n---\n", "<h2>[foo]:</h2>\n")) return 1;
+    if (check_commonmark("[foo]: /u \"t\n# x\"\n", "<p>[foo]: /u &quot;t</p>\n<h1>x&quot;</h1>\n")) return 1;
+    if (check_commonmark("[foo]: /u\n\"t\n# x\"\n\n[foo]\n",
+                         "<p>&quot;t</p>\n<h1>x&quot;</h1>\n<p><a href=\"/u\">foo</a></p>\n")) return 1;
+    if (check_commonmark("> [x]:\n> <div>\n", "<blockquote>\n<p>[x]:</p>\n<div>\n</blockquote>\n")) return 1;
+    if (check_commonmark("> - [a]: /u \"t\n> x\"\n>\n> - [a]\n",
+                         "<blockquote>\n<ul>\n<li></li>\n<li>\n<p><a href=\"/u\" title=\"t\nx\">a</a></p>\n"
+                         "</li>\n</ul>\n</blockquote>\n")) return 1;
+    return check_commonmark("- - [a]: /u \"t\n x\"\n\n[a]\n",
+                            "<ul>\n<li>\n<ul>\n<li></li>\n</ul>\n</li>\n</ul>\n"
+                            "<p><a href=\"/u\" title=\"t\n x\">a</a></p>\n");
+}
+
+// A container prefix before a line's content is a line boundary for emphasis
+// flanking, not punctuation (cmark; Markdown.pl strips the prefix first).
+TEST(emphasis_flanking_at_container_seam) {
+    if (check_commonmark("> _a\n>_ b\n", "<blockquote>\n<p>_a\n_ b</p>\n</blockquote>\n")) return 1;
+    return check_dialect("> _a\n>_ b\n", "<blockquote>\n  <p>_a\n_ b</p>\n</blockquote>", MM_DIALECT_MARKDOWN);
+}
+
+// A ')' before the seam may sit inside a title that wraps into the next
+// prefixed line; the zero-copy path must not take the link as line-local.
+TEST(link_title_with_paren_wraps_across_seam) {
+    if (check_commonmark("> [a](/u \"x) y\n> z\")\n",
+                         "<blockquote>\n<p><a href=\"/u\" title=\"x) y\nz\">a</a></p>\n</blockquote>\n")) return 1;
+    return check_commonmark("- [a](/u \"x) y\n  z\")\n",
+                            "<ul>\n<li><a href=\"/u\" title=\"x) y\nz\">a</a></li>\n</ul>\n");
+}
+
+// The part of a tab a container prefix leaves over is indent in columns, so an
+// ATX heading or a fence closer after it still starts within 0-3 (cmark).
+TEST(cm_partial_tab_before_heading_and_closer) {
+    if (check_commonmark("- foo\n\t# bar\n", "<ul>\n<li>foo\n<h1>bar</h1>\n</li>\n</ul>\n")) return 1;
+    if (check_commonmark("- a\n\t    # b\n", "<ul>\n<li>a\n# b</li>\n</ul>\n")) return 1;
+    if (check_commonmark("- ```\n  x\n\t```\n", "<ul>\n<li>\n<pre><code>x\n</code></pre>\n</li>\n</ul>\n")) return 1;
+    return check_commonmark("- ```\n  x\n \t```\n", "<ul>\n<li>\n<pre><code>x\n</code></pre>\n</li>\n</ul>\n");
+}
+
+// Past the quote nesting cap a marker is text. Followed by a tab, the cursor
+// used to consume it before the cap stopped the loop, losing the '>'.
+TEST(quote_marker_past_nesting_cap_stays_text) {
+    static char in[64], out[8192];
+    isize n = 0;
+    for (int i = 0; i <= CONT_MAX; i += 1) in[n++] = '>';
+    in[n++] = '\t'; in[n++] = 'x'; in[n++] = '\n';
+    for (int cm = 0; cm < 2; cm += 1) {
+        isize len = mm_to_html((String){(u8 *)in, n}, out, sizeof out, MM_HTML_FRAGMENT,
+                               cm ? MM_DIALECT_COMMONMARK : MM_DIALECT_MARKDOWN);
+        ASSERT(len > 0);
+        String want = S("<p>&gt;\tx</p>");
+        int found = 0;
+        for (isize k = 0; !found && k + want.len <= len; k += 1)
+            found = str_eq((String){(u8 *)out + k, want.len}, want);
+        ASSERT(found);
+    }
+    return 0;
+}
+
+// Rendered text must say what the source says (cmark output where it has one).
+TEST(render_breaks_info_and_title_text) {
+    if (check_commonmark("```a&#32;b\nx\n```\n", "<pre><code class=\"language-a\">x\n</code></pre>\n")) return 1;
+    if (check_commonmark("a&#32;\\\nb\n", "<p>a <br />\nb</p>\n")) return 1;
+    if (check_commonmark("a  \nb\n", "<p>a<br />\nb</p>\n")) return 1;
+    if (check_commonmark("![a  \nb](/u)\n", "<p><img src=\"/u\" alt=\"a b\" /></p>\n")) return 1;
+    if (check_commonmark("> ![a\n> b](/u)\n", "<blockquote>\n<p><img src=\"/u\" alt=\"a b\" /></p>\n</blockquote>\n")) return 1;
+    char out[512];
+    isize len = mm_to_html(S("a\nb\n===\n"), out, sizeof out, (MmHtmlMode)(MM_HTML_FULL | MM_HTML_COMMONMARK),
+                           MM_DIALECT_COMMONMARK);
+    ASSERT(len > 0);
+    String want = S("<title>a b</title>");
+    int found = 0;
+    for (isize k = 0; !found && k + want.len <= len; k += 1) found = str_eq((String){(u8 *)out + k, want.len}, want);
+    ASSERT(found);
+    return 0;
 }
 
 TEST(cm_inline_fields_across_container_seams) {
@@ -3974,7 +4112,7 @@ TEST(long_delimiter_run_remainders_and_literal_excess) {
                     else for (isize i = 0; i < close; i += 1) buf_byte(&want, markers[m]);
                     buf_write(&want, S(".c</p>\n"));
                     isize len = mm_to_html((String){(u8 *)source, input.len}, out, sizeof(out),
-                        MM_HTML_FRAGMENT | MM_HTML_COMMONMARK, (MmDialect)dialect);
+                        MM_HTML_FRAGMENT | MM_HTML_COMMONMARK, (MmParseMode)dialect);
                     ASSERT(!input.overflow && !want.overflow);
                     ASSERT(len == want.len && str_eq((String){(u8 *)out, len}, (String){(u8 *)expected, want.len}));
                 }
@@ -4415,6 +4553,9 @@ TEST(cm_ascii_reference_case_fold) {
         ASSERT(unicode_fold_scalar(cp) == expected);
         ASSERT(unicode_fold_expansion(cp, &len) == NULL);
     }
+    // These distinct labels collide under the folded 32-bit FNV-1a hash.
+    if (check_cm("[xcdcgeux]: /one\n[rghhdprx]: /two\n\n[RGHHDPRX]\n",
+                 "<p><a href=\"/two\">RGHHDPRX</a></p>\n")) return 1;
     return check_cm("[Ab_09-!]: /first\n[aB_09-!]: /second\n\n[ab_09-!]\n",
                     "<p><a href=\"/first\">ab_09-!</a></p>\n");
 }
@@ -4779,7 +4920,7 @@ TEST(inline_consumed_ranges) {
         for (int cm = 0; cm < 2; cm += 1) {
             Token tokens[32];
             isize n = scan_inline(input, 0, input.len, ns.sp, tokens, 0, cases[c].mask,
-                                 cm ? &g_cm_rules : &g_md_rules, 0);
+                                 cm ? &g_cm_rules : &g_md_rules, 0, 0);
             ASSERT(n == cases[c].count);
             for (isize i = 0; i < n; i += 1) {
                 const Token *expected = &cases[c].tokens[i];
@@ -4805,7 +4946,7 @@ TEST(inline_bitmap_boundaries) {
         NlStop ns = scan_nl_stop(input, arena_init(memory, (isize)sizeof(memory)));
         ASSERT(ns.nl != NULL);
         Token tokens[32];
-        isize n = scan_inline(input, 17, 131, ns.sp, tokens, 0, IM_ALL, rules, 0);
+        isize n = scan_inline(input, 17, 131, ns.sp, tokens, 0, IM_ALL, rules, 0, 0);
         ASSERT(n == 2);
         ASSERT(tokens[0].kind == TOK_CODE && tokens[0].off == 17 && tokens[0].len == 65);
         ASSERT(tokens[1].kind == TOK_CODE && tokens[1].off == 83 && tokens[1].len == 65);
@@ -4816,12 +4957,12 @@ TEST(inline_bitmap_boundaries) {
         data[140] = '"'; data[141] = '>'; data[142] = 't'; data[143] = ' ';
         ns = scan_nl_stop(input, arena_init(memory, (isize)sizeof(memory)));
         ASSERT(ns.nl != NULL);
-        n = scan_inline(input, 0, 144, ns.sp, tokens, 0, IM_ALL, rules, 0);
+        n = scan_inline(input, 0, 144, ns.sp, tokens, 0, IM_ALL, rules, 0, 0);
         ASSERT(n == 1);
         ASSERT(tokens[0].kind == TOK_HTML_INLINE && tokens[0].off == 2 && tokens[0].len == 140);
         ASSERT(tokens[0].flags == 0);
 
-        n = scan_inline(input, 64, 0, ns.sp, tokens, 0, IM_ALL, rules, 0);
+        n = scan_inline(input, 64, 0, ns.sp, tokens, 0, IM_ALL, rules, 0, 0);
         ASSERT(n == 0);
     }
     return 0;
@@ -5210,20 +5351,76 @@ TEST(da_code_span_seam_is_chunked) {
     return 0;
 }
 
-// A code block whose final line has no trailing newline: the newline it renders
-// has no byte in the document, so it is a zero-length MM_JOIN_NL chunk.
-TEST(da_code_block_eof_newline_is_join) {
+// Code lines are content-only chunks, each after the first led by MM_JOIN_NL.
+// The final line ending is implied, so a missing one at EOF changes nothing.
+TEST(da_code_block_lines_are_content_only) {
     MmDoc *da;
-    if (da_check("    code", &da)) return 1;
+    for (int eof_nl = 0; eof_nl < 2; eof_nl += 1) {
+        if (da_check(eof_nl ? "    a\n\n    b\n" : "    a\n\n    b", &da)) return 1;
+        ASSERT(da->node_count == 5 && da->nodes[1].type == MM_NODE_CODE_BLOCK);
+        ASSERT(str_eq(node_text(da, 2), S("a")) && da->nodes[2].level == MM_JOIN_NONE);
+        ASSERT(da->nodes[3].text_len == 0 && da->nodes[3].level == MM_JOIN_NL);
+        ASSERT(str_eq(node_text(da, 4), S("b")) && da->nodes[4].level == MM_JOIN_NL);
+    }
+    return 0;
+}
 
-    isize joins = 0;
-    for (isize i = 0; i < da->node_count; i += 1) {
-        if (da->nodes[i].type == MM_NODE_TEXT && da->nodes[i].level == MM_JOIN_NL) {
-            ASSERT(da->nodes[i].text_len == 0); // the join *is* the content
-            joins += 1;
+// No payload slice holds a line ending, whatever the input's line endings.
+// Block syntax ranges are exempt: they cover physical lines.
+TEST(payload_slices_hold_no_line_ending) {
+    static char arena_buf[1 << 20];
+    static u8 input[4096];
+    static const char *cases[] = {
+        "x <http://a\nb>\n", "x <a@b\nc>\n", "<!--open\n", "<!--open\n\n", "<div>\na\n</div>\n",
+        "<style>\nx\n", "> <div>\n> b\n", "- <!--open\n  x\n", "x <span\n id=x>body</span>\n",
+        "foo <!-- a --\ncomment -->\n", "[a](foo\nbar)\n", "[a](<foo\nbar>)\n", "[a](/u \"t\n2\")\n",
+        "[x][a\nb]\n\n[a b]: /u\n", "[a]: /u\n \"t\n2\"\n\n[a]\n", "> [a](/u \"x\n> y\")\n",
+        "```js\nx\n\ny\n```\n", "    a\n\n    b\n", "- a\n\n\t  code\n", "{\nraw\n}\n",
+        "a  \nb\\\nc\n", "`a\nb`\n", "![a\nb](u)\n", "# h\n***\n- - -\n", "|a|b|\n|-|-|\n|x|y|\n",
+        "a\n===\n", "x\n<b\n===\n>\n", "<!x\n\npara\n",
+    };
+    for (isize c = 0; c < (isize)countof(cases); c += 1) {
+        String lf = str_from_cstr(cases[c]);
+        for (int eol = 0; eol < 3; eol += 1) {
+            isize n = 0;
+            for (isize k = 0; k < lf.len; k += 1) {
+                if (lf.data[k] != '\n' || eol == 0) { input[n++] = lf.data[k]; continue; }
+                input[n++] = '\r';
+                if (eol == 1) input[n++] = '\n';
+            }
+            for (int dialect = 0; dialect < 2; dialect += 1) {
+                MmDoc *doc = mm_parse((String){input, n}, arena_buf, (isize)sizeof(arena_buf), (MmParseMode)dialect);
+                ASSERT(doc != NULL);
+                for (isize i = 0; i < doc->node_count; i += 1) {
+                    MmSlice s = mm_node_payload(&doc->nodes[i]);
+                    ASSERT((u64)s.off + s.len <= (u64)n);
+                    for (u32 k = 0; k < s.len; k += 1) {
+                        if (input[s.off + k] == '\n' || input[s.off + k] == '\r') {
+                            eprint_cstr("line ending in payload: "); eprint(lf); eprint_cstr("\n");
+                            ASSERT(0);
+                        }
+                    }
+                }
+            }
         }
     }
-    ASSERT(joins == 1);
+    return 0;
+}
+
+TEST(late_bare_cr) {
+    static u8 arena[1 << 20], input[4200];
+    for (isize pos = 4095; pos <= 4097; pos++) {
+        for (isize i = 0; i < pos; i++) input[i] = 'x';
+        input[pos] = '\r';
+        input[pos + 1] = 'y';
+        for (int dialect = 0; dialect < 2; dialect++) {
+            MmDoc *doc = mm_parse((String){input, pos + 2}, arena, sizeof(arena), (MmParseMode)dialect);
+            ASSERT(doc && doc->node_count == 4);
+            ASSERT(doc->nodes[2].text_off == 0 && doc->nodes[2].text_len == (u32)pos);
+            ASSERT(doc->nodes[3].text_off == (u32)pos + 1 && doc->nodes[3].level == MM_JOIN_NL);
+            ASSERT(str_eq(node_text(doc, 3), S("y")));
+        }
+    }
     return 0;
 }
 
@@ -5342,7 +5539,7 @@ TEST(da_long_link_fields) {
     ASSERT(!source.overflow);
 
     for (int dialect = MM_DIALECT_MARKDOWN; dialect <= MM_DIALECT_COMMONMARK; dialect += 1) {
-        MmDoc *doc = mm_parse((String){source.data, source.len}, arena_a, sizeof arena_a, (MmDialect)dialect);
+        MmDoc *doc = mm_parse((String){source.data, source.len}, arena_a, sizeof arena_a, (MmParseMode)dialect);
         ASSERT(doc != NULL);
         ASSERT(check_arena_invariants(doc, source.len) == 0 && skip_check(doc, 0));
         isize link = 0;
@@ -5417,8 +5614,8 @@ TEST(image_alt_line_chunks_markdown) {
 //     `>[\n- ]`); a lazy `=` after a hard break becomes an underline
 //     (`>d  \n=`).
 enum { GEN_BIG = 16 << 20, GEN_SMALL = 65536, OUT_GEN = 1 << 20 };
-enum { GEN_KNOWN_FORMAT = 1893 };
-static const u32 GEN_KNOWN_FORMAT_FP = 303731860u;
+enum { GEN_KNOWN_FORMAT = 1891 };
+static const u32 GEN_KNOWN_FORMAT_FP = 3914266666u;
 
 typedef struct {
     void *big, *small, *again;
@@ -5438,7 +5635,7 @@ static void gen_report(GenRun *g, const char *what, String input, int cm) {
 }
 
 static void gen_check_dialect(GenRun *g, String input, int cm) {
-    MmDialect dialect = cm ? MM_DIALECT_COMMONMARK : MM_DIALECT_MARKDOWN;
+    MmParseMode dialect = cm ? MM_DIALECT_COMMONMARK : MM_DIALECT_MARKDOWN;
     MmHtmlMode mode = (MmHtmlMode)(MM_HTML_FRAGMENT | (cm ? MM_HTML_COMMONMARK : 0));
     MmDoc *doc = mm_parse(input, g->big, GEN_BIG, dialect);
     if (!doc) { gen_report(g, "parse failed", input, cm); return; }
@@ -5813,6 +6010,7 @@ int run_all_tests(void) {
     failed += test_pipe_tables_render_and_round_trip();
     failed += test_pipe_table_escaped_pipe_raw_fields();
     failed += test_pipe_tables_recognition_and_dialects();
+    failed += test_fmt_period_after_digits_is_stable();
     failed += test_fmt_pipe_table_alignment_and_unicode_width();
     failed += test_fmt_pipe_table_semantic_roundtrips();
     failed += test_pipe_table_containers_and_setext();
@@ -6239,6 +6437,7 @@ int run_all_tests(void) {
     failed += test_render_required_cache_precedes_optional_bitmap();
     failed += test_render_reference_cache_partial_failure_rollback();
     failed += test_format_and_dump_failure_scopes_preserve_caches();
+    failed += test_dump_too_small_buffer_fails_cleanly();
     failed += test_dump_without_definitions_needs_no_sorting_scratch();
     failed += test_inner_explicit_ref_precedes_outer_ref();
     failed += test_unresolved_reference_text_and_image_alt_chunks();
@@ -6257,6 +6456,7 @@ int run_all_tests(void) {
     failed += test_cm_list_blank_ownership();
     failed += test_inline_segment_source_mapping();
     failed += test_copied_inline_empty_field_coordinates();
+    failed += test_sparse_inline_tokens_in_small_arena();
     failed += test_inline_copy_scratch_allocation_failures();
     failed += test_contained_reference_probe_scratch_scope();
     failed += test_inline_scratch_reused_before_reference_probe();
@@ -6265,6 +6465,13 @@ int run_all_tests(void) {
     failed += test_cm_nested_inline_copied_labels();
     failed += test_cm_reference_definitions_multiline();
     failed += test_cm_inline_fields_across_container_seams();
+    failed += test_render_breaks_info_and_title_text();
+    failed += test_quote_marker_past_nesting_cap_stays_text();
+    failed += test_cm_partial_tab_before_heading_and_closer();
+    failed += test_link_title_with_paren_wraps_across_seam();
+    failed += test_emphasis_flanking_at_container_seam();
+    failed += test_cm_container_paragraph_interruption();
+    failed += test_cm_definition_continuation_lines();
     failed += test_repeated_render_chunked_inline_fields();
     failed += test_da_simple_doc();
     failed += test_da_links();
@@ -6273,7 +6480,9 @@ int run_all_tests(void) {
     failed += test_da_custom_block();
     failed += test_da_copy_path_seam_link();
     failed += test_da_code_span_seam_is_chunked();
-    failed += test_da_code_block_eof_newline_is_join();
+    failed += test_da_code_block_lines_are_content_only();
+    failed += test_payload_slices_hold_no_line_ending();
+    failed += test_late_bare_cr();
     failed += test_da_empty_doc();
     failed += test_da_refdef_only();
     failed += test_da_deep_nested_list();

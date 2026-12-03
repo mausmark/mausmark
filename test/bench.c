@@ -311,7 +311,7 @@ int main(int argc, char **argv) {
     // is a different amount of renderer work (entity decoding, and the soft-break
     // whitespace strip in html_escape_text). It composes with `--cm` rather than
     // implying it, so either can be timed without the other.
-    MmDialect dialect = MM_DIALECT_MARKDOWN;
+    MmParseMode dialect = MM_DIALECT_MARKDOWN;
     MmHtmlMode hmode = MM_HTML_FRAGMENT;
     const char *path = NULL, *svg = NULL;
     for (int i = 1; i < argc; i += 1) {

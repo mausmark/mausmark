@@ -1,460 +1,493 @@
 # Developing Mausmark
 
-Contributor entry point for the native core, CLI, WASM adapter, and JS package.
-Run commands from the repository root. The npm usage/API guide is [README.md](README.md).
+Contributor entry point for the native core, CLI, WASM adapter, and JS
+package. Run commands from the repository root. The npm usage/API guide
+is [README.md](README.md).
 
 ## First build
 
 You need:
 
-- A POSIX shell, Clang, and ordinary developer tools (`awk`, `nm`, `cmp`).
-- Node.js **22.14 or newer**, with npm, for JS builds and test drivers.
-- Clang with a wasm32 target and `wasm-ld`/LLD for WASM. On macOS the build
-  locates Homebrew `llvm` and `lld`; elsewhere it uses `clang` and `wasm-ld`.
-  Override discovery with `WASM_CC` and `WASM_LD_DIR`.
-- AddressSanitizer/UndefinedBehaviorSanitizer support for the strict native gate.
+-   A POSIX shell, Clang, and ordinary developer tools (`awk`, `nm`,
+    `cmp`).
+-   Node.js **22.14 or newer**, with npm, for JS builds and test
+    drivers.
+-   Clang with a wasm32 target and `wasm-ld`/LLD for WASM. On macOS the
+    build locates Homebrew `llvm` and `lld`; elsewhere it uses `clang`
+    and `wasm-ld`. Override discovery with `WASM_CC` and `WASM_LD_DIR`.
+-   AddressSanitizer/UndefinedBehaviorSanitizer support for the strict
+    native gate.
 
 For example, `brew install llvm lld` supplies the WASM tools on macOS;
-`apt-get install clang lld` supplies them on Debian/Ubuntu. These are setup
-examples, not a promise of a tested OS/compiler support matrix.
+`apt-get install clang lld` supplies them on Debian/Ubuntu. These are
+setup examples, not a promise of a tested OS/compiler support matrix.
 
-```sh
-npm ci
-./build.sh test --strict
-./build.sh cli
-./mausmark README.md
-npm test
-```
+    npm ci
+    ./build.sh test --strict
+    ./build.sh cli
+    ./mausmark README.md
+    npm test
 
-`npm test` checks build commands and source layers, builds the AST-only WASM and JS bindings,
-enforces WASM size budgets, and runs package, type, and available-browser tests. `npm run prepack`
-uses that same gate. Native CLI usage also includes `./mausmark format file.md`;
-default HTML output is a fragment, and `--full` emits a complete document.
+`npm test` checks build commands and source layers, builds the AST-only
+WASM and JS bindings, enforces WASM size budgets, and runs package,
+type, and available-browser tests. `npm run prepack` uses that same
+gate. Native CLI usage also includes `./mausmark format file.md`;
+default HTML output is a fragment, and `--full` emits a complete
+document.
 
 ## Browser tests
 
-After `npm run build`, run `npm run test:browser`. A small dependency-free W3C
-WebDriver client serves the shipped browser bindings, WASM and DOM example over
-loopback HTTP and runs the regression suite in each available browser:
+After `npm run build`, run `npm run test:browser`. A small
+dependency-free W3C WebDriver client serves the shipped browser
+bindings, WASM and DOM example over loopback HTTP and runs the
+regression suite in each available browser:
 
-- Chrome: a cached Chrome-for-Testing pair (see below), otherwise `chromedriver`
-  on PATH, using headless Chrome.
-- Safari: `safaridriver` on PATH or `/usr/bin/safaridriver` on macOS. Enable
-  Safari's **Allow Remote Automation** setting first. Safari runs visibly. If
-  session creation times out, quit Safari and let the driver launch it.
-- Firefox: `geckodriver` on PATH, using headless Firefox.
+-   Chrome: a cached Chrome-for-Testing pair (see below), otherwise
+    `chromedriver` on PATH, using headless Chrome.
+-   Safari: `safaridriver` on PATH or `/usr/bin/safaridriver` on macOS.
+    Enable Safari's **Allow Remote Automation** setting first. Safari
+    runs visibly. If session creation times out, quit Safari and let the
+    driver launch it.
+-   Firefox: `geckodriver` on PATH, using headless Firefox.
 
-Install the browser as well as its compatible driver. Set `CHROMEDRIVER`,
-`SAFARIDRIVER`, or `GECKODRIVER` to override an executable's path. `CHROME_BINARY`
-selects a specific Chrome browser executable. Setting either Chrome override
-disables cached-pair selection: use both overrides to select a custom pair.
-No npm browser automation packages are used, and test runs never download browsers.
+Install the browser as well as its compatible driver. Set
+`CHROMEDRIVER`, `SAFARIDRIVER`, or `GECKODRIVER` to override an
+executable's path. `CHROME_BINARY` selects a specific Chrome browser
+executable. Setting either Chrome override disables cached-pair
+selection: use both overrides to select a custom pair. No npm browser
+automation packages are used, and test runs never download browsers.
 
 ### Pinned Chrome for Testing
 
-Run `npm run setup:chrome` once, then `npm run test:browser`. Setup downloads
-Chrome and ChromeDriver at the exact version in `test/browser/chrome-version.json`
-from Google's Chrome-for-Testing JSON API. Both binaries are verified with
-`--version` and cached together in the gitignored `.browser-cache/` directory.
-The runner explicitly selects that browser binary, independent of everyday
-Chrome's auto-updates. Repeated setup reuses the cache without downloading.
+Run `npm run setup:chrome` once, then `npm run test:browser`. Setup
+downloads Chrome and ChromeDriver at the exact version in
+`test/browser/chrome-version.json` from Google's Chrome-for-Testing JSON
+API. Both binaries are verified with `--version` and cached together in
+the gitignored `.browser-cache/` directory. The runner explicitly
+selects that browser binary, independent of everyday Chrome's
+auto-updates. Repeated setup reuses the cache without downloading.
 
-Setup supports macOS and Linux (x64/arm64) and requires `unzip` on PATH. To update,
-choose a version from the [official availability dashboard](https://googlechromelabs.github.io/chrome-for-testing/),
-change the committed version pin, and rerun setup. Both binaries update together.
+Setup supports macOS and Linux (x64/arm64) and requires `unzip` on PATH.
+To update, choose a version from the [official availability
+dashboard](https://googlechromelabs.github.io/chrome-for-testing/),
+change the committed version pin, and rerun setup. Both binaries update
+together.
 
-Missing drivers are reported as skips; installed drivers that cannot start a
-session and failing assertions fail the command. All discovered drivers are
-attempted, even after failures. With no drivers installed the default is a skip;
-use `npm run test:browser -- --require-browser` in CI to require at least one.
-Sessions, driver processes, and the HTTP server are closed after the run.
+Missing drivers are reported as skips; installed drivers that cannot
+start a session and failing assertions fail the command. All discovered
+drivers are attempted, even after failures. With no drivers installed
+the default is a skip; use `npm run test:browser -- --require-browser`
+in CI to require at least one. Sessions, driver processes, and the HTTP
+server are closed after the run.
 
 Safari Technology Preview is a separate, opt-in target:
 
-```sh
-npm run test:browser -- --browsers=stp --require-browser
-npm run bench:browser -- --browsers=stp
-```
+`sh npm run test:browser -- --browsers=stp --require-browser npm run bench:browser -- --browsers=stp `
 
-`stp` uses `/Applications/Safari Technology Preview.app/Contents/MacOS/safaridriver`
-and requests `browserName: "Safari Technology Preview"`; it never falls back to
-regular Safari. `STPDRIVER` overrides only the STP driver. Enable remote automation
-in STP's own Developer settings. `--browsers=safari` selects regular Safari instead.
-STP is not added to default runs to avoid interrupting separate MCP/browser work.
-To capture driver diagnostics, prefix either command with `SAFARI_DIAGNOSE=1`;
-logs are saved under `~/Library/Logs/com.apple.WebDriver/`.
+`stp` uses
+`/Applications/Safari Technology Preview.app/Contents/MacOS/safaridriver`
+and requests `browserName: "Safari Technology Preview"`; it never falls
+back to regular Safari. `STPDRIVER` overrides only the STP driver.
+Enable remote automation in STP's own Developer settings.
+`--browsers=safari` selects regular Safari instead. STP is not added to
+default runs to avoid interrupting separate MCP/browser work. To capture
+driver diagnostics, prefix either command with `SAFARI_DIAGNOSE=1`; logs
+are saved under `~/Library/Logs/com.apple.WebDriver/`.
 
-If STP session creation times out while “Finding or launching a compatible local
-Safari and waiting for its RWIApplication to appear and become ready”, quit STP
-yourself with Cmd-Q, then rerun the command so its driver launches the automation
-instance. This resolved the timeout on macOS 27.0.1 with STP Release 255, with
-remote automation already enabled. Closing a window alone may leave STP running.
-Regular Safari can remain open. The harness never quits either browser application
-or stops unrelated MCP drivers; it only closes its own WebDriver session and
-driver process. Avoid concurrent STP MCP activity during WebDriver runs.
+If STP session creation times out while “Finding or launching a
+compatible local Safari and waiting for its RWIApplication to appear and
+become ready”, quit STP yourself with Cmd-Q, then rerun the command so
+its driver launches the automation instance. This resolved the timeout
+on macOS 27.0.1 with STP Release 255, with remote automation already
+enabled. Closing a window alone may leave STP running. Regular Safari
+can remain open. The harness never quits either browser application or
+stops unrelated MCP drivers; it only closes its own WebDriver session
+and driver process. Avoid concurrent STP MCP activity during WebDriver
+runs.
 
-The browser suite exercises the starter renderer with the native DOM and simple
-Unicode input, plus the web renderer's entity/reference handling and demo caret
-preservation. Starter-renderer fixtures are
-shared with `test/dom-example.test.mjs`, and source-preservation fixtures with
+The browser suite exercises the starter renderer with the native DOM and
+simple Unicode input, plus the web renderer's entity/reference handling
+and demo caret preservation. Starter-renderer fixtures are shared with
+`test/dom-example.test.mjs`, and source-preservation fixtures with
 `test/text-decoding.test.mjs`.
 
 ### Browser benchmarks
 
-Run `npm run bench:browser -- --browsers=chrome` to build and measure the actual
-web renderer and `dom-example.js`. The harness reuses the browser setup above,
-but timing runs in the page, not across WebDriver requests. It reports parsing,
-detached DOM construction, attached output, forced layout, and full demo updates
-separately. See [methodology and options](benchmark/README.md#browser-benchmarks).
-Benchmarks are opt-in and do not impose performance thresholds on `npm test`.
+Run `npm run bench:browser -- --browsers=chrome` to build and measure
+the actual web renderer and `dom-example.js`. The harness reuses the
+browser setup above, but timing runs in the page, not across WebDriver
+requests. It reports parsing, detached DOM construction, attached
+output, forced layout, and full demo updates separately. See
+[methodology and options](benchmark/README.md#browser-benchmarks).
+Benchmarks are opt-in and do not impose performance thresholds on
+`npm test`.
 
 ## Build commands
 
 Use **target + modifiers + `--` + driver arguments**:
 
-```sh
-./build.sh cli --debug
-./build.sh test --sanitize --strict
-./build.sh bench --profile -- --cm README.md
-./build.sh bench-ast-batch --stats -- --stats --list=files.txt
-./build.sh spec --strict -- --failures
-./build.sh wasm --ast-only --strict
-```
+`sh ./build.sh cli --debug ./build.sh test --sanitize --strict ./build.sh bench --profile -- --cm README.md ./build.sh bench-ast-batch --stats -- --stats --list=files.txt ./build.sh spec --strict -- --failures ./build.sh wasm --ast-only --strict `
 
-| Modifier | Meaning |
-| --- | --- |
-| `--debug` | Native `-O0` and debug symbols |
-| `--profile` | Native `-O2`, symbols and frame pointers |
+| Modifier     | Meaning                                                                          |
+| ------------ | -------------------------------------------------------------------------------- |
+| `--debug`    | Native `-O0` and debug symbols                                                   |
+| `--profile`  | Native `-O2`, symbols and frame pointers                                         |
 | `--sanitize` | Native ASan + UBSan, symbols and frame pointers; keeps the selected optimization |
-| `--strict` | Compiler warnings as errors |
-| `--stats` | Native benchmark counters; do not use the resulting build for timings |
-| `--ast-only` | `wasm` writes the npm AST artifact instead of the browser artifact |
+| `--strict`   | Compiler warnings as errors                                                      |
+| `--stats`    | Native benchmark counters; do not use the resulting build for timings            |
+| `--ast-only` | `wasm` writes the npm AST artifact instead of the browser artifact               |
 
-`--debug` and `--profile` conflict. Native instrumentation is rejected for WASM
-and ABI-codegen targets. The default target is `test`; all builds are unity builds.
-Native release flags remain `-O2`; WASM remains `-Os` + LTO. `cli --debug` writes
-the ordinary `mausmark` path. `wasm` writes `web/mausmark.wasm`, and
-`wasm --ast-only` writes `dist/mausmark.wasm`. `wasm-check` builds scalar/SIMD
-variants and checks correctness, not throughput.
+`--debug` and `--profile` conflict. Native instrumentation is rejected
+for WASM and ABI-codegen targets. The default target is `test`; all
+builds are unity builds. Native release flags remain `-O2`; WASM remains
+`-Os` + LTO. `cli --debug` writes the ordinary `mausmark` path. `wasm`
+writes `web/mausmark.wasm`, and `wasm --ast-only` writes
+`dist/mausmark.wasm`. `wasm-check` builds scalar/SIMD variants and
+checks correctness, not throughput.
 
-Clang is the default native compiler, including native test drivers. Override
-`CC` for another compiler, such as `CC=gcc` for compatibility testing.
-Compiler/tool locations remain environment choices: `CC`, `WASM_CC`,
-`WASM_LD_DIR`, and the benchmark's `WASM_OPT_BIN`. `CC`/`WASM_CC` name one
-executable (paths with spaces work); use an executable wrapper for custom
-compiler arguments. The old `SANITIZE`, `WERROR`, `PROF`, `STATS`, `CFLAGS`,
-`WASM_OPT`, and `WASM_LTO` build settings are rejected instead of silently ignored.
-Use `cli --debug` instead of the old `debug` target and `wasm --ast-only` instead
-of `wasm-core`. `./build.sh --help` lists targets and modifiers.
+Clang is the default native compiler, including native test drivers.
+Override `CC` for another compiler, such as `CC=gcc` for compatibility
+testing. Compiler/tool locations remain environment choices: `CC`,
+`WASM_CC`, `WASM_LD_DIR`, and the benchmark's `WASM_OPT_BIN`.
+`CC`/`WASM_CC` name one executable (paths with spaces work); use an
+executable wrapper for custom compiler arguments. The old `SANITIZE`,
+`WERROR`, `PROF`, `STATS`, `CFLAGS`, `WASM_OPT`, and `WASM_LTO` build
+settings are rejected instead of silently ignored. Use `cli --debug`
+instead of the old `debug` target and `wasm --ast-only` instead of
+`wasm-core`. `./build.sh --help` lists targets and modifiers.
 
-Build-optimization experiments belong in `benchmark/wasm-build.sh`; the normal
-build has no optimization/LTO switches. The experiment shares the shipping WASM
-compiler recipe in `tools/build-wasm.sh`. See the
+Build-optimization experiments belong in `benchmark/wasm-build.sh`; the
+normal build has no optimization/LTO switches. The experiment shares the
+shipping WASM compiler recipe in `tools/build-wasm.sh`. See the
 [benchmark commands](benchmark/README.md#wasm-build-experiments).
 
 ## Layers, not object files
 
-**The unity build stays. The parser stays in one file.** Layers specify ownership
-and dependency direction; they do not introduce object boundaries, virtual
-dispatch, or additional public interfaces.
+**The unity build stays. The parser stays in one file.** Layers specify
+ownership and dependency direction; they do not introduce object
+boundaries, virtual dispatch, or additional public interfaces.
 
-| Layer | Files | Responsibility |
-| --- | --- | --- |
-| Foundation | `src/base.h` | Types, bounded byte operations, strings, arenas, output sink |
-| Document contract | `src/abi.h`, `src/parser.h` | Wire vocabulary, flat AST layout, API and memory contracts |
-| Document operations | `src/document.c` | Traversal, field reconstruction, equality, semantic dump |
-| Producer | `src/parser.c` | Source bytes → source-backed flat AST |
-| Independent consumers | `src/render.c`, `src/formatter.c` | HTML rendering and canonical Markdown output |
-| Platform services | `src/os.h`, `src/os.c` | OS allocation, mappings, files, streams |
-| Adapters / roots | `src/mausmark.c`, `src/wasm.c`, `js/` | Compose APIs and own invocation/resource lifetimes |
+| Layer                 | Files                                 | Responsibility                                               |
+| --------------------- | ------------------------------------- | ------------------------------------------------------------ |
+| Foundation            | `src/base.h`                          | Types, bounded byte operations, strings, arenas, output sink |
+| Document contract     | `src/abi.h`, `src/parser.h`           | Wire vocabulary, flat AST layout, API and memory contracts   |
+| Document operations   | `src/document.c`                      | Traversal, field reconstruction, equality, semantic dump     |
+| Producer              | `src/parser.c`                        | Source bytes → source-backed flat AST                        |
+| Independent consumers | `src/render.c`, `src/formatter.c`     | HTML rendering and canonical Markdown output                 |
+| Platform services     | `src/os.h`, `src/os.c`                | OS allocation, mappings, files, streams                      |
+| Adapters / roots      | `src/mausmark.c`, `src/wasm.c`, `js/` | Compose APIs and own invocation/resource lifetimes           |
 
-The core depends on the foundation and document contract/operations, never OS
-services. The OS branch depends only on the foundation. Consumers need neither
-the parser implementation nor another consumer. `src/codegen.c` is a hosted
-build tool, not part of the runtime core.
+The core depends on the foundation and document contract/operations,
+never OS services. The OS branch depends only on the foundation.
+Consumers need neither the parser implementation nor another consumer.
+`src/codegen.c` is a hosted build tool, not part of the runtime core.
 
-A native unity root includes just the implementations it needs, in order:
+A native unity root includes just the implementations it needs, in
+order:
 
-```c
-#include "base.h"
-#include "parser.h"
-#include "document.c"
-#include "parser.c"     // omit for a consumer of an existing document
-#include "render.c"     // optional; formatter.c is independent too
-#include "os.h"         // only for roots using OS services
-#include "os.c"
-```
+`c #include "base.h" #include "parser.h" #include "document.c" #include "parser.c"     // omit for a consumer of an existing document #include "render.c"     // optional; formatter.c is independent too #include "os.h"         // only for roots using OS services #include "os.c" `
 
-Compile the root once, not each included `.c` file separately. Internal helpers
-remain `static`. `npm run test:layers` links minimal unity roots and checks
-allowed includes, catching dependencies hidden by the complete application.
-Optional CommonMark dialect extraction/conditional builds remain future work;
-there is no dialect-disable switch today.
+Compile the root once, not each included `.c` file separately. Internal
+helpers remain `static`. `npm run test:layers` links minimal unity roots
+and checks allowed includes, catching dependencies hidden by the
+complete application. Optional CommonMark dialect extraction/conditional
+builds remain future work; there is no dialect-disable switch today.
 
 ## Memory and document ownership
 
-- **Native:** `mm_parse` copies no source. Keep source bytes alive and unchanged,
-  and do not reset or overwrite the caller-owned arena during the document's
-  lifetime. Reusing that storage
-  invalidates the old document. Source length is `0..INT32_MAX-64`; NULL is valid
-  only for an empty source. Parse failure returns NULL.
-- Nodes are packed **16-byte preorder records**, not pointers. The root is index
-  zero; `skip` is the first index after a subtree. Fields remain original-source
-  slices, potentially split into chunks with explicit joins.
-- Temporary reconstruction uses scoped scratch. Do not let scratch pointers
-  escape their scope. Preserve an arena error that predates a helper call.
-- **HTML rendering mutates caches** in the document arena. Required references
-  precede the optional escape bitmap; failed builds roll back and successful
-  caches survive output failure. Do not assume concurrent rendering of one
-  native document is safe.
-- Native rendering/formatting returns a byte count, or `-1` on output/allocation
-  failure. Output is **not NUL-terminated**. Use the returned length.
-- **JS:** `createParser()` initializes asynchronously; `parse()` is synchronous.
-  Returned documents own independent source/node snapshots and survive later
-  parses. Do not apply the native arena-reuse lifetime to the public JS API.
+-   **Native:** `mm_parse` copies no source. Keep source bytes alive and
+    unchanged, and do not reset or overwrite the caller-owned arena
+    during the document's lifetime. Reusing that storage invalidates the
+    old document. Source length is `0..INT32_MAX-64`; NULL is valid only
+    for an empty source. Parse failure returns NULL.
+-   Nodes are packed **16-byte preorder records**, not pointers. The
+    root is index zero; `skip` is the first index after a subtree.
+    Fields remain original-source slices, potentially split into chunks
+    with explicit joins.
+-   Temporary reconstruction uses scoped scratch. Do not let scratch
+    pointers escape their scope. Preserve an arena error that predates a
+    helper call.
+-   **HTML rendering mutates caches** in the document arena. Required
+    references precede the optional escape bitmap; failed builds roll
+    back and successful caches survive output failure. Do not assume
+    concurrent rendering of one native document is safe.
+-   Native rendering/formatting returns a byte count, or `-1` on
+    output/allocation failure. Output is **not NUL-terminated**. Use the
+    returned length.
+-   **JS:** `createParser()` initializes asynchronously; `parse()` is
+    synchronous. Returned documents own independent source/node
+    snapshots and survive later parses. Do not apply the native
+    arena-reuse lifetime to the public JS API.
 
-`src/parser.h` is authoritative for exact contracts. Formatting always emits
-Markdown: CommonMark input conversion can be lossy, such as losing fence info.
+`src/parser.h` is authoritative for exact contracts. Formatting always
+emits Markdown: CommonMark input conversion can be lossy, such as losing
+fence info.
 
 ## Parser and renderer policy
 
-Parsing describes structure and retains raw field spelling. Reference lookup,
-entity decoding, HTML escaping, and output conventions belong to consumers.
-Input dialect and HTML output convention are independent choices.
+Parsing describes structure and retains raw field spelling. Reference
+lookup, entity decoding, HTML escaping, and output conventions belong to
+consumers. Input dialect and HTML output convention are independent
+choices.
 
-Image descriptions are alt text, held as flat source-backed chunks, never an
-inline subtree. Markdown keeps the literal description; HTML only escapes it for
-the attribute. CommonMark resolves the description and keeps the text between
-the markup (`flatten_alt` in `parser.c`); code span and inline HTML chunks become
-LITERAL_TEXT, and HTML gives TEXT chunks the CommonMark text rules. Nesting is
-bounded by `NEST_DEPTH_MAX`, shared with brace spans.
+Image descriptions are alt text, held as flat source-backed chunks,
+never an inline subtree. Markdown keeps the literal description; HTML
+only escapes it for the attribute. CommonMark resolves the description
+and keeps the text between the markup (`flatten_alt` in `parser.c`);
+code span and inline HTML chunks become LITERAL\_TEXT, and HTML gives
+TEXT chunks the CommonMark text rules. Nesting is bounded by
+`NEST_DEPTH_MAX`, shared with brace spans.
 
-Native consumer helpers in `document.c` include `ND`, `KIDS`, `node_text`,
-`node_link`, and `node_refdef`. Walk children by advancing to each child's `skip`,
-not by incrementing through every descendant. Unlike JS `children()`, `KIDS`
-includes leading URL/title/label field nodes; `node_link` identifies where content
-starts. Preserve the difference between an absent and an empty title.
+Native consumer helpers in `document.c` include `ND`, `KIDS`,
+`node_text`, `node_link`, and `node_refdef`. Walk children by advancing
+to each child's `skip`, not by incrementing through every descendant.
+Unlike JS `children()`, `KIDS` includes leading URL/title/label field
+nodes; `node_link` identifies where content starts. Preserve the
+difference between an absent and an empty title.
 
-The DOM example and web demo default to Markdown reference matching. Explicit
-CommonMark lookup collapses ASCII whitespace and uses our small runtime-based
-Unicode folding implementation. Neither policy decodes label entities/escapes
-or applies NFC. Native Unicode folding uses pinned standards data; the JS
-implementation depends on runtime Unicode support and is compared with it in
-tests. See [Writing a renderer](README.md#writing-a-renderer) for the public JS API.
+The DOM example and web demo default to Markdown reference matching.
+Explicit CommonMark lookup collapses ASCII whitespace and uses our small
+runtime-based Unicode folding implementation. Neither policy decodes
+label entities/escapes or applies NFC. Native Unicode folding uses
+pinned standards data; the JS implementation depends on runtime Unicode
+support and is compared with it in tests. See [Writing a
+renderer](README.md#writing-a-renderer) for the public JS API.
 
 ## Design decisions
 
-Standing decisions and their reasons. Change one deliberately, not as a side
-effect of other work.
+Standing decisions and their reasons. Change one deliberately, not as a
+side effect of other work.
 
 ### Source availability
 
-The native source opens at 1.0. Until then the design forms without outside
-influence. Only binaries are public (the npm WASM package); anything published
-before 1.0 links a prebuilt artifact, not source.
+The native source opens at 1.0. Until then the design forms without
+outside influence. Only binaries are public (the npm WASM package);
+anything published before 1.0 links a prebuilt artifact, not source.
 
 ### Parser scope: Markdown only
 
-The parser marks up input by recognising Markdown syntax. It is not HTML-aware:
-embedded foreign syntax (HTML today, possibly math later) passes through without
-validation or repair. Only symbols Markdown itself defines as special are the
-parser's business. Anything more works with the tree, which is why time to AST
-is the main goal.
+The parser marks up input by recognising Markdown syntax. It is not
+HTML-aware: embedded foreign syntax (HTML today, possibly math later)
+passes through without validation or repair. Only symbols Markdown
+itself defines as special are the parser's business. Anything more works
+with the tree, which is why time to AST is the main goal.
 
-For a conformance gap, ask what the parser must recognise versus what a consumer
-must process. Entity resolution is a consumer's job; fields are verbatim source
-slices. For an info string or a title, the parser marks the extent and the
-renderer names and escapes it. For HTML blocks, the parser finds the extent so it
-is not inline-parsed. Still open: raw inline HTML, where choosing pass-through
-versus escape needs some recognition.
+For a conformance gap, ask what the parser must recognise versus what a
+consumer must process. Entity resolution is a consumer's job; fields are
+verbatim source slices. For an info string or a title, the parser marks
+the extent and the renderer names and escapes it. For HTML blocks, the
+parser finds the extent so it is not inline-parsed. Still open: raw
+inline HTML, where choosing pass-through versus escape needs some
+recognition.
 
 ### Renderers own output encoding
 
-Each renderer prepares content for its target. The HTML-string renderer must emit
-a valid string, with escaping and URL percent-encoding; a DOM renderer passes raw
-values. Test for a mode flag: would a DOM renderer do this too? If not, it is the
-string renderer's unconditional job, and its cost is an optimization problem, not
-a reason for a flag. Mode bits are for genuine dialect choices: block separation,
-escape set, intraword emphasis.
+Each renderer prepares content for its target. The HTML-string renderer
+must emit a valid string, with escaping and URL percent-encoding; a DOM
+renderer passes raw values. Test for a mode flag: would a DOM renderer
+do this too? If not, it is the string renderer's unconditional job, and
+its cost is an optimization problem, not a reason for a flag. Mode bits
+are for genuine dialect choices: block separation, escape set, intraword
+emphasis.
 
 ### Conformance
 
-- `--cm` takes what the spec says. CommonMark work does not change the default
-  dialect's output; porting behaviour to the default dialect is a separate step
-  after full compliance.
-- The spec suite measures; it does not decide. Judge each candidate on a concrete
-  example with three outputs: `cmark --unsafe`, Markdown.pl, and mausmark. Common
-  sense decides: keep original Markdown's intent without its bugs. Treat the Perl
-  implementation's regexes, not the syntax page's examples, as the authority.
-- A spec-suite scan proves no exactness regression, not no dialect regression.
-  Markdown.pl agreement can be parity by absence: it has no fenced code.
-- Order work by real-world incidence from a corpus diff, not by spec example
-  count. HTML-block work goes last.
-- Conformance is not taken at any cost. An item that measurably slows rendering
-  can be deferred on that evidence.
-- Brace spans are a deliberate divergence: original Markdown reserved braces, so
-  mausmark claims them. They are not a CommonMark question. Personal-style
-  features follow the same template and use only symbols Markdown defines as
-  special.
+-   `--cm` takes what the spec says. CommonMark work does not change the
+    default dialect's output; porting behaviour to the default dialect
+    is a separate step after full compliance.
+-   The spec suite measures; it does not decide. Judge each candidate on
+    a concrete example with three outputs: `cmark --unsafe`,
+    Markdown.pl, and mausmark. Common sense decides: keep original
+    Markdown's intent without its bugs. Treat the Perl implementation's
+    regexes, not the syntax page's examples, as the authority.
+-   A spec-suite scan proves no exactness regression, not no dialect
+    regression. Markdown.pl agreement can be parity by absence: it has
+    no fenced code.
+-   Order work by real-world incidence from a corpus diff, not by spec
+    example count. HTML-block work goes last.
+-   Conformance is not taken at any cost. An item that measurably slows
+    rendering can be deferred on that evidence.
+-   Nesting is bounded, which no spec asks for: 32 open emphasis
+    delimiters (`EMPH_MAX`), 32 nested links, images and brace spans
+    (`NEST_DEPTH_MAX`), and 32 container levels (`CONT_MAX`). Past a
+    bound the marker stays literal text. These are resource limits, kept
+    deliberately; they are not conformance gaps.
+-   Brace spans are a deliberate divergence: original Markdown reserved
+    braces, so mausmark claims them. They are not a CommonMark question.
+    Personal-style features follow the same template and use only
+    symbols Markdown defines as special.
 
 ### Block architecture
 
-One stateful pass owns block structure. Block tokenization is not separable from
-block parsing — which blocks are open decides how a line is classified — so a
-block-level lexer duplicates container logic. The earlier lexer/parser split had
-two container models, and they diverged on glued marker lines. The pipeline is:
+One stateful pass owns block structure. Block tokenization is not
+separable from block parsing — which blocks are open decides how a line
+is classified — so a block-level lexer duplicates container logic. The
+earlier lexer/parser split had two container models, and they diverged
+on glued marker lines. The pipeline is:
 
-1. A stateless SIMD substrate: newline, stop (non-boring line starts) and special
-   character bitmaps in one sweep (`scan_nl_stop`).
-2. A single line-driven block pass that jumps letter-start continuation lines via
-   the stop map.
-3. Bounded per-leaf inline tokenizing against the shared bitmaps, zero-copy
-   across line seams.
+1.  A stateless SIMD substrate: newline, stop (non-boring line starts)
+    and special character bitmaps in one sweep (`scan_nl_stop`).
+2.  A single line-driven block pass that jumps letter-start continuation
+    lines via the stop map.
+3.  Bounded per-leaf inline tokenizing against the shared bitmaps,
+    zero-copy across line seams.
 
 Gate whole-line scans behind a cheap first-byte test.
 
 ### Text is per line
 
-An inline TEXT slice never holds a newline; a soft break is `MM_JOIN_NL` on the
-following chunk. A per-line tree does not oblige a per-line consumer: chunks stay
-contiguous in the source, so the renderer merges them into one escape call when
-`MM_TEXT_NO_WS_NL` allows. Hard breaks are found by test-on-hit
-(`range_has_hard_break` walks whitespace line ends), not by a dedicated bitmap:
-another bitmap costs every document, while trailing whitespace is rare in real
-input.
+No slice holds a line ending. Inline TEXT, code and HTML block lines,
+inline HTML and link fields that span lines are one content-only chunk
+per line, each after the first led by `MM_JOIN_NL`; a soft break is
+`MM_JOIN_NL` on the following chunk. A code or custom block's final line
+ending is implied: consumers that want it append it. A single-line HTML
+block stays one leaf.
+
+The parser only sees `\n`. `mm_parse` parses input holding a `\r` from a
+copy with CRLF and bare CR rewritten to LF, then maps node offsets back
+to the caller's bytes (`eol_remap`), so scanners need no CR cases and
+offsets still index the original. The existing block scan detects both line
+endings; LF-only input needs no separate CR scan or offset map.
+`./build.sh spec` gates that every example renders identically as LF,
+CRLF and bare CR. A per-line tree does not oblige a per-line consumer:
+chunks stay contiguous in the source, so the renderer merges them into
+one escape call when `MM_TEXT_NO_WS_NL` allows. Hard breaks are found by
+test-on-hit (`range_has_hard_break` walks whitespace line ends), not by
+a dedicated bitmap: another bitmap costs every document, while trailing
+whitespace is rare in real input.
 
 ### Platform layer API
 
-No NUL-terminated strings or raw descriptors in APIs. Paths are `String`,
-converted to a C string inside `os.c` just before the syscall. Descriptors are
-wrapped as `File` (`{ u64 v }`, zero is invalid, stores fd + 1).
+No NUL-terminated strings or raw descriptors in APIs. Paths are
+`String`, converted to a C string inside `os.c` just before the syscall.
+Descriptors are wrapped as `File` (`{ u64 v }`, zero is invalid, stores
+fd + 1).
 
 ### Integration: renderers over plugins
 
-Use original Markdown syntax and put customization in document structure. Parse
-once into a lossless tree and write small renderers per use. A renderer cannot
-regress parse speed, memory, or the tree other consumers see; a parser plugin
-can. When legacy content does not fit, first ask whether a renderer can recognise
-it without hints in the source, before proposing notation. Upgrades are tree-shape
-changes, translated in each renderer or in one adapter. Change the parser only
+Use original Markdown syntax and put customization in document
+structure. Parse once into a lossless tree and write small renderers per
+use. A renderer cannot regress parse speed, memory, or the tree other
+consumers see; a parser plugin can. When legacy content does not fit,
+first ask whether a renderer can recognise it without hints in the
+source, before proposing notation. Upgrades are tree-shape changes,
+translated in each renderer or in one adapter. Change the parser only
 for a measured reason.
 
 ### Performance goal
 
-Aspirational: source to HTML within 10x of L1-resident `memcpy`. Existing parsers
-are not the ceiling. Closing the gap is expected to need architectural change,
-not tuning. When article-shaped input and soft-wrapped prose conflict, optimize
-for articles (the README article row).
+Aspirational: source to HTML within 10x of L1-resident `memcpy`.
+Existing parsers are not the ceiling. Closing the gap is expected to
+need architectural change, not tuning. When article-shaped input and
+soft-wrapped prose conflict, optimize for articles (the README article
+row).
 
 ### README audience
 
-The README serves package users. Its performance table measures the shipping
-WASM parser from preloaded UTF-8 input to AST in Node and Bun. Native HTML
-throughput, `memcpy` comparisons, and build details belong in benchmark docs.
+The README serves package users. Its performance table measures the
+shipping WASM parser from preloaded UTF-8 input to AST in Node and Bun.
+Native HTML throughput, `memcpy` comparisons, and build details belong
+in benchmark docs.
 
 ## Correctness gates
 
 Run builds **sequentially**: ABI generation and output paths are shared.
 
-```sh
-./build.sh test --sanitize --strict
-./build.sh spec --strict
-./build.sh golden --strict
-./build.sh fmt-check --strict
-./build.sh wasm-check --strict
-npm test
-```
+`sh ./build.sh test --sanitize --strict ./build.sh spec --strict ./build.sh golden --strict ./build.sh fmt-check --strict ./build.sh wasm-check --strict npm test `
 
-| Gate | What it establishes |
-| --- | --- |
-| `test` | Native regressions, syntax-page expectations, memory/error contracts; registration audited before compilation |
-| `spec` | CommonMark suite results; fetches its fixture on first use |
-| `golden` | Per-example output stability, not proof that output is correct |
-| `fmt-check` | Canonical formatting round trips and stability |
-| `wasm-check` | Scalar/SIMD AST agreement and native-HTML/JS-consumer comparisons |
-| `npm test` | Build-command/layer checks, artifact size, owned JS API, package contents, DOM example, types |
+| Gate         | What it establishes                                                                                           |
+| ------------ | ------------------------------------------------------------------------------------------------------------- |
+| `test`       | Native regressions, syntax-page expectations, memory/error contracts; registration audited before compilation |
+| `spec`       | CommonMark suite results; fetches its fixture on first use                                                    |
+| `golden`     | Per-example output stability, not proof that output is correct                                                |
+| `fmt-check`  | Canonical formatting round trips and stability                                                                |
+| `wasm-check` | Scalar/SIMD AST agreement and native-HTML/JS-consumer comparisons                                             |
+| `npm test`   | Build-command/layer checks, artifact size, owned JS API, package contents, DOM example, types                 |
 
-`fmt-check` also includes benchmark corpora when cached. A fresh checkout runs
-the spec and checked-in cases; it does not implicitly reproduce a corpus-expanded
-run. Use `./benchmark/bench.sh setup` for those additional inputs, following the
-[benchmark setup instructions](benchmark/README.md).
+`fmt-check` also includes benchmark corpora when cached. A fresh
+checkout runs the spec and checked-in cases; it does not implicitly
+reproduce a corpus-expanded run. Use `./benchmark/bench.sh setup` for
+those additional inputs, following the [benchmark setup
+instructions](benchmark/README.md).
 
-`--strict` matters on wasm32 as well as native: pointer-sized arithmetic and
-signedness differ. Do not change a golden snapshot or size budget just to make a
-failure disappear. Explain the behavior/resource change and review it first.
+`--strict` matters on wasm32 as well as native: pointer-sized arithmetic
+and signedness differ. Do not change a golden snapshot or size budget
+just to make a failure disappear. Explain the behavior/resource change
+and review it first.
 
-The compatibility target for the default dialect is **Markdown.pl 1.0.2b7**.
-See the [syntax-page claim map](test/markdown-syntax.md). The Perl implementation
-is not vendored; fetch the reference archive from
-<https://daringfireball.net/projects/downloads/Markdown_1.0.2b7.tbz> into scratch
-when doing differential work. When comparing against the cmark CLI, use
-`cmark --unsafe` so raw HTML is not silently suppressed.
+The compatibility target for the default dialect is
+**Markdown.pl 1.0.2b7**. See the [syntax-page claim
+map](test/markdown-syntax.md). The Perl implementation is not vendored;
+fetch the reference archive from
+<https://daringfireball.net/projects/downloads/Markdown_1.0.2b7.tbz>
+into scratch when doing differential work. When comparing against the
+cmark CLI, use `cmark --unsafe` so raw HTML is not silently suppressed.
 
-CommonMark currently matches **649/652** suite examples. In #523, #569 and
-#571, the required inline tree depends on whether a reference is defined
-later in the document. The parser emits inline children at paragraph close;
-renderers resolve the labels but cannot change bracket or emphasis precedence.
-`./build.sh spec -- --failures` lists the current differences.
+CommonMark currently matches **649/652** suite examples. In #523, #569
+and #571, the required inline tree depends on whether a reference is
+defined later in the document. The parser emits inline children at
+paragraph close; renderers resolve the labels but cannot change bracket
+or emphasis precedence. `./build.sh spec -- --failures` lists the
+current differences.
 
 ## Generated data and explicit network setup
 
-Ordinary builds use checked-in generated files and need no standards downloads.
-Full CI additionally checks regeneration and compiled lookups against primary
-standards inputs. Fetch/cache those inputs explicitly before the offline tests:
+Ordinary builds use checked-in generated files and need no standards
+downloads. Full CI additionally checks regeneration and compiled lookups
+against primary standards inputs. Fetch/cache those inputs explicitly
+before the offline tests:
 
-```sh
-node tools/unicode.mjs --fetch --check
-node tools/case-fold.mjs --fetch --check
-node tools/entities.mjs --fetch --check
-npm run check:unicode
-npm run test:unicode
-npm run check:entities
-npm run test:entities
-```
+`sh node tools/unicode.mjs --fetch --check node tools/case-fold.mjs --fetch --check node tools/entities.mjs --fetch --check npm run check:unicode npm run test:unicode npm run check:entities npm run test:entities `
 
-The generators pin inputs by SHA-256 and cache them in ignored `.unicode-cache/`
-and `.html-cache/`. No cmark tables/code are generator inputs. Unicode
-classification belongs to the parser; Unicode folding and named HTML entities
-belong to the HTML renderer. Attribution is in `UNICODE-LICENSE.txt` and
-`HTML-LICENSE.txt`. For intentional generator changes, run the generator without
-`--check`, review the output, then rerun its checks/tests. Downloads during setup,
-`npm ci`, and initial `spec` fixture acquisition still require network access.
+The generators pin inputs by SHA-256 and cache them in ignored
+`.unicode-cache/` and `.html-cache/`. No cmark tables/code are generator
+inputs. Unicode classification belongs to the parser; Unicode folding
+and named HTML entities belong to the HTML renderer. Attribution is in
+`UNICODE-LICENSE.txt` and `HTML-LICENSE.txt`. For intentional generator
+changes, run the generator without `--check`, review the output, then
+rerun its checks/tests. Downloads during setup, `npm ci`, and initial
+`spec` fixture acquisition still require network access.
 
-`src/abi.h` and `src/parser.h` are the source for `js/abi.ts` and `web/abi.js`:
+`src/abi.h` and `src/parser.h` are the source for `js/abi.ts` and
+`web/abi.js`:
 
-```sh
-./build.sh codegen
-./build.sh codegen-check
-```
+`sh ./build.sh codegen ./build.sh codegen-check `
 
-Incompatible wire layout/export changes require an `MM_ABI_VERSION` bump and
-matching consumer updates. Check [.github/workflows/ci.yml](.github/workflows/ci.yml)
-for the exact CI sequence; this guide does not imply coverage of other platforms.
+Incompatible wire layout/export changes require an `MM_ABI_VERSION` bump
+and matching consumer updates. Check
+[.github/workflows/ci.yml](.github/workflows/ci.yml) for the exact CI
+sequence; this guide does not imply coverage of other platforms.
 
-Validated on the current macOS machine (2026-10-14) in an isolated source snapshot
-without existing `node_modules`, built artifacts, spec/standards caches, benchmark
-corpora, or the local article fixture: `npm ci`, all six correctness gates above,
-the three explicit standards fetch/checks, and both compiled standards suites
-passed. The formatter covered 654 checked-in/spec inputs, not the 7,083 inputs of
-the corpus-expanded local run. This was a source-snapshot check, not a published
-checkout or a cross-platform validation.
+Validated on the current macOS machine (2026-10-14) in an isolated
+source snapshot without existing `node_modules`, built artifacts,
+spec/standards caches, benchmark corpora, or the local article fixture:
+`npm ci`, all six correctness gates above, the three explicit standards
+fetch/checks, and both compiled standards suites passed. The formatter
+covered 654 checked-in/spec inputs, not the 7,083 inputs of the
+corpus-expanded local run. This was a source-snapshot check, not a
+published checkout or a cross-platform validation.
 
 ## Making a change
 
-1. Identify its owner: foundation, document contract, producer, consumer, or
-   adapter. Do not make a lower layer include a higher one for a helper.
-2. Add a reduced regression case with explicit expectations. Native `TEST(name)`
-   cases must also be registered in `run_all_tests()`; the registration audit
-   includes `test/markdown-syntax.h`.
-3. Preserve source bounds, preorder/subtree nesting, chunk joins, arena lifetimes,
-   and failure propagation. For field changes, cover empty/absent values,
-   multiline containers, UTF-8, and chunk-size seams.
-4. Run the relevant focused tests, then the correctness gates above. Keep
-   behavior-preserving refactors separate from deliberate syntax/API changes.
-5. Explain retained complexity and measured tradeoffs. Small costs can be worth
-   clearer code; deep performance tuning follows cleanup, not the other way round.
+1.  Identify its owner: foundation, document contract, producer,
+    consumer, or adapter. Do not make a lower layer include a higher one
+    for a helper.
+2.  Add a reduced regression case with explicit expectations. Native
+    `TEST(name)` cases must also be registered in `run_all_tests()`; the
+    registration audit includes `test/markdown-syntax.h`.
+3.  Preserve source bounds, preorder/subtree nesting, chunk joins, arena
+    lifetimes, and failure propagation. For field changes, cover
+    empty/absent values, multiline containers, UTF-8, and chunk-size
+    seams.
+4.  Run the relevant focused tests, then the correctness gates above.
+    Keep behavior-preserving refactors separate from deliberate
+    syntax/API changes.
+5.  Explain retained complexity and measured tradeoffs. Small costs can
+    be worth clearer code; deep performance tuning follows cleanup, not
+    the other way round.
 
-For performance work start with [benchmark documentation](benchmark/README.md).
-Name the measured boundary (AST, HTML, or public API), keep dialects/runtimes
-separate, and validate output before interpreting timing. Historical samples and
-local-only article fixtures are not reproducible dependencies of a fresh checkout.
+For performance work start with [benchmark
+documentation](benchmark/README.md). Name the measured boundary (AST,
+HTML, or public API), keep dialects/runtimes separate, and validate
+output before interpreting timing. Historical samples and local-only
+article fixtures are not reproducible dependencies of a fresh checkout.

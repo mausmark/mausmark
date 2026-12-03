@@ -176,16 +176,16 @@ test('blockquote ranges start at their own markers and stop at the last owned li
 test('code ranges cover syntax independently of code text and fence info', () => {
   const prefix = '猫\n\n';
   const cases = [
-    ['  ~~~~js extra\r\n  β\r\n   ~~~~~ \t\r\n', '~~~~js extra\r\n  β\r\n   ~~~~~ \t', 'β\r\n', 'js extra'],
+    ['  ~~~~js extra\r\n  β\r\n   ~~~~~ \t\r\n', '~~~~js extra\r\n  β\r\n   ~~~~~ \t', 'β', 'js extra'],
     ['```\n```', '```\n```', '', ''],
-    ['````\n```\n~~~~\n````x\n    ````\n````\n', '````\n```\n~~~~\n````x\n    ````\n````', '```\n~~~~\n````x\n    ````\n', ''],
-    ['```js\nx\n\n', '```js\nx\n\n', 'x\n\n', 'js'],
-    ['> ```\n> x\noutside', '```\n> x', 'x\n', ''],
-    ['- ```\n  x\n- next', '```\n  x', 'x\n', ''],
-    ['> ```\n> x\n', '```\n> x', 'x\n', ''],
-    ['>\t\tfoo\n', '\tfoo', '  foo\n', null],
-    ['    one\n\n    two  \r\n    \r\n\nend', '    one\n\n    two  ', 'one\n\ntwo  \r\n', null],
-    ['\tend', '\tend', 'end\n', null],
+    ['````\n```\n~~~~\n````x\n    ````\n````\n', '````\n```\n~~~~\n````x\n    ````\n````', '```\n~~~~\n````x\n    ````', ''],
+    ['```js\nx\n\n', '```js\nx\n\n', 'x\n', 'js'],
+    ['> ```\n> x\noutside', '```\n> x', 'x', ''],
+    ['- ```\n  x\n- next', '```\n  x', 'x', ''],
+    ['> ```\n> x\n', '```\n> x', 'x', ''],
+    ['>\t\tfoo\n', '\tfoo', '  foo', null],
+    ['    one\n\n    two  \r\n    \r\n\nend', '    one\n\n    two  ', 'one\n\ntwo  ', null],
+    ['\tend', '\tend', 'end', null],
   ];
   for (const [body, syntax, payload, info] of cases) {
     const source = prefix + body;
@@ -206,13 +206,13 @@ test('HTML block ranges cover physical syntax without changing raw text slices',
   const prefix = '猫\n\n';
   const wide = '<div>' + 'é'.repeat(35000) + '</div>';
   for (const [mode, body, syntax, own, joined] of [
-    [Dialect.MARKDOWN, '   <div>猫</div>\r\nnext', '   <div>猫</div>', '<div>猫</div>\r'],
-    [Dialect.MARKDOWN, '<!--open\n\n', '<!--open\n', '<!--open\n'],
-    [Dialect.COMMONMARK, '   <div>猫</div>\r\n\r\nnext', '   <div>猫</div>', '   <div>猫</div>\r'],
-    [Dialect.COMMONMARK, '<!--open\r\n\r\n', '<!--open\r\n\r\n', '<!--open\r\n\r\n'],
-    [Dialect.COMMONMARK, '  <pre>\nx</STYLE> tail  \nnext', '  <pre>\nx</STYLE> tail  ', '  <pre>\nx</STYLE> tail  '],
-    [Dialect.COMMONMARK, '>   <div>\r\n> β\r\n\r\noutside', '  <div>\r\n> β', '', '  <div>\r\nβ\r'],
-    [Dialect.COMMONMARK, '<style>\r\nx\r\n', '<style>\r\nx\r\n', '<style>\r\nx\r'],
+    [Dialect.MARKDOWN, '   <div>猫</div>\r\nnext', '   <div>猫</div>', '<div>猫</div>'],
+    [Dialect.MARKDOWN, '<!--open\n\n', '<!--open\n', '', '<!--open\n'],
+    [Dialect.COMMONMARK, '   <div>猫</div>\r\n\r\nnext', '   <div>猫</div>', '   <div>猫</div>'],
+    [Dialect.COMMONMARK, '<!--open\r\n\r\n', '<!--open\r\n\r\n', '', '<!--open\n\n'],
+    [Dialect.COMMONMARK, '  <pre>\nx</STYLE> tail  \nnext', '  <pre>\nx</STYLE> tail  ', '', '  <pre>\nx</STYLE> tail  '],
+    [Dialect.COMMONMARK, '>   <div>\r\n> β\r\n\r\noutside', '  <div>\r\n> β', '', '  <div>\nβ'],
+    [Dialect.COMMONMARK, '<style>\r\nx\r\n', '<style>\r\nx\r\n', '', '<style>\nx'],
     [Dialect.COMMONMARK, '- <!--open\n  x\n', '<!--open\n  x\n', '', '<!--open\nx'],
     [Dialect.COMMONMARK, '> <!--open\n>\nnext', '<!--open\n>', '', '<!--open\n\n'],
     [Dialect.COMMONMARK, '- <?pi?>\n- next', '<?pi?>', '', '<?pi?>'],
@@ -235,12 +235,12 @@ test('custom block ranges follow the braces, container boundary, or EOF', () => 
   const prefix = '猫\n\n';
   for (const [body, syntax, content] of [
     ['{\n}', '{\n}', ''],
-    ['{ \t\nβ\n   } \t\nnext', '{ \t\nβ\n   } \t', 'β\n'],
-    ['> {\n> α\nnext', '{\n> α', 'α\n'],
-    ['> {\n> x\n', '{\n> x', 'x\n'],
-    ['- {\n  x\n  }\n- after', '{\n  x\n  }', 'x\n'],
-    ['{\nx\n', '{\nx\n', 'x\n'],
-    ['{\r\nx\r\n}\r\nnext', '{\r\nx\r\n}', 'x\r\n'],
+    ['{ \t\nβ\n   } \t\nnext', '{ \t\nβ\n   } \t', 'β'],
+    ['> {\n> α\nnext', '{\n> α', 'α'],
+    ['> {\n> x\n', '{\n> x', 'x'],
+    ['- {\n  x\n  }\n- after', '{\n  x\n  }', 'x'],
+    ['{\nx\n', '{\nx\n', 'x'],
+    ['{\r\nx\r\n}\r\nnext', '{\r\nx\r\n}', 'x'],
   ]) {
     const doc = parser.parse(prefix + body, Dialect.MARKDOWN);
     const i = first(doc, NodeType.CUSTOM);
@@ -312,7 +312,6 @@ test('table and row ranges include physical pipes; only the table owns its divid
       assert.deepEqual(doc.blockRange(table), {start, end: start + Buffer.byteLength(syntax)});
       let cursor = start, n = 0;
       for (let i = table; i < doc.subtreeEnd(table); i++) {
-        if (doc.type(i) === NodeType.TABLE_CELL) assert.equal(doc.blockRange(i), undefined);
         if (doc.type(i) !== NodeType.TABLE_ROW && i !== table) continue;
         assert.equal(doc.text(i), '');
         assert.equal(doc.offset(i), 0);
@@ -326,6 +325,23 @@ test('table and row ranges include physical pipes; only the table owns its divid
         if (n === 1) cursor = bytes.indexOf(10, bytes.indexOf(10, cursor) + 1) + 1;
       }
       assert.equal(n, rows.length);
+    }
+  }
+});
+
+test('cell ranges cover trimmed source bytes, including inline syntax', () => {
+  const source = '|  *猫* | b |\r\n| - | - |\r\n| a\\|b |\t |';
+  const bytes = Buffer.from(source);
+  for (const mode of [Dialect.MARKDOWN, Dialect.COMMONMARK]) {
+    const doc = parser.parse(source, mode);
+    const table = first(doc, NodeType.TABLE);
+    const cells = [...doc.children(table)].flatMap(row => [...doc.children(row)]);
+    const expected = ['*猫*', 'b', 'a\\|b', ''];
+    assert.equal(cells.length, expected.length);
+    for (const [i, cell] of cells.entries()) {
+      const start = expected[i] ? bytes.indexOf(expected[i]) : bytes.length - 1;
+      assert.deepEqual(doc.blockRange(cell), {start, end: start + Buffer.byteLength(expected[i])});
+      assert.equal(doc.text(cell), '');
     }
   }
 });
@@ -351,7 +367,7 @@ test('LF and CRLF preserve block boundaries and raw HTML indentation', () => {
         assert.deepEqual([...doc.children(roots[0])].map(row =>
           [...doc.children(row)].map(cell => doc.joinedText(cell))), [['a', 'b'], ['x', 'y']]);
       }
-      if (type === NodeType.HTML_BLOCK) assert.equal(doc.text(roots[0]), block + (nl === '\r\n' ? '\r' : ''));
+      if (type === NodeType.HTML_BLOCK) assert.equal(doc.joinedText(roots[0]), lines.join('\n'));
     }
   }
 });
@@ -369,7 +385,7 @@ test('public constants expose the C wire values', () => {
   assert.equal(NodeType.TABLE_ROW, 27);
   assert.equal(NodeType.TABLE_CELL, 28);
   assert.equal(NODE_TYPE_MAX, NodeType.TABLE_CELL);
-  assert.equal(ABI_VERSION, 8);
+  assert.equal(ABI_VERSION, 9);
   assert.equal(ReferenceStyle.AUTOLINK_EMAIL, 4);
   assert.equal(ReferenceStyle.AUTOLINK_URI, 5);
   assert.equal(Join.NL, 2);
@@ -394,6 +410,14 @@ test('NO_TABLE disables tables without changing the input dialect', () => {
       ]);
     }
   }
+});
+
+test('parse rejects a mode that is not ParseMode flags', () => {
+  for (const mode of ['cm', 'commonmark', 1.5, -1, 4, NaN, null]) {
+    assert.throws(() => parser.parse('a', mode), TypeError, String(mode));
+  }
+  assert.equal(parser.parse('a', ParseMode.COMMONMARK | ParseMode.NO_TABLE).type(0), NodeType.DOC);
+  assert.equal(parser.parse('a', undefined).type(0), NodeType.DOC);
 });
 
 test('parses and traverses a Unicode document', () => {
@@ -507,7 +531,7 @@ test('brace recognition respects inline tokens, dialect, line and slice limits',
     assert.equal(doc.text(first(doc, NodeType.BRACE_SPAN)), source.slice(1, -1));
   }
   const raw = parser.parse('{\nraw **x**\n}');
-  assert.equal(raw.joinedText(first(raw, NodeType.CUSTOM)), 'raw **x**\n');
+  assert.equal(raw.joinedText(first(raw, NodeType.CUSTOM)), 'raw **x**');
   assert.throws(() => first(raw, NodeType.STRONG), /missing node type/);
   // Resource bounds: deep or unfinished input must remain safe in WASM.
   for (const source of ['{'.repeat(1000) + '**x**' + '}'.repeat(1000), '{'.repeat(10000)]) {
@@ -524,7 +548,7 @@ test('wide text and code preserve UTF-8 across the former limit', () => {
         for (const [source, type, expected] of [
           [text, NodeType.PARAGRAPH, text],
           ['`' + text + '`', NodeType.CODE_SPAN, text],
-          ['    ' + text + '\n', NodeType.CODE_BLOCK, text + '\n'],
+          ['    ' + text + '\n', NodeType.CODE_BLOCK, text],
         ]) {
           const doc = parser.parse(source, dialect);
           const index = first(doc, type);
@@ -541,7 +565,7 @@ test('wide text and code preserve UTF-8 across the former limit', () => {
     assert.ok(doc.joinedText(first(doc, NodeType.PARAGRAPH)) === text, `wide paragraph, dialect=${dialect}`);
     assert.equal([...doc.children(1)].length, 1);
     const fenced = parser.parse('```\n' + text + '\n```', Dialect.COMMONMARK);
-    assert.ok(fenced.joinedText(first(fenced, NodeType.CODE_BLOCK)) === text + '\n', 'wide fenced code');
+    assert.ok(fenced.joinedText(first(fenced, NodeType.CODE_BLOCK)) === text, 'wide fenced code');
     const html = '<div>' + text + '</div>';
     const raw = parser.parse(html, dialect);
     assert.equal(raw.text(first(raw, NodeType.HTML_BLOCK)), html);
@@ -708,9 +732,9 @@ test('copied inline fields retain multiline values and source chunks', () => {
     });
     const title = first(doc, NodeType.TITLE);
     assert.equal(doc.text(title), '');
-    assert.deepEqual([...doc.children(title)].map(i => doc.text(i)), ['α\n', 'β']);
+    assert.deepEqual([...doc.children(title)].map(i => doc.text(i)), ['α', 'β']);
+    assert.deepEqual([...doc.children(title)].map(i => doc.level(i)), [Join.NONE, Join.NL]);
     for (const chunk of doc.children(title)) {
-      assert.equal(doc.level(chunk), Join.NONE);
       assert.equal(new TextDecoder().decode(new TextEncoder().encode(source).subarray(
         doc.offset(chunk), doc.offset(chunk) + doc.length(chunk))), doc.text(chunk));
     }

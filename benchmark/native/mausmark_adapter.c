@@ -60,7 +60,8 @@ static int ast_valid_node(MmDoc *doc, isize index, isize parent_end, uint64_t *c
   if (node.type > MM_NODE_TYPE_MAX || node.skip <= index || node.skip > parent_end) return 0;
   MmSlice payload = mm_node_payload(&node);
   if ((isize)payload.off + payload.len > doc->len) return 0;
-  if (mm_has_block_range(node.type) && (node.block_end > doc->len || node.text_off >= node.block_end)) return 0;
+  if (mm_has_block_range(node.type) && (node.block_end > doc->len || node.text_off > node.block_end ||
+      (node.text_off == node.block_end && node.type != MM_NODE_TABLE_CELL))) return 0;
   if (checksum) *checksum = *checksum * UINT64_C(1099511628211) ^ (uint64_t)node.type;
   for (isize child = index + 1; child < node.skip; child = doc->nodes[child].skip) {
     if (!ast_valid_node(doc, child, node.skip, checksum)) return 0;

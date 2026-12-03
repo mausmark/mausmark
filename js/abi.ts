@@ -90,4 +90,4 @@ export const NodeLayout = Object.freeze({
   TYPE: 0, LEVEL: 1, FLAGS: 2, SUBTREE_END: 4,
   OFFSET: 8, LENGTH: 12, BLOCK_END: 12,
 });
-export const ABI_VERSION = 8;
+export const ABI_VERSION = 9;

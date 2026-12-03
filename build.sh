@@ -138,6 +138,7 @@ case "$cmd" in
     cli) build_cli ;;
     spec|golden|fmt-check)
         build_cli
+        [ "$cmd" != fmt-check ] || compile_native test/fmt_check.c mausmark_fmt_check
         case "$cmd" in fmt-check) driver=fmt_check ;; *) driver=$cmd ;; esac
         node "test/$driver.mjs" "$@" ;;
     bench|bench-ast-batch)
@@ -150,7 +151,7 @@ case "$cmd" in
         generate_abi
         if [ "$ast_only" = 1 ]; then
             mkdir -p dist
-            compile_wasm dist/mausmark.wasm -Os on -msimd128 -DMAUSMARK_AST_ONLY
+            compile_wasm dist/mausmark.wasm -Os on -msimd128 -DMAUSMARK_AST_ONLY -Wl,--compress-relocations
         else
             compile_wasm web/mausmark.wasm -Os on -msimd128
         fi ;;

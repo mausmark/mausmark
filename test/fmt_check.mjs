@@ -1,10 +1,10 @@
 // Canonical-format gate.
 //
-// Runs `./mausmark format` over every input it can find. The CLI does the
-// checking itself: re-parsed, the output must mean the same (mm_ast_dump) and
-// formatted again it must come back byte for byte, or it writes nothing and
-// exits 1 with the first difference on stderr. So a failure here is an input
-// the formatter has no correct spelling for yet.
+// Runs ./mausmark_fmt_check (test/fmt_check.c) over every input it can find:
+// re-parsed, the formatted output must mean the same (mm_ast_dump) and
+// formatted again it must come back byte for byte, or it exits 1 with the
+// first difference on stderr. So a failure here is an input the formatter has
+// no correct spelling for yet.
 //
 // Inputs:
 //   - every CommonMark spec example, read as Markdown (the fixture ./build.sh
@@ -21,11 +21,11 @@ import { execFile } from 'node:child_process';
 import { join } from 'node:path';
 
 const SPEC_PATH = new URL('spec-0.31.2.json', import.meta.url);
-const CLI = new URL('../mausmark', import.meta.url).pathname;
+const CHECK = new URL('../mausmark_fmt_check', import.meta.url).pathname;
 const ROOT = new URL('..', import.meta.url).pathname;
 
-if (!existsSync(CLI)) {
-  process.stderr.write('fmt-check: ./mausmark not built (run ./build.sh cli)\n');
+if (!existsSync(CHECK)) {
+  process.stderr.write('fmt-check: ./mausmark_fmt_check not built (run ./build.sh fmt-check)\n');
   process.exit(1);
 }
 if (!existsSync(SPEC_PATH)) {
@@ -55,10 +55,9 @@ for (const arg of process.argv.slice(2)) {
 
 function run(job) {
   return new Promise(resolve => {
-    const child = execFile(CLI, job.path ? ['format', job.path] : ['format'],
-      { encoding: 'buffer', maxBuffer: 1 << 26 },
+    const child = execFile(CHECK, [], { encoding: 'buffer', maxBuffer: 1 << 26 },
       (err, _stdout, stderr) => resolve(err ? { crashed: !!err.signal, stderr: stderr.toString() } : null));
-    if (!job.path) child.stdin.end(job.markdown);
+    child.stdin.end(job.path ? readFileSync(job.path) : job.markdown);
   });
 }
 

@@ -21,6 +21,7 @@
 typedef struct LinkRef {
     String id, url, title;
     struct LinkRef *next;
+    u32 folded_hash; // zero until first CommonMark lookup
 } LinkRef;
 
 static LinkRef *lookup_ref(LinkRef *head, String id) {
@@ -65,10 +66,10 @@ static inline isize esc_offset(String s, const RenderSrc *src) {
 // Appending rather than making lookup_ref walk to the last match is deliberate --
 // that scan is already the hottest thing in render on link-dense input, and
 // taking away its early exit would cost every lookup to serve duplicate ids that
-// almost never occur. The parser's only contribution is has_refs.
+// almost never occur.
 static LinkRef *collect_refs(MmDoc *doc, Arena *a) {
     LinkRef *head = NULL, **tailp = &head;
-    if (!doc || !a || !doc->has_refs) return NULL; // set at parse time
+    if (!doc || !a || !doc->ref_def_count) return NULL;
     for (isize i = 0; i < doc->node_count; i += 1) {
         if (doc->nodes[i].type != MM_NODE_REF_DEF) continue;
         LinkRef *r = arena_alloc_tail(a, (isize)sizeof(LinkRef));
@@ -195,9 +196,21 @@ static int str_eq_folded(String a, String b) {
     }
 }
 
+static u32 folded_label_hash(String label) {
+    FoldIter it = {.s = label};
+    u32 hash = 2166136261u;
+    for (int c; (c = fold_next(&it)) >= 0;)
+        hash = (hash ^ (u32)c) * 16777619u;
+    return hash ? hash : 1;
+}
+
 static LinkRef *lookup_ref_cm(LinkRef *head, String id) {
+    if (!head) return NULL;
+    if (!head->next) return str_eq_folded(head->id, id) ? head : NULL;
+    u32 hash = folded_label_hash(id);
     for (LinkRef *r = head; r; r = r->next) {
-        if (str_eq_folded(r->id, id)) return r;
+        if (!r->folded_hash) r->folded_hash = folded_label_hash(r->id);
+        if (r->folded_hash == hash && str_eq_folded(r->id, id)) return r;
     }
     return NULL;
 }
@@ -687,7 +700,10 @@ static void html_escape_destination_cm(Buf *hb, String s, const RenderSrc *src, 
     }
 }
 
-static void html_escape_title(Buf *hb, String s, const RenderSrc *src, int cm) {
+// A source field as an attribute value or text: entities decoded and backslash
+// escapes resolved under CommonMark, then HTML-escaped. Used for titles,
+// reference labels and info strings alike.
+static void html_escape_field(Buf *hb, String s, const RenderSrc *src, int cm) {
     if (!cm) { html_escape(hb, s, src, 1, 1); return; }
     EntityIter it = {.source = s};
     for (;;) {
@@ -831,10 +847,6 @@ static void render_children(const MmDoc *da, isize i, Buf *hb, MmHtmlMode mode, 
 }
 
 // A LINK's content children: its link text. `first` is node_link's content_out.
-static void render_link_children(const MmDoc *da, isize i, isize first, Buf *hb, MmHtmlMode mode, const RenderSrc *src, int depth) {
-    render_child_range(da, first, ND(da, i).skip, hb, mode, src, depth);
-}
-
 // Emit a run of chunk children (a code span's content, a code block's lines),
 // inserting each chunk's join byte before it. See the JOIN_* enum in parser.c:
 // the join is how a run reproduces a byte the document does not contain, which
@@ -867,35 +879,48 @@ static void chunk_run(const MmDoc *da, isize i, Buf *hb, const RenderSrc *src, i
     chunk_run_from(da, i, i + 1, hb, src, cm);
 }
 
+// The definition a reference node's label names, by the render dialect's
+// matching rule; NULL when there is none. Callers ask only for nodes where
+// mm_ref_needs_lookup holds.
+static LinkRef *ref_lookup(const RenderSrc *src, String label, int cm) {
+    if (!src) return NULL;
+    return cm ? lookup_ref_cm(src->refs, label) : lookup_ref(src->refs, label);
+}
+
 // An image description is alt text held as chunks and reference boundaries: the literal
 // source in Markdown, the text between the markup in CommonMark (the parser
 // dropped it). Markdown escapes for the output context only. CommonMark gives
 // the chunks the ordinary text rules: TEXT decodes entities, LITERAL_TEXT does
-// not. This serves both alt attributes and the text of unresolved references.
-static void image_text(const MmDoc *da, isize i, isize first, Buf *hb, const RenderSrc *src, int quote, int cm) {
+// not. This serves both alt attributes (alt = 1) and the text of unresolved
+// references.
+static void image_text(const MmDoc *da, isize i, isize first, Buf *hb, const RenderSrc *src, int quote, int cm,
+                       int alt) {
     for (isize j = first, end = ND(da, i).skip; j < end;) {
         MmNode nd = ND(da, j);
         if (nd.type == MM_NODE_LINK || nd.type == MM_NODE_IMAGE) {
             isize content = 0;
             LinkData ld = node_link(da, j, &content);
-            LinkRef *ref = src ? (cm ? lookup_ref_cm(src->refs, ld.label)
-                                     : lookup_ref(src->refs, ld.label)) : NULL;
+            LinkRef *ref = mm_ref_needs_lookup(nd.level) ? ref_lookup(src, ld.label, cm) : NULL;
             if (!ref) buf_write(hb, nd.type == MM_NODE_IMAGE ? S("![") : S("["));
-            image_text(da, j, content, hb, src, quote, cm);
+            image_text(da, j, content, hb, src, quote, cm, alt);
             if (!ref) {
                 buf_byte(hb, ']');
                 if (nd.level == MM_REF_FULL) {
                     // Only CommonMark descriptions hold reference nodes; the
                     // label decodes like render_ref_literal's.
                     buf_byte(hb, '[');
-                    html_escape_title(hb, ld.label, src, 1);
+                    html_escape_field(hb, ld.label, src, 1);
                     buf_byte(hb, ']');
                 } else if (nd.level == MM_REF_COLLAPSED) buf_write(hb, S("[]"));
             }
             j = nd.skip;
             continue;
         }
-        if (nd.level == MM_JOIN_SPACE) buf_byte(hb, ' ');
+        // CommonMark gives an alt attribute the plain-text rendering of a
+        // line break: one space, the line's trailing whitespace dropped
+        // (cmark). As the literal text of an unresolved reference it stays.
+        int alt_break = cm && alt;
+        if (nd.level == MM_JOIN_SPACE || (alt_break && nd.level == MM_JOIN_NL)) buf_byte(hb, ' ');
         else if (nd.level == MM_JOIN_NL) buf_byte(hb, '\n');
         u32 off = nd.text_off;
         isize len = nd.text_len;
@@ -911,6 +936,10 @@ static void image_text(const MmDoc *da, isize i, isize first, Buf *hb, const Ren
         String text = {0};
         if ((isize)off + len <= src->len)
             text = (String){(u8 *)src->base + off, len};
+        // Only a text chunk's level is a join; a link's holds its reference style.
+        if (alt_break && next < end && ND(da, next).level == MM_JOIN_NL &&
+            (ND(da, next).type == MM_NODE_TEXT || ND(da, next).type == MM_NODE_LITERAL_TEXT))
+            while (text.len && (text.data[text.len - 1] == ' ' || text.data[text.len - 1] == '\t')) text.len -= 1;
         if (cm && nd.type == MM_NODE_TEXT) html_escape_cm(hb, text, src, quote);
         else html_escape(hb, text, src, quote, 0);
         j = next;
@@ -927,18 +956,17 @@ static void render_ref_literal(const MmDoc *da, isize i, Buf *hb, MmHtmlMode mod
     // Image descriptions have flattened content; link labels have inline children.
     int image = ND(da, i).type == MM_NODE_IMAGE;
     buf_write(hb, image ? S("![") : S("["));
-    int cm = !!(mode & MM_HTML_COMMONMARK);
-    if (image) image_text(da, i, content, hb, src, cm, cm);
-    else render_link_children(da, i, content, hb, mode, src, depth);
+    const int cm = (mode & MM_HTML_COMMONMARK) != 0;
+    if (image) image_text(da, i, content, hb, src, cm, cm, 0);
+    else render_child_range(da, content, ND(da, i).skip, hb, mode, src, depth);
     buf_byte(hb, ']');
     if (ND(da, i).level == MM_REF_FULL) {
         buf_byte(hb, '[');
         // A failed reference's label reverts to ordinary inline content, so its
         // backslash escapes resolve -- `[bar][foo\!]` is `[bar][foo!]` (#545).
-        // html_escape_title is that exact transform (entity decode, then drop a
-        // backslash before an escapee); the name says title only because that
-        // was its first caller.
-        if (mode & MM_HTML_COMMONMARK) html_escape_title(hb, ld.label, src, 1);
+        // html_escape_field is that exact transform (entity decode, then drop a
+        // backslash before an escapee).
+        if (cm) html_escape_field(hb, ld.label, src, 1);
         else html_escape(hb, ld.label, src, 0, 1);
         buf_byte(hb, ']');
     } else if (ND(da, i).level == MM_REF_COLLAPSED) {
@@ -954,7 +982,10 @@ static void render_ref_literal(const MmDoc *da, isize i, Buf *hb, MmHtmlMode mod
 static void title_text(const MmDoc *da, isize i, isize end, Buf *hb, const RenderSrc *src, int *wrote) {
     for (isize j = i; j < end; j += 1) {
         u8 type = ND(da, j).type;
-        if ((type != MM_NODE_TEXT && type != MM_NODE_LITERAL_TEXT) || ND(da, j).text_len == 0) continue;
+        if (type != MM_NODE_TEXT && type != MM_NODE_LITERAL_TEXT) continue;
+        // A chunk's join is text too: `a` / `b` titles as "a b", not "ab".
+        if (*wrote && ND(da, j).level != MM_JOIN_NONE) buf_byte(hb, ' ');
+        if (ND(da, j).text_len == 0) continue;
         html_escape(hb, node_text(da, j), src, 0, type != MM_NODE_LITERAL_TEXT);
         *wrote = 1;
     }
@@ -968,7 +999,17 @@ static void render_raw(const MmDoc *doc, isize index, Buf *out) {
     }
     KIDS(doc, index, child) {
         if (ND(doc, child).level == MM_JOIN_NL) buf_byte(out, '\n');
-        buf_write(out, node_text(doc, child));
+        // Lines contiguous in the source, LF between them, go out as one write.
+        MmSlice run = {ND(doc, child).text_off, ND(doc, child).text_len};
+        while (ND(doc, child).skip < child_end) {
+            MmNode next = ND(doc, ND(doc, child).skip);
+            u32 at = run.off + run.len;
+            if (next.level != MM_JOIN_NL || next.text_off != at + 1 || (isize)at >= doc->len ||
+                doc->base[at] != '\n') break;
+            run.len += 1 + next.text_len;
+            child = ND(doc, child).skip;
+        }
+        buf_write(out, mm_slice_text(doc->base, doc->len, run));
     }
 }
 
@@ -986,7 +1027,7 @@ static void table_line(Buf *out, int cm, int depth, String tag) {
 }
 
 static void render_node(const MmDoc *da, isize i, Buf *hb, MmHtmlMode mode, const RenderSrc *src, int depth) {
-    int cm = mode & MM_HTML_COMMONMARK;
+    const int cm = (mode & MM_HTML_COMMONMARK) != 0;
     MmNode nd = ND(da, i);
 
     switch (nd.type) {
@@ -1088,15 +1129,6 @@ static void render_node(const MmDoc *da, isize i, Buf *hb, MmHtmlMode mode, cons
             if (cm) buf_byte(hb, '\n');
             break;
 
-        case MM_NODE_TEXT:
-            // A text chunk holds no '\n': the line ends are structure (MM_JOIN_NL),
-            // so there is nothing here for a per-line split loop to find. The
-            // trailing-whitespace strip at a break happens in render_child_range,
-            // which is where the break is visible.
-            if (cm) html_escape_cm(hb, node_text(da, i), src, 1);
-            else html_escape(hb, node_text(da, i), src, 0, 1);
-            break;
-
         case MM_NODE_LITERAL_TEXT:
             // The escaped '&' is not an entity introducer. A distinct node
             // already stopped the coalescing loop from absorbing its suffix.
@@ -1132,8 +1164,7 @@ static void render_node(const MmDoc *da, isize i, Buf *hb, MmHtmlMode mode, cons
             // url is the bare email; the "mailto:" prefix is added below.
             if (mm_ref_needs_lookup(nd.level)) {
                 // Reference link: resolve the label now. No definition => literal.
-                LinkRef *r = src ? (cm ? lookup_ref_cm(src->refs, ld.label)
-                                       : lookup_ref(src->refs, ld.label)) : NULL;
+                LinkRef *r = ref_lookup(src, ld.label, cm);
                 if (!r) {
                     render_ref_literal(da, i, hb, mode, src, depth);
                     break;
@@ -1151,11 +1182,11 @@ static void render_node(const MmDoc *da, isize i, Buf *hb, MmHtmlMode mode, cons
             // wrote `""`, which is title="" and not "no title" (parser.h).
             if (ld.title.data) {
                 buf_write(hb, S(" title=\""));
-                html_escape_title(hb, ld.title, src, cm);
+                html_escape_field(hb, ld.title, src, cm);
                 buf_byte(hb, '"');
             }
             buf_byte(hb, '>');
-            render_link_children(da, i, content, hb, mode, src, depth);
+            render_child_range(da, content, ND(da, i).skip, hb, mode, src, depth);
             buf_write(hb, S("</a>"));
             break;
         }
@@ -1163,9 +1194,8 @@ static void render_node(const MmDoc *da, isize i, Buf *hb, MmHtmlMode mode, cons
         case MM_NODE_IMAGE: {
             isize content = 0;
             LinkData ld = node_link(da, i, &content);
-            if (nd.level != MM_REF_INLINE) {
-                LinkRef *r = src ? (cm ? lookup_ref_cm(src->refs, ld.label)
-                                       : lookup_ref(src->refs, ld.label)) : NULL;
+            if (mm_ref_needs_lookup(nd.level)) {
+                LinkRef *r = ref_lookup(src, ld.label, cm);
                 if (!r) { render_ref_literal(da, i, hb, mode, src, depth); break; }
                 ld.url = r->url;
                 ld.title = r->title;
@@ -1174,10 +1204,10 @@ static void render_node(const MmDoc *da, isize i, Buf *hb, MmHtmlMode mode, cons
             if (cm) html_escape_destination_cm(hb, ld.url, src, 0); // never an autolink
             else html_escape_destination(hb, ld.url, src);
             buf_write(hb, S("\" alt=\""));
-            image_text(da, i, content, hb, src, 1, cm);
+            image_text(da, i, content, hb, src, 1, cm, 1);
             if (ld.title.data) {
                 buf_write(hb, S("\" title=\""));
-                html_escape_title(hb, ld.title, src, cm);
+                html_escape_field(hb, ld.title, src, cm);
             }
             buf_write(hb, S("\" />"));
             break;
@@ -1203,21 +1233,22 @@ static void render_node(const MmDoc *da, isize i, Buf *hb, MmHtmlMode mode, cons
             blk_cr(hb, cm, depth);
             buf_write(hb, S("<pre><code"));
             if (info.label.len) {
-                isize w = 0;
-                while (w < info.label.len && !char_is_space(info.label.data[w])) w += 1;
                 buf_write(hb, S(" class=\"language-"));
-                // The word split is on the raw slice: CommonMark takes the info
-                // string's first word before resolving escapes, so an entity
-                // decoding to a space does not split it. The word itself is then
-                // an attribute value needing entity decoding and backslash
-                // unescaping -- the same job html_escape_title does, and it
-                // carries the non-CM branch too.
-                html_escape_title(hb, (String){info.label.data, w}, src, cm);
+                // The first word is taken after entities and escapes resolve,
+                // as cmark does: `a&#32;b` names language-a. Decoding (the job
+                // html_escape_field does, non-CM branch included) never turns
+                // a byte into whitespace by escaping, so cutting the output at
+                // its first whitespace byte is that split.
+                isize w = hb->len;
+                html_escape_field(hb, info.label, src, cm);
+                while (w < hb->len && !char_is_space(hb->data[w])) w += 1;
+                if (!hb->overflow) hb->len = w;
                 buf_byte(hb, '"');
             }
             buf_byte(hb, '>');
             if (nd.skip > content) {
                 chunk_run_from(da, i, content, hb, src, cm);
+                buf_byte(hb, '\n'); // lines carry no ending; the last one's is implied
             } else if (nd.skip == i + 1) {
                 html_escape(hb, node_text(da, i), src, cm, 0);
             }
@@ -1307,20 +1338,21 @@ static void render_node(const MmDoc *da, isize i, Buf *hb, MmHtmlMode mode, cons
             // Only a block gets CommonMark's surrounding line breaks; an inline
             // raw tag inside a paragraph must never acquire them (#175).
             if (cm && nd.type == MM_NODE_HTML_BLOCK) buf_cr(hb);
+            if (nd.level == MM_JOIN_NL) buf_byte(hb, '\n'); // a later line of a split tag
             render_raw(da, i, hb);
             if (cm && nd.type == MM_NODE_HTML_BLOCK) buf_cr(hb);
             break;
 
         case MM_NODE_HARD_BREAK:
-            // The parser deliberately retains exactly one of the source spaces
-            // that formed this break. Remove that byte, not all output
-            // whitespace: a preceding entity may itself have decoded to space.
-            if (cm && hb->len > 0 && hb->data[hb->len - 1] == ' ') hb->len -= 1;
+            // A two-space break leaves exactly one of its source spaces at the
+            // end of the preceding TEXT. Remove that byte only: a backslash
+            // break leaves none, and an entity may itself decode to a space.
+            if (cm && hb->len > 0 && hb->data[hb->len - 1] == ' ' && i > 0 &&
+                ND(da, i - 1).type == MM_NODE_TEXT) {
+                String prev = node_text(da, i - 1);
+                if (prev.len && prev.data[prev.len - 1] == ' ') hb->len -= 1;
+            }
             buf_write(hb, S("<br />"));
-            break;
-
-        case MM_NODE_SPAN:
-            render_children(da, i, hb, mode, src, depth);
             break;
 
         case MM_NODE_BRACE_SPAN:
@@ -1330,8 +1362,9 @@ static void render_node(const MmDoc *da, isize i, Buf *hb, MmHtmlMode mode, cons
             break;
 
         case MM_NODE_CUSTOM:
-            // Raw multiline custom blocks retain their chunk-based payload.
+            // Lines carry no ending; the last one's is implied.
             render_raw(da, i, hb);
+            if (nd.skip > i + 1) buf_byte(hb, '\n');
             break;
 
         case MM_NODE_REF_DEFS:
@@ -1352,7 +1385,7 @@ isize mm_render_html(MmDoc *doc, char *output, isize output_len, MmHtmlMode mode
     // output or rebuilding on every repeat render.
     // Build required state before optional optimizations: the escape bitmap
     // must not consume the only space available for reference resolution.
-    if (doc->has_refs && !doc->refs) {
+    if (doc->ref_def_count && !doc->refs) {
         if (!a) return -1;
         u8 *mark = a->end;
         LinkRef *refs = collect_refs(doc, a);

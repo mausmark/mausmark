@@ -22,7 +22,7 @@
 typedef struct { u8 *src, *dst; isize len; void *arena; MmDoc *doc; } Input;
 static volatile u32 sink;
 
-static u64 ast_hash(const Input *in, isize count, void *arena, isize size, MmDialect dialect) {
+static u64 ast_hash(const Input *in, isize count, void *arena, isize size, MmParseMode dialect) {
     u64 hash = 14695981039346656037ULL;
     for (isize j = 0; j < count; ++j) {
         MmDoc *d = mm_parse((String){in[j].src, in[j].len}, arena, size, dialect);
@@ -95,7 +95,7 @@ static int add_list(Input **in, isize *count, isize *cap, const char *path, isiz
     return ok;
 }
 
-static void parse_batch(const Input *in, isize count, void *arena, isize size, MmDialect dialect) {
+static void parse_batch(const Input *in, isize count, void *arena, isize size, MmParseMode dialect) {
     for (isize j = 0; j < count; ++j) {
         MmDoc *d = mm_parse((String){in[j].src, in[j].len}, arena, size, dialect);
         if (!d) { fprintf(stderr, "parse failed on document %lld\n", (long long)j); exit(1); }
@@ -104,7 +104,7 @@ static void parse_batch(const Input *in, isize count, void *arena, isize size, M
 }
 
 static void html_batch(const Input *in, isize count, void *arena, isize size,
-                       MmDialect dialect, char *out, isize out_cap) {
+                       MmParseMode dialect, char *out, isize out_cap) {
     for (isize j = 0; j < count; ++j) {
         MmDoc *d = mm_parse((String){in[j].src, in[j].len}, arena, size, dialect);
         if (!d) { fprintf(stderr, "parse failed on document %lld\n", (long long)j); exit(1); }
@@ -126,7 +126,7 @@ static void copy_batch(const Input *in, isize count) {
 // One arena per document preserves every AST until the timed render batch.
 // Unlike the parsing benchmark this reserves capacity per document, so its
 // footprint must not be presented as the parser's reused-arena memory usage.
-static void prepare_render_batch(Input *in, isize count, MmDialect dialect) {
+static void prepare_render_batch(Input *in, isize count, MmParseMode dialect) {
     for (isize j = 0; j < count; ++j) {
         isize size = in[j].len * 128 + 65536;
         if (!in[j].arena) in[j].arena = malloc((size_t)size);
@@ -144,7 +144,7 @@ static void render_batch(const Input *in, isize count, char *out, isize out_cap)
     }
 }
 
-static double measure_render(Input *in, isize count, MmDialect dialect,
+static double measure_render(Input *in, isize count, MmParseMode dialect,
                              char *out, isize out_cap, int first, int print_samples) {
     prepare_render_batch(in, count, dialect);
     // Warm-render mode builds caches once. First-render mode reparses before
@@ -173,7 +173,7 @@ static double measure_render(Input *in, isize count, MmDialect dialect,
 }
 
 static double measure(const Input *in, isize count, void *arena, isize size,
-                      MmDialect dialect, int mode, char *out, isize out_cap,
+                      MmParseMode dialect, int mode, char *out, isize out_cap,
                       int print_samples) {
     long iterations = 1;
     for (;;) {
@@ -212,7 +212,7 @@ static double measure(const Input *in, isize count, void *arena, isize size,
 int main(int argc, char **argv) {
     Input *in = NULL;
     isize count = 0, cap = 0, bytes = 0, largest = 0;
-    MmDialect dialect = MM_DIALECT_MARKDOWN;
+    MmParseMode dialect = MM_DIALECT_MARKDOWN;
     int hash_only = 0;
     int stats_only = 0;
     int html = 0;

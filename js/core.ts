@@ -2,6 +2,8 @@ import { ABI_VERSION, Join, NODE_SIZE, NODE_TYPE_MAX, NodeLayout, NodeType, Pars
 import type { ReferenceStyle } from './abi.js';
 export { ABI_VERSION, Dialect, HtmlMode, Join, ListFlags, NODE_SIZE, NODE_TYPE_MAX, NodeLayout, NodeType, ParseMode, ReferenceStyle, TableAlignment } from './abi.js';
 
+const PARSE_MODE_FLAGS = ParseMode.COMMONMARK | ParseMode.NO_TABLE;
+
 /** Raw, unresolved LINK/IMAGE/REF_DEF fields. In table cells the table-syntax
  * backslash before an escaped pipe is removed, including in these fields.
  * Absent and empty fields are `''`; a leading TITLE node distinguishes an
@@ -22,11 +24,12 @@ const ALIGNMENT = 16;
 const MAX_INPUT_BYTES = 64 * 1024 * 1024;
 const MAX_ARENA_BYTES = 512 * 1024 * 1024;
 const MAX_WASM_ADDRESS = 0x7fffffff;
+const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', {ignoreBOM: true});
 
 function hasBlockRange(type: number): boolean {
   return (type >= NodeType.PARAGRAPH && type <= NodeType.REF_DEF) || type === NodeType.CUSTOM ||
-    type === NodeType.TABLE || type === NodeType.TABLE_ROW;
+    type === NodeType.TABLE || type === NodeType.TABLE_ROW || type === NodeType.TABLE_CELL;
 }
 
 type SourceDecoder = (offset: number, length: number) => string;
@@ -84,7 +87,7 @@ export interface MausmarkDocument {
   offset(index: number): number;
   /** UTF-8 byte length of the node's text slice. */
   length(index: number): number;
-  /** Complete syntax for paragraphs, headings, thematic breaks, quotes, lists/items, code, HTML, custom blocks, reference definitions/groups and tables/rows; UTF-8 bytes, end exclusive. */
+  /** Complete syntax for paragraphs, headings, thematic breaks, quotes, lists/items, code, HTML, custom blocks, reference definitions/groups and tables/rows/cells; UTF-8 bytes, end exclusive. */
   blockRange(index: number): {start: number; end: number} | undefined;
   /**
    * The node's own source slice. On BRACE_SPAN this is the exact raw interior,
@@ -149,7 +152,7 @@ class PackedDocument implements MausmarkDocument {
     const type = this.type(index);
     if (type === NodeType.HTML_BLOCK) {
       const base = index * NODE_SIZE, aux = this.#view.getInt16(base + NodeLayout.FLAGS, true);
-      return aux < 0 ? 0 : this.#view.getUint32(base + NodeLayout.OFFSET, true) + (aux & 3);
+      return aux < 0 ? 0 : this.#view.getUint32(base + NodeLayout.OFFSET, true) + aux;
     }
     if (hasBlockRange(type) && (type !== NodeType.LIST || !this.length(index))) return 0;
     return this.#view.getUint32(index * NODE_SIZE + NodeLayout.OFFSET, true);
@@ -162,7 +165,7 @@ class PackedDocument implements MausmarkDocument {
     if (type === NodeType.HTML_BLOCK) {
       const base = index * NODE_SIZE, aux = this.#view.getInt16(base + NodeLayout.FLAGS, true);
       return aux < 0 ? 0 : this.#view.getUint32(base + NodeLayout.BLOCK_END, true) -
-        this.#view.getUint32(base + NodeLayout.OFFSET, true) - (aux & 3) + (aux >> 2) - 1;
+        this.#view.getUint32(base + NodeLayout.OFFSET, true) - aux;
     }
     if (hasBlockRange(type)) return 0;
     return this.#view.getUint32(index * NODE_SIZE + NodeLayout.LENGTH, true);
@@ -261,15 +264,13 @@ class PackedDocument implements MausmarkDocument {
       const offset = view.getUint32(base + NodeLayout.OFFSET, true);
       if (hasBlockRange(type)) {
         const blockEnd = view.getUint32(base + NodeLayout.BLOCK_END, true);
-        if (blockEnd > sourceLength || offset >= blockEnd) {
+        if (blockEnd > sourceLength || offset > blockEnd || (offset === blockEnd && type !== NodeType.TABLE_CELL)) {
           throw new Error(`mausmark: malformed block range on node ${index}`);
         }
         if (type === NodeType.HTML_BLOCK) {
           const aux = view.getInt16(base + NodeLayout.FLAGS, true);
-          // Most leaves have exactly the syntax extent; only adjusted slices need bounds checks.
-          const payloadEnd = blockEnd + (aux >> 2) - 1;
-          const valid = end === index + 1 ? aux === 4 || (aux >= 0 && aux <= 15 &&
-            offset + (aux & 3) < payloadEnd && payloadEnd <= sourceLength) : aux === -1;
+          // A leaf's payload skips aux (0-3) indent bytes and ends with the block.
+          const valid = end === index + 1 ? aux >= 0 && aux <= 3 && offset + aux < blockEnd : aux === -1;
           if (!valid) throw new Error(`mausmark: malformed HTML payload on node ${index}`);
         } else if (type === NodeType.LIST) {
           const digits = view.getUint16(base + NodeLayout.FLAGS, true) >>> 2;
@@ -302,7 +303,11 @@ class WasmParser implements MausmarkParser {
 
   parse(markdown: string, mode: ParseMode = ParseMode.MARKDOWN): MausmarkDocument {
     if (typeof markdown !== 'string') throw new TypeError('mausmark: markdown must be a string');
-    const source = new TextEncoder().encode(markdown);
+    // A typo such as 'cm' must not silently parse as Markdown.
+    if (!Number.isInteger(mode) || (mode & ~PARSE_MODE_FLAGS) !== 0) {
+      throw new TypeError('mausmark: mode must be a combination of ParseMode flags');
+    }
+    const source = encoder.encode(markdown);
     if (source.byteLength > MAX_INPUT_BYTES) {
       throw new RangeError(`mausmark: input exceeds the ${MAX_INPUT_BYTES / 1024 / 1024} MiB limit`);
     }
@@ -311,16 +316,16 @@ class WasmParser implements MausmarkParser {
     const arenaPointer = align(checkedAdd(inputPointer, source.byteLength, 'input address exceeds the WASM address limit'));
     let arenaSize = initialArenaSize(source.byteLength);
 
+    this.ensureMemory(checkedAdd(arenaPointer, arenaSize, 'input and arena exceed the WASM address limit'));
+    new Uint8Array(this.#wasm.memory.buffer, inputPointer, source.byteLength).set(source);
     while (true) {
-      const required = checkedAdd(arenaPointer, arenaSize, 'input and arena exceed the WASM address limit');
-      this.ensureMemory(required);
-      new Uint8Array(this.#wasm.memory.buffer, inputPointer, source.byteLength).set(source);
       const headerPointer = this.#wasm.parseDom(inputPointer, source.byteLength, arenaPointer, arenaSize, mode);
       if (headerPointer >= 0) return this.copyDocument(source, headerPointer);
       if (arenaSize >= MAX_ARENA_BYTES) {
         throw new RangeError(`mausmark: parsing requires more than the ${MAX_ARENA_BYTES / 1024 / 1024} MiB arena limit`);
       }
       arenaSize = Math.min(MAX_ARENA_BYTES, arenaSize * 2);
+      this.ensureMemory(checkedAdd(arenaPointer, arenaSize, 'input and arena exceed the WASM address limit'));
     }
   }
 

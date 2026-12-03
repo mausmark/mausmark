@@ -232,8 +232,10 @@ static void di_flush(DumpInl *d) {
 static void di_ws(DumpInl *d) {
     if (d->open_at >= 0) {
         // Whitespace just inside an opener belongs before it.
+        // After an overflow the buffer stopped growing, so open_at may be 0
+        // even with content before it.
         Buf *b = d->b;
-        if (!d->open_ctx || b->data[d->open_at - 1] == ' ') return;
+        if (b->overflow || !d->open_ctx || b->data[d->open_at - 1] == ' ') return;
         if (b->len + 1 > b->cap) { b->overflow = 1; return; }
         for (isize k = b->len; k > d->open_at; k -= 1) b->data[k] = b->data[k - 1];
         b->data[d->open_at] = ' ';
@@ -370,6 +372,7 @@ static void dump_inlines(const MmDoc *doc, isize first, isize end, DumpInl *d) {
                 buf_write(b, S("\\H\""));
                 while (j < end && ND(doc, j).type == MM_NODE_HTML_INLINE) {
                     MmNode raw = ND(doc, j);
+                    if (raw.level == MM_JOIN_NL) dump_quoted(b, S("\n"));
                     if (raw.skip == j + 1) dump_quoted(b, node_text(doc, j));
                     else {
                         for (isize c = j + 1; c < raw.skip; c = ND(doc, c).skip)
@@ -502,8 +505,8 @@ static void dump_block(const MmDoc *doc, isize i, Buf *b, int depth) {
 }
 
 static int dump_def_cmp(const void *ctx, isize a, isize b) {
-    const String *labels = ctx;
-    return mm_label_cmp(labels[a], labels[b]);
+    const LinkData *defs = ctx;
+    return mm_label_cmp(defs[a].label, defs[b].label);
 }
 
 // Returns the dump length, or -1 if it did not fit or scratch ran out. Scratch
@@ -517,24 +520,21 @@ isize mm_ast_dump(MmDoc *doc, char *out, isize cap) {
     dump_block(doc, 0, &b, 0);
     if (a->oom || b.overflow) goto dump_done;
 
-    isize n = 0;
-    for (isize i = 0; i < doc->node_count; i += 1) n += doc->nodes[i].type == MM_NODE_REF_DEF;
+    isize n = doc->ref_def_count;
     if (!n) goto dump_done; // no definitions need sorting or reconstruction
     isize *v = arena_alloc_tail_array_nozero(a, n, sizeof(isize));
     isize *tmp = arena_alloc_tail_array_nozero(a, n, sizeof(isize));
-    String *labels = arena_alloc_tail_array_nozero(a, n, sizeof(String));
     LinkData *lds = arena_alloc_tail_array_nozero(a, n, sizeof(LinkData));
-    if (!v || !tmp || !labels || !lds) goto dump_done;
+    if (!v || !tmp || !lds) goto dump_done;
     isize k = 0;
     for (isize i = 0; i < doc->node_count; i += 1) {
         if (doc->nodes[i].type != MM_NODE_REF_DEF) continue;
         lds[k] = node_refdef(doc, i);
         if (a->oom) goto dump_done;
-        labels[k] = lds[k].label;
         v[k] = k;
         k += 1;
     }
-    mm_sort_idx(v, tmp, n, dump_def_cmp, labels);
+    mm_sort_idx(v, tmp, n, dump_def_cmp, lds);
     for (isize j = 0; j < n; j += 1) {
         LinkData ld = lds[v[j]];
         buf_write(&b, S("DEF"));
