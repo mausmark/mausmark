@@ -93,17 +93,17 @@ schemes and sanitize any raw HTML you choose to emit.
 
 ## Performance
 
-The v0.7.0 parser is 71 KiB of WebAssembly (31 KiB gzipped). On an Apple
-M3 Pro with Node.js 26.3.1 and Bun 1.4.2, warmed source-to-AST
-throughput was:
+Built with Clang 22, the WebAssembly module in the npm package is 70.1 KiB
+(30.7 KiB with gzip, 26.9 KiB with Brotli). On an Apple M3 Pro with
+Node.js 26.3.1 and Bun 1.4.2, warmed source-to-AST throughput was:
 
-| Input                  | Node (GB/s) | Bun (GB/s) |
-| ---------------------- | ----------: | ---------: |
-| Moby-Dick (1.2 MB)     |        4.54 |       5.09 |
-| Line-wrapped Moby-Dick |        3.33 |       4.23 |
-| Pro Git chapters       |        1.85 |       2.31 |
-| curl docs (910 files)  |        0.67 |       0.74 |
-| tldr pages             |        0.46 |       0.53 |
+| Input                    | Node (GB/s) | Bun (GB/s) |
+| ------------------------ | ----------: | ---------: |
+| Moby-Dick (1.2 MB)       |        4.71 |       5.10 |
+| Line-wrapped Moby-Dick   |        3.30 |       4.19 |
+| Pro Git (9 chapters)     |        1.78 |       2.12 |
+| curl docs (910 files)    |        0.67 |       0.76 |
+| tldr pages (5,519 files) |        0.47 |       0.55 |
 
 The two Moby-Dick inputs and Pro Git use Markdown; curl and tldr use
 CommonMark. Each figure is the median of five samples with preloaded

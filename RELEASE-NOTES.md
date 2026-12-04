@@ -1,3 +1,9 @@
+# v0.7.1
+
+-   The WebAssembly module in the npm package now fits the existing gzip
+    and Brotli size budgets. The parser API and WASM ABI are unchanged
+    from v0.7.0.
+
 # v0.7.0
 
 -   `blockRange(cell)` now covers the trimmed cell syntax, excluding
