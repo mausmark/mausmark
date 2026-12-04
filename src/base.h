@@ -77,14 +77,14 @@ static inline void mem_zero(void *dest, isize n) {
 // is the part of PGO's gain a source change can reproduce (2026-09-28).
 static inline __attribute__((always_inline)) isize bits_next(const u64 *bm, isize pos, isize limit) {
     if (pos >= limit) return limit;
-    isize w = pos >> 6;
-    u64 m = bm[w] & (~0ULL << (pos & 63));
-    isize wlimit = (limit + 63) >> 6;
+    isize start = pos & ~(isize)63;
+    u64 m = bm[start >> 6] & (~0ULL << (pos & 63));
     while (!m) {
-        if (++w >= wlimit) return limit;
-        m = bm[w];
+        start += 64;
+        if (start >= limit) return limit;
+        m = bm[start >> 6];
     }
-    isize r = (w << 6) + __builtin_ctzll(m);
+    isize r = start + __builtin_ctzll(m);
     return r < limit ? r : limit;
 }
 
