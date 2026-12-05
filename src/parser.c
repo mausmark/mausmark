@@ -984,10 +984,12 @@ static int scan_destination(String s, int i, int require_close, String *url, Str
         u8 q = s.data[i];
         if (q != '"' && q != '\'' && q != '(') return 0;
         u8 close = q == '(' ? ')' : q;
+        u8 invalid = inline_cm && q == '(' ? '(' : close;
         int start = ++i;
         for (;;) {
-            i = (int)find_any4(s.data, i, s.len, close, '\\', close, '\\');
+            i = (int)find_any4(s.data, i, s.len, close, '\\', invalid, '\\');
             if (i >= s.len || s.data[i] == close) break;
+            if (s.data[i] != '\\') return 0; // unescaped '(' in a CommonMark parenthesized title
             i += (i + 1 < s.len && dl->escapee[s.data[i + 1]]) ? 2 : 1; // '\' escape, else literal
         }
         if (i >= s.len) return 0;
@@ -1179,6 +1181,7 @@ static int scan_ref_def_cm(String doc, isize start, CmRefDef *out, const ParseRu
     for (; i < n; i += 1) {
         if (doc.data[i] == '\\' && i + 1 < n && dl->escapee[doc.data[i + 1]]) { i += 1; continue; }
         if (doc.data[i] == close) break;
+        if (close == ')' && doc.data[i] == '(') return bare_valid;
         if (doc.data[i] == '\n' && ref_line_breaks(doc, i + 1, dl)) return bare_valid;
     }
     if (i == n) return bare_valid;
@@ -1621,7 +1624,9 @@ static int inline_zero_copy_ok(const u8 *d, isize dlen, Token *tk, isize n, cons
             }
             continue;
         }
-        if (t.kind == (u8)TOK_LINK_OPEN || t.kind == (u8)TOK_BANG) {
+        // For ![...], the '[' token checks the image description. Starting
+        // at '!' as well would count that same '[' as a nested opener.
+        if (t.kind == (u8)TOK_LINK_OPEN) {
             isize lend = n;
             for (isize s = i + 1; s < n; s += 1) {
                 if (tk[s].flags & TOKF_SEAM) {
@@ -1907,8 +1912,7 @@ static MmNode *parse_link_slice(Parser *p, String text, int *consumed, int *txt_
     i += 1; // consume '['
     int text_start = i;
     // The caller found the closing bracket on the token stream (link_close_match),
-    // which is the only place nesting and code-span precedence are visible; -1
-    // means there is none, so the '[' is literal.
+    // which is the only place nesting and code-span precedence are visible.
     if (close_rel < text_start || close_rel >= text.len) return NULL;
     i = close_rel;
     if (text.data[i] != ']') return NULL;
@@ -2839,18 +2843,21 @@ static void resolve_tokens(Parser *p, MmNode *out, InlineTokens g, u32 mask) {
             isize close_tok = (mask & IM_CURLY)
                 ? bracket_close(p, D, tk, n, i, lend, mask, NEST_DEPTH_MAX - p->nest_depth, 0)
                 : link_close_match(tk, n, i, lend);
-            if (t.kind == (u8)TOK_LINK_OPEN && close_tok < n) {
-                // A plain text label is just OPEN, TEXT, CLOSE: it cannot
-                // contain an inner [text][label], so avoid the suffix probe on
-                // the common path (especially for default-dialect links).
+            if (close_tok == n) {
+                i += 1;
+                break;
+            }
+            // Plain text has no token. A formed inner link needs at least
+            // an opener and a closer between the outer brackets.
+            if (t.kind == (u8)TOK_LINK_OPEN && close_tok > i + 2) {
                 if ((p->dl->link_cm && has_inner_link(D, tk, n, i, close_tok, p->dl, 0, &inline_probe)) ||
-                    (close_tok > i + 2 && ref_suffix_end(D, (isize)tk[close_tok].off + 1, lend, p->dl) &&
+                    (ref_suffix_end(D, (isize)tk[close_tok].off + 1, lend, p->dl) &&
                      has_inner_link(D, tk, n, i, close_tok, p->dl, 1, &ref_probe))) {
                     i += 1;
                     break;
                 }
             }
-            int close_rel = close_tok < n ? (int)(tk[close_tok].off - t.off) : -1;
+            int close_rel = (int)(tk[close_tok].off - t.off);
             MmNode *link = parse_link_slice(p, sub, &consumed, &txt_s, &txt_e, close_rel);
             if (link) {
                 // Link text is inline content: resolve it into the link's
@@ -4553,24 +4560,33 @@ static CmListStart cm_list_start(String line, IndentCursor base,
     return (CmListStart){(u8)indent, cur};
 }
 
+// The first marker is known. Whole-word comparisons skip long runs without
+// reading beyond the line; the tail also handles the usual three-byte fence.
+static isize fence_run_end(String line, isize first) {
+    u8 marker = line.data[first];
+    isize i = first + 1;
+    while (line.len - i >= 8 && load8(line.data + i) == BCAST(marker)) i += 8;
+    while (i < line.len && line.data[i] == marker) i += 1;
+    return i;
+}
+
 // A fence opener: 3+ of the fence character. A backtick fence's info string may
 // not contain a backtick (CommonMark's rule, and what lets the opener be
 // recognized in one pass); a tilde fence's may contain anything. Shared by
-// block opening and paragraph interruption. Returns the fence character, or 0 for none,
-// so the caller can require the closer to match it.
-static u8 fence_opener(String content, const ParseRules *d) {
+// block opening and paragraph interruption. Return the run length so the block
+// parser can save it for the closer without counting the opener again.
+static isize fence_opener(String content, const ParseRules *d) {
     if (!d->fenced_code || content.len == 0) return 0;
     u8 c = content.data[0];
     if (c != '`' && c != '~') return 0;
-    isize i = 0;
-    while (i < content.len && content.data[i] == c) i += 1;
+    isize i = fence_run_end(content, 0);
     if (i < 3) return 0;
     if (c == '`') {
         isize j = i;
         while (j < content.len && content.data[j] != '`') j += 1;
         if (j < content.len) return 0;
     }
-    return c;
+    return i;
 }
 
 // `indent` is in columns. Root callers may pass bytes plus `lead_tab`: a root
@@ -4688,7 +4704,7 @@ static isize fence_closer(String line, isize k, const OpenFence *fence) {
     isize i = k + 1;
     if (fence->count) {
         if (k >= 4) return -1;
-        while (i < line.len && line.data[i] == fence->marker) i += 1;
+        i = fence_run_end(line, k);
         if (i - k < fence->count) return -1;
     }
     for (; i < line.len; i += 1) {
@@ -5404,11 +5420,11 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
         // three openers share one first-byte gate. `rcs` moved inside because a
         // CommonMark fence may carry 0-3 spaces while `{` may not.
         if (content.data[0] == '`' || content.data[0] == '~' || content.data[0] == '{') {
-            u8 fc = fence_opener(content, dl);
-            isize count = 0, info_s = 0, info_e = 0;
+            isize count = fence_opener(content, dl);
+            u8 fc = count ? content.data[0] : 0;
+            isize info_s = 0, info_e = 0;
             b32 brace = 0;
             if (fc) {
-                while (count < content.len && content.data[count] == fc) count += 1;
                 // Info string: the rest of the line, trimmed. A backtick fence
                 // cannot contain a backtick here -- fence_opener already
                 // rejected the line if it did.

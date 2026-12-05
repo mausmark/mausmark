@@ -511,22 +511,27 @@ static void html_escape_cm(Buf *hb, String s, const RenderSrc *src, int quote) {
     RenderSrc generated = {0};
     isize base = esc_offset(s, src);
     const u64 *bits = base >= 0 ? src->esc : NULL;
-    for (isize i = 0; i < s.len;) {
-        if (bits) {
-            i = bits_next(bits, base + i, base + s.len) - base;
-            if (i >= s.len) break;
+    isize i = bits ? bits_next(bits, base, base + s.len) - base : 0;
+    // Both passes use the same bitmap: the prefix needs neither entity
+    // decoding nor HTML escaping. For ordinary prose this is the whole slice.
+    if (i) buf_write(hb, (String){s.data, i});
+    run = i;
+    while (i < s.len) {
+        isize consumed = 0;
+        if (s.data[i] == '&') {
+            String replacement = {0};
+            u8 numeric[4];
+            consumed = cm_entity_decode(s, i, &replacement, numeric);
+            if (consumed) {
+                html_escape(hb, (String){s.data + run, i - run}, src, quote, 0);
+                html_escape(hb, replacement, &generated, quote, 0);
+                run = i + consumed;
+            }
         }
-        if (s.data[i] != '&') { i += 1; continue; }
-        String replacement = {0};
-        u8 numeric[4];
-        isize consumed = cm_entity_decode(s, i, &replacement, numeric);
-        if (!consumed) { i += 1; continue; }
-        html_escape(hb, (String){s.data + run, i - run}, src, quote, 0);
-        html_escape(hb, replacement, &generated, quote, 0);
-        i += consumed;
-        run = i;
+        i += consumed ? consumed : 1;
+        if (bits) i = bits_next(bits, base + i, base + s.len) - base;
     }
-    html_escape(hb, (String){s.data + run, s.len - run}, src, quote, 0);
+    if (run < s.len) html_escape(hb, (String){s.data + run, s.len - run}, src, quote, 0);
 }
 
 // Bytes that survive a URL verbatim (cmark's houdini HREF_SAFE set). Note '&'
@@ -688,6 +693,13 @@ static void href_byte(Buf *hb, u8 c) {
 static void html_escape_destination_cm(Buf *hb, String s, const RenderSrc *src, int raw) {
     (void)src;
     if (s.len <= 0) return;
+    // A URI-safe byte can still start an entity or need HTML attribute escaping.
+    // Backslashes and double quotes are already excluded by href_first_unsafe.
+    if (href_first_unsafe(s.data, s.len) == s.len &&
+        find_any4(s.data, 0, s.len, '&', '\'', '&', '\'') == s.len) {
+        buf_write(hb, s);
+        return;
+    }
     EntityIter it = {.source = s};
     for (;;) {
         int c = entity_next(&it);
@@ -705,6 +717,10 @@ static void html_escape_destination_cm(Buf *hb, String s, const RenderSrc *src, 
 // reference labels and info strings alike.
 static void html_escape_field(Buf *hb, String s, const RenderSrc *src, int cm) {
     if (!cm) { html_escape(hb, s, src, 1, 1); return; }
+    if (find_any4(s.data, 0, s.len, '&', '\\', '&', '\\') == s.len) {
+        html_escape(hb, s, src, 1, 0);
+        return;
+    }
     EntityIter it = {.source = s};
     for (;;) {
         int c = entity_next(&it);

@@ -4066,6 +4066,18 @@ TEST(link_cm_destination_line_end) {
     return check_commonmark("[x](foo\n)\n", "<p><a href=\"foo\">x</a></p>\n");
 }
 
+TEST(cm_parenthesized_link_title) {
+    if (check_commonmark("[x](url ((a)))\n", "<p>[x](url ((a)))</p>\n")) return 1;
+    if (check_commonmark("[x](url (\\(a\\)))\n",
+        "<p><a href=\"url\" title=\"(a)\">x</a></p>\n")) return 1;
+    if (check_commonmark("[x](url \"(a)\")\n",
+        "<p><a href=\"url\" title=\"(a)\">x</a></p>\n")) return 1;
+    if (check_commonmark("[x]: url ((a)\n\n[x]\n",
+        "<p>[x]: url ((a)</p>\n<p>[x]</p>\n")) return 1;
+    return check_commonmark("[x]: url\n((a)\n\n[x]\n",
+        "<p>((a)</p>\n<p><a href=\"url\">x</a></p>\n");
+}
+
 // =============================================================================
 // Delimiter pairing: rule of 3, and reaching past a mismatched opener
 //
@@ -6449,6 +6461,7 @@ int run_all_tests(void) {
     failed += test_linked_image_in_both_dialects();
     failed += test_link_cm_reference_label_escapes();
     failed += test_cm_reference_definitions_reject_invalid();
+    failed += test_cm_parenthesized_link_title();
     failed += test_cm_reference_definitions_do_not_loosen_empty_item();
     failed += test_link_cm_destination_line_end();
     failed += test_cm_list_content_column_and_tabs();

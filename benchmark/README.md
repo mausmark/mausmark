@@ -189,6 +189,24 @@ compiler recipe as shipping WASM, and cleans them up afterward.
 passes; `WASM_BENCH_JSON=path` saves hashes, sizes and timing samples.
 These timings cover the parser export with preloaded input, not public-JS-API latency.
 
+## WASM source to HTML: markdown-wasm suite
+
+On December 5, 2026 (Apple M3 Pro, Node.js 26.14.0), Mausmark had the
+highest measured operations/s on all 27 fixtures in the five-parser
+`markdown-wasm` suite. The two WASM entries took UTF-8 buffers and returned
+HTML memory views, with CommonMark parsing and pipe tables disabled.
+The benchmark does not require byte-identical HTML across parsers.
+
+| Mausmark metric | Previous full run | December 5 run |
+| --- | ---: | ---: |
+| Average throughput (suite MB/s) | 263.7 | 293.7 |
+| Slowest fixture, `spec.md` (µs/document) | 522.5 | 481.3 |
+| `inline-links-flat.md` throughput relative to markdown-wasm | 1.05× | 1.23× |
+
+These are the suite's graph metrics: average throughput weights each
+fixture equally, and maximum time is the reciprocal of the slowest
+fixture's ops/s, not the slowest individual call.
+
 ## Native retained-stream comparison
 
 For Bun's built-in Markdown API, run `bun benchmark/bun.mjs` after
@@ -222,6 +240,24 @@ inconclusive.
 This system is independent of `test/bench.c` and
 `build.sh bench-layout`. It does not change or feed the development
 performance table.
+
+December 5, 2026, Apple M3 Pro: median source-to-stream throughput with
+all seven implementations enabled (MiB/s, complete workloads).
+
+| Corpus | Mausmark | Ferromark | Mausmark stream byte-identical to cmark? |
+| --- | ---: | ---: | :---: |
+| curl | 571.3 | 476.2 | No |
+| tldr | 409.5 | 345.2 | Yes |
+| Pro Git, concatenated | 1,222.9 | 1,203.3 | No |
+| Pro Git, English chapters | 1,470.8 | 1,465.4 | No |
+| Bible | 962.4 | 693.6 | Yes |
+| Moby-Dick | 5,076.2 | 3,203.5 | Yes |
+| Moby-Dick, line-wrapped | 2,143.6 | 1,413.8 | Yes |
+
+The Mausmark–Ferromark gaps on Pro Git (1.6% bulk, 0.4% English) are
+inside the 8.5% sensitivity band. The WASM HTML throughput gain above
+does not carry over to this workload: the native headline ends before
+HTML rendering.
 
 ## Requirements
 
