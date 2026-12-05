@@ -154,7 +154,18 @@ async function prepareProgit(item, source) {
   assertEqual("progit manifest SHA-256", selected.sha256, item.manifestSha256);
   await verifyCheckedManifest("progit", selected.text);
   const output = [Buffer.from("\n")];
-  for (const path of all) output.push(await readFile(join(source, path)));
+  let previousLanguage;
+  for (const path of all) {
+    const language = path.split("/")[0];
+    if (previousLanguage && language !== previousLanguage) {
+      const previous = output.at(-1);
+      let trailing = 0;
+      while (trailing < 3 && previous[previous.length - 1 - trailing] === 10) trailing++;
+      if (trailing < 3) output.push(Buffer.from("\n".repeat(3 - trailing)));
+    }
+    output.push(await readFile(join(source, path)));
+    previousLanguage = language;
+  }
   const bulk = Buffer.concat(output);
   assertEqual("progit concatenation bytes", bulk.length, item.bytes);
   assertEqual("progit concatenation SHA-256", sha256Bytes(bulk), item.concatenatedSha256);

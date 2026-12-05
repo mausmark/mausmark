@@ -4,7 +4,7 @@ Mausmark is a renderer-agnostic Markdown parser compiled to WebAssembly.
 It parses source into a syntax tree you can inspect or render yourself.
 
 [Project page and demo](https://myshkin.eu/mausmark) · [Release
-notes](RELEASE-NOTES.md)
+notes](RELEASE-NOTES.md) · [Vim plugin setup](vim/README.md)
 
 Pre-1.0: minor versions may change the API.
 

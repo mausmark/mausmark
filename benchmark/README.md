@@ -392,7 +392,8 @@ or included in the npm package.
 
 The Pro Git bulk file reproduces cmark’s language order and starts with
 exactly one newline. Within each language, `$lang/*/*.markdown` paths
-are bytewise sorted and appended without separators. Unlike cmark’s
+are bytewise sorted and appended without separators. Between language
+editions, the bulk file includes at least two blank lines. Unlike cmark’s
 published Makefile run, the repository revision is pinned and collation
 is forced to byte order. The corpus is comparable; the measured boundary
 is not, because cmark’s own `bench` target measures source to HTML.

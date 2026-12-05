@@ -7,7 +7,7 @@ usage() {
 usage: ./build.sh TARGET [MODIFIERS] [-- DRIVER_ARGUMENTS...]
 
 targets:
-  test, cli, spec, golden, fmt-check, codegen, codegen-check
+  test, cli, vim-helper, spec, golden, fmt-check, codegen, codegen-check
   wasm, wasm-check, bench, bench-ast-batch, bench-layout
   bench-wasm, bench-wasm-build
 
@@ -34,7 +34,7 @@ case "$cmd" in
     --help|help) usage; exit 0 ;;
     debug) fail 'use cli --debug' ;;
     wasm-core) fail 'use wasm --ast-only' ;;
-    test|cli|spec|golden|fmt-check|codegen|codegen-check|wasm|wasm-check|bench|bench-ast-batch|bench-layout|bench-wasm|bench-wasm-build) ;;
+    test|cli|vim-helper|spec|golden|fmt-check|codegen|codegen-check|wasm|wasm-check|bench|bench-ast-batch|bench-layout|bench-wasm|bench-wasm-build) ;;
     *) fail "unknown target '$cmd' (see --help)" ;;
 esac
 
@@ -55,7 +55,7 @@ while [ $# -gt 0 ]; do
 done
 [ "$debug$profile" != 11 ] || fail '--debug and --profile are mutually exclusive'
 case "$cmd" in
-    test|cli|wasm|wasm-check|codegen|codegen-check)
+    test|cli|vim-helper|wasm|wasm-check|codegen|codegen-check)
         [ $# -eq 0 ] || fail "$cmd takes no driver arguments" ;;
 esac
 case "$cmd" in
@@ -136,6 +136,9 @@ case "$cmd" in
         check_nolibc mausmark_test
         ./mausmark_test ;;
     cli) build_cli ;;
+    vim-helper)
+        compile_native src/vim_helper.c mausmark_vim
+        check_nolibc mausmark_vim ;;
     spec|golden|fmt-check)
         build_cli
         [ "$cmd" != fmt-check ] || compile_native test/fmt_check.c mausmark_fmt_check

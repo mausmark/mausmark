@@ -10,6 +10,7 @@ mausmark_bench_layout_ref
 mausmark_bench_layout.tsv
 mausmark_debug
 mausmark_test
+mausmark_vim
 mausmark_fmt_check
 mausmark_codegen
 .codegen.*/
