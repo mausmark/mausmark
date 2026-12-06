@@ -7,7 +7,7 @@ usage() {
 usage: ./build.sh TARGET [MODIFIERS] [-- DRIVER_ARGUMENTS...]
 
 targets:
-  test, cli, vim-helper, spec, golden, fmt-check, codegen, codegen-check
+  test, cli, vim-helper, macos-bridge, spec, golden, fmt-check, codegen, codegen-check
   wasm, wasm-check, bench, bench-ast-batch, bench-layout
   bench-wasm, bench-wasm-build
 
@@ -34,7 +34,7 @@ case "$cmd" in
     --help|help) usage; exit 0 ;;
     debug) fail 'use cli --debug' ;;
     wasm-core) fail 'use wasm --ast-only' ;;
-    test|cli|vim-helper|spec|golden|fmt-check|codegen|codegen-check|wasm|wasm-check|bench|bench-ast-batch|bench-layout|bench-wasm|bench-wasm-build) ;;
+    test|cli|vim-helper|macos-bridge|spec|golden|fmt-check|codegen|codegen-check|wasm|wasm-check|bench|bench-ast-batch|bench-layout|bench-wasm|bench-wasm-build) ;;
     *) fail "unknown target '$cmd' (see --help)" ;;
 esac
 
@@ -59,7 +59,10 @@ case "$cmd" in
         [ $# -eq 0 ] || fail "$cmd takes no driver arguments" ;;
 esac
 case "$cmd" in
-    wasm|wasm-check|bench-wasm|bench-wasm-build|codegen|codegen-check)
+    macos-bridge) [ $# -le 1 ] || fail 'macos-bridge takes one optional output directory' ;;
+esac
+case "$cmd" in
+    wasm|wasm-check|bench-wasm|bench-wasm-build|codegen|codegen-check|macos-bridge)
         [ "$debug$profile$sanitize$stats" = 0000 ] || fail "$cmd does not support native instrumentation modifiers" ;;
 esac
 case "$cmd" in
@@ -123,6 +126,29 @@ generate_abi() (
     fi
 )
 
+# Static library for the Quick Look extension (a separate repository). Hosted
+# libc, both macOS architectures, only mb_* symbols left global or named.
+build_macos_bridge() (
+    out=${1:-build/macos-bridge}
+    tmp=$(mktemp -d ./.macos-bridge.XXXXXX)
+    trap 'rm -rf "$tmp"' 0
+    trap 'exit 130' INT
+    trap 'exit 143' HUP TERM
+    mkdir "$tmp/include"
+    cp src/mausmark_bridge.h src/abi.h "$tmp/include/"
+    "$CC" -arch arm64 -arch x86_64 -mmacosx-version-min=14.0 -O2 -Wall -Wextra -Wpedantic -Wshadow -Wconversion \
+        $([ "$strict" = 0 ] || echo -Werror) -Isrc -r -nostdlib -Wl,-x -Wl,-exported_symbol,'_mb_*' \
+        src/mausmark_bridge.c -o "$tmp/mausmark_bridge.o"
+    libtool -static -o "$tmp/libMausmarkBridge.a" "$tmp/mausmark_bridge.o"
+    mkdir -p "$out"
+    rm -rf "$out/MausmarkBridge.xcframework"
+    xcodebuild -create-xcframework -library "$tmp/libMausmarkBridge.a" -headers "$tmp/include" \
+        -output "$out/MausmarkBridge.xcframework" >/dev/null
+    cp LICENSE HTML-LICENSE.txt UNICODE-LICENSE.txt "$out/MausmarkBridge.xcframework/"
+    git rev-parse HEAD > "$out/MausmarkBridge.xcframework/REVISION"
+    [ -z "$(git status --porcelain -- src)" ] || echo 'dirty' >> "$out/MausmarkBridge.xcframework/REVISION"
+)
+
 build_wasm_variants() {
     compile_wasm web/mausmark-nosimd.wasm -Os on
     compile_wasm web/mausmark-simd.wasm -Os on -msimd128
@@ -136,6 +162,7 @@ case "$cmd" in
         check_nolibc mausmark_test
         ./mausmark_test ;;
     cli) build_cli ;;
+    macos-bridge) build_macos_bridge "$@" ;;
     vim-helper)
         compile_native src/vim_helper.c mausmark_vim
         check_nolibc mausmark_vim ;;

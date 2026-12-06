@@ -34,3 +34,5 @@ test/spec-*.json
 .vscode/
 *.swp
 *.swo
+build/
+.macos-bridge.*/
