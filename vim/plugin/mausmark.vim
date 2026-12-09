@@ -67,7 +67,7 @@ function! s:Apply(channel, message) abort
   endif
   if getbufvar(reply.bufnr, 'changedtick') != reply.changedtick
     if getbufvar(reply.bufnr, 'mausmark_timer', -1) == -1
-      call s:Schedule(reply.bufnr)
+      call s:Schedule(reply.bufnr, 300)
     endif
     return
   endif
@@ -92,17 +92,21 @@ function! s:Apply(channel, message) abort
     call setbufvar(reply.bufnr, 'mausmark_levels', levels)
     call setbufvar(reply.bufnr, 'mausmark_ranges', reply.folds)
   endif
-  for window in windows
+  call s:WindowFolds(windows, changed)
+  call setbufvar(reply.bufnr, 'mausmark_tick', reply.changedtick)
+endfunction
+
+function! s:WindowFolds(windows, changed) abort
+  for window in a:windows
     let info = getwininfo(window)[0]
     if gettabwinvar(info.tabnr, info.winnr, '&foldexpr') !=# 'get(b:mausmark_levels,v:lnum,0)'
       call win_execute(window, 'setlocal foldlevel=1 foldenable')
-    elseif !changed && gettabwinvar(info.tabnr, info.winnr, '&foldmethod') ==# 'expr'
+    elseif !a:changed && gettabwinvar(info.tabnr, info.winnr, '&foldmethod') ==# 'expr'
       continue
     endif
     " Reassigning foldexpr recomputes boundaries. zX also discards manual opens.
     call win_execute(window, 'setlocal foldmethod=expr foldexpr=get(b:mausmark_levels,v:lnum,0)')
   endfor
-  call setbufvar(reply.bufnr, 'mausmark_tick', reply.changedtick)
 endfunction
 
 function! s:EditHeadings(buffer, start, end, added, changes) abort
@@ -167,27 +171,39 @@ function! s:Idle(buffer, timer) abort
     return
   endif
   call setbufvar(a:buffer, 'mausmark_timer', -1)
-  if !empty(win_findbuf(a:buffer)) && getbufvar(a:buffer, 'mausmark_tick', -1) != getbufvar(a:buffer, 'changedtick')
+  let windows = win_findbuf(a:buffer)
+  if empty(windows)
+    return
+  endif
+  if getbufvar(a:buffer, 'mausmark_tick', -1) == getbufvar(a:buffer, 'changedtick')
+        \ && type(getbufvar(a:buffer, 'mausmark_levels')) == v:t_list
+    call s:WindowFolds(windows, 0)
+  else
     call s:Send(a:buffer)
   endif
 endfunction
 
-function! s:Schedule(buffer) abort
+function! s:Schedule(buffer, delay) abort
   call timer_stop(getbufvar(a:buffer, 'mausmark_timer', -1))
-  let timer = timer_start(300, function('s:Idle', [a:buffer]))
+  let timer = timer_start(a:delay, function('s:Idle', [a:buffer]))
   call setbufvar(a:buffer, 'mausmark_timer', timer)
 endfunction
 
 function! s:Refresh() abort
   let b:mausmark_active = 1
-  call timer_stop(get(b:, 'mausmark_timer', -1))
-  let b:mausmark_timer = -1
-  call s:Send(bufnr())
+  " MacVim enables syntax on startup. Avoid building syntax folds that the
+  " helper's foldexpr will immediately replace.
+  if &l:foldmethod ==# 'syntax'
+    setlocal foldmethod=manual
+  endif
+  " FileType can fire before the loaded buffer has its final changedtick.
+  call s:Schedule(bufnr(), 0)
 endfunction
 
 augroup mausmark_refresh
   autocmd!
-  autocmd TextChanged,TextChangedI,TextChangedP,BufWinEnter * if get(b:, 'mausmark_active', 0) | call s:Schedule(bufnr()) | endif
+  autocmd BufWinEnter * if get(b:, 'mausmark_active', 0) | call s:Schedule(bufnr(), 0) | endif
+  autocmd TextChanged,TextChangedI,TextChangedP * if get(b:, 'mausmark_active', 0) | call s:Schedule(bufnr(), 300) | endif
 augroup END
 
 command! MausmarkRefresh call <SID>Refresh()

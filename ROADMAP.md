@@ -174,6 +174,116 @@ bounded implementation scope, or the candidate is deferred with a reason.
     corpus and prioritize any demonstrated gaps.
 4.  Attempt the migration and prioritize implementation from its findings.
 
+## Default dialect versus Gruber's MarkdownTest 1.0
+
+Gruber's official test suite, `MarkdownTest_1.0.zip` (19 input/expected
+pairs plus `MarkdownTest.pl`), run 2026-12-05/09 against `./mausmark` in
+the default dialect. The suite is not vendored and nothing in the repo runs
+it. To reproduce, fetch it and
+[Markdown.pl 1.0.2b7](https://daringfireball.net/projects/downloads/Markdown_1.0.2b7.tbz)
+into scratch:
+
+```sh
+curl -sSfLO https://daringfireball.net/projects/downloads/MarkdownTest_1.0.zip
+unzip MarkdownTest_1.0.zip && cd MarkdownTest_1.0
+perl MarkdownTest.pl --script /path/to/mausmark --testdir Tests
+```
+
+`MarkdownTest.pl` compares bytes after trimming trailing whitespace only;
+`--tidy` needs HTML Tidy. Its exact score mostly measures HTML layout
+(mausmark indents `<li>` and separates blocks with blank lines), so we also
+compared after collapsing whitespace between tags.
+
+| Comparison | mausmark | Markdown.pl 1.0.2b7 |
+| ---------- | -------- | ------------------- |
+| `MarkdownTest.pl`, exact | 4/19 | 14/19 |
+| whitespace between tags ignored | **12/19** | 19/19 |
+
+Matching after normalization: Auto links, Blockquotes with code blocks,
+Horizontal rules, Inline HTML (Advanced), Inline HTML comments, Links
+inline style, Markdown Documentation - Basics, Markdown Documentation -
+Syntax, Nested blockquotes, Ordered and unordered lists, Strong and em
+together, Tabs, Tidyness. The remaining seven are listed below. Every
+behaviour in them was rechecked with minimal probes against Markdown.pl.
+
+### Gaps (no recorded decision; fix toward Markdown.pl)
+
+-   [ ] **Quotes inside link titles.** (*Literal quotes in titles*)
+    Markdown.pl's title ends at the last matching quote before `)`, or
+    before the end of the line in a definition. Mausmark rejects the whole
+    construct, so the link or definition stays literal text:
+
+    | Input | Markdown.pl | mausmark |
+    | ----- | ----------- | -------- |
+    | `[a](/u "x "y" z")` | link, title `x "y" z` | literal `[a](...)` |
+    | `[a](/u 'x 'y' z')` | link, title `x 'y' z` | literal |
+    | `[a](/u "x "y" z" )` | link, title `x "y" z` | literal |
+    | `[a][]` / blank / `[a]: /u "x "y" z"` | link with that title | `[a][]` text, definition becomes a paragraph |
+
+    Inline links and definitions both need the fix. Escape `"` as `&quot;`
+    in the attribute, as Markdown.pl does. Check whether CommonMark output
+    changes; CommonMark has its own title grammar and should not change.
+
+-   [ ] **Reference link with a line break between text and label.**
+    (*Links, reference style*) Markdown.pl allows optional whitespace,
+    including one newline, between `]` and `[`. Mausmark only accepts
+    spaces:
+
+    | Input | Markdown.pl | mausmark |
+    | ----- | ----------- | -------- |
+    | `Foo [bar]` / `[1].` + `[1]: /u` | `Foo <a>bar</a>.` | `Foo [bar]` then `<a>1</a>.` (the label alone becomes a shortcut link) |
+    | `Foo [bar]` / `[].` + `[bar]: /u` | `Foo <a>bar</a>.` | `<a>bar</a>` then literal `[].` |
+    | `Foo [bar] [1].` | link | link (already matches) |
+
+    The fix spans the soft break between lines, so it must work with
+    per-line text nodes and keep source slices valid.
+
+-   [ ] **Nested same-name HTML block tags.** (*Inline HTML (Simple)*)
+    Markdown.pl 1.0.2b7 extracts block HTML with `Text::Balanced`, counting
+    nested `<div>`s, so the block ends at the balancing close tag. In the
+    Markdown dialect, mausmark ends a named block at the first line that
+    starts (after whitespace) with the close tag, with no nesting count
+    (`line_has_close_tag` in `src/parser.c`). The remaining closers fall
+    out of the block:
+
+    | Input | Markdown.pl | mausmark |
+    | ----- | ----------- | -------- |
+    | `<div>` / `<div>` / `<div>` / `foo` / `</div>` ×3, unindented | one HTML block | three HTML blocks; output looks right only because raw HTML passes through |
+    | same with closers indented by tabs or 4 spaces (the suite's case) | one HTML block | the leftover indented `</div>` becomes `<pre><code>&lt;/div&gt;` |
+    | two levels deep, any indent | one block | looks right, but the tree is still split |
+
+    Fix: count opens and closes of the opening tag's name while scanning,
+    and keep the `CloseSeek` cache correct when a seek can no longer stop at
+    the first close tag. The AST must have one `HTML_BLOCK` per balanced
+    region. CommonMark's type-6 rule (ends at a blank line) is unaffected.
+
+### Conflicts with existing decisions (revisit with this evidence)
+
+-   [ ] **A bullet or `1.` interrupts a root paragraph.** (*Hard-wrapped
+    paragraphs with list-like lines*) Markdown.pl never lets a list
+    interrupt a root paragraph. Mausmark lets `-`, `+`, `*` and `1.`
+    interrupt, but not `2.`. The test was written to check exactly this
+    (`Here's one with a bullet.` / `* criminey.`). This is deliberate and
+    pinned by `para_interrupt_markdown` (`test/test.c`). The table in the
+    interruption decision below only covers `2.`, so its rows were added
+    there. Decide it together with that item.
+
+-   [ ] **`\>` keeps the backslash.** (*Backslash escapes*) This is a
+    recorded divergence (`test/markdown-syntax.md`, "Non-escape-set
+    punctuation"), because the syntax page's list of escapable characters
+    leaves out `>`. Gruber's own suite expects `Greater-than: \>` to render
+    `Greater-than: >`, and Markdown.pl 1.0.2b7 does that. That is evidence
+    the page's list is incomplete rather than authoritative. `\<` keeps its
+    backslash in both (`\&lt;`); inside code spans and blocks both keep `\>`.
+    Decide whether to adopt `>` into the escape set and update the exception
+    note either way.
+
+### Not a defect
+
+-   *Amps and angle encoding*: `6 > 5.` renders as `6 &gt; 5.`, where the
+    expected file has a bare `>`. Equivalent HTML; mausmark always encodes
+    `>` in text.
+
 ## Open dialect decisions
 
 -   [ ] **Default-dialect paragraph interruption versus Markdown.pl
@@ -186,6 +296,7 @@ bounded implementation scope, or the candidate is deferred with a reason.
     | `a` / `***`, `a` / `# h`, `a` / `b` / `===` at root | paragraph, then rule / heading | one paragraph |
     | same inside `>` | paragraph, then rule / heading | matches Markdown.pl |
     | `a` / `2. b` at root | one paragraph | matches Markdown.pl |
+    | `a` / `- b`, `+ b`, `* b`, `1. b` at root | one paragraph | paragraph, then list (MarkdownTest 1.0 fails on this; see above) |
     | `> a` / `> 2. b` | one paragraph | paragraph, then list |
     | `a` / `[x]: /u` at root | definition stripped, even mid-paragraph | paragraph text |
     | `> a` / `> [x]: /u` | paragraph text (definitions are stripped from root text only) | definition |
