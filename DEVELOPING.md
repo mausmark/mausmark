@@ -1,8 +1,7 @@
 # Developing Mausmark
 
-Contributor entry point for the native core, CLI, WASM adapter, and JS
-package. Run commands from the repository root. The npm usage/API guide
-is [README.md](README.md).
+See [PROJECT.md](PROJECT.md) for the project overview and [README.md](README.md)
+for the npm package API. Run commands from the repository root.
 
 ## First build
 

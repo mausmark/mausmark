@@ -1,10 +1,12 @@
-# v0.7.1
+# Mausmark npm release notes
+
+## v0.7.1
 
 -   The WebAssembly module in the npm package now fits the existing gzip
     and Brotli size budgets. The parser API and WASM ABI are unchanged
     from v0.7.0.
 
-# v0.7.0
+## v0.7.0
 
 -   `blockRange(cell)` now covers the trimmed cell syntax, excluding
     delimiter pipes. An empty cell has a zero-length range.
@@ -24,7 +26,7 @@
 -   The CLI `format` command no longer reparses its output to check for
     changes in meaning or formatting stability before emitting it.
 
-# v0.6.0
+## v0.6.0
 
 -   `blockRange(index)` returns the complete syntax of supported blocks,
     including lists and list items, as a half-open UTF-8 byte range.
@@ -42,11 +44,11 @@
     for list markers, fences, setext headings, table delimiters and
     Markdown custom blocks.
 
-# v0.5.1
+## v0.5.1
 
 -   Faster parsing of tab-indented CommonMark input.
 
-# v0.5.0
+## v0.5.0
 
 -   Both dialects now recognize pipe tables. Custom renderers can handle
     `TABLE`, `TABLE_ROW` and `TABLE_CELL`; header cells carry column
@@ -73,7 +75,7 @@
     `--cm --no-table` in the CLI. Existing `Dialect` constants still
     work.
 
-# v0.4.1
+## v0.4.1
 
 -   Simplified the DOM renderer example and fixed rendering of email
     autolinks and literal-text line joins.
@@ -84,7 +86,7 @@
     tooling.
 -   Package exports and WASM ABI remain unchanged.
 
-# v0.4.0
+## v0.4.0
 
 -   Image descriptions are alt text, not inline formatting. CommonMark
     keeps the text between the markup (`![a *b*](/i)` → `a b`); Markdown

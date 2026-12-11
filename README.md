@@ -4,7 +4,7 @@ Mausmark is a renderer-agnostic Markdown parser compiled to WebAssembly.
 It parses source into a syntax tree you can inspect or render yourself.
 
 [Project page and demo](https://myshkin.eu/mausmark) · [Release
-notes](RELEASE-NOTES.md) · [Vim plugin setup](vim/README.md)
+notes](RELEASE-NOTES.md)
 
 Pre-1.0: minor versions may change the API.
 
@@ -35,9 +35,8 @@ parser arena is capped at 512 MiB.
 ## Dialects
 
 Pipe tables are enabled by default in both Markdown and CommonMark.
-Disable them with the `ParseMode.NO_TABLE` flag or `--no-table` in the
-CLI. Other GFM features such as task lists and strikethrough are not
-supported.
+Disable them with the `ParseMode.NO_TABLE` flag. Other GFM features such
+as task lists and strikethrough are not supported.
 
 The default Markdown dialect also supports brace syntax. A single-line
 `BRACE_SPAN` such as `{text **bold**}` exposes both its raw interior and
