@@ -1,5 +1,12 @@
 # Mausmark npm release notes
 
+## v0.7.2
+
+-   Faster parsing of plain single-line paragraphs, links, text with
+    parentheses, and fenced code blocks.
+-   CommonMark now rejects unescaped `(` inside parenthesized link
+    titles, both in inline links and in reference definitions.
+
 ## v0.7.1
 
 -   The WebAssembly module in the npm package now fits the existing gzip

@@ -1,7 +1,8 @@
 # Developing Mausmark
 
-See [PROJECT.md](PROJECT.md) for the project overview and [README.md](README.md)
-for the npm package API. Run commands from the repository root.
+See [PROJECT.md](PROJECT.md) for the project overview and
+[README.md](README.md) for the npm package API. Run commands from the
+repository root.
 
 ## First build
 
@@ -40,20 +41,21 @@ document.
 `src/vim_helper.c`. Start it once per Vim session. Send a decimal ASCII
 header `bufnr changedtick byte_count\n` followed by exactly `byte_count`
 UTF-8 bytes (up to 64 MiB). Join buffer lines with LF, with no extra
-terminator. Each snapshot is parsed independently in the Markdown dialect.
-For example:
+terminator. Each snapshot is parsed independently in the Markdown
+dialect. For example:
 
     printf '1 7 11\n# Hi\nbody é' | ./mausmark_vim
 
-Each reply is one ASCII line: `bufnr changedtick|folds|H1|H2|H3|H4|H5|H6|code|url`.
-Each batch is a space-separated list of comma-separated decimal records;
-empty batches retain their `|` separators. Folds contain inclusive start/end
-lines. Highlight records have the shape accepted by Vim's `prop_add_list()`:
+Each reply is one ASCII line:
+`bufnr changedtick|folds|H1|H2|H3|H4|H5|H6|code|url`. Each batch is a
+space-separated list of comma-separated decimal records; empty batches
+retain their `|` separators. Folds contain inclusive start/end lines.
+Highlight records have the shape accepted by Vim's `prop_add_list()`:
 start line, start byte column, end line, exclusive end byte column (all
-one-based). A fifth value of `1` marks a single-line `#` heading.
-Use a raw Vim channel for input and newline
-mode for output. Clean EOF between requests exits successfully; an
-invalid or truncated request exits with a diagnostic on stderr.
+one-based). A fifth value of `1` marks a single-line `#` heading. Use a
+raw Vim channel for input and newline mode for output. Clean EOF between
+requests exits successfully; an invalid or truncated request exits with
+a diagnostic on stderr.
 
 For installation and usage, see the [Vim plugin README](vim/README.md).
 After building the helper, run the headless Vim regression test from the
@@ -372,8 +374,8 @@ block stays one leaf.
 The parser only sees `\n`. `mm_parse` parses input holding a `\r` from a
 copy with CRLF and bare CR rewritten to LF, then maps node offsets back
 to the caller's bytes (`eol_remap`), so scanners need no CR cases and
-offsets still index the original. The existing block scan detects both line
-endings; LF-only input needs no separate CR scan or offset map.
+offsets still index the original. The existing block scan detects both
+line endings; LF-only input needs no separate CR scan or offset map.
 `./build.sh spec` gates that every example renders identically as LF,
 CRLF and bare CR. A per-line tree does not oblige a per-line consumer:
 chunks stay contiguous in the source, so the renderer merges them into

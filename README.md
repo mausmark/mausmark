@@ -92,23 +92,23 @@ schemes and sanitize any raw HTML you choose to emit.
 
 ## Performance
 
-Built with Clang 22, the WebAssembly module in the npm package is 70.1 KiB
-(30.7 KiB with gzip, 26.9 KiB with Brotli). On an Apple M3 Pro with
-Node.js 26.3.1 and Bun 1.4.2, warmed source-to-AST throughput was:
+Built with Clang 23, the WebAssembly module in the npm package is 70.2
+KiB (30.7 KiB with gzip, 26.8 KiB with Brotli). On an Apple M3 Pro with
+Node.js 26.14.0 and Bun 1.4.5, warmed source-to-AST throughput was:
 
 | Input                    | Node (GB/s) | Bun (GB/s) |
 | ------------------------ | ----------: | ---------: |
-| Moby-Dick (1.2 MB)       |        4.71 |       5.10 |
-| Line-wrapped Moby-Dick   |        3.30 |       4.19 |
-| Pro Git (9 chapters)     |        1.78 |       2.12 |
-| curl docs (910 files)    |        0.67 |       0.76 |
-| tldr pages (5,519 files) |        0.47 |       0.55 |
+| Moby-Dick (1.2 MB)       |        4.94 |       5.95 |
+| Line-wrapped Moby-Dick   |        3.37 |       4.49 |
+| Pro Git (9 chapters)     |        1.81 |       2.19 |
+| curl docs (910 files)    |        0.71 |       0.80 |
+| tldr pages (5,519 files) |        0.45 |       0.55 |
 
 The two Moby-Dick inputs and Pro Git use Markdown; curl and tldr use
-CommonMark. Each figure is the median of five samples with preloaded
-UTF-8 input and a reused parser arena. These timings exclude
-initialization, input encoding and copying, snapshot copying, and
-rendering.
+CommonMark. Each figure is the median of three runs, each reporting the
+median of five samples with preloaded UTF-8 input and a reused parser
+arena. These timings exclude initialization, input encoding and copying,
+snapshot copying, and rendering.
 
 ## License
 
