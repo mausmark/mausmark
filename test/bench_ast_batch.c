@@ -268,11 +268,9 @@ int main(int argc, char **argv) {
                (unsigned long long)g_bstat.inline_tokens,
                (unsigned long long)g_bstat.inline_plain,
                (unsigned long long)g_bstat.inline_plain_bytes);
-        printf("matched code spans: %llu; %llu interior tokens skipped, "
-               "%llu non-text interior tokens\n",
+        printf("matched code spans: %llu; %llu interior tokens skipped\n",
                (unsigned long long)g_bstat.code_spans,
-               (unsigned long long)g_bstat.code_inner_tokens,
-               (unsigned long long)g_bstat.code_inner_specials);
+               (unsigned long long)g_bstat.code_inner_tokens);
         printf("paragraph hops: %llu tries, %llu hits, %llu hopped lines, "
                "%llu loop lines, %llu quoted hop lines\n",
                (unsigned long long)g_bstat.hop_tries,

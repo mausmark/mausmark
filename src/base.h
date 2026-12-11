@@ -390,7 +390,7 @@ static inline void *arena_alloc_tail_array_nozero(Arena *a, isize count, isize i
 static struct {
     u64 inline_single, inline_zero_copy, inline_copied; // single segment / multi-segment zero-copy / arena copy
     u64 inline_copied_bytes, inline_tokens;   // bytes copied / tokens emitted
-    u64 code_spans, code_inner_tokens, code_inner_specials; // tokens skipped inside matched code
+    u64 code_spans, code_inner_tokens;
     u64 inline_plain, inline_plain_bytes;     // token-free leaves / source bytes
     u64 text_runs, text_single, text_no_cut, text_one_cut, text_many_cuts;
     u64 text_cuts, text_cut_bytes, text_first_repeat; // batched zero-copy text runs
