@@ -284,6 +284,25 @@ behaviour in them was rechecked with minimal probes against Markdown.pl.
     expected file has a bare `>`. Equivalent HTML; mausmark always encodes
     `>` in text.
 
+## Parser review: links and reference definitions
+
+-   [ ] **Markdown: preserve an existing title.** After `[x]: /u "first"`,
+    a line containing `"second"` replaces the title and disappears from
+    the document. Only probe a continuation for an untitled definition,
+    distinguishing an empty title from an absent one.
+-   [ ] **Markdown: discard failed title probes.** After `[x]: /u`,
+    `"Hello" she said.` stays prose but also sets the title to `Hello`.
+    Commit the title only after `parse_title_line` accepts the whole line.
+-   [ ] **CommonMark: enforce destination and title boundaries.** Reject
+    `[x](foo(a b))`, `[x](<a<b>)` and `[x](<u>"title")` as inline links.
+    Check the same destination rules in definitions, e.g. `[x]: /a(b c)`.
+-   [ ] **CommonMark: retry shortcuts after malformed labels.** Given
+    `[x]: /u` and a blank line, `[x][unfinished` should resolve `[x]`
+    and leave `[unfinished` as text. Also cover `[x][y[z]]`.
+-   [ ] **CommonMark: count label characters, not UTF-8 bytes.** A
+    definition with 500 `é` characters is rejected. Test the 999/1,000
+    code point boundary for definitions and reference uses.
+
 ## Open dialect decisions
 
 -   [ ] **Default-dialect paragraph interruption versus Markdown.pl
