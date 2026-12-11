@@ -357,12 +357,7 @@ static int maus_stream_leaf_literal(StreamConvert *convert, isize index, StreamK
       info_len = convert->info.len;
     }
   }
-  // cmark's HTML_BLOCK literal carries its terminating newline; mausmark's slice
-  // stops at the line's end, because a node is lines and that newline is the
-  // renderer's to emit. Neither is wrong -- it is a representation difference --
-  // so the adapter supplies it, which is exactly what an adapter is for.
-  int add_nl = kind == STREAM_HTML_BLOCK;
-  if (node.skip == content && !add_nl) {
+  if (node.skip == content && kind != STREAM_HTML_BLOCK) {
     // One chunk, or none: the bytes are contiguous in the document already.
     String text = node.skip == index + 1 ? node_text(convert->doc, index) : (String){0};
     const unsigned char *data = text.len > 0 ? text.data : empty;
@@ -374,7 +369,10 @@ static int maus_stream_leaf_literal(StreamConvert *convert, isize index, StreamK
   }
   Bytes *literal = &convert->literal;
   int ok = maus_stream_logical(convert, index, content, literal);
-  if (ok && add_nl && (literal->len == 0 || literal->data[literal->len - 1] != '\n')) {
+  // Code chunks omit the final line ending. A trailing join represents a
+  // blank last line, which still needs its own terminator.
+  if (ok && (kind == STREAM_CODE_BLOCK ||
+             (kind == STREAM_HTML_BLOCK && (literal->len == 0 || literal->data[literal->len - 1] != '\n')))) {
     ok = bytes_byte(literal, '\n');
   }
   const unsigned char *data = literal->data ? literal->data : empty;
