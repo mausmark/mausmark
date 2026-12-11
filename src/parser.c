@@ -33,7 +33,6 @@ typedef enum {
     TOK_STRONG,    // double `**` or `__`
     TOK_LINK_OPEN, // `[`
     TOK_LINK_CLOSE,// `]`
-    TOK_PAREN_CLOSE,// `)` after a `[` in the same scan; `(` is never a token
     TOK_BANG,      // `!` (emitted only when immediately followed by `[`)
     TOK_AUTOLINK,  // `<...>` autolink span (URL or email), covering < .. >
     TOK_HTML_INLINE,// `<tag ...>` / `</tag>` / `<!-- -->` inline span
@@ -213,17 +212,16 @@ static inline b32 is_word_char(u8 c) {
     return c != 0 && c < 0x80 && !char_is_space(c) && !is_ascii_punct(c);
 }
 
-// Canonical inline-special set (12 bytes): the only bytes the inline tokenizer
+// Canonical inline-special set: the only bytes the inline tokenizer
 // stops on. This 256-byte table is the SCALAR fallback (non-NEON builds and the
 // <64-byte tail of each chunk); the hot path is the nibble-pair NEON classifier
 // (g_lo_lut/g_hi_lut) in scan_nl_stop / leaf_sp. The two encodings must agree —
 // test.c's special_set_consistency asserts they do over all 256 bytes.
-// Specials: ! (0x21), ( (0x28), ) (0x29), * (0x2A), < (0x3C), [ (0x5B),
-//           \ (0x5C), ] (0x5D), _ (0x5F), ` (0x60), { (0x7B), } (0x7D).
+// Link destinations and titles scan parentheses directly after a closing bracket.
 // (Block markers #, +, -, ., > carry no inline meaning and are NOT here: the
 // block pass reads content bytes directly and never consults this set.)
 static const u8 g_special[256] = {
-    ['!'] = 1, ['('] = 1, [')'] = 1, ['*'] = 1, ['<'] = 1, ['['] = 1,
+    ['!'] = 1, ['*'] = 1, ['<'] = 1, ['['] = 1,
     ['\\'] = 1, [']'] = 1, ['_'] = 1, ['`'] = 1, ['{'] = 1, ['}'] = 1,
 };
 
@@ -3653,13 +3651,13 @@ static void list_resolve_blank(Emit *e, Container *stk, int depth, int matched, 
 // ----------------------------------------------------------------------------
 #if defined(__aarch64__) || defined(__wasm_simd128__)
 // Nibble-pair special LUTs: byte c is special iff lo_lut[lo(c)] & hi_lut[hi(c)].
-// Encodes the 12-byte g_special set above (one bit per high-nibble group:
+// Encodes the g_special set above (one bit per high-nibble group:
 // hi 0x2->1, 0x3->2, 0x5->4, 0x6->8, 0x7->16). Both the NEON (vqtbl1q_u8) and
 // wasm (wasm_i8x16_swizzle) classifiers index these tables; kept in sync with
 // the scalar g_special by the consistency test in test.c.
 static const u8 g_lo_lut[16] = {
     0x08, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x01, 0x01, 0x01, 0x14, 0x06, 0x14, 0x00, 0x04,
+    0x00, 0x00, 0x01, 0x14, 0x06, 0x14, 0x00, 0x04,
 };
 static const u8 g_hi_lut[16] = {
     0x00, 0x00, 0x01, 0x02, 0x00, 0x04, 0x08, 0x10,
@@ -3963,7 +3961,7 @@ static isize scan_inline(String input, isize off, isize len, const u64 *sp,
     isize n = input.len;
     isize hi = off + len;
     isize inert_until = off;
-    int open_seen = 0;   // a '[' token precedes: only then can ']' or ')' matter
+    int open_seen = 0;   // ']' matters only after a '[' in this scan
     isize escaped_tick = -1;   // offset of a backtick a backslash escaped
     isize line_end = -1;   // cached '\n'/hi boundary for the '<' autolink scan
 #define NLR_PUSH(TK) do { t[count++] = (TK); } while (0)
@@ -4136,19 +4134,15 @@ static isize scan_inline(String input, isize off, isize len, const u64 *sp,
             }
             break;
         }
-        case '[': case ']': case '(': case ')': case '{': case '}': {
+        case '[': case ']': case '{': case '}': {
             int is_curly = ch == '{' || ch == '}';
             if (!(mask & (is_curly ? IM_CURLY : IM_LINK))) break;
             static const u8 one[128] = {
                 ['['] = TOK_LINK_OPEN,  [']'] = TOK_LINK_CLOSE,
-                [')'] = TOK_PAREN_CLOSE,
                 ['{'] = TOK_CURLY_OPEN, ['}'] = TOK_CURLY_CLOSE,
             };
-            // Without a '[' before them in this scan, ']' and ')' close
-            // nothing, and '(' never does anything on its own: the link
-            // parser reads the bytes after ']' itself.
             if (ch == '[') open_seen = 1;
-            else if (ch == '(' || (!is_curly && !open_seen)) break;
+            else if (ch == ']' && !open_seen) break;
             NLR_PUSH(((Token){(u32)p, 1, one[ch], 0, {0}, 0}));
             break;
         }
@@ -4173,17 +4167,17 @@ static inline int range_has_hard_break(const u8 *d, const u64 *wsnl, isize lo, i
     return 0;
 }
 
-// Only ( ) ] ! among the range's specials: none of them forms anything without
+// Only ] ! among the range's specials: neither forms anything without
 // a '[', which is itself live, so such a leaf is plain text. Stops at the first
 // live special, which is usually near the start of a leaf that has one.
 //
 // Kept apart from scan_inline on purpose. Letting the scan's empty result say
 // "plain" cost prose 9% of parse at 0/10 layouts: a plain leaf then pays the
-// tokenizer's switch per special where this pays four compares.
+// tokenizer's switch per special where this pays two compares.
 static inline int leaf_is_plain(const u8 *d, const u64 *sp, isize lo, isize hi) {
     for (isize q = bits_next(sp, lo, hi); q < hi; q = bits_next(sp, q + 1, hi)) {
         u8 c = d[q];
-        if (c != '(' && c != ')' && c != ']' && c != '!') return 0;
+        if (c != ']' && c != '!') return 0;
     }
     return 1;
 }

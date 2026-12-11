@@ -4888,7 +4888,7 @@ TEST(special_set_consistency) {
     }
 #endif
     // Every special byte must have a handler in scan_inline's switch.
-    static const char handled[] = "\\`*_!<[](){}";
+    static const char handled[] = "\\`*_!<[]{}";
     for (int c = 0; c < 256; c += 1) {
         if (!g_special[c]) continue;
         int found = 0;
