@@ -3745,8 +3745,25 @@ static inline u64 stop_bits(const u8 *d, isize j, isize n, u64 nlw, u64 *wsw, b3
     return sw;
 }
 
-#if defined(__wasm_simd128__)
-static inline __attribute__((always_inline)) void wasm_scan_word(const u8 *block, u64 *nl, u64 *sp) {
+#if defined(__aarch64__)
+static inline __attribute__((always_inline)) void scan_word(const u8 *block, u64 *nl, u64 *sp) {
+    uint8x16_t eol = vld1q_u8(g_eol_lut);
+    uint8x16_t lo_lut = vld1q_u8(g_lo_lut), hi_lut = vld1q_u8(g_hi_lut);
+    uint8x16_t nib = vdupq_n_u8(0x0F);
+    uint8x16_t a0 = vld1q_u8(block), a1 = vld1q_u8(block + 16);
+    uint8x16_t a2 = vld1q_u8(block + 32), a3 = vld1q_u8(block + 48);
+    *nl = bits64(
+        vqtbl1q_u8(eol, a0), vqtbl1q_u8(eol, a1),
+        vqtbl1q_u8(eol, a2), vqtbl1q_u8(eol, a3));
+    uint8x16_t l0 = vqtbl1q_u8(lo_lut, vandq_u8(a0, nib)), h0 = vqtbl1q_u8(hi_lut, vshrq_n_u8(a0, 4));
+    uint8x16_t l1 = vqtbl1q_u8(lo_lut, vandq_u8(a1, nib)), h1 = vqtbl1q_u8(hi_lut, vshrq_n_u8(a1, 4));
+    uint8x16_t l2 = vqtbl1q_u8(lo_lut, vandq_u8(a2, nib)), h2 = vqtbl1q_u8(hi_lut, vshrq_n_u8(a2, 4));
+    uint8x16_t l3 = vqtbl1q_u8(lo_lut, vandq_u8(a3, nib)), h3 = vqtbl1q_u8(hi_lut, vshrq_n_u8(a3, 4));
+    *sp = bits64(vtstq_u8(l0, h0), vtstq_u8(l1, h1),
+                 vtstq_u8(l2, h2), vtstq_u8(l3, h3));
+}
+#elif defined(__wasm_simd128__)
+static inline __attribute__((always_inline)) void scan_word(const u8 *block, u64 *nl, u64 *sp) {
     v128_t eol = wasm_v128_load(g_eol_lut);
     v128_t lo_lut = wasm_v128_load(g_lo_lut), hi_lut = wasm_v128_load(g_hi_lut);
     v128_t nib = wasm_i8x16_splat(0x0F), zero = wasm_i8x16_splat(0);
@@ -3765,6 +3782,19 @@ static inline __attribute__((always_inline)) void wasm_scan_word(const u8 *block
 }
 #endif
 
+#if defined(__aarch64__) || defined(__wasm_simd128__)
+// End the load at EOF and discard the prefix belonging to the previous word.
+static inline __attribute__((always_inline)) void scan_tail(NlStop *r, const u8 *d, isize n, isize tail) {
+    u64 nlw, spw;
+    int overlap = (int)(64 - (n - tail));
+    scan_word(d + n - 64, &nlw, &spw);
+    nlw >>= overlap;
+    r->nl[tail >> 6] = nlw;
+    r->sp[tail >> 6] = spw >> overlap;
+    r->stop[tail >> 6] = stop_bits(d, tail, n, nlw, &r->wsnl[tail >> 6], &r->has_cr);
+}
+#endif
+
 // On CR the caller normalizes and rescans. Do not expose partial bitmaps.
 static NlStop scan_nl_stop(String input, Arena *a) {
     NlStop r = {0};
@@ -3778,7 +3808,7 @@ static NlStop scan_nl_stop(String input, Arena *a) {
     r.wsnl = r.sp + words;
     const u8 *d = input.data;
 #if defined(__aarch64__) || defined(__wasm_simd128__)
-    // SIMD overwrites every complete word; only the scalar tail needs zeroes.
+    // Inputs shorter than one SIMD word use the scalar scan.
     r.nl[words - 1] = 0;
     r.stop[words - 1] = 0;
     r.sp[words - 1] = 0;
@@ -3792,51 +3822,31 @@ static NlStop scan_nl_stop(String input, Arena *a) {
     }
 #endif
     isize j = 0;
-#if defined(__aarch64__)
-    uint8x16_t eol = vld1q_u8(g_eol_lut);
-    uint8x16_t lo_lut = vld1q_u8(g_lo_lut), hi_lut = vld1q_u8(g_hi_lut);
-    uint8x16_t nib = vdupq_n_u8(0x0F);
-    for (; j + 64 <= n; j += 64) {
-        uint8x16_t a0 = vld1q_u8(d + j);
-        uint8x16_t a1 = vld1q_u8(d + j + 16);
-        uint8x16_t a2 = vld1q_u8(d + j + 32);
-        uint8x16_t a3 = vld1q_u8(d + j + 48);
-        u64 nlw = bits64(
-            vqtbl1q_u8(eol, a0), vqtbl1q_u8(eol, a1),
-            vqtbl1q_u8(eol, a2), vqtbl1q_u8(eol, a3)
-        );
-        r.nl[j >> 6] = nlw;
-        uint8x16_t l0 = vqtbl1q_u8(lo_lut, vandq_u8(a0, nib)), h0 = vqtbl1q_u8(hi_lut, vshrq_n_u8(a0, 4));
-        uint8x16_t l1 = vqtbl1q_u8(lo_lut, vandq_u8(a1, nib)), h1 = vqtbl1q_u8(hi_lut, vshrq_n_u8(a1, 4));
-        uint8x16_t l2 = vqtbl1q_u8(lo_lut, vandq_u8(a2, nib)), h2 = vqtbl1q_u8(hi_lut, vshrq_n_u8(a2, 4));
-        uint8x16_t l3 = vqtbl1q_u8(lo_lut, vandq_u8(a3, nib)), h3 = vqtbl1q_u8(hi_lut, vshrq_n_u8(a3, 4));
-        r.sp[j >> 6] = bits64(vtstq_u8(l0, h0), vtstq_u8(l1, h1),
-                                  vtstq_u8(l2, h2), vtstq_u8(l3, h3));
-        r.stop[j >> 6] = stop_bits(d, j, n, nlw, &r.wsnl[j >> 6], &r.has_cr);
-        if (r.has_cr) return (NlStop){.has_cr = 1};
-    }
-#elif defined(__wasm_simd128__)
+#if defined(__aarch64__) || defined(__wasm_simd128__)
+#if defined(__wasm_simd128__)
     isize tail = n & ~(isize)63;
     if (tail && tail < n) {
-        // End the last load at EOF; discard the prefix already classified.
-        u64 nlw, spw;
-        int overlap = (int)(64 - (n - tail));
-        wasm_scan_word(d + n - 64, &nlw, &spw);
-        nlw >>= overlap;
-        r.nl[tail >> 6] = nlw;
-        r.sp[tail >> 6] = spw >> overlap;
-        r.stop[tail >> 6] = stop_bits(d, tail, n, nlw, &r.wsnl[tail >> 6], &r.has_cr);
+        scan_tail(&r, d, n, tail);
         if (r.has_cr) return (NlStop){.has_cr = 1};
     }
+#endif
     for (; j + 64 <= n; j += 64) {
         u64 nlw, spw;
-        wasm_scan_word(d + j, &nlw, &spw);
+        scan_word(d + j, &nlw, &spw);
         r.nl[j >> 6] = nlw;
         r.sp[j >> 6] = spw;
         r.stop[j >> 6] = stop_bits(d, j, n, nlw, &r.wsnl[j >> 6], &r.has_cr);
         if (r.has_cr) return (NlStop){.has_cr = 1};
     }
+#if defined(__wasm_simd128__)
     if (tail) return r;
+#else
+    if (j && j < n) {
+        scan_tail(&r, d, n, j);
+        if (r.has_cr) return (NlStop){.has_cr = 1};
+    }
+    if (j) return r;
+#endif
 #endif
     for (; j < n; j += 1) {
         u8 ch = d[j];
@@ -4224,8 +4234,13 @@ static void resolve_segs(Emit *e, MmNode *node, String input, const Seg *segs, i
         while (hi > lo && (input.data[hi - 1] == ' ' || input.data[hi - 1] == '\t')) hi -= 1;
         if (lo >= hi) return;
         int multiline = bits_next(nl, lo, hi) < hi;
-        // wsnl is a subset of nl. A known single line needs no second scan.
-        int ws_at_nl = multiline && bits_next(wsnl, lo, hi) < hi;
+        if (!multiline) {
+            BSTAT(text_runs, 1);
+            BSTAT(text_single, 1);
+            emit_slice_node(e, (u32)lo, (u32)(hi - lo), MM_NODE_TEXT, MM_JOIN_NONE, MM_TEXT_NO_WS_NL);
+            return;
+        }
+        int ws_at_nl = bits_next(wsnl, lo, hi) < hi;
         Parser pp = {0};
         pp.dl = dl;
         pp.e = e;

@@ -4946,6 +4946,31 @@ TEST(inline_consumed_ranges) {
     return 0;
 }
 
+TEST(scan_tail_boundaries) {
+    u8 data[192], memory[4096];
+    static const u8 pattern[] = "a\n* \n#\n[\\]!";
+    for (isize i = 0; i < (isize)sizeof(data); i += 1) data[i] = pattern[i % (countof(pattern) - 1)];
+    for (isize n = 63; n <= (isize)sizeof(data); n += 1) {
+        String input = {data, n};
+        NlStop ns = scan_nl_stop(input, arena_init(memory, (isize)sizeof(memory)));
+        ASSERT(ns.nl && !ns.has_cr);
+        for (isize i = 0; i < ((n + 63) & ~(isize)63); i += 1) {
+            u64 bit = 1ULL << (i & 63);
+            int nl = i < n && data[i] == '\n';
+            ASSERT(!!(ns.nl[i >> 6] & bit) == nl);
+            ASSERT(!!(ns.sp[i >> 6] & bit) == (i < n && is_special(data[i])));
+            ASSERT(!!(ns.stop[i >> 6] & bit) == (nl && (i + 1 == n || data[i + 1] != 'a')));
+            ASSERT(!!(ns.wsnl[i >> 6] & bit) == (nl && i && data[i - 1] == ' '));
+        }
+        u8 last = data[n - 1];
+        data[n - 1] = '\r';
+        ns = scan_nl_stop(input, arena_init(memory, (isize)sizeof(memory)));
+        ASSERT(ns.has_cr);
+        data[n - 1] = last;
+    }
+    return 0;
+}
+
 // A run/span may consume several bitmap words, while the segment ends before
 // the rest of the document's special bytes in its final word.
 TEST(inline_bitmap_boundaries) {
@@ -6028,6 +6053,7 @@ int run_all_tests(void) {
     failed += test_pipe_table_containers_and_setext();
     failed += test_special_set_consistency();
     failed += test_inline_consumed_ranges();
+    failed += test_scan_tail_boundaries();
     failed += test_inline_bitmap_boundaries();
     failed += test_string_eq();
     failed += test_string_slice();
