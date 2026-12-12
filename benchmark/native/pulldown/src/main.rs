@@ -392,11 +392,11 @@ fn stream_document(source: &str) -> Result<Stream, String> {
 // Mirrors the C runner's stream-correctness: HTML rendered from this
 // implementation's own buffer against the reference, plus whether the buffer is
 // byte-identical to cmark's.
-fn stream_correctness(markdown: &[Document], expected: &[Document]) -> Result<(u64, u64, u64), String> {
+fn stream_correctness(markdown: &[Document], expected: &[Document]) -> Result<(Vec<usize>, usize, Vec<usize>), String> {
     if markdown.len() != expected.len() {
         return Err("correctness lists differ in length".into());
     }
-    let (mut passed, mut invalid, mut identical) = (0u64, 0u64, 0u64);
+    let (mut html_misses, mut invalid, mut stream_misses) = (Vec::new(), 0, Vec::new());
     for (index, (source, wanted)) in markdown.iter().zip(expected).enumerate() {
         let mut stream = match stream_document(&source.text) {
             Ok(stream) => stream,
@@ -419,23 +419,26 @@ fn stream_correctness(markdown: &[Document], expected: &[Document]) -> Result<(u
         }
         let rendered = unsafe { std::slice::from_raw_parts(html, html_len) };
         let matches = rendered == wanted.text.as_bytes();
-        passed += matches as u64;
+        if !matches { html_misses.push(index + 1); }
         if !matches && std::env::var_os("MAUSMARK_BENCH_FAILURES").is_some() {
             eprintln!("stream mismatch: example {}", index + 1);
         }
         unsafe { stream_render_free(html) };
         let mut reference =
             unsafe { stream_from_cmark(source.text.as_ptr(), source.text.len()) };
-        if reference.error == 0 && reference.stream.len == stream.len {
-            let ours = unsafe { std::slice::from_raw_parts(stream.data, stream.len) };
-            let theirs =
-                unsafe { std::slice::from_raw_parts(reference.stream.data, reference.stream.len) };
-            identical += (ours == theirs) as u64;
+        if reference.error != 0 {
+            unsafe { stream_free(&mut reference.stream); stream_free(&mut stream); }
+            return Err(format!("cmark reference failed: example {}", index + 1));
+        }
+        if reference.stream.len != stream.len ||
+            unsafe { std::slice::from_raw_parts(stream.data, stream.len) !=
+                     std::slice::from_raw_parts(reference.stream.data, reference.stream.len) } {
+            stream_misses.push(index + 1);
         }
         unsafe { stream_free(&mut reference.stream) };
         unsafe { stream_free(&mut stream) };
     }
-    Ok((passed, invalid, identical))
+    Ok((html_misses, invalid, stream_misses))
 }
 
 #[derive(Default)]
@@ -523,14 +526,10 @@ fn main() -> Result<(), String> {
     } else if args[1] == "correctness" {
         let expected_path = args.get(3).ok_or("missing expected-files.txt")?;
         let (expected, _) = load_documents(expected_path)?;
-        let (passed, invalid, identical) = stream_correctness(&documents, &expected)?;
-        println!(
-            "{{\"implementation\":\"pulldown-cmark\",\"passed\":{},\"total\":{},\"invalid\":{},\"identical\":{}}}",
-            passed,
-            documents.len(),
-            invalid,
-            identical
-        );
+        let (html_misses, invalid, stream_misses) = stream_correctness(&documents, &expected)?;
+        let total = documents.len();
+        println!("{{\"implementation\":\"pulldown-cmark\",\"passed\":{},\"total\":{total},\"invalid\":{invalid},\"identical\":{},\"htmlMisses\":{html_misses:?},\"streamMisses\":{stream_misses:?}}}",
+                 total - invalid - html_misses.len(), total - invalid - stream_misses.len());
     } else if args[1] == "check" {
         let mut prior = None;
         for _ in 0..2 {

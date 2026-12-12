@@ -237,9 +237,9 @@ fn native_sample(documents: &[Document], total: usize, target: f64) {
         documents.len() as f64 * iterations as f64 / seconds, records, checksum);
 }
 
-fn stream_correctness(markdown: &[Document], expected: &[Document]) -> Result<(u64, u64, u64), String> {
+fn stream_correctness(markdown: &[Document], expected: &[Document]) -> Result<(Vec<usize>, usize, Vec<usize>), String> {
     if markdown.len() != expected.len() { return Err("correctness lists differ in length".into()); }
-    let (mut passed, mut invalid, mut identical) = (0, 0, 0);
+    let (mut html_misses, mut invalid, mut stream_misses) = (Vec::new(), 0, Vec::new());
     for (index, (source, wanted)) in markdown.iter().zip(expected).enumerate() {
         let stream = match stream_document(&source.text) {
             Ok(stream) => stream,
@@ -254,16 +254,17 @@ fn stream_correctness(markdown: &[Document], expected: &[Document]) -> Result<(u
         }
         let rendered = unsafe { std::slice::from_raw_parts(html, len) };
         let matches = rendered == wanted.text.as_bytes();
-        passed += matches as u64;
+        if !matches { html_misses.push(index + 1); }
         if !matches && std::env::var_os("MAUSMARK_BENCH_FAILURES").is_some() {
             eprintln!("stream mismatch: example {}\nexpected: {:?}\nactual: {:?}", index + 1, wanted.text, String::from_utf8_lossy(rendered));
         }
         unsafe { stream_render_free(html) };
         let reference = unsafe { stream_from_cmark(source.text.as_ptr(), source.text.len()) };
-        if reference.error == 0 { identical += (stream.bytes() == reference.stream.bytes()) as u64; }
+        if reference.error != 0 { return Err(format!("cmark reference failed: example {}", index + 1)); }
+        if stream.bytes() != reference.stream.bytes() { stream_misses.push(index + 1); }
         // reference.stream is released by Drop, through the same C stream_free.
     }
-    Ok((passed, invalid, identical))
+    Ok((html_misses, invalid, stream_misses))
 }
 
 #[derive(Default)]
@@ -325,8 +326,10 @@ fn main() -> Result<(), String> {
         }
         "correctness" => {
             let (expected, _) = load_documents(args.get(3).ok_or("missing expected-files.txt")?)?;
-            let (passed, invalid, identical) = stream_correctness(&documents, &expected)?;
-            println!("{{\"implementation\":\"comrak\",\"passed\":{},\"total\":{},\"invalid\":{},\"identical\":{}}}", passed, documents.len(), invalid, identical);
+            let (html_misses, invalid, stream_misses) = stream_correctness(&documents, &expected)?;
+            let total = documents.len();
+            println!("{{\"implementation\":\"comrak\",\"passed\":{},\"total\":{total},\"invalid\":{invalid},\"identical\":{},\"htmlMisses\":{html_misses:?},\"streamMisses\":{stream_misses:?}}}",
+                     total - invalid - html_misses.len(), total - invalid - stream_misses.len());
         }
         "check" => {
             // Full structural validation/rendering plus byte identity on a

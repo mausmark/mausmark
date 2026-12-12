@@ -205,37 +205,57 @@ static int check_documents(StreamAdapter adapter, Document *documents, size_t co
   return 1;
 }
 
-// HTML rendered from this implementation's own buffer against the reference,
-// plus whether the buffer itself is byte-identical to cmark's. A row can render
-// correct HTML and still disagree on representation, and only the second number
-// makes a stream-boundary timing row like-for-like.
+static void print_misses(const char *key, const size_t *cases, size_t count) {
+  printf(",\"%s\":[", key);
+  for (size_t i = 0; i < count; i++) printf("%s%zu", i ? "," : "", cases[i]);
+  printf("]");
+}
+
+// A row can render correct HTML and still disagree on representation.
 static int correctness(StreamAdapter adapter, Document *markdown, Document *expected, size_t count,
-                       uint64_t *passed, uint64_t *invalid, uint64_t *identical) {
+                       const char *implementation) {
+  size_t *html_misses = calloc(count, sizeof(size_t));
+  size_t *stream_misses = calloc(count, sizeof(size_t));
+  if (!html_misses || !stream_misses) { free(html_misses); free(stream_misses); return 0; }
+  size_t html_count = 0, stream_count = 0, invalid = 0;
   for (size_t i = 0; i < count; i++) {
     StreamResult result = adapter(markdown[i].data, markdown[i].len);
     if (mausmark_selected) adapter_mausmark_decommit();
     unsigned char *html = NULL;
     size_t html_len = 0;
-    if (result.error || !stream_validate(&result.stream)) { *invalid += 1; stream_free(&result.stream); continue; }
-    if (!stream_render_html(&result.stream, &html, &html_len)) { *invalid += 1; stream_free(&result.stream); continue; }
+    if (result.error || !stream_validate(&result.stream)) { invalid++; stream_free(&result.stream); continue; }
+    if (!stream_render_html(&result.stream, &html, &html_len)) { invalid++; stream_free(&result.stream); continue; }
     int matches = html_len == expected[i].len && !memcmp(html, expected[i].data, html_len);
-    *passed += (uint64_t)matches;
+    if (!matches) html_misses[html_count++] = i + 1;
     if (!matches && getenv("MAUSMARK_BENCH_FAILURES")) {
       fprintf(stderr, "mismatch: %s\n  want: %.*s\n  got:  %.*s\n", markdown[i].path,
               (int)(expected[i].len > 200 ? 200 : expected[i].len), expected[i].data,
               (int)(html_len > 200 ? 200 : html_len), html);
     }
     stream_render_free(html);
-    if (adapter == stream_from_cmark) {
-      *identical += 1;
-    } else {
+    if (adapter != stream_from_cmark) {
       StreamResult reference = stream_from_cmark(markdown[i].data, markdown[i].len);
-      if (!reference.error && reference.stream.len == result.stream.len &&
-          !memcmp(reference.stream.data, result.stream.data, result.stream.len)) *identical += 1;
+      if (reference.error) {
+        fprintf(stderr, "cmark reference failed: %s\n", markdown[i].path);
+        stream_free(&reference.stream);
+        stream_free(&result.stream);
+        free(html_misses);
+        free(stream_misses);
+        return 0;
+      }
+      if (reference.stream.len != result.stream.len ||
+          memcmp(reference.stream.data, result.stream.data, result.stream.len)) stream_misses[stream_count++] = i + 1;
       stream_free(&reference.stream);
     }
     stream_free(&result.stream);
   }
+  printf("{\"implementation\":\"%s\",\"passed\":%zu,\"total\":%zu,\"invalid\":%zu,\"identical\":%zu",
+         implementation, count - invalid - html_count, count, invalid, count - invalid - stream_count);
+  print_misses("htmlMisses", html_misses, html_count);
+  print_misses("streamMisses", stream_misses, stream_count);
+  puts("}");
+  free(html_misses);
+  free(stream_misses);
   return 1;
 }
 
@@ -319,11 +339,8 @@ int main(int argc, char **argv) {
     else {
       size_t expected_count = 0, expected_bytes = 0, expected_largest = 0;
       Document *expected = load_documents(argv[4], &expected_count, &expected_bytes, &expected_largest);
-      uint64_t passed = 0, invalid = 0, identical = 0;
       if (!expected || expected_count != count ||
-          !correctness(stream_adapter, documents, expected, count, &passed, &invalid, &identical)) status = 1;
-      else printf("{\"implementation\":\"%s\",\"passed\":%" PRIu64 ",\"total\":%zu,\"invalid\":%" PRIu64
-                  ",\"identical\":%" PRIu64 "}\n", argv[1], passed, count, invalid, identical);
+          !correctness(stream_adapter, documents, expected, count, argv[1])) status = 1;
       if (expected) free_documents(expected, expected_count);
     }
   } else if (!strcmp(argv[2], "check")) {

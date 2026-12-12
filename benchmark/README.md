@@ -458,8 +458,13 @@ CommonMark 0.31.2 examples, rendered from each implementation’s own
 buffer, and separately reports how many buffers are byte-identical to
 cmark’s. A row can render correct HTML from a buffer that still
 disagrees on representation, and only the second number makes a timing
-row like-for-like. Mismatches remain in the score and the corresponding
-documents remain in timing. Real-corpus render hashes are agreement
+row like-for-like. Both `check` and `run` compare the exact HTML and
+stream mismatch lists against `correctness` in `benchmark/manifest.json`
+before timing. CommonMark uses example numbers; adapter fixtures use
+names. A new mismatch fails even if another example now passes. Review
+resolved cases and remove them from the baseline before running again.
+Invalid streams always fail. Known mismatches remain in the score and
+the corresponding documents remain in timing. Real-corpus render hashes are agreement
 data, not a claim that cmark’s interpretation is the universal correct
 one.
 

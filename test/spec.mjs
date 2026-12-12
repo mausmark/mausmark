@@ -29,12 +29,11 @@
 //
 // Run: ./build.sh spec -- [--failures] [--section=NAME]
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
-import { execFile } from 'node:child_process';
+import { pool, runCli } from './cli.mjs';
 
 const SPEC_VERSION = '0.31.2';
 const SPEC_URL = `https://spec.commonmark.org/${SPEC_VERSION}/spec.json`;
 const SPEC_PATH = new URL(`spec-${SPEC_VERSION}.json`, import.meta.url);
-const CLI = new URL('../mausmark', import.meta.url).pathname;
 
 // Recorded conformance floor. A count below these is a regression; raise the
 // relevant values whenever a conformance improvement lands.
@@ -104,28 +103,6 @@ function norm(s) {
 // CommonMark HTML out.
 const FLAGS = { markdown: [], render: ['--cm-render'], cm: ['--cm', '--no-table'] };
 
-function run(mode, markdown) {
-  return new Promise(resolve => {
-    const child = execFile(CLI, FLAGS[mode], { encoding: 'buffer', maxBuffer: 1 << 24 },
-      (err, stdout) => resolve({ out: stdout.toString(), crashed: !!(err && err.signal) }));
-    child.stdin.end(markdown);
-  });
-}
-
-async function pool(items, limit, fn) {
-  const results = new Array(items.length);
-  let next = 0;
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
-    for (let i = next++; i < items.length; i = next++) results[i] = await fn(items[i], i);
-  }));
-  return results;
-}
-
-if (!existsSync(CLI)) {
-  process.stderr.write('spec: ./mausmark not built (run ./build.sh cli)\n');
-  process.exit(1);
-}
-
 // Three of the four parse x render combos. The fourth (CommonMark parse,
 // Markdown render) is not gated: nothing targets it, and its numbers would answer
 // to neither reference.
@@ -139,27 +116,24 @@ const MODES = ['markdown', 'render', 'cm'];
 // failExact and failNorm are tracked separately: exact is the headline number, so
 // a report built from norm failures misattributes the spread between them (6
 // examples at the 443/449 baseline, all in HTML blocks and Code spans).
-const stats = {};       // mode -> {exact, norm, crashes, failExact:[], failNorm:[]}
+const stats = {};       // mode -> {exact, norm, failExact:[], failNorm:[]}
 // Line endings: CRLF and bare CR inputs must render exactly like LF, whatever
 // the conformance verdict on the LF run.
 const EOLS = { crlf: '\r\n', cr: '\r' };
 const eolFail = {};     // `${mode}.${eol}` -> [example numbers]
 for (const mode of MODES) {
-  const got = await pool(examples, 16, e => run(mode, e.markdown));
-  const s = { exact: 0, norm: 0, crashes: 0, failExact: [], failNorm: [] };
+  const got = await pool(examples, 16, e => runCli(`spec #${e.example} ${mode} lf`, FLAGS[mode], e.markdown));
+  const s = { exact: 0, norm: 0, failExact: [], failNorm: [] };
   examples.forEach((e, i) => {
-    if (got[i].crashed) s.crashes += 1;
-    const exact = got[i].out === e.html;
-    const normOk = exact || norm(got[i].out) === norm(e.html);
+    const exact = got[i] === e.html;
+    const normOk = exact || norm(got[i]) === norm(e.html);
     if (exact) s.exact += 1; else s.failExact.push(e);
     if (normOk) s.norm += 1; else s.failNorm.push(e);
   });
   for (const [eol, sep] of Object.entries(EOLS)) {
-    const alt = await pool(examples, 16, e => run(mode, e.markdown.replaceAll('\n', sep)));
-    eolFail[`${mode}.${eol}`] = examples.filter((e, i) => {
-      if (alt[i].crashed) s.crashes += 1;
-      return alt[i].out !== got[i].out;
-    }).map(e => e.example);
+    const alt = await pool(examples, 16, e =>
+      runCli(`spec #${e.example} ${mode} ${eol}`, FLAGS[mode], e.markdown.replaceAll('\n', sep)));
+    eolFail[`${mode}.${eol}`] = examples.filter((e, i) => alt[i] !== got[i]).map(e => e.example);
   }
   stats[mode] = s;
 }
@@ -178,12 +152,12 @@ const LABEL = {
   render:   'Markdown parse, CM HTML',
   cm:       'CommonMark parse, CM HTML',
 };
-process.stdout.write(`    ${'combo'.padEnd(27)}${'exact'.padStart(13)}${'norm'.padStart(13)}  crashes\n`);
+process.stdout.write(`    ${'combo'.padEnd(27)}${'exact'.padStart(13)}${'norm'.padStart(13)}\n`);
 for (const mode of MODES) {
   const s = stats[mode];
   process.stdout.write(`    ${LABEL[mode].padEnd(27)}`);
   process.stdout.write(`${pad(`${s.exact} (${pct(s.exact)})`, 13)}${pad(`${s.norm} (${pct(s.norm)})`, 13)}`);
-  process.stdout.write(`${pad(s.crashes, 9)}\n`);
+  process.stdout.write('\n');
 }
 process.stdout.write('\n');
 process.stdout.write(`    line endings differing from LF:\n`);
@@ -256,12 +230,6 @@ for (const [key, want] of Object.entries(BASELINE)) {
 for (const [key, nums] of Object.entries(eolFail)) {
   if (nums.length) {
     process.stdout.write(`\n    REGRESSION ${key}: ${nums.length} examples differ from LF (baseline 0)\n`);
-    regressed = true;
-  }
-}
-for (const mode of MODES) {
-  if (stats[mode].crashes) {
-    process.stdout.write(`\n    REGRESSION ${mode}: ${stats[mode].crashes} crashes (baseline 0)\n`);
     regressed = true;
   }
 }

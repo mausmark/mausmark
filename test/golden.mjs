@@ -23,13 +23,12 @@
 //
 // Run: ./build.sh golden -- [--update]
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
-import { execFile } from 'node:child_process';
+import { pool, runCli } from './cli.mjs';
 import { createHash } from 'node:crypto';
 
 const SPEC_VERSION = '0.31.2';
 const SPEC_PATH = new URL(`spec-${SPEC_VERSION}.json`, import.meta.url);
 const GOLDEN_PATH = new URL('golden-default.json', import.meta.url);
-const CLI = new URL('../mausmark', import.meta.url).pathname;
 
 // Shapes the spec suite cannot see, checked against cmark and Markdown.pl.
 // Each records where mausmark sits relative to those references, so a parser
@@ -72,30 +71,9 @@ const args = process.argv.slice(2);
 const update = args.includes('--update');
 const h = s => createHash('sha256').update(s).digest('hex').slice(0, 16);
 
-if (!existsSync(CLI)) {
-  process.stderr.write('golden: ./mausmark not built (run ./build.sh cli)\n');
-  process.exit(1);
-}
 if (!existsSync(SPEC_PATH)) {
   process.stderr.write('golden: spec fixture missing (run ./build.sh spec once to fetch it)\n');
   process.exit(1);
-}
-
-function run(mode, markdown) {
-  return new Promise(resolve => {
-    const child = execFile(CLI, mode === 'cm' ? ['--cm'] : [], { encoding: 'buffer', maxBuffer: 1 << 24 },
-      (err, stdout) => resolve(err && err.signal ? null : stdout.toString()));
-    child.stdin.end(markdown);
-  });
-}
-
-async function pool(items, limit, fn) {
-  const out = new Array(items.length);
-  let next = 0;
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
-    for (let i = next++; i < items.length; i = next++) out[i] = await fn(items[i]);
-  }));
-  return out;
 }
 
 const spec = JSON.parse(readFileSync(SPEC_PATH, 'utf8'));
@@ -106,24 +84,18 @@ const jobs = [
 
 const got = await pool(jobs, 16, async j => ({
   ...j,
-  default: await run('default', j.markdown),
-  cm: await run('cm', j.markdown),
+  default: await runCli(`golden ${j.key} default`, [], j.markdown),
+  cm: await runCli(`golden ${j.key} cm`, ['--cm'], j.markdown),
 }));
 
-const crashed = got.filter(g => g.default === null || g.cm === null);
 const record = {
   specVersion: SPEC_VERSION,
   note: 'Recorded mausmark output, not a CommonMark expectation. See test/golden.mjs.',
-  examples: Object.fromEntries(got.filter(g => !g.verbatim && !crashed.includes(g))
+  examples: Object.fromEntries(got.filter(g => !g.verbatim)
     .map(g => [g.key, { default: h(g.default), cm: h(g.cm) }])),
-  shapes: Object.fromEntries(got.filter(g => g.verbatim && !crashed.includes(g))
+  shapes: Object.fromEntries(got.filter(g => g.verbatim)
     .map(g => [g.key, { note: g.note, markdown: g.markdown, default: g.default, cm: g.cm }])),
 };
-
-if (crashed.length) {
-  for (const c of crashed) process.stderr.write(`golden: CRASH on ${c.key}\n`);
-  process.exit(1);
-}
 
 if (update || !existsSync(GOLDEN_PATH)) {
   writeFileSync(GOLDEN_PATH, JSON.stringify(record, null, 2) + '\n');

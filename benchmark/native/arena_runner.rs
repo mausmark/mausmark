@@ -126,20 +126,23 @@ fn main() -> Result<(), String> {
         "correctness" => {
             let expected = load(args.get(3).ok_or("expected HTML list")?)?;
             if docs.len() != expected.len() { return Err("correctness lists differ".into()); }
-            let (mut passed, mut invalid, mut identical) = (0, 0, 0);
+            let (mut html_misses, mut invalid, mut stream_misses) = (Vec::new(), 0, Vec::new());
             for (i, (source, expected)) in docs.iter().zip(&expected).enumerate() {
                 let stream = match stream_document(source) { Ok(s) => s, Err(e) => {
                     eprintln!("example {}: {e}", i + 1); invalid += 1; continue;
                 }};
                 let html = match stream.html() { Ok(h) => h, Err(_) => { invalid += 1; continue; }};
-                passed += usize::from(html == expected.as_bytes());
+                if html != expected.as_bytes() { html_misses.push(i + 1); }
                 if html != expected.as_bytes() && std::env::var_os("MAUSMARK_BENCH_FAILURES").is_some() {
                     eprintln!("example {} expected: {:?}\nactual: {:?}", i + 1, expected, String::from_utf8_lossy(&html));
                 }
                 let reference = unsafe { stream_from_cmark(source.as_ptr(), source.len()) };
-                if reference.error == 0 { identical += usize::from(stream.bytes() == reference.stream.bytes()); }
+                if reference.error != 0 { return Err(format!("cmark reference failed: example {}", i + 1)); }
+                if stream.bytes() != reference.stream.bytes() { stream_misses.push(i + 1); }
             }
-            println!("{{\"implementation\":\"{NAME}\",\"passed\":{passed},\"total\":{},\"invalid\":{invalid},\"identical\":{identical}}}", docs.len());
+            let total = docs.len();
+            println!("{{\"implementation\":\"{NAME}\",\"passed\":{},\"total\":{total},\"invalid\":{invalid},\"identical\":{},\"htmlMisses\":{html_misses:?},\"streamMisses\":{stream_misses:?}}}",
+                     total - invalid - html_misses.len(), total - invalid - stream_misses.len());
         }
         "check" => {
             for source in &docs {

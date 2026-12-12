@@ -131,6 +131,36 @@
       "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0/"
     }
   },
+  "correctness": {
+    "mausmark": {
+      "commonmark": { "htmlMisses": [523, 569, 571], "streamMisses": [520, 523, 556, 569, 571, 573, 574, 575, 576, 577, 585, 587, 589] },
+      "adapter-fixtures": { "htmlMisses": [], "streamMisses": ["multiline-image-code-alt"] }
+    },
+    "cmark": {
+      "commonmark": { "htmlMisses": [], "streamMisses": [] },
+      "adapter-fixtures": { "htmlMisses": [], "streamMisses": [] }
+    },
+    "md4c": {
+      "commonmark": { "htmlMisses": [], "streamMisses": [491, 556, 587, 615, 616, 625, 642, 643] },
+      "adapter-fixtures": { "htmlMisses": [], "streamMisses": ["multiline-inline-html"] }
+    },
+    "pulldown-cmark": {
+      "commonmark": { "htmlMisses": [], "streamMisses": [296, 297, 302, 556, 587] },
+      "adapter-fixtures": { "htmlMisses": [], "streamMisses": [] }
+    },
+    "ox-content": {
+      "commonmark": { "htmlMisses": [], "streamMisses": [39, 296, 297, 302, 520, 556, 573, 574, 575, 576, 577, 585, 587, 589] },
+      "adapter-fixtures": { "htmlMisses": [], "streamMisses": ["fence-info", "multiline-image-code-alt"] }
+    },
+    "ferromark": {
+      "commonmark": { "htmlMisses": [], "streamMisses": [39, 296, 297, 302, 556, 587] },
+      "adapter-fixtures": { "htmlMisses": [], "streamMisses": ["fence-info"] }
+    },
+    "comrak": {
+      "commonmark": { "htmlMisses": [], "streamMisses": [556, 587] },
+      "adapter-fixtures": { "htmlMisses": [], "streamMisses": [] }
+    }
+  },
   "knownGaps": {
     "ox-content": [
       "public AST omits ordered-list delimiter and retains only flattened image alt text",
@@ -141,7 +171,8 @@
       "mdast Text combines softbreaks with literal newlines; adapter splits LF into softbreak records"
     ],
     "mausmark": [
-      "image descriptions retain text and joins, not the original inline formatting nodes"
+      "image descriptions retain text and joins, not the original inline formatting nodes",
+      "empty text records before soft breaks are omitted (#556, #587)"
     ],
     "md4c": [
       "multiline raw HTML may be emitted in multiple stream records"

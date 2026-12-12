@@ -23,7 +23,7 @@ function execute(command, args, { cwd = root, capture = false, env = process.env
       child.stderr.on("data", (chunk) => stderr += chunk);
     }
     child.on("error", reject);
-    child.on("exit", (code) => code === 0 ? resolveRun({ stdout, stderr }) : reject(new Error(`${command} ${args.join(" ")} exited ${code}${stderr ? `\n${stderr}` : ""}`)));
+    child.on("close", (code) => code === 0 ? resolveRun({ stdout, stderr }) : reject(new Error(`${command} ${args.join(" ")} exited ${code}${stderr ? `\n${stderr}` : ""}`)));
   });
 }
 
@@ -116,18 +116,40 @@ async function runImplementation(binaries, implementation, mode, list, targetMs)
   return execute(rust ? binaries[implementation] : binaries.native, args, { capture: true });
 }
 
+function checkBaseline(suite, implementation, cases, result) {
+  const label = `${suite}/${implementation}`;
+  if (result.invalid !== 0 || result.total !== cases.length || result.implementation !== implementation)
+    throw new Error(`${label}: invalid correctness result: ${JSON.stringify(result)}`);
+  const baseline = manifest.correctness[implementation][suite];
+  for (const [field, score] of [["htmlMisses", "passed"], ["streamMisses", "identical"]]) {
+    const misses = result[field];
+    if (!Array.isArray(misses) || result[score] !== cases.length - misses.length ||
+        misses.some((id, i) => !Number.isInteger(id) || id < 1 || id > cases.length || (i && id <= misses[i - 1])))
+      throw new Error(`${label}: inconsistent ${field}: ${JSON.stringify(result)}`);
+    const actual = misses.map(id => cases[id - 1]);
+    const expected = baseline[field];
+    const added = actual.filter(id => !expected.includes(id));
+    const resolved = expected.filter(id => !actual.includes(id));
+    if (added.length || resolved.length)
+      throw new Error(`${label} ${field}: new [${added}], resolved [${resolved}]; review benchmark/manifest.json`);
+  }
+}
+
 async function checkAll(binaries, corpora, implementations) {
   const correctness = {};
   for (const suite of ["adapter-fixtures", "commonmark"]) {
     correctness[suite] = {};
     const markdown = join(cache, `corpora/${suite}/markdown-files.txt`);
     const expected = join(cache, `corpora/${suite}/expected-files.txt`);
+    const cases = suite === "commonmark"
+      ? JSON.parse(await readFile(join(cache, "corpora/commonmark/spec.json"), "utf8")).map(e => e.example)
+      : JSON.parse(await readFile(join(benchmarkDir, "fixtures/adapter-cases.json"), "utf8")).map(e => e.name);
     for (const implementation of implementations) {
       const { stdout } = await runImplementation(binaries, implementation, "correctness", markdown, expected);
       const result = JSON.parse(stdout);
       correctness[suite][implementation] = result;
       console.log(`correctness ${suite.padEnd(16)} ${implementation.padEnd(15)} ${result.passed}/${result.total} html, ${result.identical}/${result.total} identical to cmark${result.invalid ? ` (${result.invalid} invalid)` : ""}`);
-      if (result.invalid) throw new Error(`${suite}/${implementation}: ${result.invalid} buffers failed validation or rendering`);
+      checkBaseline(suite, implementation, cases, result);
     }
   }
   for (const corpus of corpora) {
