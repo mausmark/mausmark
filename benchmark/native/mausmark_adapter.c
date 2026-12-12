@@ -478,6 +478,26 @@ static int maus_stream_walk(StreamConvert *convert, isize first, isize end, int 
       if (!maus_stream_text_run(convert, &index, end, &consume_nl)) return 0;
       continue;
     }
+    // Split tags use sibling leaves. Keep one stream record per tag, as cmark does.
+    if (source.type == MM_NODE_HTML_INLINE) {
+      MmNode *nodes = convert->doc->nodes;
+      isize next = source.skip;
+      while (next < end && nodes[next].type == MM_NODE_HTML_INLINE && nodes[next].level == MM_JOIN_NL)
+        next = nodes[next].skip;
+      if (next != source.skip) {
+        Bytes *literal = &convert->literal;
+        literal->len = 0;
+        for (isize i = index; i < next; i = nodes[i].skip) {
+          String text = node_text(convert->doc, i);
+          if (i != index && !bytes_byte(literal, '\n')) return convert->failed = 1, 0;
+          if (!bytes_write(literal, text.data, (size_t)text.len)) return convert->failed = 1, 0;
+        }
+        if (!stream_text(convert->stream, STREAM_HTML_INLINE, literal->data, literal->len))
+          return convert->failed = 1, 0;
+        index = next;
+        continue;
+      }
+    }
     if (source.type == MM_NODE_HARD_BREAK) {
       stream_text_trim_trailing_space(convert->stream);
       if (!stream_leaf(convert->stream, STREAM_LINEBREAK)) return convert->failed = 1, 0;
