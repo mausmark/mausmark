@@ -277,8 +277,11 @@ The DOM example and web demo default to Markdown reference matching.
 Explicit CommonMark lookup collapses ASCII whitespace and uses our small
 runtime-based Unicode folding implementation. Neither policy decodes
 label entities/escapes or applies NFC. Native Unicode folding uses
-pinned standards data; the JS implementation depends on runtime Unicode
-support and is compared with it in tests. See [Writing a
+pinned standards data; JS follows the runtime's Unicode version.
+`test/reference-matching.test.mjs` adjusts the native test oracle using
+the known differences in `CaseFolding.txt` (C/F mappings). Review those
+differences when updating the native pin or testing a new Unicode version.
+See [Writing a
 renderer](README.md#writing-a-renderer) for the public JS API.
 
 ## Design decisions

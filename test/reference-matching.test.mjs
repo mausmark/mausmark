@@ -5,28 +5,43 @@ import { normalizeReferenceLabel } from 'mausmark/references';
 import { referenceTable } from '../web/refs.js';
 import { NodeType } from '../web/abi.js';
 
-test('our fold matches the existing native oracle for every Unicode scalar', async () => {
-  // Test-only oracle: no native table is imported or generated into JS shipping
-  // code. This also detects Unicode-version drift in the host's case conversion.
+test('CommonMark reference folding matches the runtime Unicode version for every scalar', async () => {
   const source = await readFile(new URL('../src/unicode_fold.inc', import.meta.url), 'utf8');
   const rows = name => [...source.match(new RegExp(`${name}\\[\\] = \\{([\\s\\S]*?)\\};`))[1]
     .matchAll(/\{([^}]+)\}/g)].map(match=>match[1].split(',').map(value=>Number(value.trim())));
   const bytes = Uint8Array.from([...source.match(/unicode_fold_bytes\[\] = \{([\s\S]*?)\};/)[1]
     .matchAll(/0x([0-9A-F]+)/g)].map(match=>Number.parseInt(match[1],16)));
   const decoder = new TextDecoder();
-  const native = new Map();
+  const folds = new Map();
   for (const [first,last,delta,step] of rows('unicode_fold_ranges')) {
-    for (let cp=first; cp<=last; cp+=step) native.set(cp,String.fromCodePoint(cp+delta));
+    for (let cp=first; cp<=last; cp+=step) folds.set(cp,String.fromCodePoint(cp+delta));
   }
   for (const [cp,start,len] of rows('unicode_fold_expansions')) {
-    native.set(cp,decoder.decode(bytes.subarray(start,start+len)));
+    folds.set(cp,decoder.decode(bytes.subarray(start,start+len)));
+  }
+  // Default full CaseFolding.txt (C/F) differences from the native Unicode 17 table.
+  const version = Number.parseInt(process.versions.unicode, 10);
+  if (version === 16) {
+    for (const cp of [0xA7CE, 0xA7D2, 0xA7D4]) folds.delete(cp);
+    for (let cp = 0x16EA0; cp <= 0x16EB8; cp++) folds.delete(cp);
+  }
+  if (version >= 18) {
+    folds.set(0xA7DD, '\u0277');
+    folds.set(0xA7E2, '\u027C');
+    folds.set(0xAB6C, '\uAB4B');
+    folds.set(0xAB6D, '\uAB4C');
+    folds.set(0x1DF95, 'ss');
+    for (const cp of [
+      0x1DF40, 0x1DF48, 0x1DF4A, 0x1DF4D, 0x1DF51, 0x1DF68, 0x1DF6A, 0x1DF6C,
+      0x1DF6E, 0x1DF72, 0x1DF74, 0x1DF76, 0x1DF78, 0x1DF7A, 0x1DF7C, 0x1DF7E,
+    ]) folds.set(cp, String.fromCodePoint(cp + 1));
   }
   for (let cp=0; cp<=0x10FFFF; cp++) {
     if (cp>=0xD800 && cp<=0xDFFF) continue;
     const char = String.fromCodePoint(cp);
     const expected = (cp>=9 && cp<=13) || cp===32 ? null
-      : cp>=65 && cp<=90 ? String.fromCharCode(cp+32) : native.get(cp) ?? char;
-    assert.equal(normalizeReferenceLabel(char,'commonmark'),expected,`U+${cp.toString(16)}`);
+      : folds.get(cp) ?? char;
+    assert.equal(normalizeReferenceLabel(char,'commonmark'),expected,`Unicode ${process.versions.unicode} U+${cp.toString(16)}`);
   }
 });
 
