@@ -119,6 +119,25 @@ static long read_stdin(char **out) {
 
 static volatile u32 g_sink = 0;
 
+static MmDoc *bench_parse(String input, void *arena, isize size, MmParseMode dialect) {
+    MmDoc *doc = mm_parse(input, arena, size, dialect);
+    if (!doc) {
+        fprintf(stderr, "bench: parse failed (%lld input bytes)\n", (long long)input.len);
+        exit(1);
+    }
+    return doc;
+}
+
+static void bench_render(MmDoc *doc, char *out, isize cap, MmHtmlMode mode) {
+    isize written = mm_render_html(doc, out, cap, mode);
+    if (written < 0) {
+        fprintf(stderr, "bench: render failed (output capacity %lld bytes)\n", (long long)cap);
+        exit(1);
+    }
+    g_sink += (u32)written;
+    __asm__ volatile("" : : "r"(out) : "memory");
+}
+
 // Event-count table from the same C list used to generate JS constants.
 #define MM_NODE_NAME(name, value) [MM_NODE_##name] = #name,
 static const char *node_names[] = {
@@ -335,16 +354,28 @@ int main(int argc, char **argv) {
     // This parser's AST runs well above the source size; over-provision and let
     // the correctness gate below report if it is still short.
     isize arena_size = (isize)n * 128 + (1 << 20);
-    int out_cap = (int)(n * 8 + 4096);
+    isize out_cap = (isize)n * 8 + 4096;
     void *arena = malloc((size_t)arena_size);
     char *out = malloc((size_t)out_cap);
     char *cp = malloc((size_t)n);
     if (!arena || !out || !cp) { fprintf(stderr, "bench: out of memory\n"); return 1; }
 
-    // Correctness gate: one parse must succeed before timing anything.
-    MmDoc *doc = mm_parse(input, arena, arena_size, dialect);
-    if (!doc) { fprintf(stderr, "bench: parse failed (arena too small for %ld bytes)\n", n); return 1; }
-    mm_render_html(doc, out, out_cap, hmode);
+    MmDoc *doc = bench_parse(input, arena, arena_size, dialect);
+    const char *prof = getenv("MAUSMARK_PROF");
+    if (!prof || prof[0] == 'r' || prof[0] == 'c') {
+        // Match the CLI's output ceiling. Grow only before sampling.
+        const isize limit = (isize)n * 64 + (1 << 16);
+        while (mm_render_html(doc, out, out_cap, hmode) < 0) {
+            if (out_cap == limit) {
+                fprintf(stderr, "bench: render failed at output limit (%lld bytes)\n", (long long)limit);
+                return 1;
+            }
+            out_cap = out_cap > limit / 2 ? limit : out_cap * 2;
+            char *grown = realloc(out, (size_t)out_cap);
+            if (!grown) { fprintf(stderr, "bench: out of memory\n"); return 1; }
+            out = grown;
+        }
+    }
 
     // Profiling mode: a tight per-phase loop for an external sampler (samply/
     // sample/xctrace). MAUSMARK_PROF=[phase][:count] with phase one of
@@ -352,7 +383,6 @@ int main(int argc, char **argv) {
     // form). count absent or <= 0 => run forever; a finite count lets the
     // process exit so the sampler saves.
     {
-        const char *prof = getenv("MAUSMARK_PROF");
         if (prof) {
             const char *colon = strchr(prof, ':');
             long reps = atol(colon ? colon + 1 : prof);
@@ -366,13 +396,11 @@ int main(int argc, char **argv) {
             case 's': PROF_LOOP({ Arena *la = arena_init(arena, arena_size);
                                   NlStop ns = scan_nl_stop(input, la);
                                   g_sink += ns.nl ? (u32)ns.nl[0] : 0u; }); break;
-            case 'r': PROF_LOOP({ mm_render_html(doc, out, out_cap, hmode);
-                                  g_sink += (u32)(u8)out[0]; }); break;
-            case 'c': PROF_LOOP({ MmDoc *d = mm_parse(input, arena, arena_size, dialect);
-                                  mm_render_html(d, out, out_cap, hmode);
-                                  g_sink += (u32)(u8)out[0]; }); break;
-            default:  PROF_LOOP({ MmDoc *d = mm_parse(input, arena, arena_size, dialect);
-                                  g_sink += d ? 1u : 0u; }); break;
+            case 'r': PROF_LOOP(bench_render(doc, out, out_cap, hmode)); break;
+            case 'c': PROF_LOOP({ MmDoc *d = bench_parse(input, arena, arena_size, dialect);
+                                  bench_render(d, out, out_cap, hmode); }); break;
+            default:  PROF_LOOP({ MmDoc *d = bench_parse(input, arena, arena_size, dialect);
+                                  g_sink += (u32)d->node_count; }); break;
             }
 #undef PROF_LOOP
             if (pcsamp) pcsamp_report();
@@ -389,19 +417,17 @@ int main(int argc, char **argv) {
 
     // Parse only (re-inits the arena each call).
     TIME_PHASE(parse,
-               { MmDoc *d = mm_parse(input, arena, arena_size, dialect); g_sink += d ? 1u : 0u; });
+               { MmDoc *d = bench_parse(input, arena, arena_size, dialect); g_sink += (u32)d->node_count; });
 
-    // Render only, pointer tree. Parse once and keep doc valid in the arena.
-    doc = mm_parse(input, arena, arena_size, dialect);
-    TIME_PHASE(render,
-               { mm_render_html(doc, out, out_cap, hmode); g_sink += (u32)(u8)out[0]; });
+    // Render only. Parse once and keep doc valid in the arena.
+    doc = bench_parse(input, arena, arena_size, dialect);
+    TIME_PHASE(render, bench_render(doc, out, out_cap, hmode));
 
 
     // Combined parse+render (reparses the arena; doc/f are stale after this).
     TIME_PHASE(comb,
-               { MmDoc *d = mm_parse(input, arena, arena_size, dialect);
-                 mm_render_html(d, out, out_cap, hmode);
-                 g_sink += (u32)(u8)out[0]; });
+               { MmDoc *d = bench_parse(input, arena, arena_size, dialect);
+                 bench_render(d, out, out_cap, hmode); });
 
     // Baseline: libc memcpy of the same input (cache-resident). The asm barrier
     // marks the destination observed so the compiler cannot elide the copy.
@@ -435,8 +461,8 @@ int main(int argc, char **argv) {
 #ifdef BENCH_STATS
         mem_zero(&g_bstat, sizeof g_bstat);
 #endif
-        MmDoc *d1 = mm_parse(input, arena, arena_size, dialect);
-        mm_render_html(d1, out, out_cap, hmode);
+        MmDoc *d1 = bench_parse(input, arena, arena_size, dialect);
+        bench_render(d1, out, out_cap, hmode);
 
         // Arena header sits at the aligned start of the malloc'd buffer. The
         // main arena is double-ended: the head is the node array and nothing
