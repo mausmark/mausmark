@@ -435,6 +435,12 @@ Run builds **sequentially**: ABI generation and output paths are shared.
 | `wasm-check` | Scalar/SIMD AST agreement and native-HTML/JS-consumer comparisons                                             |
 | `npm test`   | Build-command/layer checks, artifact size, owned JS API, package contents, DOM example, types                 |
 
+CI also builds `vim-helper --strict` and runs the headless Vim test on
+Linux. A separate macOS job runs `./benchmark/bench.sh setup` and
+`./benchmark/bench.sh check --all` to check all seven native adapters
+against the [correctness baselines](benchmark/README.md#render-stream-contract).
+Only downloaded archives are cached; setup verifies their hashes.
+
 `fmt-check` also includes benchmark corpora when cached. A fresh
 checkout runs the spec and checked-in cases; it does not implicitly
 reproduce a corpus-expanded run. Use `./benchmark/bench.sh setup` for

@@ -5,7 +5,7 @@
 // "mailto:" for email autolinks, and destination unescaping.
 // Run: node test/dom_equiv.mjs
 import { readFileSync } from 'node:fs';
-import { ABI_VERSION, Join, NODE_SIZE, NodeLayout, NodeType as T, ReferenceStyle as REF } from '../web/abi.js';
+import { ABI_VERSION, Join, NODE_SIZE, NodeLayout, NodeType as T, ParseMode, ReferenceStyle as REF, TableAlignment } from '../web/abi.js';
 import { referenceTable as buildReferenceTable } from '../web/refs.js';
 import { normalizeReferenceLabel } from '../reference-matching.js';
 
@@ -216,6 +216,48 @@ const blkCr = (out, depth) => {
   if (depth) out.push('  '.repeat(depth));
 };
 
+const alignment = {
+  [TableAlignment.DEFAULT]: '',
+  [TableAlignment.LEFT]: ' align="left"',
+  [TableAlignment.CENTER]: ' align="center"',
+  [TableAlignment.RIGHT]: ' align="right"',
+};
+
+function emitTable(d, i, out, refs, depth) {
+  const head = i + 1, columns = [];
+  for (let cell = head + 1; cell < d.skip(head); cell = d.skip(cell)) {
+    columns.push(alignment[d.level(cell)]);
+  }
+  const indent = '  '.repeat(depth);
+  const line = tag => out.push(indent, tag, '\n');
+  function row(index, tag) {
+    if (d.type(index) !== T.TABLE_ROW) throw new Error('expected table row');
+    line('<tr>');
+    let cell = index + 1;
+    for (const align of columns) {
+      out.push(indent, `<${tag}${align}>`);
+      if (cell < d.skip(index)) {
+        if (d.type(cell) !== T.TABLE_CELL) throw new Error('expected table cell');
+        for (let j = cell + 1; j < d.skip(cell); j = d.skip(j)) emit(d, j, out, refs, depth);
+        cell = d.skip(cell);
+      }
+      out.push(`</${tag}>\n`);
+    }
+    line('</tr>');
+  }
+  blkCr(out, depth);
+  out.push('<table>\n');
+  line('<thead>');
+  row(head, 'th');
+  line('</thead>');
+  if (d.skip(head) < d.skip(i)) {
+    line('<tbody>');
+    for (let j = d.skip(head); j < d.skip(i); j = d.skip(j)) row(j, 'td');
+    line('</tbody>');
+  }
+  out.push(indent, '</table>');
+}
+
 // Re-emit HTML from the flat AST, mirroring render_node (fragment mode).
 // `depth` is the block nesting level; inline cases pass it through untouched.
 function emit(d, i, out, refs, depth = 0) {
@@ -230,6 +272,7 @@ function emit(d, i, out, refs, depth = 0) {
         if (!first) out.push('\n\n'); first = 0; emit(d, j, out, refs, depth);
       } return; }
     case T.PARAGRAPH: blkCr(out, depth); out.push('<p>'); kids(out); out.push('</p>'); return;
+    case T.TABLE: return emitTable(d, i, out, refs, depth);
     case T.HEADING: blkCr(out, depth);
       out.push('<h'+d.level(i)+'>'); kids(out); out.push('</h'+d.level(i)+'>'); return;
     // The join is content the document does not hold: a soft line break is
@@ -283,6 +326,7 @@ function emit(d, i, out, refs, depth = 0) {
     case T.BRACE_SPAN: out.push('{'); kids(out); out.push('}'); return;
     case T.CUSTOM: if (d.skip(i) > i+1) out.push(chunks(d,i) + '\n'); return;
     case T.REF_DEFS: case T.REF_DEF: return; // produce no HTML
+    default: throw new Error(`unhandled node type ${t} at ${i}`);
   }
 }
 
@@ -299,7 +343,18 @@ function mmConvert(md, mode = 1, dialect = 0) {
 }
 
 let fail = 0;
-for (const [name, md] of [
+const tables = [
+  ['header-only', '| a | b |\n| --- | --- |'],
+  ['ragged', '| a | b | c | d |\n| :-- | :-: | --: | --- |\n| **bold** | |\n| x | y | z | w | excess |'],
+  ['escaped-pipes', '| a | b |\r\n| --- | --- |\r\n| `a\\|b` | [é](x\\|y) |'],
+  ['quote', '> a | b\n> --- | ---\n> x | y\n'],
+  ['list', '- a | b\n  --- | ---\n  x | y\n'],
+];
+for (const [name, md, mode = ParseMode.MARKDOWN, expectTable] of [
+  ...[ParseMode.MARKDOWN, ParseMode.COMMONMARK].flatMap(mode => [
+    ...tables.map(([name, md]) => [`table-${name} mode=${mode}`, md, mode, true]),
+    [`table-disabled mode=${mode}`, tables[0][1], mode | ParseMode.NO_TABLE, false],
+  ]),
   ...['mobydick', 'mobydick-hard'].map(name => [name, readFileSync(new URL(`../test/cases/${name}.md`, import.meta.url), 'utf8')]),
   ['unresolved-reference', 'x [missing][nope] y'],
   // Duplicate label: referenceTable must pick the same definition collect_refs does
@@ -319,8 +374,11 @@ for (const [name, md] of [
   ['brace-copy-path', '> [a\n> b](/u) {**世界**} {} tail'],
   ['brace-boundaries', '**a {b} c** {a **b} c** {a {b}'],
 ]) {
-  const want = mmConvert(md);          // reference HTML string
-  const d = dom(md);                   // SoA columns (separate call, fresh layout)
+  const want = mmConvert(md, 1, mode);
+  const d = dom(md, mode);
+  if (!d || want === null) throw new Error(`${name}: parse or conversion failed`);
+  if (expectTable !== undefined && want.includes('<table>') !== expectTable)
+    throw new Error(`${name}: expected table=${expectTable}`);
   const out = []; emit(d, 0, out, referenceTable(d));
   const got = out.join('');
   if (got === want) { console.log(`${name}: PASS (${d.n} nodes)`); }

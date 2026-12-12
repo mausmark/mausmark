@@ -17,7 +17,7 @@ jobs:
           node-version: '24'
           cache: npm
       - run: sudo apt-get update
-      - run: sudo apt-get install --yes clang lld
+      - run: sudo apt-get install --yes clang lld vim-nox
       - run: npm ci
       - run: node tools/unicode.mjs --fetch --check
       - run: node tools/case-fold.mjs --fetch --check
@@ -29,4 +29,21 @@ jobs:
       - run: ./build.sh test --sanitize --strict
       - run: ./build.sh spec --strict
       - run: ./build.sh golden --strict
+      - run: ./build.sh fmt-check --strict
       - run: ./build.sh wasm-check --strict
+      - run: ./build.sh vim-helper --strict
+      - run: vim.nox -Nu NONE -i NONE -n -es -S test/vim_folds.vim
+
+  native-adapters:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - uses: actions/cache@v5
+        with:
+          path: .benchmark-cache/downloads
+          key: adapter-downloads-${{ hashFiles('benchmark/manifest.json', 'benchmark/native/*/Cargo.lock') }}
+      - run: ./benchmark/bench.sh setup
+      - run: ./benchmark/bench.sh check --all
