@@ -1,6 +1,7 @@
 // Byte-exact AST differential, including arbitrary bytes (no JS UTF-8 encoding).
 // Usage: node benchmark/inline-differential.mjs baseline.wasm candidate.wasm ...
 import { readFileSync } from 'node:fs';
+import { selectWorkloads } from './workloads.mjs';
 const corpora = process.argv.includes('--corpora');
 const paths = process.argv.slice(2).filter(p => p !== '--corpora');
 if (paths.length < 2) throw Error('expected baseline and candidates');
@@ -29,9 +30,9 @@ function check(bytes, label) {
   }
 }
 if (corpora) {
-  const files = ['grubs.text', 'test/cases/mobydick.md', 'test/cases/mobydick-hard.md',
-    ...['curl', 'tldr'].flatMap(n => readFileSync(`.benchmark-cache/corpora/${n}/files.txt`, 'utf8').trim().split(/\r?\n/))];
-  for (const file of files) check(readFileSync(file), file);
+  for (const { files } of selectWorkloads(process.env.PERF_WORKLOADS ?? 'mobydick,mobydick-hard,curl,tldr')) {
+    for (const file of files) check(readFileSync(file), file);
+  }
 } else {
   for (let p = 0; p < 128; ++p) for (let n = 0; n < 128; ++n) for (const m of [42, 95])
     check(Uint8Array.from([97,p,m,120,m,n,98]), `ASCII ${p}/${n}/${m}`);

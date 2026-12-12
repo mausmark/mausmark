@@ -3,17 +3,13 @@
 import { mkdirSync } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
 import { resolve, join } from 'node:path';
+import { selectWorkloads } from './workloads.mjs';
 if (process.platform !== 'darwin') throw new Error('this driver uses macOS sample');
 const [binary, output] = process.argv.slice(2);
 if (!binary || !output) throw new Error('expected binary output-directory');
 mkdirSync(output, { recursive: true });
-const workloads = [
-  ['grubs', ['grubs.text'], '2000000'],
-  ['mobydick', ['test/cases/mobydick.md'], '200000'],
-  ['mobydick-hard', ['test/cases/mobydick-hard.md'], '200000'],
-  ...['curl', 'tldr'].map(name => [name, [`--list=.benchmark-cache/corpora/${name}/files.txt`], '20000']),
-];
-for (const [name, args, batches] of workloads) {
+for (const { name, args, files } of selectWorkloads()) {
+  const batches = name === 'grubs' ? '2000000' : files.length > 1 ? '20000' : '200000';
   console.error(`sampling ${name} Markdown`);
   const child = spawn(resolve(binary), args, { env: { ...process.env, MAUSMARK_PROF_BATCH: batches }, stdio: 'ignore' });
   const exited = new Promise((accept, reject) => { child.on('exit', accept); child.on('error', reject); });

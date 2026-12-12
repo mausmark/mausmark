@@ -77,22 +77,34 @@ performance threshold and is not part of `npm test`.
 
 ## Parser investigation
 
-`investigate.mjs` measures the local article (`grubs.text`, not
-redistributed), both Moby Dick fixtures, and the complete cached
-curl/tldr manifests, preserving document boundaries and running both
-dialects. Run from the repository root; corpora must already be set up.
-Builds and measurements must run sequentially:
+`investigate.mjs` and the paired comparisons run both dialects on the
+two checked-in Moby Dick fixtures by default. Native runs need Node and
+the native binary; only `--wasm` investigations need `npm run build`.
+Run from the repository root. Build and measure sequentially:
 
-    ./build.sh bench-ast-batch --strict -- --hash grubs.text
+    ./build.sh bench-ast-batch --strict -- --hash test/cases/mobydick.md
     node benchmark/investigate.mjs --native > benchmark/results/investigation-native.json
     node benchmark/investigate.mjs --html > benchmark/results/investigation-html.json
     node benchmark/investigate.mjs --render-first > benchmark/results/investigation-render-first.json
     node benchmark/investigate.mjs --render-repeat > benchmark/results/investigation-render-repeat.json
-    ./build.sh bench-ast-batch --stats --strict -- --stats grubs.text
+    ./build.sh bench-ast-batch --stats --strict -- --stats test/cases/mobydick.md
     node benchmark/investigate.mjs --stats > benchmark/results/investigation-counters.json
     npm run build
     node benchmark/investigate.mjs --wasm > benchmark/results/investigation-wasm-node.json
     bun benchmark/investigate.mjs --wasm > benchmark/results/investigation-wasm-bun.json
+
+Set `PERF_WORKLOADS` to an ordered comma-separated list for investigations,
+paired comparisons, or `profile-native.mjs`. `mobydick` and `mobydick-hard`
+are checked in. `curl` and `tldr` use the lists from `./benchmark/bench.sh
+setup` under `MAUSMARK_BENCH_CACHE` (default `.benchmark-cache`).
+`grubs` requires the local `grubs.text` article, which is not distributed.
+Fixture paths remain accepted as aliases. Only selected inputs are required.
+
+    PERF_WORKLOADS=mobydick node benchmark/investigate.mjs --native
+    PERF_WORKLOADS=grubs,mobydick,mobydick-hard,curl,tldr node benchmark/investigate.mjs --native
+
+`inline-differential.mjs --corpora` also accepts `PERF_WORKLOADS`;
+its default includes both Moby Dick fixtures plus curl and tldr.
 
 For Markdown pipe tables, compare these three parse-only workloads
 separately. The misleading fixture has invalid divider cells and
@@ -118,8 +130,7 @@ fresh process; repeated candidate comparisons still need alternating
 order and independent passes. The first batch is not per-file cold
 latency. Core WASM memory is deliberately pre-grown, not a
 package-memory footprint estimate. Source/binary hashes identify local
-modifications as well as the recorded Git revision. The driver requires
-the local article to be present.
+modifications as well as the recorded Git revision.
 
 The render modes measure batches directly from independently retained
 native ASTs. First-render batches are reparsed outside the clock, so
@@ -139,9 +150,8 @@ separately:
 
 Both drivers check AST agreement before accepting timings and default to
 three alternating passes (`PERF_PASSES=1` is a screen, not
-confirmation). Native results include raw samples and paired ratios;
-`PERF_WORKLOADS` optionally selects a comma-separated subset of its
-workload names. WASM uses the existing calibrated core-only worker, not
+confirmation). Native results include raw samples and paired ratios.
+WASM uses the existing calibrated core-only worker, not
 the public API loop. Native layout checks remain necessary for promising
 small changes. For external sampling of a native batch, build with
 `--profile`, then set `MAUSMARK_PROF_BATCH=10000` when invoking

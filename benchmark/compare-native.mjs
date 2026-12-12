@@ -3,13 +3,10 @@ import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
+import { selectWorkloads } from './workloads.mjs';
 const binaries = process.argv.slice(2).map(p => resolve(p));
 if (binaries.length !== 2) throw new Error('expected baseline candidate');
-const workloads = [
-  ...['grubs.text', 'test/cases/mobydick.md', 'test/cases/mobydick-hard.md'].map(file => ({ name: file, args: [file] })),
-  ...['curl', 'tldr'].map(name => ({ name, args: [`--list=.benchmark-cache/corpora/${name}/files.txt`] })),
-].filter(w => !process.env.PERF_WORKLOADS || process.env.PERF_WORKLOADS.split(',').includes(w.name));
-if (!workloads.length) throw new Error('no selected workloads');
+const workloads = selectWorkloads();
 const passes = Number(process.env.PERF_PASSES || 3);
 if (!Number.isInteger(passes) || passes < 1) throw new Error('invalid PERF_PASSES');
 function invoke(binary, args) {

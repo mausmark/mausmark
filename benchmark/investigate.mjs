@@ -9,15 +9,8 @@ import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { cpus, release } from 'node:os';
-import { createParser } from '../dist/node.js';
-import { parserFromInstance } from '../dist/core.js';
+import { selectWorkloads } from './workloads.mjs';
 
-const workloads = [
-  ['grubs', ['grubs.text']],
-  ['mobydick', ['test/cases/mobydick.md']],
-  ['mobydick-hard', ['test/cases/mobydick-hard.md']],
-  ...['curl', 'tldr'].map(name => [name, readFileSync(`.benchmark-cache/corpora/${name}/files.txt`, 'utf8').trim().split(/\r?\n/)]),
-];
 const median = xs => [...xs].sort((a, b) => a - b)[xs.length >> 1];
 let sink = 0;
 function measure(run, documents) {
@@ -35,9 +28,13 @@ function measure(run, documents) {
 }
 
 async function worker(name, dialect, phase) {
-  const files = workloads.find(w => w[0] === name)[1];
-  const inputs = files.map(file => ({ file, bytes: readFileSync(file), text: readFileSync(file, 'utf8') }));
+  const [{ files }] = selectWorkloads(name);
+  const inputs = files.map(file => {
+    const bytes = readFileSync(file);
+    return { file, bytes, text: bytes.toString('utf8') };
+  });
   if (phase === 'api') {
+    const { createParser } = await import('../dist/node.js');
     const start = performance.now();
     const parser = await createParser();
     const initializationMs = performance.now() - start;
@@ -50,6 +47,7 @@ async function worker(name, dialect, phase) {
     return { name, dialect, initializationMs, firstBatchMs, api };
   }
   if (phase !== 'core') throw new Error('expected api or core worker phase');
+  const { parserFromInstance } = await import('../dist/core.js');
   const { instance } = await WebAssembly.instantiate(readFileSync('dist/mausmark.wasm'), {});
   const ex = instance.exports;
   const align = n => Math.ceil(n / 16) * 16;
@@ -109,7 +107,7 @@ if (process.argv[2] === '--worker') {
   const mode = process.argv[2] || '--wasm';
   if (!['--wasm', '--native', '--stats', '--html', '--render-first', '--render-repeat'].includes(mode)) throw new Error('unknown investigation mode');
   const rows = [];
-  for (const [name, files] of workloads) for (const dialect of [0, 1]) {
+  for (const { name, args: inputs } of selectWorkloads()) for (const dialect of [0, 1]) {
     console.error(`${mode}: ${name} ${dialect ? 'CM' : 'MD'}`);
     if (mode === '--wasm') {
       const parts = ['api', 'core'].map(phase => {
@@ -122,20 +120,20 @@ if (process.argv[2] === '--worker') {
       continue;
     }
     const args = [...(dialect ? ['--cm'] : []), ...(mode === '--stats' ? ['--stats'] : ['--samples']),
-      ...(mode.startsWith('--render-') || mode === '--html' ? [mode] : []), ...files];
+      ...(mode.startsWith('--render-') || mode === '--html' ? [mode] : []), ...inputs];
     const command = resolve('mausmark_bench_ast_batch');
     const result = spawnSync(command, args, { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
     if (result.error || result.status !== 0) throw new Error(result.error?.message || result.stderr);
     let astHash;
     if (mode === '--native') {
-      const checked = spawnSync(command, [...(dialect ? ['--cm'] : []), '--hash', ...files], { encoding: 'utf8' });
+      const checked = spawnSync(command, [...(dialect ? ['--cm'] : []), '--hash', ...inputs], { encoding: 'utf8' });
       if (checked.error || checked.status !== 0) throw new Error(checked.error?.message || checked.stderr);
       astHash = checked.stdout.trim();
     }
     rows.push({ name, dialect, output: result.stdout, astHash });
   }
-  const hashes = Object.fromEntries(['src/parser.c', 'src/base.h', 'src/render.c', 'js/core.ts',
-    mode === '--wasm' ? 'dist/mausmark.wasm' : 'mausmark_bench_ast_batch'].map(file =>
+  const artifacts = mode === '--wasm' ? ['js/core.ts', 'dist/mausmark.wasm'] : ['src/render.c', 'mausmark_bench_ast_batch'];
+  const hashes = Object.fromEntries(['src/parser.c', 'src/base.h', ...artifacts].map(file =>
     [file, createHash('sha256').update(readFileSync(file)).digest('hex')]));
   const revision = spawnSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim();
   console.log(JSON.stringify({ mode, revision, hashes, runtime: process.version, versions: process.versions,
