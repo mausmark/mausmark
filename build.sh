@@ -173,7 +173,7 @@ case "$cmd" in
         node "test/$driver.mjs" "$@" ;;
     bench|bench-ast-batch)
         case "$cmd" in bench) source=bench ;; *) source=bench_ast_batch ;; esac
-        compile_native "test/$source.c" "mausmark_$source"
+        compile_native "benchmark/$source.c" "mausmark_$source"
         "./mausmark_$source" "$@" ;;
     bench-layout)
         CC="$CC" CFLAGS="$native_flags" sh ./benchmark/bench-layout.sh "$@" ;;
@@ -192,7 +192,7 @@ case "$cmd" in
             node test/wasm_simd_check.mjs
             node test/dom_equiv.mjs
         else
-            node test/bench_wasm.mjs "$@"
+            node benchmark/bench_wasm.mjs "$@"
         fi ;;
     bench-wasm-build)
         # The experiment owns its matrix; it shares the shipping compiler recipe.

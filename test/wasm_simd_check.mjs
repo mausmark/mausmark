@@ -2,7 +2,7 @@
 // modules and asserts the node arrays are byte-identical -- the SIMD scan must
 // classify exactly as the scalar path. Run: node test/wasm_simd_check.mjs
 //
-// Throughput lives in test/bench_wasm.mjs, not here: this file's `parse` copies
+// Throughput lives in benchmark/bench_wasm.mjs: this file's `parse` copies
 // and stringifies the whole node array to hash it, which dominates any timing
 // taken around it, and it warmed up for only three iterations -- far short of
 // V8's optimizing tier, which reads 40-70% low.

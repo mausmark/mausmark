@@ -825,7 +825,7 @@ TEST(reference_link) {
 }
 
 // =============================================================================
-// Bug regression tests (added red-first; numbering matches the review plan)
+// Inline and block regressions
 // =============================================================================
 
 TEST(image_inline) { // B1: real syntax is ![alt](url), not [!alt](url)
@@ -1450,7 +1450,7 @@ TEST(deep_emphasis_nesting) { // "*a"*10k + "*": no per-level recursion
 }
 
 // =============================================================================
-// Spec gap fixes (added red-first; documented syntax features)
+// Dialect-specific rendering helpers and syntax cases
 // =============================================================================
 
 // The Markdown dialect, which is what almost every test here pins.
@@ -2311,8 +2311,7 @@ TEST(angle_cm_multiline_tag) { // a tag may cross a soft-wrap seam; a name may n
 }
 
 // =============================================================================
-// Fenced code blocks (parser): the info string is discarded and a fenced block
-// produces the same AST as the equivalent indented block.
+// Fenced code blocks and info strings
 // =============================================================================
 
 // Fenced code is CommonMark's, not original Markdown's. The Markdown dialect has
@@ -6044,17 +6043,7 @@ TEST(generated_block_documents) {
 int run_all_tests(void) {
     int failed = 0;
 
-    failed += test_pipe_tables_render_and_round_trip();
-    failed += test_pipe_table_escaped_pipe_raw_fields();
-    failed += test_pipe_tables_recognition_and_dialects();
-    failed += test_fmt_period_after_digits_is_stable();
-    failed += test_fmt_pipe_table_alignment_and_unicode_width();
-    failed += test_fmt_pipe_table_semantic_roundtrips();
-    failed += test_pipe_table_containers_and_setext();
-    failed += test_special_set_consistency();
-    failed += test_inline_consumed_ranges();
-    failed += test_scan_tail_boundaries();
-    failed += test_inline_bitmap_boundaries();
+    // Foundation: strings, bytes and arenas
     failed += test_string_eq();
     failed += test_string_slice();
     failed += test_string_trim();
@@ -6062,18 +6051,33 @@ int run_all_tests(void) {
     failed += test_string_ends_with();
     failed += test_string_find_char();
     failed += test_char_classification();
-    
-    // Parser tests
     failed += test_arena_double_ended();
     failed += test_arena_double_ended_exhaustion();
-    failed += test_arena_head_is_nodes_only();
     failed += test_arena_invalid_requests_preserve_bounds();
     failed += test_arena_checked_array_sizes();
-    failed += test_node_count_representation_limit();
     failed += test_arena_init_alignment_and_small_buffers();
+
+    // Parser input, storage and resource limits
+    failed += test_arena_head_is_nodes_only();
+    failed += test_node_count_representation_limit();
     failed += test_parse_invalid_arena_arguments();
     failed += test_parse_invalid_source_arguments();
     failed += test_node_skip_is_well_formed();
+    failed += test_node_dense_input();
+    failed += test_deep_blockquote_nesting();
+    failed += test_container_depth_limit();
+    failed += test_deep_emphasis_nesting();
+    failed += test_parse_scratch_oom();
+    failed += test_parse_arena_too_small_for_result();
+    failed += test_lookahead_bounded();
+
+    // Scanner and inline bitmap boundaries
+    failed += test_special_set_consistency();
+    failed += test_inline_consumed_ranges();
+    failed += test_scan_tail_boundaries();
+    failed += test_inline_bitmap_boundaries();
+
+    // Basic blocks and HTML output
     failed += test_parser_basic();
     failed += test_html_rendering();
     failed += test_html_full_document();
@@ -6086,33 +6090,60 @@ int run_all_tests(void) {
     failed += test_blockquote_with_code();
     failed += test_list();
     failed += test_code_block();
+    failed += test_indented_code_blank_keeps_residual_ws();
+    failed += test_multiline_code_block();
+    failed += test_atx_closing_sequence_cm();
+    failed += test_blockquote_closed_by_blank();
+    failed += test_header_inline_content();
+    failed += test_header_closing_hashes();
+
+    // Inline text and code spans
     failed += test_emphasis();
+    failed += test_strong_emphasis();
+    failed += test_trailing_backslash();
     failed += test_code_span();
     failed += test_code_span_unmatched_tick();
     failed += test_code_span_wrap_is_space();
     failed += test_code_span_wrap_single_element();
+    failed += test_code_span_space_strip();
+    failed += test_code_span_all_spaces_cm();
+    failed += test_code_span_whole_leaf();
+
+    // Images and alt text
+    failed += test_image_inline();
     failed += test_image_alt_wrap();
-    failed += test_indented_code_blank_keeps_residual_ws();
-    failed += test_autolink_destination_backslash_cm();
-    failed += test_atx_closing_sequence_cm();
     failed += test_image_alt_text_cm();
     failed += test_image_alt_nesting_bound_cm();
     failed += test_image_alt_flat_chunks_cm();
     failed += test_image_alt_line_chunks_markdown();
     failed += test_image_alt_empty();
-    failed += test_strong_emphasis();
+
+    // Raw HTML
     failed += test_html_block();
     failed += test_html_block_interior_blank();
     failed += test_html_comment_blank_terminated();
     failed += test_html_inline_continuation_indent();
     failed += test_html_table_block();
-    failed += test_nested_list_links();
-    failed += test_multiline_code_block();
     failed += test_quotes_not_escaped();
+
+    // Links, destinations and references
+    failed += test_nested_list_links();
     failed += test_reference_link();
     failed += test_cm_ref_long_destinations();
     failed += test_link_text_emphasis();
     failed += test_link_text_inline_html();
+    failed += test_link_def_false_positive();
+    failed += test_inline_link_title();
+    failed += test_link_trailing_text();
+    failed += test_link_surrounded_text();
+    failed += test_image_trailing_text();
+    failed += test_link_title_trailing_text();
+    failed += test_link_def_next_line_title();
+    failed += test_link_destination_parens();
+    failed += test_link_title_empty_vs_absent();
+    failed += test_consecutive_quoted_definitions();
+
+    // Block nesting and indentation
     failed += test_block_setext_levels();
     failed += test_block_blockquote_split();
     failed += test_block_blockquote_joined();
@@ -6126,9 +6157,7 @@ int run_all_tests(void) {
     failed += test_block_hr_after_list_glued();
     failed += test_block_hr_after_list_multi();
 
-    // Bug regression tests (red until the corresponding fixes land)
-    failed += test_image_inline();
-    failed += test_trailing_backslash();
+    // Emphasis and Unicode flanking
     failed += test_unclosed_emphasis_literal();
     failed += test_triple_emphasis();
     failed += test_mixed_delimiters_nest();
@@ -6147,6 +6176,10 @@ int run_all_tests(void) {
     failed += test_dangling_opener_literal();
     failed += test_dangling_two_openers_literal();
     failed += test_space_after_opener_literal();
+    failed += test_emphasis_across_lines();
+    failed += test_emphasis_across_hard_break();
+
+    // Block interruption and setext headings
     failed += test_indented_list_marker_is_code();
     failed += test_setext_only_after_paragraph();
     failed += test_setext_underline_single_char();
@@ -6159,33 +6192,19 @@ int run_all_tests(void) {
     failed += test_para_interrupt_cm();
     failed += test_para_interrupt_markdown();
     failed += test_para_interrupt_cm_excludes();
-    failed += test_link_def_false_positive();
-    failed += test_inline_link_title();
-    failed += test_link_trailing_text();
-    failed += test_link_surrounded_text();
-    failed += test_image_trailing_text();
-    failed += test_link_title_trailing_text();
-    failed += test_blockquote_closed_by_blank();
-    failed += test_header_inline_content();
-    failed += test_header_closing_hashes();
-    failed += test_node_dense_input();
-    failed += test_deep_blockquote_nesting();
-    failed += test_container_depth_limit();
-    failed += test_parse_scratch_oom();
-    failed += test_lookahead_bounded();
-    failed += test_arena_title_escaping();
-    failed += test_consecutive_quoted_definitions();
-    failed += test_format_unsafe_wrap_starts();
-    failed += test_repeated_render_refs();
-    failed += test_parse_arena_too_small_for_result();
-    failed += test_deep_emphasis_nesting();
-    failed += test_cm_escaped_ampersand_provenance();
+    failed += test_cm_container_paragraph_interruption();
+    failed += test_quote_marker_past_nesting_cap_stays_text();
+
+    // CommonMark indentation and tabs
     failed += test_cm_indent_cursor();
     failed += test_cm_quote_tab_columns();
     failed += test_cm_logical_indent_examples();
     failed += test_cm_partial_tab_code_ast();
+    failed += test_cm_partial_tab_before_heading_and_closer();
 
-    failed += test_code_span_space_strip();
+    // Autolinks and inline HTML
+    failed += test_autolink_destination_backslash_cm();
+    failed += test_autolink_uri_takes_no_lookup();
     failed += test_autolink_url();
     failed += test_autolink_email();
     failed += test_inline_html_passthrough();
@@ -6199,14 +6218,14 @@ int run_all_tests(void) {
     failed += test_angle_cm_declaration_pi_cdata();
     failed += test_angle_cm_autolink_scheme();
     failed += test_angle_cm_multiline_tag();
-    failed += test_entity_passthrough();
-    failed += test_entity_in_code_escaped();
-    failed += test_link_def_next_line_title();
-    failed += test_link_destination_parens();
-    failed += test_ordered_list_ol();
+
+    // Hard breaks
     failed += test_hard_line_break();
     failed += test_single_trailing_space_is_not_a_break();
     failed += test_hard_break_among_single_space_lines();
+
+    // Lists and blockquotes
+    failed += test_ordered_list_ol();
     failed += test_quote_para_leading_trim();
     failed += test_list_hanging_indent();
     failed += test_list_lazy_continuation();
@@ -6220,8 +6239,12 @@ int run_all_tests(void) {
     failed += test_tab_inside_code_block_preserved();
     failed += test_hr_not_list();
     failed += test_indented_para_continuation();
-    failed += test_emphasis_across_lines();
-    failed += test_emphasis_across_hard_break();
+
+    // Pipe tables
+    failed += test_pipe_tables_render_and_round_trip();
+    failed += test_pipe_table_escaped_pipe_raw_fields();
+    failed += test_pipe_tables_recognition_and_dialects();
+    failed += test_pipe_table_containers_and_setext();
 
     // Fenced code blocks
     failed += test_fenced_code_basic();
@@ -6234,7 +6257,7 @@ int run_all_tests(void) {
     failed += test_fenced_code_content_dedent();
     failed += test_fenced_code_closer_indent_cap();
 
-    // Custom spans
+    // Custom spans and blocks
     failed += test_custom_span();
     failed += test_custom_span_empty();
     failed += test_custom_span_nested();
@@ -6255,7 +6278,13 @@ int run_all_tests(void) {
     failed += test_custom_block_close_alone_is_text();
     failed += test_custom_block_not_in_open_paragraph();
 
-    // Format renderer + round-trip
+    // Formatter
+    failed += test_format_unsafe_wrap_starts();
+    failed += test_fmt_period_after_digits_is_stable();
+    failed += test_fmt_pipe_table_alignment_and_unicode_width();
+    failed += test_fmt_pipe_table_semantic_roundtrips();
+    failed += test_fmt_autolink_spelling_preserved();
+    failed += test_fmt_link_title_empty();
     failed += test_fmt_bullet_padded();
     failed += test_fmt_bullet_canonical();
     failed += test_fmt_ordered_padded();
@@ -6298,6 +6327,8 @@ int run_all_tests(void) {
     failed += test_fmt_def_duplicate_after_winner();
     failed += test_fmt_def_out_of_quote();
     failed += test_fmt_def_fields();
+
+    // Round trips and semantic equality
     failed += test_rt_tight_list();
     failed += test_rt_loose_list();
     failed += test_rt_tight_list_sublist();
@@ -6383,14 +6414,18 @@ int run_all_tests(void) {
     failed += test_ref_case_insensitive();
     failed += test_image_inline_title();
     failed += test_block_html_no_md();
-    failed += test_fmt_autolink_spelling_preserved();
-    failed += test_autolink_uri_takes_no_lookup();
-    failed += test_link_title_empty_vs_absent();
-    failed += test_fmt_link_title_empty();
+
+    // CommonMark list markers and continuation columns
     failed += test_list_cm_ordered_start();
     failed += test_list_cm_ordered_delim();
     failed += test_list_cm_digit_cap();
     failed += test_list_cm_marker_change();
+    failed += test_cm_list_content_column_and_tabs();
+    failed += test_cm_list_empty_item_blank_prefix();
+    failed += test_cm_list_blank_ownership();
+
+    // CommonMark HTML blocks
+    failed += test_html_block_keeps_own_indent_cm();
     failed += test_html_block_cm_type1();
     failed += test_html_block_cm_type6();
     failed += test_html_block_cm_type7();
@@ -6401,6 +6436,11 @@ int run_all_tests(void) {
     failed += test_html_block_cm_delimiter_ranges();
     failed += test_html_block_cm_container_source_slices();
     failed += test_html_block_cm_container_long_line();
+
+    // Escapes and entities
+    failed += test_entity_passthrough();
+    failed += test_entity_in_code_escaped();
+    failed += test_cm_escaped_ampersand_provenance();
     failed += test_code_block_escapes();
     failed += test_escape_hash();
     failed += test_escape_bang();
@@ -6423,9 +6463,8 @@ int run_all_tests(void) {
     // Delimiter pairing
     failed += test_emph_rule_of_3_strong_inside_em();
     failed += test_emph_rule_of_3_parens();
-    failed += test_html_block_keeps_own_indent_cm();
-    failed += test_code_span_all_spaces_cm();
-    failed += test_code_span_whole_leaf();
+    failed += test_long_delimiter_run_remainders_and_literal_excess();
+    failed += test_emphasis_placeholder_promotion();
     failed += test_emph_runs_cm();
     failed += test_emph_rule_of_3_underscore();
     failed += test_emph_rule_of_3_unpaired_stays_literal();
@@ -6434,7 +6473,7 @@ int run_all_tests(void) {
     failed += test_emph_closer_reaches_past_strong();
     failed += test_emph_rule_of_3_not_over_eager();
 
-    // MM_HTML_COMMONMARK newline convention
+    // CommonMark HTML serialization and reference matching
     failed += test_cm_blocks_self_terminate();
     failed += test_cm_list_tight();
     failed += test_cm_list_loose();
@@ -6468,15 +6507,18 @@ int run_all_tests(void) {
     failed += test_href_encodes_late_unsafe();
     failed += test_href_safe_set();
 
-    // MmDoc (index-based AST) tests
-    // Existing cases recovered by the registration audit.
-    failed += test_long_delimiter_run_remainders_and_literal_excess();
+    // Consumer caches, repeat rendering and failure rollback
+    failed += test_arena_title_escaping();
+    failed += test_repeated_render_refs();
+    failed += test_repeated_render_chunked_inline_fields();
     failed += test_repeated_render_chunked_ref_fields();
     failed += test_render_required_cache_precedes_optional_bitmap();
     failed += test_render_reference_cache_partial_failure_rollback();
     failed += test_format_and_dump_failure_scopes_preserve_caches();
     failed += test_dump_too_small_buffer_fails_cleanly();
     failed += test_dump_without_definitions_needs_no_sorting_scratch();
+
+    // Nested references and definition precedence
     failed += test_inner_explicit_ref_precedes_outer_ref();
     failed += test_unresolved_reference_text_and_image_alt_chunks();
     failed += test_inner_ref_inert_inside_code_html_or_image();
@@ -6490,9 +6532,10 @@ int run_all_tests(void) {
     failed += test_cm_parenthesized_link_title();
     failed += test_cm_reference_definitions_do_not_loosen_empty_item();
     failed += test_link_cm_destination_line_end();
-    failed += test_cm_list_content_column_and_tabs();
-    failed += test_cm_list_empty_item_blank_prefix();
-    failed += test_cm_list_blank_ownership();
+    failed += test_cm_reference_definitions_multiline();
+    failed += test_cm_definition_continuation_lines();
+
+    // Inline source coordinates and scratch lifetimes
     failed += test_inline_segment_source_mapping();
     failed += test_copied_inline_empty_field_coordinates();
     failed += test_sparse_inline_tokens_in_small_arena();
@@ -6500,18 +6543,15 @@ int run_all_tests(void) {
     failed += test_contained_reference_probe_scratch_scope();
     failed += test_inline_scratch_reused_before_reference_probe();
     failed += test_nested_inline_scratch_lifetime();
-    failed += test_emphasis_placeholder_promotion();
+
+    // Multiline fields and container seams
     failed += test_cm_nested_inline_copied_labels();
-    failed += test_cm_reference_definitions_multiline();
     failed += test_cm_inline_fields_across_container_seams();
     failed += test_render_breaks_info_and_title_text();
-    failed += test_quote_marker_past_nesting_cap_stays_text();
-    failed += test_cm_partial_tab_before_heading_and_closer();
     failed += test_link_title_with_paren_wraps_across_seam();
     failed += test_emphasis_flanking_at_container_seam();
-    failed += test_cm_container_paragraph_interruption();
-    failed += test_cm_definition_continuation_lines();
-    failed += test_repeated_render_chunked_inline_fields();
+
+    // Flat document layout, chunks and source boundaries
     failed += test_da_simple_doc();
     failed += test_da_links();
     failed += test_da_custom_span();
@@ -6529,6 +6569,8 @@ int run_all_tests(void) {
     failed += test_da_fixture_mobydick_hard();
     failed += test_da_wide_text();
     failed += test_da_long_link_fields();
+
+    // Generated block combinations
     failed += test_generated_block_documents();
 
     return failed;

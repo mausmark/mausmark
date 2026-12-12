@@ -1,5 +1,4 @@
-// Benchmark harness — a hosted consumer (libc, unity build) mirroring the
-// test runner.
+// Single-document native benchmark (libc, unity build).
 //
 // Output: the pipelines a caller actually runs, source -> AST (mm_parse) and
 // source -> HTML (mm_parse + mm_render_html), the render step between them
@@ -12,9 +11,7 @@
 // renderers read directly. There is no second representation and no conversion
 // on the render path.
 //
-// It calls mm_parse / mm_render_html directly (not mm_to_html) so the timed
-// loop reuses one allocation instead of paying mm_to_html's per-call
-// mmap/munmap of a fresh arena.
+// The timed loop reuses the arena and output buffer allocated before sampling.
 //
 // Methodology: monotonic wall clock. Each phase calibrates a batch to
 // ~BATCH_SEC (the calibration doubles as warmup), then times SAMPLES batches;
@@ -36,7 +33,7 @@
 //                               # build — do not record throughput from it
 //
 // Profiling hooks (an external sampler drives the loop):
-//   MAUSMARK_PROF=<phase>[:count] ./markdown_bench <fixture>
+//   MAUSMARK_PROF=<phase>[:count] ./mausmark_bench <fixture>
 //   # phase: scan | parse | render | combined; count absent/<=0 = run forever
 //
 // `sample <pid>` attributes at function level but collapses everything inlined
@@ -57,7 +54,6 @@
 #include "os.h"
 #include "os.c"
 
-#include "test.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -154,7 +150,7 @@ static void count_nodes(MmDoc *doc, isize *by_type) {
 // SIGPROF at ~1 ms CPU intervals records the interrupted PC; at exit the
 // histogram prints symbol+offset per unique PC. `sample` collapses everything
 // inlined into one frame — this keeps the address, so line-level attribution
-// is one `atos -o markdown_bench -l <load addr>` away.
+// is one `atos -o mausmark_bench -l <load addr>` away.
 #define PCSAMP_MAX (1 << 20)
 static uintptr_t g_pc[PCSAMP_MAX];
 static volatile long g_pc_n = 0;
@@ -424,7 +420,7 @@ int main(int argc, char **argv) {
     TIME_PHASE(render, bench_render(doc, out, out_cap, hmode));
 
 
-    // Combined parse+render (reparses the arena; doc/f are stale after this).
+    // Combined parse+render invalidates the previous document.
     TIME_PHASE(comb,
                { MmDoc *d = bench_parse(input, arena, arena_size, dialect);
                  bench_render(d, out, out_cap, hmode); });
@@ -533,5 +529,5 @@ int main(int argc, char **argv) {
     }
     (void)g_sink;
     free(cp); free(out); free(arena); free(src);
-    return 0; // informational, like the conformance check
+    return 0;
 }

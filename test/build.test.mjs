@@ -101,10 +101,17 @@ test('profile and stats are build modifiers; driver arguments retain boundaries'
 
 test('layout comparisons publish only complete pairs, including legacy reference rows', async t => {
   const f = await fixture(t);
+  await mkdir(join(f.dir, 'legacy/src'), {recursive:true});
+  await mkdir(join(f.dir, 'legacy/test'));
+  await writeFile(join(f.dir, 'legacy/test/bench.c'), '');
+  await writeFile(join(f.dir, 'benchmark/bench.c'), '');
   const cc = join(f.dir, 'layout-cc');
   await writeFile(cc, `#!/bin/sh
-while [ "$1" != -o ]; do shift; done
-cp bench-stub "$2"
+while [ "$1" != -o ]; do
+  case "$1" in */bench.c) [ -f "$1" ] || exit 1 ;; esac
+  shift
+done
+cp "$(dirname "$0")/bench-stub" "$2"
 `, {mode:0o755});
   await writeFile(join(f.dir, 'bench-stub'), `#!/bin/sh
 case "$0" in
@@ -120,7 +127,7 @@ case "$0" in
     echo '  source -> HTML 1 1 1 1 1 110 1000 3.0' ;;
 esac
 `, {mode:0o755});
-  const run = extra => f.run(['bench-layout','--','.','a file.md'], {CC:cc, ...extra});
+  const run = extra => f.run(['bench-layout','--','legacy','a file.md'], {CC:cc, ...extra});
   const result = run({});
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout.match(/10\/10/g)?.length, 3);

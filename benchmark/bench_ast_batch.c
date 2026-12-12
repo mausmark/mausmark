@@ -1,4 +1,4 @@
-// Source -> native AST (or source -> HTML with --html) against source -> distinct
+// Batch source -> native AST (or source -> HTML with --html) against source -> distinct
 // destination memcpy, with the same document boundaries on both sides. Inputs,
 // destinations, output, and arena are allocated before timing; each iteration
 // visits every document once. The copy is a hot-cache floor, not a parse target.

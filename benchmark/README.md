@@ -1,4 +1,17 @@
-# Native Parser Benchmark
+# Mausmark benchmarks
+
+Run from the repository root. The drivers share Markdown fixtures in
+`test/cases/` with the correctness suites.
+
+| Measurement | Command | Driver |
+| --- | --- | --- |
+| Native parse, render, combined and memcpy | `./build.sh bench -- README.md` | `bench.c` |
+| Native parse batches with document boundaries | `./build.sh bench-ast-batch -- test/cases/mobydick.md` | `bench_ast_batch.c` |
+| Scalar vs SIMD WASM parse and HTML | `./build.sh bench-wasm -- --both README.md` | `bench_wasm.mjs` |
+| Native comparison across ten layouts | `./build.sh bench-layout -- /path/to/reference README.md` | `bench-layout.sh` |
+
+For the npm AST-only artifact, see [parser investigation](#parser-investigation).
+For cross-parser stream comparisons, see [native retained-stream comparison](#native-retained-stream-comparison).
 
 ## Browser benchmarks
 
@@ -247,7 +260,7 @@ parser’s native timing when its stream conversion loses. Differences
 below the recorded 8.5% code-layout sensitivity band are labeled
 inconclusive.
 
-This system is independent of `test/bench.c` and
+This system is independent of `benchmark/bench.c` and
 `build.sh bench-layout`. It does not change or feed the development
 performance table.
 

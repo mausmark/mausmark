@@ -510,8 +510,9 @@ published checkout or a cross-platform validation.
     consumer, or adapter. Do not make a lower layer include a higher one
     for a helper.
 2.  Add a reduced regression case with explicit expectations. Native
-    `TEST(name)` cases must also be registered in `run_all_tests()`; the
-    registration audit includes `test/markdown-syntax.h`.
+    `TEST(name)` cases must also be registered under the matching behavior
+    in `run_all_tests()` in `test/test.c`. The registration audit includes
+    `test/markdown-syntax.h`.
 3.  Preserve source bounds, preorder/subtree nesting, chunk joins, arena
     lifetimes, and failure propagation. For field changes, cover
     empty/absent values, multiline containers, UTF-8, and chunk-size

@@ -81,7 +81,7 @@ try {
     for (let pass = 0; pass < layouts.length; pass++) {
       for (const name of ['reference', 'ranges']) {
         execFileSync(cc, ['-O2', '-ffreestanding', '-Wall', '-Wextra', '-Werror', ...layouts[pass],
-          `-I${join(dir, name, 'src')}`, 'test/bench_ast_batch.c', '-o', join(dir, name, 'native')]);
+          `-I${join(dir, name, 'src')}`, 'benchmark/bench_ast_batch.c', '-o', join(dir, name, 'native')]);
       }
       for (const dialect of pass % 2 ? [1, 0] : [0, 1]) for (let i = 0; i < inputs.length; i++) {
         let signature;

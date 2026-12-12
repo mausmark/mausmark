@@ -12,12 +12,12 @@
 //
 //   ./build.sh bench-wasm -- ~/projects/mausmark-corpora/df
 //
-// Output mirrors test/bench.c: per fixture, rows source -> AST (mm_parse_dom)
+// Output mirrors benchmark/bench.c: per fixture, rows source -> AST (mm_parse_dom)
 // and source -> HTML (mm_to_html, parse plus render), each with p50 first, then
 // min, mean, p99, max of microseconds per call over SAMPLES batches of
 // ~BATCH_SEC; MiB/s and ops/s (whole-fixture calls per second) come from p50.
 // `--cm` parses the CommonMark dialect and `--cm-html` renders the CommonMark
-// output convention, separately, as in test/bench.c. `--svg=PATH` also writes
+// output convention, separately, as in benchmark/bench.c. `--svg=PATH` also writes
 // every row's distribution, each relative to its own p50.
 //
 // Two things this harness exists to get right:
@@ -70,7 +70,7 @@ function expand(p) {
     }
     return [abs];
 }
-const files = paths.length ? paths.flatMap(expand) : expand(resolve(__dirname, 'cases'));
+const files = paths.length ? paths.flatMap(expand) : expand(resolve(__dirname, '../test/cases'));
 
 const MODULES = { scalar: '../web/mausmark-nosimd.wasm', simd: '../web/mausmark-simd.wasm' };
 
@@ -192,7 +192,7 @@ if (svgPath) {
     console.log(`distributions written to ${svgPath}`);
 }
 
-// Same chart as test/bench.c's write_svg: each row on a scale relative to its own
+// Same chart as benchmark/bench.c's write_svg: each row on a scale relative to its own
 // p50, shared across rows, every sample drawn; the axis ends past the largest p99
 // and a max beyond it gets an arrow. Section rows name the fixture.
 function svg(rows) {

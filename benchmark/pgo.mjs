@@ -20,7 +20,7 @@ const profdata = process.env.LLVM_PROFDATA || (process.platform === 'darwin'
 const common = ['-O2', '-Wall', '-Wextra', '-Wpedantic', '-Wshadow', '-Wconversion', '-Werror', '-Isrc', '-ffreestanding'];
 const commands = [];
 function build(name, flags) {
-  const args = [...common, ...flags, 'test/bench_ast_batch.c', '-o', join(dir, name)];
+  const args = [...common, ...flags, 'benchmark/bench_ast_batch.c', '-o', join(dir, name)];
   commands.push([cc, ...args]);
   const run = invoke(cc, args);
   writeFileSync(join(dir, `${name}-remarks.txt`), run.stderr);
@@ -44,6 +44,6 @@ writeFileSync(join(dir, 'metadata.json'), JSON.stringify({ commands,
   trainingArgs, trainingDialects: ['md', 'cm'],
   compiler: invoke(cc, ['--version']).stdout, profdata: invoke(profdata, ['--version']).stdout,
   training: Object.fromEntries(trainingFiles.map(path => [path, hash(path)])),
-  sources: Object.fromEntries(['src/parser.c', 'src/base.h', 'test/bench_ast_batch.c'].map(path => [path, hash(path)])),
+  sources: Object.fromEntries(['src/parser.c', 'src/base.h', 'benchmark/bench_ast_batch.c'].map(path => [path, hash(path)])),
 }, null, 2));
 console.log(JSON.stringify({ baseline: join(dir, 'baseline'), candidate: join(dir, 'candidate'), metadata: join(dir, 'metadata.json') }));

@@ -2,8 +2,6 @@
 #define TEST_H
 
 // Requires base.h + os.h to be included first.
-// static inline: consumers that include this without using ASSERT (bench)
-// get no -Wunused-function noise, same convention as base.h.
 static inline void test_fail(String cond, String file, i64 line) {
     u8 nb[21];
     os_write(OS_STDERR, S("ASSERTION FAILED: "));
