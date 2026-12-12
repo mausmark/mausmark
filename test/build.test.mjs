@@ -11,7 +11,7 @@ async function fixture(t) {
   const dir = await mkdtemp(join(tmpdir(), 'mausmark-build-'));
   t.after(() => rm(dir, {recursive:true, force:true}));
   for (const folder of ['bin','tools','benchmark','test','src','js','web']) await mkdir(join(dir,folder));
-  for (const file of ['build.sh','tools/build-wasm.sh','benchmark/wasm-build.sh']) {
+  for (const file of ['build.sh','tools/build-wasm.sh','benchmark/wasm-build.sh','benchmark/bench-layout.sh']) {
     await copyFile(new URL(`../${file}`,import.meta.url),join(dir,file));
   }
   for (const file of ['tools/check-test-registration.awk','test/test.c','test/markdown-syntax.h']) await writeFile(join(dir,file),'');
@@ -97,6 +97,43 @@ test('profile and stats are build modifiers; driver arguments retain boundaries'
   const spec=f.run(['spec','--strict','--','--section=Code spans']);
   assert.equal(spec.status,0,spec.stderr);
   assert.deepEqual((await f.calls()).find(call=>call.tool==='node').args,['test/spec.mjs','--section=Code spans']);
+});
+
+test('layout comparisons publish only complete pairs, including legacy reference rows', async t => {
+  const f = await fixture(t);
+  const cc = join(f.dir, 'layout-cc');
+  await writeFile(cc, `#!/bin/sh
+while [ "$1" != -o ]; do shift; done
+cp bench-stub "$2"
+`, {mode:0o755});
+  await writeFile(join(f.dir, 'bench-stub'), `#!/bin/sh
+case "$0" in
+  *_ref)
+    echo '  source -> AST  200 MB/s'
+    echo '  source -> HTML 100 MB/s'
+    [ "$FAULT" = missing ] || echo '    render 300 MB/s'
+    [ "$FAULT" != duplicate ] || echo '    render 300 MB/s'
+    [ "$FAULT" != exit ] || exit 7 ;;
+  *)
+    echo "  source -> AST  1 1 1 1 1 \${RATE-210} 1000 2.0"
+    echo '  AST -> HTML    1 1 1 1 1 310 1000'
+    echo '  source -> HTML 1 1 1 1 1 110 1000 3.0' ;;
+esac
+`, {mode:0o755});
+  const run = extra => f.run(['bench-layout','--','.','a file.md'], {CC:cc, ...extra});
+  const result = run({});
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.match(/10\/10/g)?.length, 3);
+  const path = join(f.dir, 'mausmark_bench_layout.tsv');
+  const previous = await readFile(path, 'utf8');
+  assert.equal(previous.trim().split('\n').length, 60);
+  for (const fault of [{FAULT:'exit'}, {FAULT:'missing'}, {FAULT:'duplicate'}, {RATE:'nan'}, {RATE:'0'}]) {
+    const failed = run(fault);
+    assert.equal(failed.status, 1, JSON.stringify(fault));
+    assert.match(failed.stderr, /layout 1 (cur|ref).*a file\.md/);
+    assert.equal(failed.stdout, '');
+    assert.equal(await readFile(path, 'utf8'), previous);
+  }
 });
 
 test('invalid modifiers and retired settings fail before invoking tools', async t => {

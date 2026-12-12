@@ -18,6 +18,9 @@ while [ $# -gt 0 ]; do
 done
 [ $# -gt 0 ] || { echo "bench-layout: need at least one fixture" >&2; exit 2; }
 out_dir=$(pwd)
+rows=$(mktemp ./mausmark_bench_layout.tsv.XXXXXX)
+trap 'rm -f "$rows"' 0
+trap 'exit 1' HUP INT TERM
 
 # Semantics-preserving only: these perturb function and block alignment,
 # not function order, so the spread they show is a lower bound on true
@@ -46,17 +49,29 @@ for fl in "" "-falign-functions=16" "-falign-functions=32" \
             # current rows carry MiB/s in field 9 (label, p50, min, mean, p99,
             # max); before 2026-10-20 rows carried it in field 4, followed by
             # "MB/s", and render had a row of its own.
-            "$b" $bflags "$f" | awk -v i="$i" -v f="$f" -v w="$w" '
+            output=$("$b" $bflags "$f") || {
+                echo "bench-layout: layout $i $w failed for $f" >&2
+                exit 1
+            }
+            printf '%s\n' "$output" | awk -v i="$i" -v f="$f" -v w="$w" '
                 function rate() { return $5 == "MB/s" ? $4 : $9 }
-                /^  source -> AST /  { print i"\t"f"\t"w"\tAST\t"rate() }
-                /^  source -> HTML / { print i"\t"f"\t"w"\tHTML\t"rate() }
-                /^  AST -> HTML /    { print i"\t"f"\t"w"\trender\t"$9 }
-                /^ *render .*MB\/s/  { print i"\t"f"\t"w"\trender\t"$2 }'
+                function record(metric, value) {
+                    if (++seen[metric] != 1 || value !~ /^[0-9]+([.][0-9]+)?$/ || value + 0 <= 0) bad = 1
+                    print i "\t" f "\t" w "\t" metric "\t" value
+                }
+                /^  source -> AST /  { record("AST", rate()) }
+                /^  source -> HTML / { record("HTML", rate()) }
+                /^  AST -> HTML /    { record("render", $9) }
+                /^ *render .*MB\/s/  { record("render", $2) }
+                END { if (bad || !seen["AST"] || !seen["HTML"] || !seen["render"]) exit 1 }' || {
+                echo "bench-layout: layout $i $w invalid or incomplete rates for $f" >&2
+                exit 1
+            }
         done
     done
-done > mausmark_bench_layout.tsv
+done > "$rows"
 
-awk -F'\t' '
+summary=$(awk -F'\t' -v fixtures="$#" '
     { v[$2 SUBSEP $4 SUBSEP $3 SUBSEP $1] = $5
       if (!(($2 SUBSEP $4) in seen)) { seen[$2 SUBSEP $4] = 1; ord[++nk] = $2 SUBSEP $4 }
       if ($1 > nl) nl = $1 }
@@ -73,6 +88,7 @@ awk -F'\t' '
         for (j = 1; j <= nl; j++) if ((f SUBSEP m SUBSEP w SUBSEP j) in v) { x = v[f SUBSEP m SUBSEP w SUBSEP j] + 0; if (x > r) r = x }
         return r }
     END {
+        if (nl != 10 || nk != fixtures * 3 || NR != nk * 20) exit 1
         printf "\n%-24s %-7s %19s %19s %8s %7s\n", \
                "fixture", "metric", "cur  min..max (med)", "ref  min..max (med)", "delta", "won"
         for (n = 1; n <= nk; n++) {
@@ -80,8 +96,8 @@ awk -F'\t' '
             c = med(f, m, "cur"); r = med(f, m, "ref")
             won = 0; pairs = 0
             for (j = 1; j <= nl; j++) {
-                if (!((f SUBSEP m SUBSEP "cur" SUBSEP j) in v)) continue
-                if (!((f SUBSEP m SUBSEP "ref" SUBSEP j) in v)) continue
+                if (!((f SUBSEP m SUBSEP "cur" SUBSEP j) in v)) exit 1
+                if (!((f SUBSEP m SUBSEP "ref" SUBSEP j) in v)) exit 1
                 pairs++
                 if (v[f SUBSEP m SUBSEP "cur" SUBSEP j] + 0 > v[f SUBSEP m SUBSEP "ref" SUBSEP j] + 0) won++
             }
@@ -92,4 +108,6 @@ awk -F'\t' '
                    (won >= 8 || pairs - won >= 8) ? "" : "  (unproven)"
         }
         printf "\nMiB/s, higher is better. Raw pairs in mausmark_bench_layout.tsv.\n"
-    }' mausmark_bench_layout.tsv
+    }' "$rows") || { echo "bench-layout: expected ten pairs per metric and distinct fixture" >&2; exit 1; }
+mv "$rows" mausmark_bench_layout.tsv
+printf '%s\n' "$summary"
