@@ -352,6 +352,63 @@ to parity when the demo work starts (found in the 2026-11 review):
 
 ## Future research
 
+-   [ ] **Opaque runs: Obsidian and iA Writer.** Investigate a parser
+    option for custom inline delimiter pairs such as `[[wiki]]` and
+    `==highlight==`. Like `BRACE_SPAN`, expose the exact interior source
+    slice, but skip Markdown parsing inside the run. Emit one leaf in the
+    tree and leave interpretation and rendering to the consumer.
+    Verify that custom renderers can identify the delimiter pair and
+    recover the exact bytes they need. Compare tree ranges and rendered
+    output against each app, including editing and export modes.
+
+    **First try a renderer over the existing tree.** Compared
+    [Obsidian syntax](https://help.obsidian.md/obsidian-flavored-markdown),
+    [basic](https://help.obsidian.md/syntax) and
+    [advanced formatting](https://help.obsidian.md/advanced-syntax) with
+    [iA Writer's guide](https://ia.net/writer/support/basics/markdown-guide)
+    and [wikilinks](https://ia.net/writer/support/library/wikilinks).
+    Inspected the WASM tree and native HTML in both dialects; app
+    internals and live output remain unverified.
+
+    -   **Interpret labels in context.** The [Mausmark demos](https://myshkin.eu/mausmark)
+        use unresolved links for tasks and paragraph-local `[*]` notes.
+        Similarly, `[!note]-` at the start of a blockquote gives a link
+        labeled `!note` followed by the fold marker. Keep the parsed title
+        and body. `[%customer]` gives a `%customer` label for metadata
+        lookup. Test adjacent links: in Markdown mode `- [x] [link](url)`
+        becomes one link labeled `link` with text `x`, then literal `(url)`.
+    -   **Index first, render second.** Collect headings for `{{TOC}}`
+        and `# Title [id]` for `[See][id]`. Resolve citations from
+        `[p. 23][#Doe]` (locator text plus label). For `[^1]`, collect
+        both `REF_DEF` nodes (`[^1]: Note`) and paragraphs beginning with
+        a labeled link and colon (`[^1]: A *long* note.`). Preserve the
+        parsed body, number references and emit backlinks. Test multiline
+        definitions and collisions with ordinary references.
+    -   **Inspect text and block context.** Try tags and trailing `^id`
+        in prose, `+++` and file paths in standalone paragraphs, and
+        Mermaid via CommonMark's labeled code blocks. Check escapes and
+        exclude code when scanning prose.
+
+    -   **Raw slices:** both dialects parse emphasis inside
+        `[[*Note*|alias]]` and `$a*b*c$`. Runs could protect wikilinks,
+        Obsidian embeds (`![[...]]`) and inline comments (`%%...%%`),
+        and inline math. Check iA Writer's math whitespace rules and
+        wikilink suffixes: in `[[two link]]s` the label includes the
+        trailing `s`, outside the slice. In Obsidian tables, test the
+        documented `[[note\|alias]]`: both dialects keep it in one cell;
+        an unescaped pipe splits the cell before inline parsing.
+    -   **Formatting:** a renderer can wrap the emphasis node between
+        the two `==` text nodes in `==*hi*==`. But in `==*one== two*`
+        emphasis crosses the closing marker. Check the apps' precedence
+        rules for highlights and `~~strike~~` before choosing opaque
+        leaves or containers with parsed children like `BRACE_SPAN`.
+    -   **Where the tree needs source context:** `| merged ||` and
+        `| merged | |` both end in an empty cell. Inspect the original
+        separators for iA Writer colspan. Test a source pass for front
+        matter, multiline `%%` comments, display math and `//` comment
+        lines: inline runs cannot prevent block parsing. For example,
+        headings inside hidden comments must stay out of the TOC.
+
 -   [ ] **Inline code-span performance in Markdown and CommonMark.**
     Profile recognition, shared resolution/node emission, and stream
     conversion separately. Check output preservation and measure gains in
