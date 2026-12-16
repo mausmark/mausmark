@@ -3,15 +3,16 @@
 Run from the repository root. The drivers share Markdown fixtures in
 `test/cases/` with the correctness suites.
 
-| Measurement | Command | Driver |
-| --- | --- | --- |
-| Native parse, render, combined and memcpy | `./build.sh bench -- README.md` | `bench.c` |
-| Native parse batches with document boundaries | `./build.sh bench-ast-batch -- test/cases/mobydick.md` | `bench_ast_batch.c` |
-| Scalar vs SIMD WASM parse and HTML | `./build.sh bench-wasm -- --both README.md` | `bench_wasm.mjs` |
-| Native comparison across ten layouts | `./build.sh bench-layout -- /path/to/reference README.md` | `bench-layout.sh` |
+| Measurement                                   | Command                                                   | Driver              |
+| --------------------------------------------- | --------------------------------------------------------- | ------------------- |
+| Native parse, render, combined and memcpy     | `./build.sh bench -- README.md`                           | `bench.c`           |
+| Native parse batches with document boundaries | `./build.sh bench-ast-batch -- test/cases/mobydick.md`    | `bench_ast_batch.c` |
+| Scalar vs SIMD WASM parse and HTML            | `./build.sh bench-wasm -- --both README.md`               | `bench_wasm.mjs`    |
+| Native comparison across ten layouts          | `./build.sh bench-layout -- /path/to/reference README.md` | `bench-layout.sh`   |
 
-For the npm AST-only artifact, see [parser investigation](#parser-investigation).
-For cross-parser stream comparisons, see [native retained-stream comparison](#native-retained-stream-comparison).
+For the npm AST-only artifact, see [parser
+investigation](#parser-investigation). For cross-parser comparisons, see
+[native cross-parser comparison](#native-cross-parser-comparison).
 
 ## Browser benchmarks
 
@@ -106,18 +107,19 @@ Run from the repository root. Build and measure sequentially:
     node benchmark/investigate.mjs --wasm > benchmark/results/investigation-wasm-node.json
     bun benchmark/investigate.mjs --wasm > benchmark/results/investigation-wasm-bun.json
 
-Set `PERF_WORKLOADS` to an ordered comma-separated list for investigations,
-paired comparisons, or `profile-native.mjs`. `mobydick` and `mobydick-hard`
-are checked in. `curl` and `tldr` use the lists from `./benchmark/bench.sh
-setup` under `MAUSMARK_BENCH_CACHE` (default `.benchmark-cache`).
-`grubs` requires the local `grubs.text` article, which is not distributed.
-Fixture paths remain accepted as aliases. Only selected inputs are required.
+Set `PERF_WORKLOADS` to an ordered comma-separated list for
+investigations, paired comparisons, or `profile-native.mjs`. `mobydick`
+and `mobydick-hard` are checked in. `curl` and `tldr` use the lists from
+`./benchmark/bench.sh setup` under `MAUSMARK_BENCH_CACHE` (default
+`.benchmark-cache`). `grubs` requires the local `grubs.text` article,
+which is not distributed. Fixture paths remain accepted as aliases. Only
+selected inputs are required.
 
     PERF_WORKLOADS=mobydick node benchmark/investigate.mjs --native
     PERF_WORKLOADS=grubs,mobydick,mobydick-hard,curl,tldr node benchmark/investigate.mjs --native
 
-`inline-differential.mjs --corpora` also accepts `PERF_WORKLOADS`;
-its default includes both Moby Dick fixtures plus curl and tldr.
+`inline-differential.mjs --corpora` also accepts `PERF_WORKLOADS`; its
+default includes both Moby Dick fixtures plus curl and tldr.
 
 For Markdown pipe tables, compare these three parse-only workloads
 separately. The misleading fixture has invalid divider cells and
@@ -164,10 +166,10 @@ separately:
 Both drivers check AST agreement before accepting timings and default to
 three alternating passes (`PERF_PASSES=1` is a screen, not
 confirmation). Native results include raw samples and paired ratios.
-WASM uses the existing calibrated core-only worker, not
-the public API loop. Native layout checks remain necessary for promising
-small changes. For external sampling of a native batch, build with
-`--profile`, then set `MAUSMARK_PROF_BATCH=10000` when invoking
+WASM uses the existing calibrated core-only worker, not the public API
+loop. Native layout checks remain necessary for promising small changes.
+For external sampling of a native batch, build with `--profile`, then
+set `MAUSMARK_PROF_BATCH=10000` when invoking
 `mausmark_bench_ast_batch --list=...`; it runs only parsing, without
 per-document timers or the memcpy benchmark. Do not report sampler-build
 throughput.
@@ -210,27 +212,29 @@ The script builds temporary SIMD AST-only binaries using the same
 compiler recipe as shipping WASM, and cleans them up afterward.
 `WASM_BENCH_PASSES=1` screens instead of the default three alternating
 passes; `WASM_BENCH_JSON=path` saves hashes, sizes and timing samples.
-These timings cover the parser export with preloaded input, not public-JS-API latency.
+These timings cover the parser export with preloaded input, not
+public-JS-API latency.
 
 ## WASM source to HTML: markdown-wasm suite
 
 On December 5, 2026 (Apple M3 Pro, Node.js 26.14.0), Mausmark had the
 highest measured operations/s on all 27 fixtures in the five-parser
-`markdown-wasm` suite. The two WASM entries took UTF-8 buffers and returned
-HTML memory views, with CommonMark parsing and pipe tables disabled.
-The benchmark does not require byte-identical HTML across parsers.
+`markdown-wasm` suite. The two WASM entries took UTF-8 buffers and
+returned HTML memory views, with CommonMark parsing and pipe tables
+disabled. The benchmark does not require byte-identical HTML across
+parsers.
 
-| Mausmark metric | Previous full run | December 5 run |
-| --- | ---: | ---: |
-| Average throughput (suite MB/s) | 263.7 | 293.7 |
-| Slowest fixture, `spec.md` (µs/document) | 522.5 | 481.3 |
-| `inline-links-flat.md` throughput relative to markdown-wasm | 1.05× | 1.23× |
+| Mausmark metric                                             | Previous full run | December 5 run |
+| ----------------------------------------------------------- | ----------------: | -------------: |
+| Average throughput (suite MB/s)                             |             263.7 |          293.7 |
+| Slowest fixture, `spec.md` (µs/document)                    |             522.5 |          481.3 |
+| `inline-links-flat.md` throughput relative to markdown-wasm |             1.05× |          1.23× |
 
 These are the suite's graph metrics: average throughput weights each
 fixture equally, and maximum time is the reciprocal of the slowest
 fixture's ops/s, not the slowest individual call.
 
-## Native retained-stream comparison
+## Native cross-parser comparison
 
 For Bun's built-in Markdown API, run `bun benchmark/bun.mjs` after
 corpus setup. It rebuilds the SIMD WASM C renderer and measures Markdown
@@ -241,46 +245,169 @@ CommonMark fixture `test/spec-0.31.2.json` must be cached (run
 `./build.sh spec` once); `--corpus=curl` or `--corpus=tldr` selects a
 single workload.
 
-This benchmark compares the time from Markdown source bytes to a
-retained render stream: the flat, byte-comparable record encoding in
-`native/stream.h`, with text already decoded and references resolved,
-carrying enough structure to render the document without knowing
-Markdown.
+`./benchmark/bench.sh run` measures every parser three ways in the same
+rounds: the headline below, source-to-HTML for context, and each
+engine’s own representation as a diagnostic.
 
-No implementation converts into another parser’s node tree to get there,
-so none is measured on its home ground. Each pays for its own
-representation -- cmark’s linked nodes, Comrak’s, Ox Content’s and
-Ferromark’s arena ASTs, Mausmark’s packed AST, MD4C’s callbacks,
-pulldown’s events -- plus the write into the shared encoding. Mausmark’s
-caller-owned arena is reused capacity, analogous to pages retained by a
-system allocator.
+**Headline: source to a retained render stream**: the flat,
+byte-comparable record encoding in `native/stream.h`, with text already
+decoded and references resolved. It is the minimal useful thing a
+consumer can do with a parsed document -- structure plus its plain text,
+enough for a GPU or terminal renderer as much as an HTML one, without
+knowing Markdown. It measures how quickly the structure becomes usable,
+not only how quickly a tree exists: a tree’s own speed can mislead
+depending on what it provides, such as undecoded text, unresolved
+references, or soft breaks inside text. Every implementation pays for
+its own representation -- cmark’s linked nodes, Comrak’s, Ox Content’s
+and Ferromark’s arena ASTs, Mausmark’s packed AST, MD4C’s callbacks,
+pulldown’s events -- plus this harness’s adapter into the shared
+encoding, so the adapters must be as good as the parser deserves.
+Mausmark’s caller-owned arena is reused capacity, analogous to pages
+retained by a system allocator.
+
+A separate instrumented pass splits the stream time into parsing,
+conversion, and teardown for Mausmark, cmark, Ox Content, and Ferromark
+(pulldown-cmark and MD4C interleave the two). On December 16 that split
+found the Ox Content and Ferromark adapter spending twice cmark’s
+conversion time on the same output: the standard library’s scalar search
+for soft breaks inside mdast text, and an explicit work stack. Using the
+`memchr` crate both engines already depend on and a recursive walk (both
+parsers bound nesting) cut their conversion by about 30% and raised
+their stream throughput by about 15%. Their remaining conversion,
+about 1.5× cmark’s on curl, is the scan for soft breaks that their text
+representation requires, and the copy every implementation pays.
 
 The benchmark reports the result it measures. It does not substitute a
-parser’s native timing when its stream conversion loses. Differences
-below the recorded 8.5% code-layout sensitivity band are labeled
-inconclusive.
+parser’s native timing when its stream conversion loses. Each
+implementation is compared with the Mausmark process of the same round,
+and the report shows the median per-round ratio with a distribution-free
+interval: with nine rounds, the second-smallest and second-largest
+ratios, covering the true median with 96% confidence. Differences below
+the recorded 8.5% code-layout sensitivity band, or whose interval
+crosses zero, are labeled inconclusive.
+
+**Context: source to HTML through each parser’s own renderer.** HTML is
+one consumer among many, and rendering is left to the consumer; this
+section shows the classic Markdown-to-HTML path for context, not what
+Mausmark optimizes. No adapter code of this harness is in its timed
+path: each row is the parser and renderer its users call. All use
+CommonMark serialization, allow raw HTML, and leave extensions off:
+
+| Parser         | Entry point and settings                                                                                       |
+| -------------- | -------------------------------------------------------------------------------------------------------------- |
+| Mausmark       | `mm_parse(MM_PARSE_COMMONMARK \| MM_PARSE_NO_TABLE)`, `mm_render_html(MM_HTML_FRAGMENT \| MM_HTML_COMMONMARK)` |
+| cmark          | `cmark_markdown_to_html(CMARK_OPT_UNSAFE)`                                                                     |
+| MD4C           | `md_html` (`md4c-html.c`), `MD_DIALECT_COMMONMARK`, `MD_HTML_FLAG_XHTML`                                       |
+| pulldown-cmark | `html::push_html`, `Options::empty()`                                                                          |
+| Ox Content     | `HtmlRenderer::render_borrowed`, default parser options                                                        |
+| Ferromark      | `HtmlRenderer::render_borrowed`, `ParserOptions::commonmark()`                                                 |
+| Comrak         | `format_html`, `render.unsafe`                                                                                 |
+
+Ferromark and Ox Content renderers are set to `xhtml`, `<br />` hard
+breaks, and no bare-URL autolinking or link targets; Ferromark also
+without heading ids, callouts, or fence metadata attributes. Ox Content
+has no option to stop generating heading ids, so that work stays in its
+timing. Output goes to one buffer reused across documents, as a caller
+writing each page out would: Mausmark’s is reserved once like its arena
+and doubles on overflow as the CLI does; MD4C’s callback and the Rust
+renderers’ strings keep their capacity. cmark’s API allocates and
+returns its own output, which is freed on the next call, inside the
+timing. Ox Content and Ferromark reuse one pre-sized arena, reset per
+document; Comrak’s typed arena cannot be reset, so each document gets a
+fresh one, as its own `markdown_to_html` does. One timer covers each
+batch.
+
+Renderers serialize differently (a newline after `<li>`, `&#39;` or `'`,
+`<br>` or `<br />`), so HTML is compared after normalization in the
+spirit of the CommonMark spec’s `normalize.py`
+(`native/html-normalize.mjs`): character references decoded and
+re-escaped one way, tag names lowercased, attributes sorted, void tags
+spelled alike, whitespace collapsed outside `<pre>` and dropped next to
+block tags, heading `id` attributes ignored. URLs are compared as
+written. Before timing, `check` and `run` compare every implementation’s
+HTML for the 652 CommonMark examples against the spec and pin the misses
+in `benchmark/manifest.json` (`commonmark-html`), and report per corpus
+document whether each HTML is equivalent, and byte-identical, to
+cmark’s. On December 16 every implementation was equivalent to cmark on
+all 910 curl and 5,519 tldr documents except one curl document for Ox
+Content, which does not percent-encode link destinations (12 spec
+examples). Mausmark and Comrak were byte-identical to cmark on every
+document.
 
 This system is independent of `benchmark/bench.c` and
 `build.sh bench-layout`. It does not change or feed the development
 performance table.
 
-December 5, 2026, Apple M3 Pro: median source-to-stream throughput with
-all seven implementations enabled (MiB/s, complete workloads).
+December 16, 2026, Apple M3 Pro, nine rounds, two disturbed processes of
+648 (`benchmark/results/2026-12-16T14-43-17.712Z.json`). Stream
+headline, median MiB/s over complete workloads, with the paired ratio to
+Mausmark and its 96% interval:
 
-| Corpus | Mausmark | Ferromark | Mausmark stream byte-identical to cmark? |
-| --- | ---: | ---: | :---: |
-| curl | 571.3 | 476.2 | No |
-| tldr | 409.5 | 345.2 | Yes |
-| Pro Git, concatenated | 1,222.9 | 1,203.3 | No |
-| Pro Git, English chapters | 1,470.8 | 1,465.4 | No |
-| Bible | 962.4 | 693.6 | Yes |
-| Moby-Dick | 5,076.2 | 3,203.5 | Yes |
-| Moby-Dick, line-wrapped | 2,143.6 | 1,413.8 | Yes |
+| Implementation |  curl |           vs Mausmark |  tldr |          vs Mausmark |
+| -------------- | ----: | --------------------: | ----: | -------------------: |
+| Mausmark       | 647.4 |                       | 447.1 |                      |
+| Ferromark      | 538.9 | −15.8% [−19.2, −14.9] | 407.0 |  −8.9% [−10.1, −7.9] |
+| Ox Content     | 533.1 | −17.7% [−20.6, −15.4] | 399.2 | −10.7% [−11.9, −9.4] |
+| pulldown-cmark | 366.6 |                −44.0% | 243.8 |               −45.4% |
+| MD4C           | 343.6 |                −46.9% | 230.0 |               −48.7% |
+| cmark          | 167.2 |                −73.9% | 149.4 |               −66.6% |
+
+On curl’s large documents Ferromark is 22.2% and Ox Content 23.8%
+behind. Median time per batch, from the instrumented pass:
+
+| Implementation | curl parse | curl conversion | tldr parse | tldr conversion |
+| -------------- | ---------: | --------------: | ---------: | --------------: |
+| Mausmark       |    2.23 ms |         1.44 ms |    4.15 ms |         2.45 ms |
+| Ferromark      |    2.66 ms |         1.61 ms |    4.92 ms |         2.25 ms |
+| Ox Content     |    2.76 ms |         1.63 ms |    5.20 ms |         2.26 ms |
+| cmark          |   11.08 ms |         1.07 ms |   15.47 ms |         1.85 ms |
+
+Three changes to the Mausmark adapter, each leaving its stream unchanged
+byte for byte, account for the difference from the same day’s earlier
+run (curl 562.7 and tldr 407.5 MiB/s, conversion 1.87 and 2.87 ms):
+
+-   Entity decoding is a consumer’s job by design (see `DEVELOPING.md`,
+    *Entity decoding stays with consumers*). The adapter used to scan
+    every text chunk for `&`; it now finds the valid references once per
+    document and decodes only inside a paragraph or heading whose span
+    holds one, copying every other chunk verbatim. Paired: curl
+    conversion −15%, stream +7.6%; tldr conversion −3%.
+-   Every Mausmark code span holds exactly one text chunk, but the
+    adapter wrote only childless spans directly; all others were joined
+    into scratch and copied twice. One chunk without a join is now
+    written from the source slice. tldr, whose pages are mostly `{{…}}`
+    code spans (29,886 per batch), lost 7.2% of its batch time;
+    curl 1.7%.
+-   The adapter’s scratch buffers were freed after every document and
+    grew again for the next one’s first link or code span; they now live
+    for the process, which took a further 2.3% off curl’s batch time.
+
+Mausmark converts faster than Ferromark and Ox Content on curl and about
+9% slower on tldr, where its parse is 16% faster.
+
+The same run’s HTML context: Mausmark 657.9 MiB/s on curl and 438.5 on
+tldr; Ferromark −4.1% and +5.6%, Ox Content −11.6% and −1.3%,
+pulldown-cmark, MD4C, and cmark 44–78% behind.
+
+December 5, 2026, Apple M3 Pro: median source-to-stream throughput, the
+former headline, with all seven implementations enabled (MiB/s, complete
+workloads). These figures predate the December 16 harness changes
+(hosted flags for the other C parsers, reused arenas for Ox Content and
+Ferromark, newer Ox Content and Comrak), which raised those rows by
+2–10% in paired runs.
+
+| Corpus                    | Mausmark | Ferromark | Mausmark stream byte-identical to cmark? |
+| ------------------------- | -------: | --------: | :--------------------------------------: |
+| curl                      |    571.3 |     476.2 |                    No                    |
+| tldr                      |    409.5 |     345.2 |                   Yes                    |
+| Pro Git, concatenated     |  1,222.9 |   1,203.3 |                    No                    |
+| Pro Git, English chapters |  1,470.8 |   1,465.4 |                    No                    |
+| Bible                     |    962.4 |     693.6 |                   Yes                    |
+| Moby-Dick                 |  5,076.2 |   3,203.5 |                   Yes                    |
+| Moby-Dick, line-wrapped   |  2,143.6 |   1,413.8 |                   Yes                    |
 
 The Mausmark–Ferromark gaps on Pro Git (1.6% bulk, 0.4% English) are
-inside the 8.5% sensitivity band. The WASM HTML throughput gain above
-does not carry over to this workload: the native headline ends before
-HTML rendering.
+inside the 8.5% sensitivity band.
 
 ## Requirements
 
@@ -314,8 +441,8 @@ archives, verifies their SHA-256 digests, checks the complete
 selected-file manifests, and prepares a local Cargo vendor directory.
 `check` and `run` are offline. Both rebuild all selected runners from
 the verified source; `run` cannot time a binary left by `check`. `check`
-also runs the arena-adapter unit tests. All four Rust runners' transitive
-archives are pinned by their checked-in Cargo lockfiles and
+also runs the arena-adapter unit tests. All four Rust runners'
+transitive archives are pinned by their checked-in Cargo lockfiles and
 vendored into the same offline cache; no runtime/npm dependency is
 added.
 
@@ -323,17 +450,25 @@ Ox Content uses `ParserOptions::default()` (all extensions off).
 Ferromark uses `ParserOptions::commonmark()` with
 `image_alt_content: true`, retaining parsed image children for the
 stream instead of taking a faster flattened-alt path. Both adapters use
-the shared C stream writers, and parser arena teardown is inside
-headline build time. Neither parses source again to recover omitted
-ordered-list delimiters. Ox Content exposes only flattened image alt
-text. Their mdast text nodes combine soft breaks with text; the adapter
-emits explicit softbreak records for LF. Buffer differences remain
-visible, even when HTML matches. Native diagnostics observe each
-retained AST outside timing and are not an equivalent-output ranking.
-Ferromark derives from Ox Content; these are related implementations,
-not independent parser designs.
+the shared C stream writers. Each process creates one arena, pre-sized
+by the engine’s own `capacity_for_source_len` heuristic for the largest
+document, and `reset()`s it after every document: the reuse both
+allocators document, and the same reused-capacity policy Mausmark gets.
+The reset is inside the stream build time. A fresh `Allocator::new()`
+per document instead pays bumpalo’s chunk growth on every parse; it
+measured 2–9% slower on the stream comparison. Neither parses source
+again to recover omitted ordered-list delimiters. Ox Content exposes
+only flattened image alt text. Their mdast text nodes combine soft
+breaks with text; the adapter emits explicit softbreak records for LF.
+Buffer differences remain visible, even when HTML matches. Native
+diagnostics observe each retained AST outside timing and are not an
+equivalent-output ranking. Ferromark derives from Ox Content; these are
+related implementations, not independent parser designs.
 
-The Pro Git replay traced a parse-time regression to HTML delimiter scanning and tab-width handling in blockquote prefixes. Use the parse-only benchmark to check parser changes independently of retained-stream conversion.
+The Pro Git replay traced a parse-time regression to HTML delimiter
+scanning and tab-width handling in blockquote prefixes. Use the
+parse-only benchmark to check parser changes independently of
+retained-stream conversion.
 
 The default setup obtains the permissively licensed curl headline
 corpus, the CC BY 4.0 tldr corpus, and the correctness fixtures. Pro Git
@@ -394,8 +529,8 @@ by this benchmark.
 | cmark                    | 0.31.2            | `eec0eeba6d31189fd828314576494566d539b1e3`  |
 | MD4C                     | v0.6.0            | `7fc1815a5eeba2af7d6120a76202bf59f3b6e6e4`  |
 | pulldown-cmark           | 0.13.6            | `014b61d38d235f382935bb676bab872b7680afa2`  |
-| Comrak                   | 1.2.0             | `d9cf1705672f5a34e959a8db7c388a998c5d1b6b`  |
-| Ox Content               | 3.9.0             | crates.io archive + Cargo lock SHA-256 pins |
+| Comrak                   | 1.4.0             | `579421d358a61e7fbd97e6ceda58d50d69e3374a`  |
+| Ox Content               | 3.15.0            | crates.io archive + Cargo lock SHA-256 pins |
 | Ferromark                | 4.1.0             | crates.io archive + Cargo lock SHA-256 pins |
 | curl docs                | curl-8\_22\_0     | `01346829096c61b372692f6dc43ffa778c6caccd`  |
 | tldr pages               | v2.3              | `3b17800dbd75c5e19287e2f955c5886c446d2ec3`  |
@@ -416,10 +551,11 @@ or included in the npm package.
 The Pro Git bulk file reproduces cmark’s language order and starts with
 exactly one newline. Within each language, `$lang/*/*.markdown` paths
 are bytewise sorted and appended without separators. Between language
-editions, the bulk file includes at least two blank lines. Unlike cmark’s
-published Makefile run, the repository revision is pinned and collation
-is forced to byte order. The corpus is comparable; the measured boundary
-is not, because cmark’s own `bench` target measures source to HTML.
+editions, the bulk file includes at least two blank lines. Unlike
+cmark’s published Makefile run, the repository revision is pinned and
+collation is forced to byte order. The corpus is comparable; the
+measured boundary is not, because cmark’s own `bench` target measures
+source to HTML.
 
 ## Licenses
 
@@ -487,9 +623,9 @@ before timing. CommonMark uses example numbers; adapter fixtures use
 names. A new mismatch fails even if another example now passes. Review
 resolved cases and remove them from the baseline before running again.
 Invalid streams always fail. Known mismatches remain in the score and
-the corresponding documents remain in timing. Real-corpus render hashes are agreement
-data, not a claim that cmark’s interpretation is the universal correct
-one.
+the corresponding documents remain in timing. Real-corpus render hashes
+are agreement data, not a claim that cmark’s interpretation is the
+universal correct one.
 
 `stream_render_html` uses cmark’s `strbuf` and `houdini` escapers
 through cmark’s default allocator. That is output formatting shared by
@@ -516,22 +652,23 @@ cmark’s stream producer includes cmark’s private `node.h` and uses
 its 0.31.2 layout to read node fields. This coupling is deliberate and
 covered by the source checksums in the manifest.
 
-The benchmark now pins Comrak 1.2.0; MDN’s Rari used 0.55.0 at the
-inspected revision. The benchmark builds with `default-features = false` and parses with
-`Options::default()`: no GFM tables/autolinks, smart typography, or
-other extensions. This compares CommonMark interpretation, not MDN’s
-full rendering pipeline. Its adapter walks the public AST iteratively
-and copies decoded literals/resolved links into the same C stream
-writers; scratch-AST destruction stays inside the timed build. The AST
-exposes ordered-list delimiters, but conflates absent and explicitly
-empty link titles. The adapter leaves that limitation visible in buffer
-identity scores, without reparsing source or dropping examples.
+The benchmark now pins Comrak 1.4.0; MDN’s Rari used 0.55.0 at the
+inspected revision. The benchmark builds with `default-features = false`
+and parses with `Options::default()`: no GFM tables/autolinks, smart
+typography, or other extensions. This compares CommonMark
+interpretation, not MDN’s full rendering pipeline. Its adapter walks the
+public AST iteratively and copies decoded literals/resolved links into
+the same C stream writers; scratch-AST destruction stays inside the
+timed build. The AST exposes ordered-list delimiters, but conflates
+absent and explicitly empty link titles. The adapter leaves that
+limitation visible in buffer identity scores, without reparsing source
+or dropping examples.
 
-All Rust runners use committed Cargo lockfiles and the
-checksum-verified local vendor directory. Setup pins Comrak’s
-transitive/build dependencies as well; `check` and `run` build with
-`--locked --offline`. Comrak adapter unit tests can be run after a
-benchmark build (which creates `libbenchcmark.a`):
+All Rust runners use committed Cargo lockfiles and the checksum-verified
+local vendor directory. Setup pins Comrak’s transitive/build
+dependencies as well; `check` and `run` build with `--locked --offline`.
+Comrak adapter unit tests can be run after a benchmark build (which
+creates `libbenchcmark.a`):
 
     CARGO_HOME="$PWD/.benchmark-cache/cargo" \
     RUSTFLAGS="-C target-cpu=native -L native=$PWD/.benchmark-cache/build -l static=benchcmark" \
@@ -545,39 +682,83 @@ npm package.
 
 ## Timing And Memory
 
-Optimized C uses `-O3 -DNDEBUG -flto -ffreestanding -march=native`. Rust
-uses `opt-level=3`, fat LTO, one codegen unit, `panic=abort`, and
+Optimized C uses `-O3 -DNDEBUG -flto -march=native`; Mausmark’s own
+translation unit adds its shipping `-ffreestanding`. Rust uses
+`opt-level=3`, fat LTO, one codegen unit, `panic=abort`, and
 `target-cpu=native`. No parser-specific SIMD or LTO variant is silently
 enabled. Commands and hashes are recorded in each result.
 
 Each sample is an isolated process operation over a deterministic
-document batch. Runners warm up, calibrate to approximately 250 ms, and
-the orchestrator collects five samples while rotating implementation
-order. Reports include median, minimum, maximum, and spread. Source
-loading, manifest validation, and immutable initialization occur before
-timing. That includes UTF-8 validation of every pulldown-cmark and
-Comrak input, which is a pass over every source byte and happens at load
-time, not inside the measured interval.
+document batch. Runners warm up with whole passes until at least 50 ms
+of timed work (one pass of a small corpus is well under a millisecond,
+too short for the CPU to reach its sustained clock), calibrate to
+approximately 250 ms, and time each pass. A process’s throughput is its
+median pass, which a one-off interruption cannot move; the mean and the
+p10/median/p90 pass times are recorded alongside. Source loading,
+manifest validation, and immutable initialization occur before timing.
+That includes UTF-8 validation of every Rust runner’s input, which is a
+pass over every source byte and happens at load time, not inside the
+measured interval.
 
-The headline interval contains construction and nothing else: no
+The orchestrator keeps the CPU busy for 0.5 s before the first round,
+then collects nine rounds while rotating implementation order. Within a
+round and corpus, one mode runs for every implementation before the next
+mode starts (HTML, then stream, then native), so the processes a paired
+ratio compares run within a few seconds of each other. On Apple silicon
+the clock level moves with load from other processes and holds for
+seconds, and a 250 ms process usually sees just one level, so
+independent medians carry it while paired ratios largely cancel it.
+`clock_probe.c` reads the effective core clock (a dependent add chain,
+so it identifies levels rather than calibrating a frequency) just before
+and after every HTML and stream process. The report gives the range of
+readings per corpus and marks rounds whose two processes ended more than
+3% apart in clock; the reading before a process also shows a cluster
+that was still idle.
+
+This was established on December 16, after five-process runs had moved
+by up to 8% with no code change. Within one process, eight different
+arena mappings and eight input placements agreed within 0.7%, and
+disabling ASLR left the spread between processes unchanged, so address
+placement is not the cause. Mausmark’s throughput per measured GHz
+stayed at 452–461 MiB/s while throughput itself moved from 1,639 to
+1,797 MiB/s; 250 ms windows inside one long process varied as much as
+separate processes did. A busy neighbouring thread cost Mausmark about
+twice what it cost Ferromark (4.3% against 2.6%), because Mausmark’s
+throughput follows the clock more closely, and starting a process
+after 0.3 s of idle cost 13–19%.
+
+The stream interval contains construction and nothing else: no
 per-document phase timer, no structural validation of a parser’s native
 output, and no event or node checksum. Those cost real time and are not
 part of reaching the common tree. Component splits come from a separate
 instrumented pass over the same batch, and the report states what that
-pass costs over the headline, so the instrumentation is visible instead
-of being charged to whichever implementation happens to expose a
+pass costs over the stream timing, so the instrumentation is visible
+instead of being charged to whichever implementation happens to expose a
 component boundary.
 
-Two asymmetries are known and not corrected. pulldown-cmark and Comrak
-reach the shared stream helpers across a non-LTO FFI boundary, so those
-calls cannot inline the way MD4C’s and Mausmark’s do under `-flto`; the
-adapters minimise the number of crossings instead, and cross-language
-LTO is not worth the toolchain coupling. And `-ffreestanding` in the
-recorded C flags implies `-fno-builtin` on GCC but not on Clang, so
-overriding `CC` changes memcpy and memset code generation for every
-implementation at once.
+Known asymmetries:
 
-The headline timer ends after every stream in the batch is complete and
+-   In the stream comparison, the Rust runners reach the shared stream
+    helpers across a non-LTO FFI boundary, so those calls cannot inline
+    the way the C adapters’ do under `-flto`. Building the helpers
+    without LTO for the C engines cost them 0–2.6% (December 16, paired,
+    within noise), and a Ferromark build with cross-language LTO
+    (Homebrew clang matching rustc’s LLVM, `ld64.lld`, and a linker
+    wrapper) left its conversion time unchanged, so it is not worth the
+    toolchain coupling.
+-   `-ffreestanding` implies `-fno-builtin` on Clang as well as GCC: it
+    stops `strlen` folding and small `memcmp` inlining. Only Mausmark’s
+    translation unit uses it, as its own build does. Applied to cmark
+    and MD4C it cost them 2–7%.
+-   Native diagnostics time each document separately, about 40 ns of
+    clock reads per document in both C and Rust: roughly 5% of a tldr
+    pass for the fastest engines and 2% on curl. The event floors time
+    the whole batch and do not pay it. Event floors consume each event’s
+    kind and length, not its bytes; hashing every text byte inside the
+    timer had cost MD4C and pulldown-cmark 23–37%. The HTML headline
+    times whole batches and pays none of this.
+
+The stream timer ends after every stream in the batch is complete and
 parser-specific objects and conversion scratch are released. Traversal,
 cmark rendering, tree destruction, and OS memory reclamation are
 separate lifecycle timers. Mausmark pre-grows one virtual arena to
@@ -587,8 +768,8 @@ just as `free` can return memory to a process allocator without
 returning its pages to the OS.
 
 One full-arena decommit is measured at the end of each isolated sample,
-after all calibrated timed batches, and stays outside the headline. It
-does not evict the arena between timed iterations. Correctness checks
+after all calibrated timed batches, and stays outside the stream timing.
+It does not evict the arena between timed iterations. Correctness checks
 decommit before inspecting and rendering the stream, proving that no
 record borrows from the packed AST. Reserved, touched, and retained
 arena capacity remain separate memory diagnostics.
@@ -607,8 +788,8 @@ still built, because its native representation is that tree and the row
 has nothing else to measure. MD4C callback consumption and exhausted
 pulldown-cmark events appear in a separately labeled event-floor
 section. Parser components explain architecture but never replace the
-source-to-stream headline. Comrak’s native diagnostic includes arena
-construction and parsing; it consumes the resulting nodes and releases
-the arena outside its parse timer. Its internal allocation capacity is
-not measured (`nativePayloadBytes` is zero, meaning unreported, not an
-empty AST).
+source-to-HTML headline or the source-to-stream comparison. Comrak’s
+native diagnostic includes arena construction and parsing; it consumes
+the resulting nodes and releases the arena outside its parse timer. Its
+internal allocation capacity is not measured (`nativePayloadBytes` is
+zero, meaning unreported, not an empty AST).

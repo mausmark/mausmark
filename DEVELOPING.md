@@ -280,9 +280,9 @@ label entities/escapes or applies NFC. Native Unicode folding uses
 pinned standards data; JS follows the runtime's Unicode version.
 `test/reference-matching.test.mjs` adjusts the native test oracle using
 the known differences in `CaseFolding.txt` (C/F mappings). Review those
-differences when updating the native pin or testing a new Unicode version.
-See [Writing a
-renderer](README.md#writing-a-renderer) for the public JS API.
+differences when updating the native pin or testing a new Unicode
+version. See [Writing a renderer](README.md#writing-a-renderer) for the
+public JS API.
 
 ## Design decisions
 
@@ -310,6 +310,28 @@ the extent and the renderer names and escapes it. For HTML blocks, the
 parser finds the extent so it is not inline-parsed. Still open: raw
 inline HTML, where choosing pass-through versus escape needs some
 recognition.
+
+### Entity decoding stays with consumers
+
+Entity and character references matter only to documents written with
+HTML in mind; elsewhere the parser should cost nothing for them, and a
+renderer that does not deal with HTML should not have to think about
+them. Do not add a decoding pass, an "has entity" flag, or a side table
+to the parser, even when profiling a consumer points there.
+
+The consumer is the better place to decide, because it knows its inputs:
+it can strip or convert references once at import, decode only documents
+that contain `&`, flag them and decode lazily, or ignore them when its
+sources have none. A parser could only pick the strategy that is always
+correct and always the most expensive: checking every chunk of every
+document. On December 16, 1 of 910 curl documents and 2 of 5,519 tldr
+pages contained anything shaped like a reference.
+
+The benchmark’s stream adapter is such a consumer. It finds the valid
+references once per document and decodes only inside a paragraph or
+heading whose span holds one; every other chunk is copied verbatim.
+Scanning each chunk for `&` instead had cost 15% of its conversion time
+on curl (7.6% of the whole stream) and about 3% on tldr.
 
 ### Renderers own output encoding
 
@@ -438,8 +460,9 @@ Run builds **sequentially**: ABI generation and output paths are shared.
 CI also builds `vim-helper --strict` and runs the headless Vim test on
 Linux. A separate macOS job runs `./benchmark/bench.sh setup` and
 `./benchmark/bench.sh check --all` to check all seven native adapters
-against the [correctness baselines](benchmark/README.md#render-stream-contract).
-Only downloaded archives are cached; setup verifies their hashes.
+against the [correctness
+baselines](benchmark/README.md#render-stream-contract). Only downloaded
+archives are cached; setup verifies their hashes.
 
 `fmt-check` also includes benchmark corpora when cached. A fresh
 checkout runs the spec and checked-in cases; it does not implicitly
@@ -510,9 +533,9 @@ published checkout or a cross-platform validation.
     consumer, or adapter. Do not make a lower layer include a higher one
     for a helper.
 2.  Add a reduced regression case with explicit expectations. Native
-    `TEST(name)` cases must also be registered under the matching behavior
-    in `run_all_tests()` in `test/test.c`. The registration audit includes
-    `test/markdown-syntax.h`.
+    `TEST(name)` cases must also be registered under the matching
+    behavior in `run_all_tests()` in `test/test.c`. The registration
+    audit includes `test/markdown-syntax.h`.
 3.  Preserve source bounds, preorder/subtree nesting, chunk joins, arena
     lifetimes, and failure propagation. For field changes, cover
     empty/absent values, multiline containers, UTF-8, and chunk-size

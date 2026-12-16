@@ -6,6 +6,7 @@ rust-version = "1.95"
 publish = false
 
 [dependencies]
+memchr = "=2.8.4"
 ferromark = { version = "=4.1.0", default-features = false }
 
 [profile.release]

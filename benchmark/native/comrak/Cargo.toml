@@ -6,7 +6,7 @@ rust-version = "1.85"
 publish = false
 
 [dependencies]
-comrak = { version = "=1.2.0", default-features = false }
+comrak = { version = "=1.4.0", default-features = false }
 
 [profile.release]
 opt-level = 3

@@ -4,6 +4,7 @@ import { cpus, platform, release } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { spawn } from "node:child_process";
 import { verifySetup } from "./setup.mjs";
+import { normalizeHtml } from "./html-normalize.mjs";
 
 const benchmarkDir = resolve(dirname(new URL(import.meta.url).pathname), "..");
 const root = resolve(benchmarkDir, "..");
@@ -12,18 +13,23 @@ const buildDir = join(cache, "build");
 const resultDir = join(benchmarkDir, "results");
 const manifest = JSON.parse(await readFile(join(benchmarkDir, "manifest.json"), "utf8"));
 
+// `capture: "buffer"` keeps stdout as bytes, for length-prefixed HTML records.
 function execute(command, args, { cwd = root, capture = false, env = process.env } = {}) {
   return new Promise((resolveRun, reject) => {
     const child = spawn(command, args, { cwd, env, stdio: capture ? ["ignore", "pipe", "pipe"] : "inherit" });
-    let stdout = "", stderr = "";
+    const chunks = [];
+    let stderr = "";
     if (capture) {
-      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (chunk) => chunks.push(chunk));
       child.stderr.setEncoding("utf8");
-      child.stdout.on("data", (chunk) => stdout += chunk);
       child.stderr.on("data", (chunk) => stderr += chunk);
     }
     child.on("error", reject);
-    child.on("close", (code) => code === 0 ? resolveRun({ stdout, stderr }) : reject(new Error(`${command} ${args.join(" ")} exited ${code}${stderr ? `\n${stderr}` : ""}`)));
+    child.on("close", (code) => {
+      const bytes = Buffer.concat(chunks);
+      const stdout = capture === "buffer" ? bytes : bytes.toString("utf8");
+      code === 0 ? resolveRun({ stdout, stderr }) : reject(new Error(`${command} ${args.join(" ")} exited ${code}${stderr ? `\n${stderr}` : ""}`));
+    });
   });
 }
 
@@ -49,12 +55,19 @@ async function buildNative(setup) {
     await execute(cc, [...common, "-c", join(setup.sourcePaths.cmark, `src/${name}.c`), "-o", object]);
     objects.push(object);
   }
-  const md4cObject = join(buildDir, "md4c.o");
-  await execute(cc, [...common, "-Dmd_parse=md4c_parse", "-c", join(setup.sourcePaths.md4c, "src/md4c.c"), "-o", md4cObject]);
-  objects.push(md4cObject);
+  // md4c-html.c is MD4C's own HTML renderer; entity.c is its entity table.
+  for (const name of ["md4c", "md4c-html", "entity"]) {
+    const object = join(buildDir, `${name}.o`);
+    await execute(cc, [...common, "-Dmd_parse=md4c_parse", "-Dmd_html=md4c_html", "-c", join(setup.sourcePaths.md4c, `src/${name}.c`), "-o", object]);
+    objects.push(object);
+  }
   for (const name of ["stream", "cmark_adapter", "md4c_adapter", "mausmark_adapter", "runner"]) {
     const object = join(buildDir, `${name}.o`);
-    await execute(cc, [...common, "-c", join(benchmarkDir, `native/${name}.c`), "-o", object]);
+    // Only Mausmark's own translation unit gets its shipping -ffreestanding.
+    // Under Clang that also implies -fno-builtin, which would stop cmark, MD4C
+    // and the shared stream writers from inlining or folding libc calls.
+    const own = name === "mausmark_adapter" ? manifest.build.mausmarkCFlags : [];
+    await execute(cc, [...common, ...own, "-c", join(benchmarkDir, `native/${name}.c`), "-o", object]);
     objects.push(object);
   }
   const binary = join(buildDir, "native-runner");
@@ -66,7 +79,9 @@ async function buildNative(setup) {
   const rustLinked = new Set(["stream.o", "cmark_adapter.o"]);
   await execute(process.env.AR || "ar", ["rcs", archive,
     ...objects.filter((path) => basename(path).startsWith("cmark-") || rustLinked.has(basename(path)))]);
-  return { binary, archive, cc, flags: common };
+  const clockProbe = join(buildDir, "clock-probe");
+  await execute(cc, ["-std=c11", "-O3", "-march=native", join(benchmarkDir, "native/clock_probe.c"), "-o", clockProbe]);
+  return { binary, archive, cc, flags: common, clockProbe };
 }
 
 async function buildRust(implementation, test = false) {
@@ -109,11 +124,71 @@ async function ensureBulkList() {
   await writeFile(path, `${join(cache, "corpora/progit/bulk.md")}\n`);
 }
 
-async function runImplementation(binaries, implementation, mode, list, targetMs) {
+async function runImplementation(binaries, implementation, mode, list, targetMs, capture = true) {
   const rust = implementation !== "native" && Boolean(binaries[implementation]);
   const args = rust ? [mode, list] : [implementation, mode, list];
   if (targetMs !== undefined) args.push(String(targetMs));
-  return execute(rust ? binaries[implementation] : binaries.native, args, { capture: true });
+  return execute(rust ? binaries[implementation] : binaries.native, args, { capture });
+}
+
+// Each document's HTML from the runner's `html-dump` mode: decimal length,
+// newline, bytes.
+async function htmlDump(binaries, implementation, list) {
+  const { stdout } = await runImplementation(binaries, implementation, "html-dump", list, undefined, "buffer");
+  const documents = [];
+  for (let at = 0; at < stdout.length;) {
+    const newline = stdout.indexOf(10, at);
+    const length = Number(stdout.subarray(at, newline).toString());
+    documents.push(stdout.subarray(newline + 1, newline + 1 + length).toString("utf8"));
+    at = newline + 1 + length;
+  }
+  return documents;
+}
+
+// The headline's gate: every CommonMark example through each parser's own
+// renderer, compared with the spec's HTML after normalization (html-normalize.mjs).
+// Byte-identical counts are reported too. Misses are pinned in the manifest like
+// the stream gate's.
+async function checkHtml(binaries, implementations) {
+  const list = join(cache, "corpora/commonmark/markdown-files.txt");
+  const expectedPaths = (await readFile(join(cache, "corpora/commonmark/expected-files.txt"), "utf8")).trim().split("\n");
+  const expected = await Promise.all(expectedPaths.map((path) => readFile(path, "utf8")));
+  const normalizedExpected = expected.map(normalizeHtml);
+  const cases = JSON.parse(await readFile(join(cache, "corpora/commonmark/spec.json"), "utf8")).map((e) => e.example);
+  const results = {};
+  for (const implementation of implementations) {
+    const html = await htmlDump(binaries, implementation, list);
+    if (html.length !== cases.length) throw new Error(`commonmark-html/${implementation}: ${html.length} documents, expected ${cases.length}`);
+    const exact = html.filter((value, i) => value === expected[i]).length;
+    const misses = cases.filter((_, i) => normalizeHtml(html[i]) !== normalizedExpected[i]);
+    const baseline = manifest.correctness[implementation]["commonmark-html"].htmlMisses;
+    const added = misses.filter((id) => !baseline.includes(id));
+    const resolved = baseline.filter((id) => !misses.includes(id));
+    console.log(`correctness commonmark-html  ${implementation.padEnd(15)} ${cases.length - misses.length}/${cases.length} equivalent, ${exact}/${cases.length} byte-identical`);
+    if (added.length || resolved.length)
+      throw new Error(`commonmark-html/${implementation} htmlMisses: new [${added}], resolved [${resolved}]; review benchmark/manifest.json`);
+    results[implementation] = { total: cases.length, equivalent: cases.length - misses.length, exact, htmlMisses: misses };
+  }
+  return results;
+}
+
+// Per corpus document, whether each parser's HTML is equivalent to cmark's.
+// Agreement data, not a claim that cmark's reading is the correct one.
+async function htmlAgreement(binaries, corpora, implementations) {
+  const agreement = {};
+  for (const corpus of corpora) {
+    const reference = await htmlDump(binaries, "cmark", corpusList(corpus));
+    const normalizedReference = reference.map(normalizeHtml);
+    agreement[corpus] = {};
+    for (const implementation of implementations) {
+      const html = implementation === "cmark" ? reference : await htmlDump(binaries, implementation, corpusList(corpus));
+      const exact = html.filter((value, i) => value === reference[i]).length;
+      const equivalent = html.filter((value, i) => normalizeHtml(value) === normalizedReference[i]).length;
+      agreement[corpus][implementation] = { documents: html.length, exact, equivalent };
+      console.log(`agreement ${corpus.padEnd(15)} ${implementation.padEnd(15)} ${equivalent}/${html.length} documents equivalent to cmark's HTML, ${exact} byte-identical`);
+    }
+  }
+  return agreement;
 }
 
 function checkBaseline(suite, implementation, cases, result) {
@@ -160,7 +235,8 @@ async function checkAll(binaries, corpora, implementations) {
       console.log(`check ${implementation.padEnd(8)} ${corpus.padEnd(15)} ${String(result.documents).padStart(5)} documents`);
     }
   }
-  return correctness;
+  const htmlCorrectness = await checkHtml(binaries, implementations);
+  return { correctness, htmlCorrectness, htmlAgreement: await htmlAgreement(binaries, corpora, implementations) };
 }
 
 function median(values) {
@@ -172,6 +248,55 @@ function summarize(samples) {
   const speeds = samples.map((sample) => sample.mibPerSecond);
   const med = median(speeds), min = Math.min(...speeds), max = Math.max(...speeds);
   return { medianMiBPerSecond: med, minMiBPerSecond: min, maxMiBPerSecond: max, spreadPercent: (max - min) / (2 * med) * 100 };
+}
+
+// Distribution-free interval for a median from n samples: the k-th smallest and
+// k-th largest, with k the largest rank whose two-sided coverage is still at
+// least 95% (k = 2 for nine rounds: 96.1%). Below six samples no rank reaches
+// 95%, and min..max is used with its actual coverage.
+function medianInterval(values) {
+  const n = values.length;
+  const choose = (k) => { let c = 1; for (let i = 1; i <= k; i++) c = c * (n - i + 1) / i; return c; };
+  const coverage = (k) => { let tail = 0; for (let i = 0; i < k; i++) tail += choose(i) / 2 ** n; return 1 - 2 * tail; };
+  let rank = 1;
+  for (let k = 2; k <= Math.floor(n / 2); k++) if (coverage(k) >= 0.95) rank = k;
+  const sorted = [...values].sort((a, b) => a - b);
+  return { low: sorted[rank - 1], high: sorted[n - rank], coverage: coverage(rank) };
+}
+
+// Each implementation against the Mausmark process of the same round. Within a
+// round, one mode's processes for a corpus run back to back, so they share the
+// machine's clock state, which drifts between levels over seconds (see ROADMAP:
+// process-level throughput shifts). Independent medians carry that drift;
+// per-round ratios largely cancel it. The interval is distribution-free (see
+// medianInterval). A round is clock-mismatched when the clock read right after
+// the two processes differs by more than 3%: their ratio then partly measures
+// the machine, not the parsers.
+function pairedVsMausmark(samples, mausmark) {
+  const ratios = samples.map((sample, round) => sample.mibPerSecond / mausmark[round].mibPerSecond);
+  const interval = medianInterval(ratios);
+  const clockMismatchedRounds = samples.filter((sample, round) => sample.clockGHz && mausmark[round].clockGHz &&
+    Math.abs(sample.clockGHz.after / mausmark[round].clockGHz.after - 1) > 0.03).length;
+  return {
+    medianPercent: (median(ratios) - 1) * 100,
+    lowPercent: (interval.low - 1) * 100,
+    highPercent: (interval.high - 1) * 100,
+    coverage: interval.coverage,
+    clockMismatchedRounds,
+  };
+}
+
+function summarizeAll(raw, corpora, implementations, paired = true) {
+  const summary = {};
+  for (const corpus of corpora) {
+    summary[corpus] = {};
+    for (const implementation of implementations) {
+      summary[corpus][implementation] = summarize(raw[corpus][implementation]);
+      if (paired && implementation !== "mausmark" && raw[corpus].mausmark)
+        summary[corpus][implementation].pairedVsMausmark = pairedVsMausmark(raw[corpus][implementation], raw[corpus].mausmark);
+    }
+  }
+  return summary;
 }
 
 async function gitMetadata() {
@@ -186,7 +311,8 @@ async function gitMetadata() {
     "benchmark/native/runner.c", "benchmark/native/pulldown/Cargo.toml", "benchmark/native/pulldown/Cargo.lock",
     "benchmark/native/pulldown/src/main.rs", "benchmark/native/comrak/Cargo.toml",
     "benchmark/native/comrak/Cargo.lock", "benchmark/native/comrak/src/main.rs"];
-  sourceFiles.push("benchmark/native/arena_runner.rs", "benchmark/native/arena_stream.rs");
+  sourceFiles.push("benchmark/native/arena_runner.rs", "benchmark/native/arena_stream.rs", "benchmark/native/timing.rs",
+    "benchmark/native/clock_probe.c", "benchmark/native/html-normalize.mjs");
   for (const engine of ["ox-content", "ferromark"]) {
     for (const file of ["Cargo.toml", "Cargo.lock", "src/main.rs"]) sourceFiles.push(`benchmark/native/${engine}/${file}`);
   }
@@ -213,19 +339,40 @@ async function environment(build) {
   };
 }
 
+async function clockReading(binaries, warmMs) {
+  const { stdout } = await execute(binaries.clockProbe, warmMs ? [String(warmMs)] : [], { capture: true });
+  return JSON.parse(stdout).ghz;
+}
+
+async function timedSample(binaries, implementation, mode, corpus) {
+  const before = await clockReading(binaries);
+  const { stdout } = await runImplementation(binaries, implementation, mode, corpusList(corpus), manifest.build.sampleTargetMs);
+  const after = await clockReading(binaries);
+  return { ...JSON.parse(stdout), clockGHz: { before, after } };
+}
+
 async function runBenchmarks(binaries, corpora, implementations) {
   const rounds = manifest.build.samples;
-  const raw = Object.fromEntries(corpora.map((corpus) => [corpus, Object.fromEntries(implementations.map((implementation) => [implementation, []]))]));
-  const nativeRaw = Object.fromEntries(corpora.map((corpus) => [corpus, Object.fromEntries(implementations.map((implementation) => [implementation, []]))]));
+  // Start from a busy cluster: the first process after an idle spell otherwise
+  // runs on a clock that is still ramping up.
+  await clockReading(binaries, 500);
+  const empty = () => Object.fromEntries(corpora.map((corpus) => [corpus, Object.fromEntries(implementations.map((implementation) => [implementation, []]))]));
+  const htmlRaw = empty(), raw = empty(), nativeRaw = empty();
   for (let round = 0; round < rounds; round++) {
     const order = implementations.map((_, index) => implementations[(index + round) % implementations.length]);
     for (const corpus of corpora) {
+      // One mode at a time across all implementations, so the processes a
+      // paired ratio compares run within a couple of seconds of each other.
       for (const implementation of order) {
-        const { stdout } = await runImplementation(binaries, implementation, "sample", corpusList(corpus), manifest.build.sampleTargetMs);
-        const sample = JSON.parse(stdout);
+        const sample = await timedSample(binaries, implementation, "html", corpus);
+        htmlRaw[corpus][implementation].push(sample);
+        console.error(`round ${round + 1}/${rounds} ${corpus} ${implementation} html: ${sample.mibPerSecond.toFixed(1)} MiB/s`);
+      }
+      for (const implementation of order) {
+        const sample = await timedSample(binaries, implementation, "sample", corpus);
         // Separate invocation, so the headline process is the same amount of
         // work for every implementation whether or not it has a component split.
-        if (implementation === "mausmark" || implementation === "cmark") {
+        if (["mausmark", "cmark", "ox-content", "ferromark"].includes(implementation)) {
           const components = await runImplementation(binaries, implementation, "components", corpusList(corpus), manifest.build.sampleTargetMs);
           const split = JSON.parse(components.stdout);
           Object.assign(sample, {
@@ -236,46 +383,67 @@ async function runBenchmarks(binaries, corpora, implementations) {
           });
         }
         raw[corpus][implementation].push(sample);
-        console.error(`round ${round + 1}/${rounds} ${corpus} ${implementation}: ${sample.mibPerSecond.toFixed(1)} MiB/s`);
-        // Every implementation now gets its own native invocation: the headline
-        // no longer builds cmark's tree, so cmark's floor is a measurement like
-        // the rest rather than the headline under another name.
+        console.error(`round ${round + 1}/${rounds} ${corpus} ${implementation} stream: ${sample.mibPerSecond.toFixed(1)} MiB/s`);
+      }
+      for (const implementation of order) {
         const nativeResult = await runImplementation(binaries, implementation, "native", corpusList(corpus), manifest.build.sampleTargetMs);
         nativeRaw[corpus][implementation].push({ ...JSON.parse(nativeResult.stdout),
           boundary: ["md4c", "pulldown-cmark"].includes(implementation) ? "event-floor" : "retained-native-ast" });
       }
     }
   }
-  const summary = {};
-  const nativeSummary = {};
-  for (const corpus of corpora) {
-    summary[corpus] = {};
-    nativeSummary[corpus] = {};
-    for (const implementation of implementations) {
-      summary[corpus][implementation] = summarize(raw[corpus][implementation]);
-      nativeSummary[corpus][implementation] = summarize(nativeRaw[corpus][implementation]);
-    }
+  return {
+    htmlRaw, htmlSummary: summarizeAll(htmlRaw, corpora, implementations),
+    raw, summary: summarizeAll(raw, corpora, implementations),
+    nativeRaw, nativeSummary: summarizeAll(nativeRaw, corpora, implementations, false),
+  };
+}
+
+const signed = (x) => `${x > 0 ? "+" : ""}${x.toFixed(1)}`;
+
+// One timing table. The verdict uses the paired ratio; the layout band still
+// applies, since code-layout bias is systematic and pairing cannot remove it.
+// An interval that crosses zero is inconclusive whatever its median.
+function timingTable(lines, report, raw, implementations, details) {
+  lines.push("implementation       median MiB/s      min..max    spread       docs/s       vs Mausmark   paired per round, median [interval]");
+  for (const [name, value] of Object.entries(implementations)) {
+    const samples = raw[name];
+    const sample = [...samples].sort((a, b) => a.mibPerSecond - b.mibPerSecond)[Math.floor(samples.length / 2)];
+    const paired = value.pairedVsMausmark;
+    const delta = paired ? paired.medianPercent : 0;
+    const straddles = paired && paired.lowPercent < 0 && paired.highPercent > 0;
+    const outcome = name === "mausmark" ? "baseline" : straddles || Math.abs(delta) < report.methodology.layoutSensitivityPercent ? "inconclusive" : `${signed(delta)}%`;
+    const range = paired ? `${signed(paired.medianPercent)}% [${signed(paired.lowPercent)}..${signed(paired.highPercent)}, ${(paired.coverage * 100).toFixed(0)}%]${paired.clockMismatchedRounds ? `, clock differed in ${paired.clockMismatchedRounds} of ${samples.length} rounds` : ""}` : "";
+    lines.push(`${name.padEnd(18)} ${value.medianMiBPerSecond.toFixed(1).padStart(12)} ${`${value.minMiBPerSecond.toFixed(1)}..${value.maxMiBPerSecond.toFixed(1)}`.padStart(14)} ${(`${value.spreadPercent.toFixed(1)}%`).padStart(9)} ${sample.documentsPerSecond.toFixed(0).padStart(12)} ${outcome.padStart(17)}   ${range}`);
+    details?.(name, sample);
   }
-  return { raw, summary, nativeRaw, nativeSummary };
+  const clocks = Object.values(raw).flat().map((sample) => sample.clockGHz).filter(Boolean);
+  if (clocks.length) {
+    const span = (values) => `${Math.min(...values).toFixed(2)}..${Math.max(...values).toFixed(2)}`;
+    lines.push(`clock probe (GHz): before each process ${span(clocks.map((c) => c.before))}, after ${span(clocks.map((c) => c.after))}`);
+  }
+  lines.push("");
 }
 
 function humanReport(report) {
-  const lines = ["Mausmark render stream benchmark", "",
-    "The timed result is the retained render stream (stream.h): flat records, text already decoded, enough to",
-    "render the document without knowing Markdown. No implementation converts into another parser's tree, so no",
-    "implementation is measured on its home ground -- every one pays for its own representation plus the write.",
-    "Mausmark reuses its arena; sample-end decommit is reported separately. Differences below 8.5% are inconclusive.",
-    "A row marked DIFFERS produced a different buffer, so its rate is not a like-for-like ranking.",
+  const lines = ["Mausmark native benchmark", ""];
+  lines.push("HEADLINE: source to a retained render stream (stream.h): flat records, text already decoded and references",
+    "resolved -- enough structure for any consumer, a GPU or terminal renderer as much as an HTML one, to use the",
+    "document without knowing Markdown. It shows how quickly a parser's structure becomes usable, not only how",
+    "quickly a tree exists, which can mislead depending on what that tree provides. Every parser pays for its own",
+    "representation plus this harness's adapter into the shared stream writers.",
+    "Each process's rate is its median pass; rows are compared with the Mausmark process of the same round.",
+    "Differences below 8.5%, or whose interval crosses zero, are inconclusive.",
+    "Mausmark reuses its arena; sample-end decommit is reported separately. Ox Content and Ferromark reuse one",
+    "pre-sized arena, reset per document. A row marked DIFFERS produced a different buffer.",
     "Bytes are the stream itself: retained is the records written, capacity the reservation every implementation",
     "sizes by the same formula from input length, so the footprint column compares producers rather than allocators.",
     "",
-    "Every parser runs on its most CommonMark-favourable setting: MD4C on MD_DIALECT_COMMONMARK (which is 0 --",
-    "each of its flags either adds an extension or removes CommonMark behaviour), pulldown-cmark on",
-     "Options::empty(), Comrak and Ox Content on default parser options, Ferromark on commonmark()",
-     "with image_alt_content enabled, and Mausmark on",
-    "MM_PARSE_COMMONMARK | MM_PARSE_NO_TABLE. No extension or permissive mode is enabled",
-    "for any of them, so no row is handicapped by a setting this harness chose.",
-    "", "Correctness (byte-exact cmark HTML rendered from each implementation's own stream)"];
+    "Parser settings: MD4C on MD_DIALECT_COMMONMARK (which is 0 -- each of its flags either adds an extension or",
+    "removes CommonMark behaviour), pulldown-cmark on Options::empty(), Comrak and Ox Content on default parser",
+    "options, Ferromark on commonmark() with image_alt_content enabled, and Mausmark on",
+    "MM_PARSE_COMMONMARK | MM_PARSE_NO_TABLE. No extension or permissive mode is enabled for any of them.",
+    "", "Stream correctness (byte-exact cmark HTML rendered from each implementation's own stream)");
   for (const [suite, implementations] of Object.entries(report.correctness)) {
     lines.push(`${suite}: ${Object.entries(implementations).map(([name, value]) => `${name} ${value.passed}/${value.total}`).join(", ")}`);
   }
@@ -302,14 +470,9 @@ function humanReport(report) {
     "  ferromark       public AST omits ordered-list delimiter; image-alt children explicitly retained");
   lines.push("");
   for (const [corpus, implementations] of Object.entries(report.summary)) {
-    const mausmark = implementations.mausmark.medianMiBPerSecond;
     const reference = report.raw[corpus].cmark?.[0]?.streamChecksum;
-    lines.push(corpus, "implementation       median MiB/s      min..max    spread       docs/s       vs Mausmark");
-    for (const [name, value] of Object.entries(implementations)) {
-      const sample = [...report.raw[corpus][name]].sort((a, b) => a.mibPerSecond - b.mibPerSecond)[Math.floor(report.raw[corpus][name].length / 2)];
-      const delta = (value.medianMiBPerSecond / mausmark - 1) * 100;
-      const outcome = name === "mausmark" ? "baseline" : Math.abs(delta) < report.methodology.layoutSensitivityPercent ? "inconclusive" : `${delta > 0 ? "+" : ""}${delta.toFixed(1)}%`;
-      lines.push(`${name.padEnd(18)} ${value.medianMiBPerSecond.toFixed(1).padStart(12)} ${`${value.minMiBPerSecond.toFixed(1)}..${value.maxMiBPerSecond.toFixed(1)}`.padStart(14)} ${(`${value.spreadPercent.toFixed(1)}%`).padStart(9)} ${sample.documentsPerSecond.toFixed(0).padStart(12)} ${outcome.padStart(17)}`);
+    lines.push(`${corpus}: source to render stream`);
+    timingTable(lines, report, report.raw[corpus], implementations, (name, sample) => {
       // Rows that disagree are not timing the same result. Nothing here says
       // cmark's reading is the correct one; it is the reference because it is
       // the representation every adapter targets.
@@ -317,13 +480,40 @@ function humanReport(report) {
       lines.push(`  buffer ${name === "cmark" ? "reference" : agrees ? "identical to cmark" : "DIFFERS from cmark"}, ${sample.nodes} records; stream ${(sample.retainedBytes / 1048576).toFixed(2)} MiB written, ${(sample.capacityBytes / 1048576).toFixed(2)} MiB reserved${sample.nativeCapacityBytes ? `, arena reservation ${(sample.nativeCapacityBytes / 1048576).toFixed(0)} MiB` : ""}`);
       lines.push(`  traversal ${(sample.traversalSeconds * 1000 / sample.iterations).toFixed(2)} ms, free ${(sample.destructionSeconds * 1000 / sample.iterations).toFixed(2)} ms per batch`);
       if (sample.instrumentedSeconds) {
-        const rounds = sample.componentIterations || sample.iterations;
-        const overhead = ((sample.instrumentedSeconds / rounds) / (sample.seconds / sample.iterations) - 1) * 100;
-        lines.push(`  components (separate instrumented pass): native/first-pass ${(sample.nativeSeconds * 1000 / rounds).toFixed(2)} ms, conversion/build ${(sample.conversionSeconds * 1000 / rounds).toFixed(2)} ms per batch; that pass costs ${overhead.toFixed(1)}% over the headline${name === "mausmark" ? `; separate sample-end arena decommit ${((sample.cleanupSeconds || 0) * 1000).toFixed(3)} ms` : ""}${sample.teardownSeconds ? `; scratch teardown ${(sample.teardownSeconds * 1000 / rounds).toFixed(2)} ms of that, inside the build` : ""}`);
+        // Medians over every round's instrumented process: one process is one
+        // draw of the machine's state, so taking the median-throughput sample's
+        // split could report a disturbed run.
+        const all = report.raw[corpus][name].filter((s) => s.instrumentedSeconds);
+        const per = (key) => median(all.map((s) => s[key] * 1000 / (s.componentIterations || s.iterations)));
+        const headline = median(all.map((s) => s.seconds * 1000 / s.iterations));
+        const overhead = (per("instrumentedSeconds") / headline - 1) * 100;
+        lines.push(`  components (separate instrumented pass, median of ${all.length} rounds): native/first-pass ${per("nativeSeconds").toFixed(2)} ms, conversion/build ${per("conversionSeconds").toFixed(2)} ms per batch; that pass costs ${overhead.toFixed(1)}% over the headline${name === "mausmark" ? `; separate sample-end arena decommit ${(median(all.map((s) => s.cleanupSeconds || 0)) * 1000).toFixed(3)} ms` : ""}${sample.teardownSeconds ? `; scratch teardown ${per("teardownSeconds").toFixed(2)} ms of that, inside the build` : ""}`);
       }
-    }
-    lines.push("");
+    });
   }
+  lines.push("CONTEXT: source to HTML through each parser's own renderer. HTML is one consumer among many, and not what",
+    "Mausmark optimizes; this is the classic Markdown-to-HTML path, with no adapter code of this harness timed.",
+    "Every row is the parser and renderer its users call. CommonMark serialization, raw HTML allowed, extensions",
+    "off: Mausmark mm_render_html(MM_HTML_FRAGMENT | MM_HTML_COMMONMARK); cmark cmark_markdown_to_html(CMARK_OPT_UNSAFE);",
+    "MD4C md_html(MD_DIALECT_COMMONMARK, MD_HTML_FLAG_XHTML); pulldown-cmark html::push_html; Comrak format_html with",
+    "render.unsafe; Ferromark and Ox Content HtmlRenderer with xhtml, `<br />` breaks, and no autolinking, link",
+    "targets, heading ids, callouts or fence metadata (Ox Content always adds heading ids). Output goes to one buffer",
+    "reused across documents; cmark allocates its own and frees it. One timer per batch.", "",
+    "HTML correctness: the 652 CommonMark examples, compared with the spec's HTML after normalization (character",
+    "references, attribute order, void-tag spelling, whitespace around block tags; URLs as written)");
+  for (const [name, value] of Object.entries(report.htmlCorrectness)) {
+    lines.push(`  ${name.padEnd(16)} ${value.equivalent}/${value.total} equivalent, ${value.exact}/${value.total} byte-identical`);
+  }
+  lines.push("");
+  for (const [corpus, implementations] of Object.entries(report.htmlSummary)) {
+    lines.push(`${corpus}: source to HTML`);
+    const agreement = report.htmlAgreement[corpus];
+    timingTable(lines, report, report.htmlRaw[corpus], implementations, (name, sample) => {
+      const agrees = agreement?.[name];
+      lines.push(`  ${(sample.htmlBytes / 1048576).toFixed(2)} MiB of HTML per batch${agrees ? `; ${agrees.equivalent}/${agrees.documents} documents equivalent to cmark's HTML, ${agrees.exact} byte-identical` : ""}`);
+    });
+  }
+
   lines.push("Native-output diagnostics (not a cross-parser ranking)", "");
   for (const [corpus, implementations] of Object.entries(report.nativeSummary)) {
     lines.push(corpus, "retained native representation: each engine's own AST (not equivalent output work)");
@@ -332,7 +522,9 @@ function humanReport(report) {
     for (const name of ["md4c", "pulldown-cmark"].filter(name => implementations[name])) lines.push(`${name.padEnd(18)} ${implementations[name].medianMiBPerSecond.toFixed(1).padStart(12)} MiB/s`);
     lines.push("");
   }
-  lines.push("Known semantic gaps");
+  lines.push("Known HTML differences");
+  for (const [name, gaps] of Object.entries(report.knownHtmlGaps)) lines.push(`${name}: ${gaps.join("; ")}`);
+  lines.push("", "Known stream gaps");
   // An empty list is a result, not a missing row: it says this implementation's
   // representation carries everything the stream asks for, so any `identical`
   // miss above is a parse difference and nothing else.
@@ -372,14 +564,14 @@ if (command === "setup") {
   const build = await buildNative(setup);
   const implementations = ["mausmark", "cmark", "md4c", "pulldown-cmark", "ox-content", "ferromark"];
   if (args.includes("--all")) implementations.push("comrak");
-  const binaries = { native: build.binary };
+  const binaries = { native: build.binary, clockProbe: build.clockProbe };
   for (const name of implementations.filter(name => !["mausmark", "cmark", "md4c"].includes(name))) {
     binaries[name] = await buildRust(name === "pulldown-cmark" ? "pulldown" : name);
   }
   if (command === "check") {
     for (const name of ["ox-content", "ferromark"]) await buildRust(name, true);
   }
-  const correctness = await checkAll(binaries, checkCorpora, implementations);
+  const { correctness, htmlCorrectness, htmlAgreement } = await checkAll(binaries, checkCorpora, implementations);
   if (command === "run") {
     const benchmark = await runBenchmarks(binaries, corpora, implementations);
     const report = {
@@ -388,9 +580,10 @@ if (command === "setup") {
       dependencies: manifest.dependencies,
       corpusManifest: Object.fromEntries(corpora.map((name) => [name, manifest.corpora[name.split("-")[0]]])),
       environment: { ...await environment(build), rustBinarySha256: Object.fromEntries(
-        await Promise.all(Object.entries(binaries).filter(([name]) => name !== "native").map(async ([name, path]) => [name, await sha256File(path)]))
-      ) }, corpora, implementations, correctness,
+        await Promise.all(Object.entries(binaries).filter(([name]) => !["native", "clockProbe"].includes(name)).map(async ([name, path]) => [name, await sha256File(path)]))
+      ) }, corpora, implementations, correctness, htmlCorrectness, htmlAgreement,
       knownGaps: Object.fromEntries(Object.entries(manifest.knownGaps).filter(([name]) => implementations.includes(name))),
+      knownHtmlGaps: Object.fromEntries(Object.entries(manifest.knownHtmlGaps).filter(([name]) => implementations.includes(name))),
       agreementGroups: agreementGroups(benchmark.raw),
       ...benchmark,
     };

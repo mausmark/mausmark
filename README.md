@@ -89,8 +89,8 @@ When adapting the example, use `normalizeReferenceLabel` from
 `mausmark/references` to match reference links against definitions. The
 parser leaves these links unresolved. CommonMark reference matching uses
 the JavaScript runtime's Unicode version, so labels with newer case
-mappings can resolve differently across runtimes. For untrusted input, check URL
-schemes and sanitize any raw HTML you choose to emit.
+mappings can resolve differently across runtimes. For untrusted input,
+check URL schemes and sanitize any raw HTML you choose to emit.
 
 ## Performance
 

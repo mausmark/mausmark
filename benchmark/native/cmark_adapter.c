@@ -1,6 +1,7 @@
 #include "adapters.h"
 #include "stream.h"
 
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -110,6 +111,22 @@ StreamResult stream_from_cmark(const unsigned char *source, size_t len) {
 
 StreamResult stream_from_cmark_diagnostic(const unsigned char *source, size_t len, StreamPhases *phases) {
   return cmark_stream_build(source, len, phases);
+}
+
+// cmark's own one-shot API: parse, render, free the tree. It returns a buffer it
+// allocated, so the previous document's is freed on the next call.
+static char *cmark_html_previous;
+
+HtmlView adapter_cmark_html(const unsigned char *source, size_t len) {
+  free(cmark_html_previous);
+  cmark_html_previous = cmark_markdown_to_html((const char *)source, len, CMARK_OPT_UNSAFE);
+  if (!cmark_html_previous) return (HtmlView){NULL, 0, 1};
+  return (HtmlView){(const unsigned char *)cmark_html_previous, strlen(cmark_html_previous), 0};
+}
+
+void adapter_cmark_html_release(void) {
+  free(cmark_html_previous);
+  cmark_html_previous = NULL;
 }
 
 // The one place a cmark tree is still built, and deliberately so: cmark's

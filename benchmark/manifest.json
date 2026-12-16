@@ -2,10 +2,10 @@
   "schema": 1,
   "dependencies": {
     "ox-content": {
-      "version": "3.9.0",
-      "url": "https://static.crates.io/crates/ox_content_parser/ox_content_parser-3.9.0.crate",
-      "sha256": "4944ea3babf55af1dcb2797b53f15cb76fde1b8435b2753bfb04da15479fd058",
-      "root": "ox_content_parser-3.9.0",
+      "version": "3.15.0",
+      "url": "https://static.crates.io/crates/ox_content_parser/ox_content_parser-3.15.0.crate",
+      "sha256": "4766fa8b5ab4e99c7ccc3b6c334ec2514fec18f1e3b4dddb7dafdecb8031dc0a",
+      "root": "ox_content_parser-3.15.0",
       "license": "MIT",
       "licenseUrl": "https://spdx.org/licenses/MIT.html"
     },
@@ -44,15 +44,19 @@
       "licenseUrl": "https://spdx.org/licenses/MIT.html",
       "files": {
         "src/md4c.h": "d0c14762f1eac3cd9d1c08c3a287b61d93ee2382e5a22ee48f5a6f3ad2c2349d",
-        "src/md4c.c": "b9102e0ddfdfd494fdda903f79c554ffaab7e87b4eeb85b4c113057dee3e0728"
+        "src/md4c.c": "b9102e0ddfdfd494fdda903f79c554ffaab7e87b4eeb85b4c113057dee3e0728",
+        "src/md4c-html.h": "6a045ecec5d8cf17a771654a31af06641df195d7ea8486a140a121b6c6e0191f",
+        "src/md4c-html.c": "bf6f4f856e7352526c08b22916d1a840054b027a28f2b2a89482f50bf23e55b0",
+        "src/entity.h": "99a8952be6629e4114947cb61a901bf4f73b10d84d1ac5e17ad8299dfbad708e",
+        "src/entity.c": "7ea50d695d9210958e01b12b3e4d1db78d783d03d95b040fd7d2d9cfe1f1d39c"
       }
     },
     "comrak": {
-      "version": "1.2.0",
-      "commit": "d9cf1705672f5a34e959a8db7c388a998c5d1b6b",
-      "url": "https://static.crates.io/crates/comrak/comrak-1.2.0.crate",
-      "sha256": "a253d04a12dff46b9ff641890e76bad5f6475afa891faac93d736a04fed5804e",
-      "root": "comrak-1.2.0",
+      "version": "1.4.0",
+      "commit": "579421d358a61e7fbd97e6ceda58d50d69e3374a",
+      "url": "https://static.crates.io/crates/comrak/comrak-1.4.0.crate",
+      "sha256": "dc179d5a9febc067dc026c37f750662d63cafa8f35ebe6ff797acb44d38e195f",
+      "root": "comrak-1.4.0",
       "license": "BSD-2-Clause",
       "licenseUrl": "https://spdx.org/licenses/BSD-2-Clause.html"
     },
@@ -133,33 +137,49 @@
   },
   "correctness": {
     "mausmark": {
+      "commonmark-html": { "htmlMisses": [523, 569, 571] },
       "commonmark": { "htmlMisses": [523, 569, 571], "streamMisses": [520, 523, 556, 569, 571, 573, 574, 575, 576, 577, 585, 587, 589] },
       "adapter-fixtures": { "htmlMisses": [], "streamMisses": ["multiline-image-code-alt"] }
     },
     "cmark": {
+      "commonmark-html": { "htmlMisses": [] },
       "commonmark": { "htmlMisses": [], "streamMisses": [] },
       "adapter-fixtures": { "htmlMisses": [], "streamMisses": [] }
     },
     "md4c": {
+      "commonmark-html": { "htmlMisses": [] },
       "commonmark": { "htmlMisses": [], "streamMisses": [491, 556, 587, 615, 616, 625, 642, 643] },
       "adapter-fixtures": { "htmlMisses": [], "streamMisses": ["multiline-inline-html"] }
     },
     "pulldown-cmark": {
+      "commonmark-html": { "htmlMisses": [] },
       "commonmark": { "htmlMisses": [], "streamMisses": [296, 297, 302, 556, 587] },
       "adapter-fixtures": { "htmlMisses": [], "streamMisses": [] }
     },
     "ox-content": {
+      "commonmark-html": { "htmlMisses": [20, 32, 33, 202, 206, 346, 502, 503, 507, 526, 538, 603] },
       "commonmark": { "htmlMisses": [], "streamMisses": [39, 296, 297, 302, 520, 556, 573, 574, 575, 576, 577, 585, 587, 589] },
       "adapter-fixtures": { "htmlMisses": [], "streamMisses": ["fence-info", "multiline-image-code-alt"] }
     },
     "ferromark": {
+      "commonmark-html": { "htmlMisses": [] },
       "commonmark": { "htmlMisses": [], "streamMisses": [39, 296, 297, 302, 556, 587] },
       "adapter-fixtures": { "htmlMisses": [], "streamMisses": ["fence-info"] }
     },
     "comrak": {
+      "commonmark-html": { "htmlMisses": [] },
       "commonmark": { "htmlMisses": [], "streamMisses": [556, 587] },
       "adapter-fixtures": { "htmlMisses": [], "streamMisses": [] }
     }
+  },
+  "knownHtmlGaps": {
+    "ox-content": [
+      "renderer does not percent-encode link destinations (12 spec examples)",
+      "renderer always emits heading id attributes, with no option to turn them off; equivalence ignores them"
+    ],
+    "mausmark": [
+      "3 spec examples differ (#523, #569, #571), the same as in the stream gate"
+    ]
   },
   "knownGaps": {
     "ox-content": [
@@ -189,8 +209,10 @@
       "-O3",
       "-DNDEBUG",
       "-flto",
-      "-ffreestanding",
       "-march=native"
+    ],
+    "mausmarkCFlags": [
+      "-ffreestanding"
     ],
     "rustFlags": [
       "-C",
@@ -209,6 +231,6 @@
     "mausmarkConversionAllocationPolicy": "one-pass node-count-derived contiguous node and string reservation hints with safe allocator fallback",
     "mausmarkArenaPolicy": "reuse between documents and timed iterations; one sample-end decommit outside the headline",
     "sampleTargetMs": 250,
-    "samples": 5
+    "samples": 9
   }
 }

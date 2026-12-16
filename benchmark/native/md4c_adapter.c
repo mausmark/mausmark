@@ -6,7 +6,10 @@
 #include <time.h>
 
 #define md_parse md4c_parse
+#define md_html md4c_html
 #include "md4c.h"
+#include "md4c-html.h"
+#undef md_html
 #undef md_parse
 
 #define CMARK_NO_SHORT_NAMES
@@ -349,11 +352,13 @@ static int event_span_leave(MD_SPANTYPE type, void *detail, void *userdata) {
   return event_block_leave((MD_BLOCKTYPE)type, detail, userdata);
 }
 
+// Consumes the event without reading its bytes: the floor is MD4C's cost to
+// deliver events, and every other native row keeps hashing out of its timer.
 static int event_text(MD_TEXTTYPE type, const MD_CHAR *text, MD_SIZE size, void *userdata) {
+  (void)text;
   EventFloor *floor = userdata;
   floor->records++;
   floor->checksum = floor->checksum * UINT64_C(1099511628211) ^ (uint64_t)type ^ size;
-  for (MD_SIZE i = 0; i < size; i++) floor->checksum = floor->checksum * UINT64_C(1099511628211) ^ (unsigned char)text[i];
   return 0;
 }
 
@@ -376,4 +381,27 @@ NativeResult adapter_md4c_native(const unsigned char *source, size_t len) {
   result.records = floor.records;
   result.error = status != 0 || floor.depth != 0;
   return result;
+}
+
+// MD4C's own HTML renderer (md4c-html.c), XHTML serialization as CommonMark's
+// expected output uses. Its output callback appends to one buffer reused across
+// documents.
+static Md4cBytes md4c_html_output;
+
+static void md4c_html_append(const MD_CHAR *text, MD_SIZE size, void *userdata) {
+  if (!md4c_bytes_write(&md4c_html_output, text, size)) *(int *)userdata = 1;
+}
+
+HtmlView adapter_md4c_html(const unsigned char *source, size_t len) {
+  if (len > UINT_MAX) return (HtmlView){NULL, 0, 1};
+  md4c_html_output.len = 0;
+  int failed = 0;
+  int status = md4c_html((const MD_CHAR *)source, (MD_SIZE)len, md4c_html_append, &failed,
+                         MD_DIALECT_COMMONMARK, MD_HTML_FLAG_XHTML);
+  return (HtmlView){md4c_html_output.data, md4c_html_output.len, status != 0 || failed};
+}
+
+void adapter_md4c_html_release(void) {
+  free(md4c_html_output.data);
+  md4c_html_output = (Md4cBytes){0};
 }

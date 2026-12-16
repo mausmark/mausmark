@@ -1,8 +1,10 @@
-use pulldown_cmark::{CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{html::push_html, CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd};
 use std::ffi::{c_int, c_uchar, c_uint};
 use std::fs;
 use std::ptr;
 use std::time::Instant;
+
+include!("../../timing.rs");
 
 #[repr(C)]
 struct Stream {
@@ -83,49 +85,65 @@ fn native_once(documents: &[Document]) -> Result<(f64, u64, u64), String> {
     let mut checksum = 1469598103934665603u64;
     for document in documents {
         let parser = Parser::new_ext(&document.text, Options::empty());
+        // Consume each event without reading its text bytes: the floor is the
+        // cost of producing events, and the other native rows keep hashing
+        // out of their timers too.
         for event in parser {
             records += 1;
-            let (kind, bytes): (u64, &[u8]) = match &event {
-                Event::Start(_) => (1, &[]),
-                Event::End(_) => (2, &[]),
-                Event::Text(value) => (3, value.as_bytes()),
-                Event::Code(value) => (4, value.as_bytes()),
-                Event::Html(value) => (5, value.as_bytes()),
-                Event::InlineHtml(value) => (6, value.as_bytes()),
-                Event::SoftBreak => (7, &[]),
-                Event::HardBreak => (8, &[]),
-                Event::Rule => (9, &[]),
-                _ => (10, &[]),
+            let (kind, len): (u64, usize) = match &event {
+                Event::Start(_) => (1, 0),
+                Event::End(_) => (2, 0),
+                Event::Text(value) => (3, value.len()),
+                Event::Code(value) => (4, value.len()),
+                Event::Html(value) => (5, value.len()),
+                Event::InlineHtml(value) => (6, value.len()),
+                Event::SoftBreak => (7, 0),
+                Event::HardBreak => (8, 0),
+                Event::Rule => (9, 0),
+                _ => (10, 0),
             };
-            checksum = checksum.wrapping_mul(1099511628211) ^ kind;
-            for byte in bytes {
-                checksum = checksum.wrapping_mul(1099511628211) ^ *byte as u64;
-            }
+            checksum = checksum.wrapping_mul(1099511628211) ^ kind ^ len as u64;
+            std::hint::black_box(&event);
         }
     }
     Ok((started.elapsed().as_secs_f64(), records, checksum))
 }
 
+// pulldown's own HTML writer into one String reused across documents.
+fn html_document<'o>(out: &'o mut String, source: &str) -> &'o str {
+    out.clear();
+    push_html(out, Parser::new_ext(source, Options::empty()));
+    out
+}
+
+fn html_sample(documents: &[Document], total: usize, target: f64) -> Result<(), String> {
+    let mut out = String::new();
+    let mut html_bytes = 0;
+    let passes = timed_passes(target, |_| {
+        let started = Instant::now();
+        let mut bytes = 0;
+        for document in documents { bytes += html_document(&mut out, &document.text).len(); }
+        let seconds = started.elapsed().as_secs_f64();
+        html_bytes = bytes;
+        Ok(seconds)
+    })?;
+    println!("{{\"implementation\":\"pulldown-cmark\",\"documents\":{},\"bytes\":{},\"iterations\":{},{},\"htmlBytes\":{}}}",
+        documents.len(), total, passes.iterations, throughput_json(&passes, total, documents.len()), html_bytes);
+    Ok(())
+}
+
 fn native_sample(documents: &[Document], total: usize, target: f64) -> Result<(), String> {
-    let warmup = native_once(documents)?;
-    let iterations = ((target / warmup.0).floor() as usize + 1).max(1);
-    let mut seconds = 0.0;
-    let mut records = 0;
-    let mut checksum = 0;
-    for _ in 0..iterations {
+    let (mut records, mut checksum) = (0, 0u64);
+    let passes = timed_passes(target, |timed| {
         let sample = native_once(documents)?;
-        seconds += sample.0;
-        records = sample.1;
-        checksum ^= sample
-            .2
-            .wrapping_add(0x9e3779b97f4a7c15)
-            .wrapping_add(checksum << 6)
-            .wrapping_add(checksum >> 2);
-    }
-    let input = total as f64 * iterations as f64;
-    println!("{{\"implementation\":\"pulldown-cmark\",\"documents\":{},\"bytes\":{},\"iterations\":{},\"seconds\":{:.9},\"mibPerSecond\":{:.3},\"documentsPerSecond\":{:.3},\"nativeRecords\":{},\"nativeChecksum\":\"{:016x}\",\"nativePayloadBytes\":0}}",
-        documents.len(), total, iterations, seconds, input / 1048576.0 / seconds,
-        documents.len() as f64 * iterations as f64 / seconds, records, checksum);
+        if timed {
+            records = sample.1;
+            checksum ^= sample.2.wrapping_add(0x9e3779b97f4a7c15).wrapping_add(checksum << 6).wrapping_add(checksum >> 2);
+        }
+        Ok(sample.0)
+    })?;
+    println!("{{\"implementation\":\"pulldown-cmark\",\"documents\":{},\"bytes\":{},\"iterations\":{},{},\"nativeRecords\":{},\"nativeChecksum\":\"{:016x}\",\"nativePayloadBytes\":0}}",
+        documents.len(), total, passes.iterations, throughput_json(&passes, total, documents.len()), records, checksum);
     Ok(())
 }
 
@@ -523,6 +541,13 @@ fn main() -> Result<(), String> {
             .unwrap_or(250.0)
             / 1000.0;
         native_sample(&documents, total, target)?;
+    } else if args[1] == "html" {
+        let target = args.get(3).and_then(|value| value.parse::<f64>().ok()).unwrap_or(250.0) / 1000.0;
+        html_sample(&documents, total, target)?;
+    } else if args[1] == "html-dump" {
+        let mut buffer = String::new();
+        let mut out = std::io::stdout().lock();
+        for document in &documents { write_html_record(&mut out, html_document(&mut buffer, &document.text))?; }
     } else if args[1] == "correctness" {
         let expected_path = args.get(3).ok_or("missing expected-files.txt")?;
         let (expected, _) = load_documents(expected_path)?;
@@ -552,27 +577,26 @@ fn main() -> Result<(), String> {
             .and_then(|value| value.parse::<f64>().ok())
             .unwrap_or(250.0)
             / 1000.0;
-        let warmup = run_cycle(&documents)?;
-        let iterations = ((target / warmup.build).floor() as usize + 1).max(1);
         let mut sum = Cycle::default();
-        for _ in 0..iterations {
+        let passes = timed_passes(target, |timed| {
             let cycle = run_cycle(&documents)?;
-            sum.build += cycle.build;
-            sum.traversal += cycle.traversal;
-            sum.destruction += cycle.destruction;
-            sum.retained = cycle.retained;
-            sum.capacity = cycle.capacity;
-            sum.allocations = cycle.allocations;
-            sum.records = cycle.records;
-            sum.checksum = cycle.checksum;
-            sum.stream_checksum = cycle.stream_checksum;
-        }
-        let input = total as f64 * iterations as f64;
-        println!("{{\"implementation\":\"pulldown-cmark\",\"documents\":{},\"bytes\":{},\"iterations\":{},\"seconds\":{:.9},\"cleanupSeconds\":0,\"traversalSeconds\":{:.9},\"destructionSeconds\":{:.9},\"mibPerSecond\":{:.3},\"documentsPerSecond\":{:.3},\"retainedBytes\":{},\"capacityBytes\":{},\"peakBytes\":{},\"blockBytes\":{},\"allocations\":{},\"nodes\":{},\"stringBytes\":{},\"checksum\":\"{:016x}\",\"streamChecksum\":\"{:016x}\",\"nativeCapacityBytes\":0}}",
-            documents.len(), total, iterations, sum.build, sum.traversal, sum.destruction,
-            input / 1048576.0 / sum.build, documents.len() as f64 * iterations as f64 / sum.build,
-            sum.retained, sum.capacity, sum.capacity, sum.capacity, sum.allocations,
-            sum.records, sum.retained, sum.checksum, sum.stream_checksum);
+            let build = cycle.build;
+            if timed {
+                sum.traversal += cycle.traversal;
+                sum.destruction += cycle.destruction;
+                sum.retained = cycle.retained;
+                sum.capacity = cycle.capacity;
+                sum.allocations = cycle.allocations;
+                sum.records = cycle.records;
+                sum.checksum = cycle.checksum;
+                sum.stream_checksum = cycle.stream_checksum;
+            }
+            Ok(build)
+        })?;
+        println!("{{\"implementation\":\"pulldown-cmark\",\"documents\":{},\"bytes\":{},\"iterations\":{},{},\"cleanupSeconds\":0,\"traversalSeconds\":{:.9},\"destructionSeconds\":{:.9},\"retainedBytes\":{},\"capacityBytes\":{},\"peakBytes\":{},\"blockBytes\":{},\"allocations\":{},\"nodes\":{},\"stringBytes\":{},\"checksum\":\"{:016x}\",\"streamChecksum\":\"{:016x}\",\"nativeCapacityBytes\":0}}",
+            documents.len(), total, passes.iterations, throughput_json(&passes, total, documents.len()),
+            sum.traversal, sum.destruction, sum.retained, sum.capacity, sum.capacity, sum.capacity,
+            sum.allocations, sum.records, sum.retained, sum.checksum, sum.stream_checksum);
     } else {
         return Err("unknown mode".into());
     }

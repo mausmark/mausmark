@@ -22,6 +22,9 @@ typedef struct {
 
 static void *maus_arena;
 static isize maus_arena_size;
+static Bytes maus_html;
+static Bytes maus_ref_offsets;  // per-document reference offsets, reused
+static Bytes maus_scratch[4];   // url, title, info, literal: stream-conversion scratch
 
 static double monotonic_seconds(void) {
   struct timespec time;
@@ -114,6 +117,10 @@ int adapter_mausmark_prepare(size_t largest_input) {
   if (largest_input > (size_t)(INTPTR_MAX / 128 - 65536)) return 0;
   isize need = (isize)largest_input * 128 + 65536;
   if (need < 64 * 1024 * 1024) need = 64 * 1024 * 1024;
+  // The HTML output buffer, like the arena, is reserved once outside timing;
+  // the CLI's policy of doubling on overflow still applies if a document needs
+  // more.
+  if (!bytes_reserve(&maus_html, largest_input * 4 + 4096)) return 0;
   if (maus_arena_size >= need) return 1;
   if (maus_arena) os_free(maus_arena, maus_arena_size);
   maus_arena = os_alloc(need);
@@ -125,6 +132,11 @@ void adapter_mausmark_release(void) {
   if (maus_arena) os_free(maus_arena, maus_arena_size);
   maus_arena = NULL;
   maus_arena_size = 0;
+  free(maus_html.data);
+  maus_html = (Bytes){0};
+  free(maus_ref_offsets.data);
+  maus_ref_offsets = (Bytes){0};
+  for (int i = 0; i < 4; i++) { free(maus_scratch[i].data); maus_scratch[i] = (Bytes){0}; }
 }
 
 void adapter_mausmark_decommit(void) {
@@ -145,11 +157,20 @@ typedef struct {
   LinkRef *refs;
   // Scratch for the two fields that cannot be written in place: a link's url
   // and title go into one record together, and a multi-chunk literal has to be
-  // joined first. Reused for the whole document, so only the first of each
+  // joined first. Reused for the whole process, so only the first of each
   // allocates -- cmark and pulldown hand these fields over as pointers into
   // storage they already own, and a per-link malloc here would be this
   // adapter's artifact rather than the parser's cost.
   Bytes url, title, info, literal;
+  // Entity decoding is the consumer's job, not the parser's: Mausmark's chunks
+  // stay verbatim source slices, and only a consumer that wants CommonMark text
+  // pays for references, in the way that suits its inputs. This consumer finds
+  // the valid references once per document (`refs_at`, ascending source
+  // offsets, almost always empty) and decodes only inside a paragraph or
+  // heading whose span holds one. Anywhere else a chunk is copied verbatim.
+  const u32 *refs_at;
+  isize ref_count;
+  int decode;  // the current text block holds a reference
   int failed;
 } StreamConvert;
 
@@ -260,7 +281,9 @@ static int maus_stream_text_run(StreamConvert *convert, isize *at, isize end, in
         while (len && (data[len - 1] == ' ' || (data[len - 1] >= '\t' && data[len - 1] <= '\r'))) len -= 1;
     }
 
-    if (len) {
+    if (len && !convert->decode) {
+      if (!stream_text_append(stream, data, len)) return convert->failed = 1, 0;
+    } else if (len) {
       String whole = {(u8 *)data, (isize)len};
       unsigned char *out = stream_text_reserve(stream, len);
       if (!out) return convert->failed = 1, 0;
@@ -357,8 +380,18 @@ static int maus_stream_leaf_literal(StreamConvert *convert, isize index, StreamK
       info_len = convert->info.len;
     }
   }
+  // A code span (or raw inline HTML) whose content is one chunk with no join is
+  // contiguous in the document: write it from the source slice. Mausmark gives
+  // every code span such a child, so this is the common case, not an edge.
+  MmNode *only = node.skip == content + 1 ? &convert->doc->nodes[content] : NULL;
+  if (kind != STREAM_CODE_BLOCK && kind != STREAM_HTML_BLOCK && only && only->type == MM_NODE_TEXT &&
+      only->skip == content + 1 && only->level == MM_JOIN_NONE) {
+    String text = node_text(convert->doc, content);
+    const unsigned char *data = text.len > 0 ? text.data : empty;
+    return stream_text(convert->stream, kind, data, text.len > 0 ? (size_t)text.len : 0) ? 1 : (convert->failed = 1, 0);
+  }
   if (node.skip == content && kind != STREAM_HTML_BLOCK) {
-    // One chunk, or none: the bytes are contiguous in the document already.
+    // No content children: the node's own slice, or nothing.
     String text = node.skip == index + 1 ? node_text(convert->doc, index) : (String){0};
     const unsigned char *data = text.len > 0 ? text.data : empty;
     size_t len = text.len > 0 ? (size_t)text.len : 0;
@@ -384,16 +417,36 @@ static int maus_stream_leaf_literal(StreamConvert *convert, isize index, StreamK
   return ok ? 1 : (convert->failed = 1, 0);
 }
 
+// Whether a reference offset falls inside [start, end): a lower bound over the
+// document's list, which is almost always empty.
+static int maus_refs_within(const StreamConvert *convert, u32 start, u32 end) {
+  isize lo = 0, hi = convert->ref_count;
+  while (lo < hi) {
+    isize mid = lo + (hi - lo) / 2;
+    if (convert->refs_at[mid] < start) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo < convert->ref_count && convert->refs_at[lo] < end;
+}
+
 static int maus_stream_one(StreamConvert *convert, isize index, int block_context) {
   MmNode source = convert->doc->nodes[index];
   int children_block = 0;
   switch (source.type) {
   case MM_NODE_PARAGRAPH:
-    if (!stream_open(convert->stream, STREAM_PARAGRAPH)) return convert->failed = 1, 0;
-    break;
-  case MM_NODE_HEADING:
-    if (!stream_heading(convert->stream, source.level)) return convert->failed = 1, 0;
-    break;
+  case MM_NODE_HEADING: {
+    // Text only occurs in these two leaf blocks here (tight items keep their
+    // paragraphs; tables are off), so the decision is made once per block.
+    int ok = source.type == MM_NODE_PARAGRAPH ? stream_open(convert->stream, STREAM_PARAGRAPH)
+                                              : stream_heading(convert->stream, source.level);
+    if (!ok) return convert->failed = 1, 0;
+    int outer = convert->decode;
+    convert->decode = maus_refs_within(convert, source.text_off, source.block_end);
+    ok = maus_stream_walk(convert, index + 1, source.skip, 0);
+    convert->decode = outer;
+    if (!ok) return 0;
+    return stream_close(convert->stream) ? 1 : (convert->failed = 1, 0);
+  }
   case MM_NODE_BLOCKQUOTE:
     if (!stream_open(convert->stream, STREAM_BLOCK_QUOTE)) return convert->failed = 1, 0;
     children_block = 1;
@@ -544,16 +597,35 @@ static StreamResult mausmark_stream_build(const unsigned char *source, size_t le
                                     (size_t)((arena->base + arena->size) - arena->end);
   }
   double convert_start = phases ? monotonic_seconds() : 0;
-  StreamConvert convert = {.stream = &result.stream, .doc = doc, .refs = collect_refs(doc, doc->arena)};
+  // The scratch buffers live for the process, like a consumer's would, instead
+  // of being allocated again for every document's first link or code span.
+  StreamConvert convert = {.stream = &result.stream, .doc = doc, .refs = collect_refs(doc, doc->arena),
+                           .url = maus_scratch[0], .title = maus_scratch[1], .info = maus_scratch[2], .literal = maus_scratch[3]};
+  // One pass over the source for valid references, inside the conversion
+  // timing. Chunks are verbatim slices, so a reference valid within a chunk is
+  // valid here too: a block with none in its span needs no decoding.
+  {
+    String whole = {(u8 *)source, (isize)len};
+    maus_ref_offsets.len = 0;
+    for (isize at = find_any4(source, 0, (isize)len, '&', '&', '&', '&'); at < (isize)len;
+         at = find_any4(source, at + 1, (isize)len, '&', '&', '&', '&')) {
+      String replacement = {0};
+      u8 numeric[4];
+      if (!cm_entity_decode(whole, at, &replacement, numeric)) continue;
+      u32 offset = (u32)at;
+      if (!bytes_write(&maus_ref_offsets, &offset, sizeof offset)) { result.error = 1; return result; }
+    }
+    convert.refs_at = (const u32 *)maus_ref_offsets.data;
+    convert.ref_count = (isize)(maus_ref_offsets.len / sizeof(u32));
+    convert.decode = convert.ref_count > 0;
+  }
   if (!stream_open(&result.stream, STREAM_DOCUMENT) ||
       !maus_stream_walk(&convert, 1, doc->nodes[0].skip, 1) || !stream_close(&result.stream) || convert.failed || doc->arena->oom) {
     result.error = 1;
   }
   if (phases) phases->conversion_seconds += monotonic_seconds() - convert_start;
-  free(convert.url.data);
-  free(convert.title.data);
-  free(convert.info.data);
-  free(convert.literal.data);
+  maus_scratch[0] = convert.url, maus_scratch[1] = convert.title;
+  maus_scratch[2] = convert.info, maus_scratch[3] = convert.literal;
   return result;
 }
 
@@ -582,4 +654,22 @@ NativeResult adapter_mausmark_native(const unsigned char *source, size_t len) {
   Arena *arena = doc->arena;
   result.payload_bytes = (size_t)(arena->ptr - arena->base) + (size_t)((arena->base + arena->size) - arena->end);
   return result;
+}
+
+// Mausmark's own renderer in CommonMark serialization, into one output buffer
+// reused across documents. mm_render_html reports overflow rather than
+// growing, so the buffer doubles and the same document renders again, as the
+// CLI does.
+HtmlView adapter_mausmark_html(const unsigned char *source, size_t len) {
+  if (!maus_arena || len > (size_t)INTPTR_MAX) return (HtmlView){NULL, 0, 1};
+  MmDoc *doc = mm_parse((String){(u8 *)source, (isize)len}, maus_arena, maus_arena_size,
+                        MM_PARSE_COMMONMARK | MM_PARSE_NO_TABLE);
+  if (!doc || doc->arena->oom) return (HtmlView){NULL, 0, 1};
+  for (;;) {
+    isize written = mm_render_html(doc, (char *)maus_html.data, (isize)maus_html.cap,
+                                   (MmHtmlMode)(MM_HTML_FRAGMENT | MM_HTML_COMMONMARK));
+    if (written >= 0) return (HtmlView){maus_html.data, (size_t)written, 0};
+    // -1 also reports a failed arena allocation; stop at the CLI's 64x ratio.
+    if (maus_html.cap > len * 64 + 65536 || !bytes_reserve(&maus_html, maus_html.cap * 2)) return (HtmlView){NULL, 0, 1};
+  }
 }

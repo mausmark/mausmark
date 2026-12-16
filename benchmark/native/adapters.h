@@ -62,4 +62,22 @@ int adapter_mausmark_prepare(size_t largest_input);
 void adapter_mausmark_decommit(void);
 void adapter_mausmark_release(void);
 
+// HTML headline: source to HTML through each parser's own renderer, with
+// CommonMark serialization and raw HTML allowed. The view borrows a buffer the
+// adapter reuses across documents, as a caller that writes each page out would;
+// it stays valid until the next call. A renderer that allocates its own output
+// (cmark) frees the previous document's on the next call, so that cost stays
+// in the timed loop.
+typedef struct {
+  const unsigned char *data;
+  size_t len;
+  int error;
+} HtmlView;
+
+HtmlView adapter_cmark_html(const unsigned char *source, size_t len);
+HtmlView adapter_md4c_html(const unsigned char *source, size_t len);
+HtmlView adapter_mausmark_html(const unsigned char *source, size_t len);
+void adapter_cmark_html_release(void);
+void adapter_md4c_html_release(void);
+
 #endif

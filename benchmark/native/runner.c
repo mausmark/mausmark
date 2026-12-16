@@ -259,34 +259,95 @@ static int correctness(StreamAdapter adapter, Document *markdown, Document *expe
   return 1;
 }
 
-static int native_sample(NativeAdapter adapter, Document *documents, size_t count, double target, const char *implementation) {
-  double seconds = 0;
-  uint64_t checksum = 0, records = 0;
-  size_t payload = 0;
+// Warm-up runs whole passes until at least this much timed work, so the CPU
+// cluster has ramped to its sustained clock and caches and predictors are warm
+// before calibration. One pass of a small corpus takes well under 1 ms.
+#define WARM_SECONDS 0.05
+
+static long calibrated_iterations(double warm_seconds, long warm_passes, double target) {
+  double per_pass = warm_passes > 0 ? warm_seconds / (double)warm_passes : 0;
+  long iterations = per_pass > 0 ? (long)(target / per_pass) + 1 : 1;
+  return iterations < 1 ? 1 : iterations;
+}
+
+typedef struct { double p10, median, p90, sum; } PassStats;
+
+static int compare_seconds(const void *a, const void *b) {
+  double x = *(const double *)a, y = *(const double *)b;
+  return (x > y) - (x < y);
+}
+
+// A process's throughput comes from its median pass, which a one-off
+// interruption inside the process cannot move; the mean stays alongside it.
+// Sorts `passes` in place.
+static PassStats pass_stats(double *passes, long count) {
+  PassStats stats = {0};
+  for (long i = 0; i < count; i++) stats.sum += passes[i];
+  qsort(passes, (size_t)count, sizeof(double), compare_seconds);
+  stats.p10 = passes[(long)((double)(count - 1) * 0.1 + 0.5)];
+  stats.median = passes[(long)((double)(count - 1) * 0.5 + 0.5)];
+  stats.p90 = passes[(long)((double)(count - 1) * 0.9 + 0.5)];
+  return stats;
+}
+
+static void print_throughput(PassStats stats, double bytes, size_t count, long iterations) {
+  printf("\"seconds\":%.9f,\"mibPerSecond\":%.3f,\"meanMiBPerSecond\":%.3f,\"documentsPerSecond\":%.3f,", stats.sum,
+         bytes / 1048576.0 / stats.median, bytes * (double)iterations / 1048576.0 / stats.sum, (double)count / stats.median);
+  printf("\"passSeconds\":{\"p10\":%.9f,\"median\":%.9f,\"p90\":%.9f},", stats.p10, stats.median, stats.p90);
+}
+
+static int native_pass(NativeAdapter adapter, Document *documents, size_t count, double *seconds, uint64_t *checksum,
+                       uint64_t *records, size_t *payload) {
   for (size_t i = 0; i < count; i++) {
     NativeResult result = adapter(documents[i].data, documents[i].len);
     if (result.error) return 0;
-    seconds += result.seconds;
+    *seconds += result.seconds;
+    *checksum ^= result.checksum + UINT64_C(0x9e3779b97f4a7c15) + (*checksum << 6) + (*checksum >> 2);
+    *records += result.records;
+    if (result.payload_bytes > *payload) *payload = result.payload_bytes;
   }
-  long iterations = seconds > 0 ? (long)(target / seconds) + 1 : 1;
-  if (iterations < 1) iterations = 1;
-  seconds = 0;
+  return 1;
+}
+
+static int native_sample(NativeAdapter adapter, Document *documents, size_t count, double target, const char *implementation) {
+  uint64_t checksum = 0, records = 0;
+  size_t payload = 0;
+  double warm = 0;
+  long warm_passes = 0;
+  while (warm_passes == 0 || warm < WARM_SECONDS) {
+    if (!native_pass(adapter, documents, count, &warm, &checksum, &records, &payload)) return 0;
+    warm_passes++;
+  }
+  long iterations = calibrated_iterations(warm, warm_passes, target);
+  double *passes = calloc((size_t)iterations, sizeof(double));
+  if (!passes) return 0;
+  checksum = 0, records = 0, payload = 0;
   for (long iteration = 0; iteration < iterations; iteration++) {
-    for (size_t i = 0; i < count; i++) {
-      NativeResult result = adapter(documents[i].data, documents[i].len);
-      if (result.error) return 0;
-      seconds += result.seconds;
-      checksum ^= result.checksum + UINT64_C(0x9e3779b97f4a7c15) + (checksum << 6) + (checksum >> 2);
-      records += result.records;
-      if (result.payload_bytes > payload) payload = result.payload_bytes;
-    }
+    if (!native_pass(adapter, documents, count, &passes[iteration], &checksum, &records, &payload)) { free(passes); return 0; }
   }
-  double input = 0;
-  for (size_t i = 0; i < count; i++) input += (double)documents[i].len;
-  input *= (double)iterations;
-  printf("{\"implementation\":\"%s\",\"documents\":%zu,\"bytes\":%.0f,\"iterations\":%ld,", implementation, count, input / iterations, iterations);
-  printf("\"seconds\":%.9f,\"mibPerSecond\":%.3f,\"documentsPerSecond\":%.3f,", seconds, input / 1048576.0 / seconds, (double)count * iterations / seconds);
+  PassStats stats = pass_stats(passes, iterations);
+  free(passes);
+  double bytes = 0;
+  for (size_t i = 0; i < count; i++) bytes += (double)documents[i].len;
+  printf("{\"implementation\":\"%s\",\"documents\":%zu,\"bytes\":%.0f,\"iterations\":%ld,", implementation, count, bytes, iterations);
+  print_throughput(stats, bytes, count, iterations);
   printf("\"nativeRecords\":%" PRIu64 ",\"nativeChecksum\":\"%016" PRIx64 "\",\"nativePayloadBytes\":%zu}\n", records / (uint64_t)iterations, checksum, payload);
+  return 1;
+}
+
+typedef HtmlView (*HtmlAdapter)(const unsigned char *, size_t);
+
+// One timer around the whole batch: per-document clock reads would cost about
+// 40 ns each, several percent of a small-document corpus. Each document's HTML
+// is consumed by its length, as a writer would hand it on.
+static int html_pass(HtmlAdapter adapter, Document *documents, size_t count, double *seconds, uint64_t *output_bytes) {
+  double started = now_seconds();
+  for (size_t i = 0; i < count; i++) {
+    HtmlView view = adapter(documents[i].data, documents[i].len);
+    if (view.error) return 0;
+    *output_bytes += view.len;
+  }
+  *seconds += now_seconds() - started;
   return 1;
 }
 
@@ -298,9 +359,10 @@ int main(int argc, char **argv) {
   StreamAdapter stream_adapter = NULL;
   int has_phases = 0;
   StreamDiagnosticAdapter stream_diagnostic = NULL;
-  if (!strcmp(argv[1], "cmark")) { stream_adapter = stream_from_cmark; stream_diagnostic = stream_from_cmark_diagnostic; has_phases = 1; }
-  else if (!strcmp(argv[1], "md4c")) stream_adapter = stream_from_md4c;
-  else if (!strcmp(argv[1], "mausmark")) { stream_adapter = stream_from_mausmark; stream_diagnostic = stream_from_mausmark_diagnostic; has_phases = 1; mausmark_selected = 1; }
+  HtmlAdapter html_adapter = NULL;
+  if (!strcmp(argv[1], "cmark")) { stream_adapter = stream_from_cmark; stream_diagnostic = stream_from_cmark_diagnostic; has_phases = 1; html_adapter = adapter_cmark_html; }
+  else if (!strcmp(argv[1], "md4c")) { stream_adapter = stream_from_md4c; html_adapter = adapter_md4c_html; }
+  else if (!strcmp(argv[1], "mausmark")) { stream_adapter = stream_from_mausmark; stream_diagnostic = stream_from_mausmark_diagnostic; has_phases = 1; mausmark_selected = 1; html_adapter = adapter_mausmark_html; }
   else { fprintf(stderr, "unknown implementation: %s\n", argv[1]); return 2; }
 
   size_t count = 0, bytes = 0, largest = 0;
@@ -320,6 +382,38 @@ int main(int argc, char **argv) {
                          : adapter_cmark_native;
     double target = argc > 4 ? strtod(argv[4], NULL) / 1000.0 : 0.25;
     if (!native_sample(native, documents, count, target, argv[1])) status = 1;
+  } else if (!strcmp(argv[2], "html")) {
+    double target = argc > 4 ? strtod(argv[4], NULL) / 1000.0 : 0.25;
+    uint64_t output_bytes = 0;
+    double warm = 0;
+    long warm_passes = 0;
+    while (!status && (warm_passes == 0 || warm < WARM_SECONDS)) {
+      if (!html_pass(html_adapter, documents, count, &warm, &output_bytes)) status = 1;
+      warm_passes++;
+    }
+    long iterations = calibrated_iterations(warm, warm_passes, target);
+    double *passes = status ? NULL : calloc((size_t)iterations, sizeof(double));
+    if (!status && !passes) status = 1;
+    for (long iteration = 0; !status && iteration < iterations; iteration++) {
+      output_bytes = 0;
+      if (!html_pass(html_adapter, documents, count, &passes[iteration], &output_bytes)) status = 1;
+    }
+    if (!status) {
+      PassStats stats = pass_stats(passes, iterations);
+      printf("{\"implementation\":\"%s\",\"documents\":%zu,\"bytes\":%zu,\"iterations\":%ld,", argv[1], count, bytes, iterations);
+      print_throughput(stats, (double)bytes, count, iterations);
+      printf("\"htmlBytes\":%" PRIu64 "}\n", output_bytes);
+    }
+    free(passes);
+  } else if (!strcmp(argv[2], "html-dump")) {
+    // Length-prefixed records (decimal length, newline, bytes) for the
+    // orchestrator's correctness and agreement checks.
+    for (size_t i = 0; i < count && !status; i++) {
+      HtmlView view = html_adapter(documents[i].data, documents[i].len);
+      if (view.error) { fprintf(stderr, "html failed: %s\n", documents[i].path); status = 1; break; }
+      printf("%zu\n", view.len);
+      fwrite(view.data, 1, view.len, stdout);
+    }
   } else if (!strcmp(argv[2], "dump")) {
     for (size_t i = 0; i < count; i++) {
       StreamResult result = stream_adapter(documents[i].data, documents[i].len);
@@ -356,11 +450,17 @@ int main(int argc, char **argv) {
     long iterations = 0;
     if (has_phases) {
       StreamPhases phases = {0};
-      Cycle warmup = run_cycle(NULL, stream_diagnostic, documents, count, &phases);
-      if (warmup.failed) status = 1;
-      if (!status && warmup.build > 0) {
-        iterations = (long)(target / warmup.build) + 1;
-        if (iterations < 1) iterations = 1;
+      double warm = 0;
+      long warm_passes = 0;
+      while (!status && (warm_passes == 0 || warm < WARM_SECONDS)) {
+        phases = (StreamPhases){0};
+        Cycle warmup = run_cycle(NULL, stream_diagnostic, documents, count, &phases);
+        if (warmup.failed) status = 1;
+        warm += warmup.build;
+        warm_passes++;
+      }
+      if (!status) {
+        iterations = calibrated_iterations(warm, warm_passes, target);
         for (long iteration = 0; iteration < iterations; iteration++) {
           phases = (StreamPhases){0};
           Cycle cycle = run_cycle(NULL, stream_diagnostic, documents, count, &phases);
@@ -383,55 +483,58 @@ int main(int argc, char **argv) {
     }
   } else if (!strcmp(argv[2], "sample")) {
     double target = argc > 4 ? strtod(argv[4], NULL) / 1000.0 : 0.25;
-    long iterations = 1;
-    Cycle warmup = run_cycle(stream_adapter, NULL, documents, count, NULL);
-    if (warmup.failed) status = 1;
-    if (!status && warmup.build > 0) {
-      iterations = (long)(target / warmup.build) + 1;
-      if (iterations < 1) iterations = 1;
-      Cycle sum = {0};
-      for (long iteration = 0; iteration < iterations; iteration++) {
-        Cycle cycle = run_cycle(stream_adapter, NULL, documents, count, NULL);
-        if (cycle.failed) { status = 1; break; }
-        sum.build += cycle.build;
-        sum.cleanup += cycle.cleanup;
-        sum.traversal += cycle.traversal;
-        sum.destruction += cycle.destruction;
-        sum.retained = cycle.retained;
-        sum.capacity = cycle.capacity;
-        sum.blocks = cycle.blocks;
-        if (cycle.peak > sum.peak) sum.peak = cycle.peak;
-        sum.allocations = cycle.allocations;
-        sum.nodes = cycle.nodes;
-        sum.strings = cycle.strings;
-        sum.checksum = cycle.checksum;
-        sum.stream_checksum = cycle.stream_checksum;
-        sum.native_records = cycle.native_records;
-        sum.native_checksum = cycle.native_checksum;
-        sum.native_payload = cycle.native_payload;
-        sum.native_capacity = cycle.native_capacity;
-      }
-      if (!status && mausmark_selected) {
-        double cleanup_started = now_seconds();
-        adapter_mausmark_decommit();
-        sum.cleanup = now_seconds() - cleanup_started;
-      }
-      if (!status) {
-        double input = (double)bytes * (double)iterations;
-        printf("{\"implementation\":\"%s\",\"documents\":%zu,\"bytes\":%zu,\"iterations\":%ld,", argv[1], count, bytes, iterations);
-        printf("\"seconds\":%.9f,\"cleanupSeconds\":%.9f,", sum.build, sum.cleanup);
-        printf("\"traversalSeconds\":%.9f,\"destructionSeconds\":%.9f,", sum.traversal, sum.destruction);
-        printf("\"mibPerSecond\":%.3f,\"documentsPerSecond\":%.3f,", input / 1048576.0 / sum.build, (double)count * iterations / sum.build);
-        printf("\"retainedBytes\":%zu,\"capacityBytes\":%zu,\"peakBytes\":%zu,\"blockBytes\":%zu,\"allocations\":%" PRIu64 ",", sum.retained, sum.capacity, sum.peak, sum.blocks, sum.allocations);
-        printf("\"nodes\":%" PRIu64 ",\"stringBytes\":%" PRIu64 ",\"checksum\":\"%016" PRIx64 "\",", sum.nodes, sum.strings, sum.checksum);
-        printf("\"streamChecksum\":\"%016" PRIx64 "\",\"nativeCapacityBytes\":%zu}\n", sum.stream_checksum, sum.native_capacity);
-      }
+    double warm = 0;
+    long warm_passes = 0;
+    while (!status && (warm_passes == 0 || warm < WARM_SECONDS)) {
+      Cycle warmup = run_cycle(stream_adapter, NULL, documents, count, NULL);
+      if (warmup.failed) status = 1;
+      warm += warmup.build;
+      warm_passes++;
     }
+    long iterations = calibrated_iterations(warm, warm_passes, target);
+    double *passes = status ? NULL : calloc((size_t)iterations, sizeof(double));
+    if (!status && !passes) status = 1;
+    Cycle sum = {0};
+    for (long iteration = 0; !status && iteration < iterations; iteration++) {
+      Cycle cycle = run_cycle(stream_adapter, NULL, documents, count, NULL);
+      if (cycle.failed) { status = 1; break; }
+      passes[iteration] = cycle.build;
+      sum.build += cycle.build;
+      sum.traversal += cycle.traversal;
+      sum.destruction += cycle.destruction;
+      sum.retained = cycle.retained;
+      sum.capacity = cycle.capacity;
+      sum.blocks = cycle.blocks;
+      if (cycle.peak > sum.peak) sum.peak = cycle.peak;
+      sum.allocations = cycle.allocations;
+      sum.nodes = cycle.nodes;
+      sum.strings = cycle.strings;
+      sum.checksum = cycle.checksum;
+      sum.stream_checksum = cycle.stream_checksum;
+      sum.native_capacity = cycle.native_capacity;
+    }
+    if (!status && mausmark_selected) {
+      double cleanup_started = now_seconds();
+      adapter_mausmark_decommit();
+      sum.cleanup = now_seconds() - cleanup_started;
+    }
+    if (!status) {
+      PassStats stats = pass_stats(passes, iterations);
+      printf("{\"implementation\":\"%s\",\"documents\":%zu,\"bytes\":%zu,\"iterations\":%ld,", argv[1], count, bytes, iterations);
+      print_throughput(stats, (double)bytes, count, iterations);
+      printf("\"cleanupSeconds\":%.9f,\"traversalSeconds\":%.9f,\"destructionSeconds\":%.9f,", sum.cleanup, sum.traversal, sum.destruction);
+      printf("\"retainedBytes\":%zu,\"capacityBytes\":%zu,\"peakBytes\":%zu,\"blockBytes\":%zu,\"allocations\":%" PRIu64 ",", sum.retained, sum.capacity, sum.peak, sum.blocks, sum.allocations);
+      printf("\"nodes\":%" PRIu64 ",\"stringBytes\":%" PRIu64 ",\"checksum\":\"%016" PRIx64 "\",", sum.nodes, sum.strings, sum.checksum);
+      printf("\"streamChecksum\":\"%016" PRIx64 "\",\"nativeCapacityBytes\":%zu}\n", sum.stream_checksum, sum.native_capacity);
+    }
+    free(passes);
   } else {
     fprintf(stderr, "unknown mode: %s\n", argv[2]);
     status = 2;
   }
   adapter_mausmark_release();
+  adapter_cmark_html_release();
+  adapter_md4c_html_release();
   free_documents(documents, count);
   return status;
 }

@@ -54,15 +54,56 @@ impl Stream {
 impl Drop for Stream { fn drop(&mut self) { unsafe { stream_free(self) }; } }
 
 include!("arena_stream.rs");
+include!("timing.rs");
 
-fn stream_document(source: &str) -> Result<Stream, String> {
+// One arena per process, sized by the engine's own heuristic for the largest
+// document and reset between documents: the same reused-capacity policy as
+// Mausmark's arena, and the reuse both allocators document. A fresh
+// Allocator::new() per document would instead pay bumpalo's chunk growth on
+// every parse, which neither engine recommends.
+fn arena_for(docs: &[String]) -> Allocator {
+    Allocator::with_capacity(Allocator::capacity_for_source_len(docs.iter().map(String::len).max().unwrap_or(0)))
+}
+fn stream_document(arena: &mut Allocator, source: &str) -> Result<Stream, String> {
     let mut stream = Stream::new(source.len())?;
-    let arena = Allocator::new();
-    let doc = Parser::with_options(&arena, source, options()).parse().map_err(|e| e.to_string())?;
-    ck(unsafe { stream_open(&mut stream, 1) })?;
-    emit_nodes(&mut stream, &doc.children, false)?;
-    ck(unsafe { stream_close(&mut stream) })?;
-    // Arena destruction is included in the headline, as with cmark/Comrak.
+    {
+        let doc = Parser::with_options(arena, source, options()).parse().map_err(|e| e.to_string())?;
+        ck(unsafe { stream_open(&mut stream, 1) })?;
+        emit_nodes(&mut stream, &doc.children, false)?;
+        ck(unsafe { stream_close(&mut stream) })?;
+    }
+    // The reset is the arena's teardown and stays inside the headline.
+    arena.reset();
+    Ok(stream)
+}
+// Source to HTML through the engine's own renderer, reused across documents so
+// its output buffer stays warm; the arena reset stays inside the timing.
+fn html_document<'r>(arena: &mut Allocator, renderer: &'r mut HtmlRenderer, source: &str) -> Result<&'r str, String> {
+    let html = {
+        let doc = Parser::with_options(arena, source, options()).parse().map_err(|e| e.to_string())?;
+        render_html(renderer, &doc)
+    };
+    arena.reset();
+    Ok(html)
+}
+// The same producer with phase timers, for the separate `components` pass, like
+// the C runner's diagnostic producers: parse into the engine's AST, convert it
+// to stream records, and reset the arena. Stream allocation is in neither phase.
+fn stream_document_split(arena: &mut Allocator, source: &str, phases: &mut [f64; 3]) -> Result<Stream, String> {
+    let mut stream = Stream::new(source.len())?;
+    {
+        let started = Instant::now();
+        let doc = Parser::with_options(arena, source, options()).parse().map_err(|e| e.to_string())?;
+        let parsed = Instant::now();
+        phases[0] += (parsed - started).as_secs_f64();
+        ck(unsafe { stream_open(&mut stream, 1) })?;
+        emit_nodes(&mut stream, &doc.children, false)?;
+        ck(unsafe { stream_close(&mut stream) })?;
+        phases[1] += parsed.elapsed().as_secs_f64();
+    }
+    let started = Instant::now();
+    arena.reset();
+    phases[2] += started.elapsed().as_secs_f64();
     Ok(stream)
 }
 fn mix(hash: u64, value: u64) -> u64 {
@@ -77,10 +118,10 @@ struct Cycle {
     build: f64, traversal: f64, destruction: f64,
     retained: usize, capacity: usize, records: u64, checksum: u64, stream_checksum: u64,
 }
-fn cycle(docs: &[String]) -> Result<Cycle, String> {
+fn cycle(arena: &mut Allocator, docs: &[String]) -> Result<Cycle, String> {
     let mut result = Cycle::default();
     let start = Instant::now();
-    let streams: Vec<_> = docs.iter().map(|s| stream_document(s)).collect::<Result<_, _>>()?;
+    let streams: Vec<_> = docs.iter().map(|s| stream_document(arena, s)).collect::<Result<_, _>>()?;
     result.build = start.elapsed().as_secs_f64();
     let start = Instant::now();
     for stream in &streams {
@@ -101,18 +142,21 @@ fn cycle(docs: &[String]) -> Result<Cycle, String> {
     result.destruction = start.elapsed().as_secs_f64();
     Ok(result)
 }
-fn native_once(docs: &[String]) -> Result<(f64, u64, u64), String> {
+fn native_once(arena: &mut Allocator, docs: &[String]) -> Result<(f64, u64, u64), String> {
     let (mut seconds, mut count, mut checksum) = (0.0, 0, 0);
     for source in docs {
         let opts = options();
-        let start = Instant::now();
-        let arena = Allocator::new();
-        let doc = Parser::with_options(&arena, source, opts).parse().map_err(|e| e.to_string())?;
-        seconds += start.elapsed().as_secs_f64();
-        // Observe the retained AST outside timing without rendering or adapting.
-        std::hint::black_box(&doc);
-        count += doc.children.len() as u64;
-        checksum = mix(checksum, doc.children.len() as u64);
+        {
+            let start = Instant::now();
+            let doc = Parser::with_options(arena, source, opts).parse().map_err(|e| e.to_string())?;
+            seconds += start.elapsed().as_secs_f64();
+            // Observe the retained AST outside timing without rendering or adapting.
+            std::hint::black_box(&doc);
+            count += doc.children.len() as u64;
+            checksum = mix(checksum, doc.children.len() as u64);
+        }
+        // Like Mausmark's native row, the arena's reset stays outside the timer.
+        arena.reset();
     }
     Ok((seconds, count, checksum))
 }
@@ -122,13 +166,15 @@ fn main() -> Result<(), String> {
     if docs.is_empty() { return Err("empty corpus".into()); }
     let total: usize = docs.iter().map(String::len).sum();
     let target = args.get(3).and_then(|s| s.parse::<f64>().ok()).unwrap_or(250.0) / 1000.0;
+    let mut arena = arena_for(&docs);
+    let arena = &mut arena;
     match args[1].as_str() {
         "correctness" => {
             let expected = load(args.get(3).ok_or("expected HTML list")?)?;
             if docs.len() != expected.len() { return Err("correctness lists differ".into()); }
             let (mut html_misses, mut invalid, mut stream_misses) = (Vec::new(), 0, Vec::new());
             for (i, (source, expected)) in docs.iter().zip(&expected).enumerate() {
-                let stream = match stream_document(source) { Ok(s) => s, Err(e) => {
+                let stream = match stream_document(arena, source) { Ok(s) => s, Err(e) => {
                     eprintln!("example {}: {e}", i + 1); invalid += 1; continue;
                 }};
                 let html = match stream.html() { Ok(h) => h, Err(_) => { invalid += 1; continue; }};
@@ -146,37 +192,74 @@ fn main() -> Result<(), String> {
         }
         "check" => {
             for source in &docs {
-                let stream = stream_document(source)?;
+                let stream = stream_document(arena, source)?;
                 stream.html()?;
-                if stream.bytes() != stream_document(source)?.bytes() { return Err("nondeterministic stream".into()); }
+                if stream.bytes() != stream_document(arena, source)?.bytes() { return Err("nondeterministic stream".into()); }
             }
             println!("{{\"implementation\":\"{NAME}\",\"documents\":{},\"bytes\":{total},\"ok\":true}}", docs.len());
         }
         "sample" => {
-            let warm = cycle(&docs)?;
-            let iterations = (target / warm.build).floor() as usize + 1;
-            let (mut build, mut traversal, mut destruction) = (0.0, 0.0, 0.0);
-            let mut last = warm;
-            for _ in 0..iterations {
-                last = cycle(&docs)?;
-                build += last.build; traversal += last.traversal; destruction += last.destruction;
-            }
-            println!("{{\"implementation\":\"{NAME}\",\"documents\":{},\"bytes\":{total},\"iterations\":{iterations},\"seconds\":{build:.9},\"traversalSeconds\":{traversal:.9},\"destructionSeconds\":{destruction:.9},\"mibPerSecond\":{:.3},\"documentsPerSecond\":{:.3},\"retainedBytes\":{},\"capacityBytes\":{},\"allocations\":{},\"nodes\":{},\"checksum\":\"{:016x}\",\"streamChecksum\":\"{:016x}\"}}",
-                docs.len(), total as f64 * iterations as f64 / 1048576.0 / build,
-                docs.len() as f64 * iterations as f64 / build, last.retained, last.capacity, docs.len(), last.records, last.checksum, last.stream_checksum);
+            let (mut traversal, mut destruction) = (0.0, 0.0);
+            let mut last = None;
+            let passes = timed_passes(target, |timed| {
+                let c = cycle(arena, &docs)?;
+                let build = c.build;
+                if timed { traversal += c.traversal; destruction += c.destruction; last = Some(c); }
+                Ok(build)
+            })?;
+            let last = last.ok_or("no timed pass")?;
+            println!("{{\"implementation\":\"{NAME}\",\"documents\":{},\"bytes\":{total},\"iterations\":{},{},\"traversalSeconds\":{traversal:.9},\"destructionSeconds\":{destruction:.9},\"retainedBytes\":{},\"capacityBytes\":{},\"allocations\":{},\"nodes\":{},\"checksum\":\"{:016x}\",\"streamChecksum\":\"{:016x}\"}}",
+                docs.len(), passes.iterations, throughput_json(&passes, total, docs.len()),
+                last.retained, last.capacity, docs.len(), last.records, last.checksum, last.stream_checksum);
+        }
+        "components" => {
+            let (mut phases, mut instrumented) = ([0.0; 3], 0.0);
+            let passes = timed_passes(target, |timed| {
+                let mut pass = [0.0; 3];
+                let start = Instant::now();
+                let streams: Vec<_> = docs.iter().map(|s| stream_document_split(arena, s, &mut pass)).collect::<Result<_, _>>()?;
+                let build = start.elapsed().as_secs_f64();
+                drop(streams);
+                if timed {
+                    for (sum, value) in phases.iter_mut().zip(pass) { *sum += value; }
+                    instrumented += build;
+                }
+                Ok(build)
+            })?;
+            println!("{{\"implementation\":\"{NAME}\",\"iterations\":{},\"instrumentedSeconds\":{instrumented:.9},\"nativeSeconds\":{:.9},\"conversionSeconds\":{:.9},\"nativeRecords\":0,\"nativeChecksum\":\"0\",\"nativePayloadBytes\":0,\"teardownSeconds\":{:.9}}}",
+                passes.iterations, phases[0], phases[1], phases[2]);
         }
         "native" => {
-            let warm = native_once(&docs)?;
-            let iterations = (target / warm.0).floor() as usize + 1;
-            let (mut seconds, mut records, mut checksum) = (0.0, 0, 0);
-            for _ in 0..iterations {
-                let s = native_once(&docs)?;
-                seconds += s.0; records = s.1; checksum = mix(checksum, s.2);
-            }
-            println!("{{\"implementation\":\"{NAME}\",\"documents\":{},\"bytes\":{total},\"iterations\":{iterations},\"seconds\":{seconds:.9},\"mibPerSecond\":{:.3},\"nativeRecords\":{records},\"nativeChecksum\":\"{checksum:016x}\",\"nativePayloadBytes\":0}}",
-                docs.len(), total as f64 * iterations as f64 / 1048576.0 / seconds);
+            let (mut records, mut checksum) = (0, 0);
+            let passes = timed_passes(target, |timed| {
+                let s = native_once(arena, &docs)?;
+                if timed { records = s.1; checksum = mix(checksum, s.2); }
+                Ok(s.0)
+            })?;
+            println!("{{\"implementation\":\"{NAME}\",\"documents\":{},\"bytes\":{total},\"iterations\":{},{},\"nativeRecords\":{records},\"nativeChecksum\":\"{checksum:016x}\",\"nativePayloadBytes\":0}}",
+                docs.len(), passes.iterations, throughput_json(&passes, total, docs.len()));
         }
-        _ => return Err("expected check, correctness, sample, or native".into()),
+        "html" => {
+            let mut renderer = html_renderer();
+            let mut html_bytes = 0;
+            let passes = timed_passes(target, |_| {
+                // One timer per batch, like every runner's HTML mode.
+                let start = Instant::now();
+                let mut bytes = 0;
+                for source in &docs { bytes += html_document(arena, &mut renderer, source)?.len(); }
+                let seconds = start.elapsed().as_secs_f64();
+                html_bytes = bytes;
+                Ok(seconds)
+            })?;
+            println!("{{\"implementation\":\"{NAME}\",\"documents\":{},\"bytes\":{total},\"iterations\":{},{},\"htmlBytes\":{html_bytes}}}",
+                docs.len(), passes.iterations, throughput_json(&passes, total, docs.len()));
+        }
+        "html-dump" => {
+            let mut renderer = html_renderer();
+            let mut out = std::io::stdout().lock();
+            for source in &docs { write_html_record(&mut out, html_document(arena, &mut renderer, source)?)?; }
+        }
+        _ => return Err("expected check, correctness, sample, native, html, or html-dump".into()),
     }
     Ok(())
 }
@@ -185,8 +268,12 @@ fn main() -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn doc(source: &str) -> Stream {
+        stream_document(&mut Allocator::new(), source).unwrap()
+    }
+
     fn html(source: &str) -> String {
-        String::from_utf8(stream_document(source).unwrap().html().unwrap()).unwrap()
+        String::from_utf8(doc(source).html().unwrap()).unwrap()
     }
 
     #[test]
@@ -198,7 +285,7 @@ mod tests {
 
     #[test]
     fn titles_preserve_absent_versus_empty() {
-        assert_ne!(stream_document("[x](url)").unwrap().bytes(), stream_document("[x](url \"\")").unwrap().bytes());
+        assert_ne!(doc("[x](url)").bytes(), doc("[x](url \"\")").bytes());
         assert_eq!(html("[x](url \"\")"), "<p><a href=\"url\" title=\"\">x</a></p>\n");
     }
 
@@ -212,7 +299,7 @@ mod tests {
             "[reference][r] ![image](img \"title\") <a@example.com>\n\n[r]: /url \"title\"\n",
             "<div>\nraw\n</div>\n\n<span\nclass=\"x\">inline</span>\n",
         ] {
-            let stream = stream_document(source).unwrap();
+            let stream = doc(source);
             let reference = unsafe { stream_from_cmark(source.as_ptr(), source.len()) };
             assert_eq!(reference.error, 0);
             assert_eq!(stream.bytes(), reference.stream.bytes(), "{source}");
@@ -222,7 +309,7 @@ mod tests {
     #[test]
     fn list_delimiter_gap_is_reported_not_reparsed() {
         let source = "3) item\n";
-        let stream = stream_document(source).unwrap();
+        let stream = doc(source);
         let reference = unsafe { stream_from_cmark(source.as_ptr(), source.len()) };
         assert_eq!(reference.error, 0);
         assert_ne!(stream.bytes(), reference.stream.bytes());
@@ -234,7 +321,7 @@ mod tests {
         assert_eq!(html("![*a* **b** `c`](img)"), "<p><img src=\"img\" alt=\"a b c\" /></p>\n");
         if NAME == "ferromark" {
             let source = "![*a* **b** `c`](img)";
-            let stream = stream_document(source).unwrap();
+            let stream = doc(source);
             let reference = unsafe { stream_from_cmark(source.as_ptr(), source.len()) };
             assert_eq!(stream.bytes(), reference.stream.bytes());
         }

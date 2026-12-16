@@ -1,9 +1,11 @@
 use comrak::nodes::{AstNode, ListDelimType, ListType, NodeValue};
-use comrak::{parse_document, Arena, Options};
+use comrak::{format_html, parse_document, Arena, Options};
 use std::ffi::{c_int, c_uchar, c_uint};
 use std::fs;
 use std::ptr;
 use std::time::Instant;
+
+include!("../../timing.rs");
 
 #[repr(C)]
 struct Stream {
@@ -221,20 +223,48 @@ fn native_once(documents: &[Document]) -> (f64, u64, u64) {
     (seconds, records, checksum)
 }
 
-fn native_sample(documents: &[Document], total: usize, target: f64) {
-    let warmup = native_once(documents);
-    let iterations = ((target / warmup.0).floor() as usize + 1).max(1);
-    let (mut seconds, mut records, mut checksum) = (0.0, 0, 0);
-    for _ in 0..iterations {
+// Comrak's own HTML formatter with raw HTML allowed (`render.unsafe`), into one
+// String reused across documents. Comrak's typed arena cannot be reset, so each
+// document gets a fresh one, as markdown_to_html does.
+fn html_options() -> Options<'static> {
+    let mut options = Options::default();
+    options.render.r#unsafe = true;
+    options
+}
+
+fn html_document<'o>(out: &'o mut String, options: &Options, source: &str) -> Result<&'o str, String> {
+    out.clear();
+    let arena = Arena::new();
+    let root = parse_document(&arena, source, options);
+    format_html(root, options, out).map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+fn html_sample(documents: &[Document], total: usize, target: f64) -> Result<(), String> {
+    let (options, mut out, mut html_bytes) = (html_options(), String::new(), 0);
+    let passes = timed_passes(target, |_| {
+        let started = Instant::now();
+        let mut bytes = 0;
+        for document in documents { bytes += html_document(&mut out, &options, &document.text)?.len(); }
+        let seconds = started.elapsed().as_secs_f64();
+        html_bytes = bytes;
+        Ok(seconds)
+    })?;
+    println!("{{\"implementation\":\"comrak\",\"documents\":{},\"bytes\":{},\"iterations\":{},{},\"htmlBytes\":{}}}",
+        documents.len(), total, passes.iterations, throughput_json(&passes, total, documents.len()), html_bytes);
+    Ok(())
+}
+
+fn native_sample(documents: &[Document], total: usize, target: f64) -> Result<(), String> {
+    let (mut records, mut checksum) = (0, 0);
+    let passes = timed_passes(target, |timed| {
         let sample = native_once(documents);
-        seconds += sample.0;
-        records = sample.1;
-        checksum = mix(checksum, sample.2);
-    }
-    let input = total as f64 * iterations as f64;
-    println!("{{\"implementation\":\"comrak\",\"documents\":{},\"bytes\":{},\"iterations\":{},\"seconds\":{:.9},\"mibPerSecond\":{:.3},\"documentsPerSecond\":{:.3},\"nativeRecords\":{},\"nativeChecksum\":\"{:016x}\",\"nativePayloadBytes\":0}}",
-        documents.len(), total, iterations, seconds, input / 1048576.0 / seconds,
-        documents.len() as f64 * iterations as f64 / seconds, records, checksum);
+        if timed { records = sample.1; checksum = mix(checksum, sample.2); }
+        Ok(sample.0)
+    })?;
+    println!("{{\"implementation\":\"comrak\",\"documents\":{},\"bytes\":{},\"iterations\":{},{},\"nativeRecords\":{},\"nativeChecksum\":\"{:016x}\",\"nativePayloadBytes\":0}}",
+        documents.len(), total, passes.iterations, throughput_json(&passes, total, documents.len()), records, checksum);
+    Ok(())
 }
 
 fn stream_correctness(markdown: &[Document], expected: &[Document]) -> Result<(Vec<usize>, usize, Vec<usize>), String> {
@@ -320,9 +350,18 @@ fn main() -> Result<(), String> {
     let (documents, total) = load_documents(&args[2])?;
     if documents.is_empty() { return Err("empty corpus list".into()); }
     match args[1].as_str() {
+        "html" => {
+            let target = args.get(3).and_then(|value| value.parse::<f64>().ok()).unwrap_or(250.0) / 1000.0;
+            html_sample(&documents, total, target)?;
+        }
+        "html-dump" => {
+            let (options, mut buffer) = (html_options(), String::new());
+            let mut out = std::io::stdout().lock();
+            for document in &documents { write_html_record(&mut out, html_document(&mut buffer, &options, &document.text)?)?; }
+        }
         "native" => {
             let target = args.get(3).and_then(|value| value.parse::<f64>().ok()).unwrap_or(250.0) / 1000.0;
-            native_sample(&documents, total, target);
+            native_sample(&documents, total, target)?;
         }
         "correctness" => {
             let (expected, _) = load_documents(args.get(3).ok_or("missing expected-files.txt")?)?;
@@ -348,27 +387,26 @@ fn main() -> Result<(), String> {
         }
         "sample" => {
             let target = args.get(3).and_then(|value| value.parse::<f64>().ok()).unwrap_or(250.0) / 1000.0;
-            let warmup = run_cycle(&documents)?;
-            let iterations = ((target / warmup.build).floor() as usize + 1).max(1);
             let mut sum = Cycle::default();
-            for _ in 0..iterations {
+            let passes = timed_passes(target, |timed| {
                 let cycle = run_cycle(&documents)?;
-                sum.build += cycle.build;
-                sum.traversal += cycle.traversal;
-                sum.destruction += cycle.destruction;
-                sum.retained = cycle.retained;
-                sum.capacity = cycle.capacity;
-                sum.allocations = cycle.allocations;
-                sum.records = cycle.records;
-                sum.checksum = cycle.checksum;
-                sum.stream_checksum = cycle.stream_checksum;
-            }
-            let input = total as f64 * iterations as f64;
-            println!("{{\"implementation\":\"comrak\",\"documents\":{},\"bytes\":{},\"iterations\":{},\"seconds\":{:.9},\"cleanupSeconds\":0,\"traversalSeconds\":{:.9},\"destructionSeconds\":{:.9},\"mibPerSecond\":{:.3},\"documentsPerSecond\":{:.3},\"retainedBytes\":{},\"capacityBytes\":{},\"peakBytes\":{},\"blockBytes\":{},\"allocations\":{},\"nodes\":{},\"stringBytes\":{},\"checksum\":\"{:016x}\",\"streamChecksum\":\"{:016x}\",\"nativeCapacityBytes\":0}}",
-                documents.len(), total, iterations, sum.build, sum.traversal, sum.destruction,
-                input / 1048576.0 / sum.build, documents.len() as f64 * iterations as f64 / sum.build,
-                sum.retained, sum.capacity, sum.capacity, sum.capacity, sum.allocations,
-                sum.records, sum.retained, sum.checksum, sum.stream_checksum);
+                let build = cycle.build;
+                if timed {
+                    sum.traversal += cycle.traversal;
+                    sum.destruction += cycle.destruction;
+                    sum.retained = cycle.retained;
+                    sum.capacity = cycle.capacity;
+                    sum.allocations = cycle.allocations;
+                    sum.records = cycle.records;
+                    sum.checksum = cycle.checksum;
+                    sum.stream_checksum = cycle.stream_checksum;
+                }
+                Ok(build)
+            })?;
+            println!("{{\"implementation\":\"comrak\",\"documents\":{},\"bytes\":{},\"iterations\":{},{},\"cleanupSeconds\":0,\"traversalSeconds\":{:.9},\"destructionSeconds\":{:.9},\"retainedBytes\":{},\"capacityBytes\":{},\"peakBytes\":{},\"blockBytes\":{},\"allocations\":{},\"nodes\":{},\"stringBytes\":{},\"checksum\":\"{:016x}\",\"streamChecksum\":\"{:016x}\",\"nativeCapacityBytes\":0}}",
+                documents.len(), total, passes.iterations, throughput_json(&passes, total, documents.len()),
+                sum.traversal, sum.destruction, sum.retained, sum.capacity, sum.capacity, sum.capacity,
+                sum.allocations, sum.records, sum.retained, sum.checksum, sum.stream_checksum);
         }
         _ => return Err("unknown mode".into()),
     }
