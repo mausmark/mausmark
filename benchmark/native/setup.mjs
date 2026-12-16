@@ -126,6 +126,8 @@ async function prepareCorpus(name, item, source, subdir) {
   const out = join(cache, "corpora", name);
   await mkdir(out, { recursive: true });
   await writeFile(join(out, "files.txt"), selected.paths.map((path) => `${join(source, path)}\n`).join(""));
+  await writeFile(join(out, "manifest.txt"), selected.text);
+  if (!item.buckets) return;
   const buckets = { small: [], medium: [], large: [] };
   for (const path of selected.paths) {
     const size = (await stat(join(source, path))).size;
@@ -135,7 +137,6 @@ async function prepareCorpus(name, item, source, subdir) {
     assertEqual(`${name} ${bucket} bucket files`, paths.length, item.buckets[bucket]);
     await writeFile(join(out, `${bucket}-files.txt`), paths.map((path) => `${path}\n`).join(""));
   }
-  await writeFile(join(out, "manifest.txt"), selected.text);
 }
 
 async function prepareProgit(item, source) {

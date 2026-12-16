@@ -34,7 +34,6 @@ typedef struct {
   uint64_t native_records;
   uint64_t native_checksum;
   size_t native_payload;
-  size_t native_capacity;
   double teardown;
   int failed;
 } Cycle;
@@ -133,7 +132,6 @@ static Cycle run_cycle(StreamAdapter adapter, StreamDiagnosticAdapter diagnostic
     cycle.native_records = phases->native_records;
     cycle.native_checksum = phases->native_checksum;
     cycle.native_payload = phases->native_payload_bytes;
-    cycle.native_capacity = phases->native_capacity_bytes;
     cycle.teardown = phases->teardown_seconds;
   }
   for (size_t i = 0; i < count; i++) {
@@ -145,10 +143,8 @@ static Cycle run_cycle(StreamAdapter adapter, StreamDiagnosticAdapter diagnostic
   cycle.blocks = cycle.capacity;
   cycle.peak = cycle.capacity;
 
-  // Traversal: stepping the records through the iterator, which is what a
-  // consumer of this format actually pays. No HTML anywhere near the timed
-  // loop -- rendering was the tree era's correctness proof, it costs more than
-  // the build does, and the correctness mode already does it once.
+  // Measure record traversal separately. Only correctness mode renders
+  // these streams to compare with expected HTML.
   started = now_seconds();
   if (!cycle.failed) {
     for (size_t i = 0; i < count; i++) {
@@ -374,9 +370,18 @@ int main(int argc, char **argv) {
   }
 
   int status = 0;
+#ifdef MM_BENCH_ARENA
+  if (!mausmark_selected || strcmp(argv[2], "memory")) return 2;
+  StreamPhases phases = {0};
+  Cycle memory = run_cycle(NULL, stream_diagnostic, documents, count, &phases);
+  if (memory.failed) return 1;
+  printf("{\"nativeCapacityBytes\":%zu,\"nativePeakBytes\":%zu,\"streamChecksum\":\"%016" PRIx64 "\"}\n",
+         phases.native_capacity_bytes, mausmark_peak_bytes, memory.stream_checksum);
+  adapter_mausmark_release();
+  free_documents(documents, count);
+  return 0;
+#endif
   if (!strcmp(argv[2], "native")) {
-    // cmark is the deliberate exception here: its native representation is a
-    // cmark tree, so this row is the only place one is still built.
     NativeAdapter native = mausmark_selected ? adapter_mausmark_native
                          : !strcmp(argv[1], "md4c") ? adapter_md4c_native
                          : adapter_cmark_native;
@@ -511,7 +516,6 @@ int main(int argc, char **argv) {
       sum.strings = cycle.strings;
       sum.checksum = cycle.checksum;
       sum.stream_checksum = cycle.stream_checksum;
-      sum.native_capacity = cycle.native_capacity;
     }
     if (!status && mausmark_selected) {
       double cleanup_started = now_seconds();
@@ -525,7 +529,7 @@ int main(int argc, char **argv) {
       printf("\"cleanupSeconds\":%.9f,\"traversalSeconds\":%.9f,\"destructionSeconds\":%.9f,", sum.cleanup, sum.traversal, sum.destruction);
       printf("\"retainedBytes\":%zu,\"capacityBytes\":%zu,\"peakBytes\":%zu,\"blockBytes\":%zu,\"allocations\":%" PRIu64 ",", sum.retained, sum.capacity, sum.peak, sum.blocks, sum.allocations);
       printf("\"nodes\":%" PRIu64 ",\"stringBytes\":%" PRIu64 ",\"checksum\":\"%016" PRIx64 "\",", sum.nodes, sum.strings, sum.checksum);
-      printf("\"streamChecksum\":\"%016" PRIx64 "\",\"nativeCapacityBytes\":%zu}\n", sum.stream_checksum, sum.native_capacity);
+      printf("\"streamChecksum\":\"%016" PRIx64 "\"}\n", sum.stream_checksum);
     }
     free(passes);
   } else {

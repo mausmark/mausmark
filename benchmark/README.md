@@ -282,9 +282,9 @@ parser’s native timing when its stream conversion loses. Each
 implementation is compared with the Mausmark process of the same round,
 and the report shows the median per-round ratio with a distribution-free
 interval: with nine rounds, the second-smallest and second-largest
-ratios, covering the true median with 96% confidence. Differences below
-the recorded 8.5% code-layout sensitivity band, or whose interval
-crosses zero, are labeled inconclusive.
+ratios, with nominal coverage of 96% for independent rounds. This
+interval describes variation across rounds of the same builds. It does
+not measure the effect of a code change across builds.
 
 **Context: source to HTML through each parser’s own renderer.** HTML is
 one consumer among many, and rendering is left to the consumer; this
@@ -320,11 +320,14 @@ batch.
 Renderers serialize differently (a newline after `<li>`, `&#39;` or `'`,
 `<br>` or `<br />`), so HTML is compared after normalization in the
 spirit of the CommonMark spec’s `normalize.py`
-(`native/html-normalize.mjs`): character references decoded and
-re-escaped one way, tag names lowercased, attributes sorted, void tags
-spelled alike, whitespace collapsed outside `<pre>` and dropped next to
-block tags, heading `id` attributes ignored. URLs are compared as
-written. Before timing, `check` and `run` compare every implementation’s
+(`native/html-normalize.mjs`): semicolon-terminated character references
+decoded using the checked-in WHATWG table for names, tag names lowercased,
+attributes sorted, void tags spelled alike and heading `id` attributes
+ignored. Compared with the reference normalizer, we preserve whitespace
+inside inline `<code>` as well as `<pre>`. Only HTML whitespace collapses
+in prose or disappears next to block tags; non-breaking spaces survive.
+URLs keep their original percent encoding and trailing slashes.
+Before timing, `check` and `run` compare every implementation’s
 HTML for the 652 CommonMark examples against the spec and pin the misses
 in `benchmark/manifest.json` (`commonmark-html`), and report per corpus
 document whether each HTML is equivalent, and byte-identical, to
@@ -389,8 +392,8 @@ The same run’s HTML context: Mausmark 657.9 MiB/s on curl and 438.5 on
 tldr; Ferromark −4.1% and +5.6%, Ox Content −11.6% and −1.3%,
 pulldown-cmark, MD4C, and cmark 44–78% behind.
 
-December 5, 2026, Apple M3 Pro: median source-to-stream throughput, the
-former headline, with all seven implementations enabled (MiB/s, complete
+December 5, 2026, Apple M3 Pro: median source-to-stream throughput
+with all seven implementations enabled (MiB/s, complete
 workloads). These figures predate the December 16 harness changes
 (hosted flags for the other C parsers, reused arenas for Ox Content and
 Ferromark, newer Ox Content and Comrak), which raised those rows by
@@ -405,9 +408,6 @@ Ferromark, newer Ox Content and Comrak), which raised those rows by
 | Bible                     |    962.4 |     693.6 |                   Yes                    |
 | Moby-Dick                 |  5,076.2 |   3,203.5 |                   Yes                    |
 | Moby-Dick, line-wrapped   |  2,143.6 |   1,413.8 |                   Yes                    |
-
-The Mausmark–Ferromark gaps on Pro Git (1.6% bulk, 0.4% English) are
-inside the 8.5% sensitivity band.
 
 ## Requirements
 
@@ -428,6 +428,14 @@ corresponding tools and the default `.benchmark-cache/` location.
     # Include the slower reference contender as well:
     ./benchmark/bench.sh check --all
     ./benchmark/bench.sh run --all
+
+`run` prints one table per requested corpus. Stream and HTML rates are
+median MiB/s. Each `vs MM` column shows the median percentage difference
+from Mausmark across paired rounds. Positive values mean higher throughput.
+`Stream diff` flags a byte mismatch with cmark, while `HTML diff` counts
+documents that differ after normalization. Progress goes to stderr.
+The full text report (including size buckets, intervals and component
+timings) and raw JSON are saved under `benchmark/results/`.
 
 The default lineup is Mausmark, cmark, MD4C, pulldown-cmark, Ox Content,
 and Ferromark. Comrak remains available with `--all`, but is no longer
@@ -478,9 +486,11 @@ is optional:
     ./benchmark/bench.sh run --corpus=progit-bulk
     ./benchmark/bench.sh run --corpus=progit-english
 
-Use `--corpus=curl` or `--corpus=tldr` to run one public workload. A run
-includes the complete workload and every non-empty size bucket: small is
-at most 4 KiB, medium is 4-32 KiB, and large is over 32 KiB.
+Use `--corpus=curl` or `--corpus=tldr` to run one public workload.
+curl runs in full and by size: small is at most 4 KiB, medium is over
+4 KiB through 32 KiB, and large is over 32 KiB. tldr runs once as a
+dense, short-document workload. All 5,519 pages fit in the small bucket,
+so `--corpus=tldr-small` is an alias for `--corpus=tldr`.
 
 Readable and JSON reports are written under ignored
 `benchmark/results/`. JSON contains every raw sample, environment and
@@ -584,12 +594,11 @@ Enter/exit is what `cmark_iter`, MD4C’s callbacks and pulldown’s events
 all hand over natively; a skip field would mirror Mausmark’s packed
 layout and hand it the encoding.
 
-Every implementation reserves by the same formula from input length
-(`stream_reserve_for`: four times input plus a small floor), so no
-producer pays growth reallocation and none is sized by what its own
-representation happens to know early. Overflow past the reservation is
-recorded, not hidden: the buffer is still correct, just no longer
-preallocated.
+Every implementation allocates one stream buffer per document during
+the timed build. `stream_reserve_for` starts it at `4 * input_bytes + 256`
+bytes regardless of the parser’s representation. If a record will not
+fit, the writer doubles capacity as needed. The batch retains all
+streams until traversal and checksum calculation finish.
 
 Text is written through `stream_text_append`, which grows the trailing
 text record when nothing has been written after it. A producer handing
@@ -727,14 +736,12 @@ twice what it cost Ferromark (4.3% against 2.6%), because Mausmark’s
 throughput follows the clock more closely, and starting a process
 after 0.3 s of idle cost 13–19%.
 
-The stream interval contains construction and nothing else: no
-per-document phase timer, no structural validation of a parser’s native
-output, and no event or node checksum. Those cost real time and are not
-part of reaching the common tree. Component splits come from a separate
-instrumented pass over the same batch, and the report states what that
-pass costs over the stream timing, so the instrumentation is visible
-instead of being charged to whichever implementation happens to expose a
-component boundary.
+The stream timer covers parsing, allocation, conversion and per-document
+teardown, including freeing cmark’s tree and resetting the Ox Content
+and Ferromark arenas. Traversal, checksums and freeing the retained
+streams happen after the timer stops. Phase timers and Mausmark’s AST
+validation run in a separate instrumented process. The detailed report
+compares its batch time with the uninstrumented build.
 
 Known asymmetries:
 
@@ -750,20 +757,18 @@ Known asymmetries:
     stops `strlen` folding and small `memcmp` inlining. Only Mausmark’s
     translation unit uses it, as its own build does. Applied to cmark
     and MD4C it cost them 2–7%.
--   Native diagnostics time each document separately, about 40 ns of
+-   Native AST diagnostics and MD4C callbacks time each document separately, about 40 ns of
     clock reads per document in both C and Rust: roughly 5% of a tldr
-    pass for the fastest engines and 2% on curl. The event floors time
-    the whole batch and do not pay it. Event floors consume each event’s
+    pass for the fastest engines and 2% on curl. Pulldown-cmark times
+    the whole event batch. Both event diagnostics consume each event’s
     kind and length, not its bytes; hashing every text byte inside the
-    timer had cost MD4C and pulldown-cmark 23–37%. The HTML headline
-    times whole batches and pays none of this.
+    timer had cost MD4C and pulldown-cmark 23–37%. The HTML comparison
+    uses one timer per batch for every parser.
 
-The stream timer ends after every stream in the batch is complete and
-parser-specific objects and conversion scratch are released. Traversal,
-cmark rendering, tree destruction, and OS memory reclamation are
-separate lifecycle timers. Mausmark pre-grows one virtual arena to
+Mausmark reserves one virtual arena of
 `max(64 MiB, largest_input * 128 + 64 KiB)` and reuses it between
-documents. The next parse logically resets the arena in constant time,
+documents and iterations, along with the adapter’s conversion buffers.
+The next parse logically resets the arena in constant time,
 just as `free` can return memory to a process allocator without
 returning its pages to the OS.
 
@@ -771,8 +776,26 @@ One full-arena decommit is measured at the end of each isolated sample,
 after all calibrated timed batches, and stays outside the stream timing.
 It does not evict the arena between timed iterations. Correctness checks
 decommit before inspecting and rendering the stream, proving that no
-record borrows from the packed AST. Reserved, touched, and retained
-arena capacity remain separate memory diagnostics.
+record borrows from the packed AST.
+
+The detailed report separates Mausmark's reused arena from the retained
+streams. `raw[corpus].mausmark` includes three byte counts:
+
+-   `nativeCapacityBytes`: virtual reservation for the main and scratch
+    regions, not resident memory.
+-   `nativePeakBytes`: maximum simultaneously allocated across both
+    regions during parsing and stream conversion, including arena headers
+    and alignment. A separate probe observes both ends of each arena on
+    every allocation, once per corpus, and checks its stream checksum
+    against every timed round. The timed binary has no allocation hooks.
+-   `nativePayloadBytes`: largest main-arena payload just after parsing
+    one document, excluding the arena header. Older stream results summed
+    these payloads across documents despite reusing the arena.
+
+These are not process memory totals. In particular, the adapter's heap
+buffers and the stream allocations are outside the arena. The peak is
+not the minimum usable reservation: the parser partitions the reservation
+between main and scratch storage before parsing.
 
 Reported bytes are the stream itself: `retainedBytes` is the records
 written, `capacityBytes` the reservation every implementation sizes by
@@ -781,14 +804,11 @@ rather than allocators, and no allocator interposition is involved. It
 does not capture a parser’s internal scratch. Mausmark’s virtual arena
 reservation and packed payload are reported separately.
 
-Native diagnostics are not one leaderboard. Mausmark’s packed AST,
-cmark’s node tree, and Comrak’s arena AST appear together as retained
-native representations -- cmark’s row is the one place a cmark tree is
-still built, because its native representation is that tree and the row
-has nothing else to measure. MD4C callback consumption and exhausted
-pulldown-cmark events appear in a separately labeled event-floor
-section. Parser components explain architecture but never replace the
-source-to-HTML headline or the source-to-stream comparison. Comrak’s
+Native diagnostics group Mausmark’s packed AST, cmark’s node tree and
+the Comrak, Ox Content and Ferromark arena ASTs separately from MD4C
+callbacks and pulldown-cmark events. These representations differ, so
+their timings explain costs rather than rank parsers. The retained
+render stream is the headline; HTML provides context. Comrak’s
 native diagnostic includes arena construction and parsing; it consumes
 the resulting nodes and releases the arena outside its parse timer. Its
 internal allocation capacity is not measured (`nativePayloadBytes` is

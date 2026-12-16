@@ -129,9 +129,7 @@ void adapter_cmark_html_release(void) {
   cmark_html_previous = NULL;
 }
 
-// The one place a cmark tree is still built, and deliberately so: cmark's
-// native representation IS that tree, so the native-floor row has nothing else
-// to measure. It is a diagnostic, never part of the headline.
+// The native diagnostic walks and frees the tree after the parse timer stops.
 static void cmark_tree_walk(cmark_node *node, uint64_t *checksum, uint64_t *records) {
   for (cmark_node *child = node->first_child; child; child = child->next) {
     *records += 1;

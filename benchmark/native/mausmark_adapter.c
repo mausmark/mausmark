@@ -5,6 +5,10 @@
 #include <string.h>
 #include <time.h>
 
+#ifdef MM_BENCH_ARENA
+static void observe_arena(void);
+#define MM_ARENA_OBSERVE observe_arena
+#endif
 #include "../../src/base.h"
 #include "../../src/parser.h"
 #include "../../src/document.c"
@@ -25,6 +29,19 @@ static isize maus_arena_size;
 static Bytes maus_html;
 static Bytes maus_ref_offsets;  // per-document reference offsets, reused
 static Bytes maus_scratch[4];   // url, title, info, literal: stream-conversion scratch
+
+#ifdef MM_BENCH_ARENA
+size_t mausmark_peak_bytes;
+
+// mm_parse initializes both regions before the first allocation. The main
+// region ends at the aligned scratch header in our page-aligned reservation.
+static void observe_arena(void) {
+  const Arena *main = maus_arena;
+  const Arena *scratch = (const Arena *)(main->base + main->size);
+  size_t used = (size_t)maus_arena_size - (size_t)(main->end - main->ptr) - (size_t)(scratch->end - scratch->ptr);
+  if (used > mausmark_peak_bytes) mausmark_peak_bytes = used;
+}
+#endif
 
 static double monotonic_seconds(void) {
   struct timespec time;
@@ -593,8 +610,8 @@ static StreamResult mausmark_stream_build(const unsigned char *source, size_t le
     phases->native_checksum ^= checksum + UINT64_C(0x9e3779b97f4a7c15) +
                                (phases->native_checksum << 6) + (phases->native_checksum >> 2);
     Arena *arena = doc->arena;
-    phases->native_payload_bytes += (size_t)(arena->ptr - arena->base) +
-                                    (size_t)((arena->base + arena->size) - arena->end);
+    size_t payload = (size_t)(arena->size - (arena->end - arena->ptr));
+    if (payload > phases->native_payload_bytes) phases->native_payload_bytes = payload;
   }
   double convert_start = phases ? monotonic_seconds() : 0;
   // The scratch buffers live for the process, like a consumer's would, instead

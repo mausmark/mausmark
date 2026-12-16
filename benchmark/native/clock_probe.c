@@ -1,5 +1,5 @@
-// Effective core clock in GHz, read just before and after each headline
-// process. On Apple silicon the performance cluster's clock moves between a
+// Effective core clock in GHz, read before and after each stream and HTML
+// sample. On Apple silicon the performance cluster's clock moves between a
 // few levels with load from other processes, holding each for seconds, and a
 // 250 ms sample usually sees only one; this reading says which.
 //

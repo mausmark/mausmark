@@ -72,6 +72,11 @@ async function buildNative(setup) {
   }
   const binary = join(buildDir, "native-runner");
   await execute(cc, [...manifest.build.cFlags, ...objects, "-o", binary]);
+  // Keep allocation tracking out of the timed binary, including its code layout.
+  const memory = join(buildDir, "arena-probe");
+  await execute(cc, [...common, "-DMM_BENCH_ARENA", ...manifest.build.mausmarkCFlags,
+    join(benchmarkDir, "native/mausmark_adapter.c"), join(benchmarkDir, "native/runner.c"),
+    ...objects.filter(path => !["mausmark_adapter.o", "runner.o"].includes(basename(path))), "-o", memory]);
   const archive = join(buildDir, "libbenchcmark.a");
   // The Rust runners link this: cmark itself, plus the stream writers and cmark's
   // stream producer, so the Rust side writes the same records through the same
@@ -81,7 +86,7 @@ async function buildNative(setup) {
     ...objects.filter((path) => basename(path).startsWith("cmark-") || rustLinked.has(basename(path)))]);
   const clockProbe = join(buildDir, "clock-probe");
   await execute(cc, ["-std=c11", "-O3", "-march=native", join(benchmarkDir, "native/clock_probe.c"), "-o", clockProbe]);
-  return { binary, archive, cc, flags: common, clockProbe };
+  return { binary, archive, cc, flags: common, clockProbe, memory };
 }
 
 async function buildRust(implementation, test = false) {
@@ -94,7 +99,7 @@ async function buildRust(implementation, test = false) {
   // LTO through RUSTFLAGS also applies it to build scripts, where Cargo sets
   // embed-bitcode=no and rustc correctly rejects the incompatible pair.
   const rustFlags = ["-C", "target-cpu=native", "-L", `native=${buildDir}`, "-l", "static=benchcmark"].join(" ");
-  await execute(cargo, [test ? "test" : "build", "--release", "--locked", "--offline", "--manifest-path", join(benchmarkDir, `native/${implementation}/Cargo.toml`), "--target-dir", targetDir], {
+  await execute(cargo, [test ? "test" : "build", ...(command === "run" ? ["--quiet"] : []), "--release", "--locked", "--offline", "--manifest-path", join(benchmarkDir, `native/${implementation}/Cargo.toml`), "--target-dir", targetDir], {
     env: { ...process.env, CARGO_HOME: cargoHome, RUSTFLAGS: rustFlags },
   });
   return join(targetDir, `release/mausmark-${implementation}-benchmark`);
@@ -102,7 +107,9 @@ async function buildRust(implementation, test = false) {
 
 function selectedCorpora(args, includeBuckets = false) {
   const requested = args.filter((arg) => arg.startsWith("--corpus=")).map((arg) => arg.slice(9));
-  const selected = requested.length ? requested : ["curl", "tldr"];
+  const selected = requested.length
+    ? [...new Set(requested.map(name => name === "tldr-small" ? "tldr" : name))]
+    : ["curl", "tldr"];
   if (!includeBuckets) return selected;
   return selected.flatMap((name) => manifest.corpora[name]?.buckets
     ? [name, ...Object.entries(manifest.corpora[name].buckets).filter(([, count]) => count > 0).map(([bucket]) => `${name}-${bucket}`)]
@@ -112,7 +119,7 @@ function selectedCorpora(args, includeBuckets = false) {
 function corpusList(name) {
   if (name === "progit-bulk") return join(cache, "corpora/progit/bulk-list.txt");
   if (name === "progit-english") return join(cache, "corpora/progit/english-files.txt");
-  const bucket = /^(curl|tldr)-(small|medium|large)$/.exec(name);
+  const bucket = /^(curl)-(small|medium|large)$/.exec(name);
   if (bucket) return join(cache, `corpora/${bucket[1]}/${bucket[2]}-files.txt`);
   return join(cache, `corpora/${name}/files.txt`);
 }
@@ -145,7 +152,7 @@ async function htmlDump(binaries, implementation, list) {
   return documents;
 }
 
-// The headline's gate: every CommonMark example through each parser's own
+// HTML correctness gate: every CommonMark example through each parser's own
 // renderer, compared with the spec's HTML after normalization (html-normalize.mjs).
 // Byte-identical counts are reported too. Misses are pinned in the manifest like
 // the stream gate's.
@@ -164,7 +171,7 @@ async function checkHtml(binaries, implementations) {
     const baseline = manifest.correctness[implementation]["commonmark-html"].htmlMisses;
     const added = misses.filter((id) => !baseline.includes(id));
     const resolved = baseline.filter((id) => !misses.includes(id));
-    console.log(`correctness commonmark-html  ${implementation.padEnd(15)} ${cases.length - misses.length}/${cases.length} equivalent, ${exact}/${cases.length} byte-identical`);
+    if (command === "check") console.log(`correctness commonmark-html  ${implementation.padEnd(15)} ${cases.length - misses.length}/${cases.length} equivalent, ${exact}/${cases.length} byte-identical`);
     if (added.length || resolved.length)
       throw new Error(`commonmark-html/${implementation} htmlMisses: new [${added}], resolved [${resolved}]; review benchmark/manifest.json`);
     results[implementation] = { total: cases.length, equivalent: cases.length - misses.length, exact, htmlMisses: misses };
@@ -185,7 +192,7 @@ async function htmlAgreement(binaries, corpora, implementations) {
       const exact = html.filter((value, i) => value === reference[i]).length;
       const equivalent = html.filter((value, i) => normalizeHtml(value) === normalizedReference[i]).length;
       agreement[corpus][implementation] = { documents: html.length, exact, equivalent };
-      console.log(`agreement ${corpus.padEnd(15)} ${implementation.padEnd(15)} ${equivalent}/${html.length} documents equivalent to cmark's HTML, ${exact} byte-identical`);
+      if (command === "check") console.log(`agreement ${corpus.padEnd(15)} ${implementation.padEnd(15)} ${equivalent}/${html.length} documents equivalent to cmark's HTML, ${exact} byte-identical`);
     }
   }
   return agreement;
@@ -223,7 +230,7 @@ async function checkAll(binaries, corpora, implementations) {
       const { stdout } = await runImplementation(binaries, implementation, "correctness", markdown, expected);
       const result = JSON.parse(stdout);
       correctness[suite][implementation] = result;
-      console.log(`correctness ${suite.padEnd(16)} ${implementation.padEnd(15)} ${result.passed}/${result.total} html, ${result.identical}/${result.total} identical to cmark${result.invalid ? ` (${result.invalid} invalid)` : ""}`);
+      if (command === "check") console.log(`correctness ${suite.padEnd(16)} ${implementation.padEnd(15)} ${result.passed}/${result.total} html, ${result.identical}/${result.total} identical to cmark${result.invalid ? ` (${result.invalid} invalid)` : ""}`);
       checkBaseline(suite, implementation, cases, result);
     }
   }
@@ -232,7 +239,7 @@ async function checkAll(binaries, corpora, implementations) {
       const { stdout } = await runImplementation(binaries, implementation, "check", corpusList(corpus));
       const result = JSON.parse(stdout);
       if (!result.ok) throw new Error(`${implementation}/${corpus}: correctness preflight failed`);
-      console.log(`check ${implementation.padEnd(8)} ${corpus.padEnd(15)} ${String(result.documents).padStart(5)} documents`);
+      if (command === "check") console.log(`check ${implementation.padEnd(8)} ${corpus.padEnd(15)} ${String(result.documents).padStart(5)} documents`);
     }
   }
   const htmlCorrectness = await checkHtml(binaries, implementations);
@@ -303,7 +310,7 @@ async function gitMetadata() {
   const revision = (await execute("git", ["rev-parse", "HEAD"], { capture: true })).stdout.trim();
   const status = (await execute("git", ["status", "--porcelain=v1"], { capture: true })).stdout;
   const diff = (await execute("git", ["diff", "--no-ext-diff", "--binary", "HEAD"], { capture: true })).stdout;
-  const sourceFiles = ["src/base.h", "src/parser.h", "src/parser.c", "src/render.c", "src/os.h", "src/os.c",
+  const sourceFiles = ["src/base.h", "src/parser.h", "src/parser.c", "src/render.c", "src/html_entities.inc", "src/os.h", "src/os.c",
     "benchmark/manifest.json", "benchmark/native/setup.mjs", "benchmark/native/run.mjs",
     "benchmark/native/adapters.h",
     "benchmark/native/stream.h", "benchmark/native/stream.c",
@@ -335,6 +342,7 @@ async function environment(build) {
     cFlags: manifest.build.cFlags,
     target: `${process.arch}-${process.platform}`,
     binarySha256: await sha256File(build.binary),
+    arenaProbeSha256: await sha256File(build.memory),
     git: await gitMetadata(),
   };
 }
@@ -351,7 +359,7 @@ async function timedSample(binaries, implementation, mode, corpus) {
   return { ...JSON.parse(stdout), clockGHz: { before, after } };
 }
 
-async function runBenchmarks(binaries, corpora, implementations) {
+async function runBenchmarks(binaries, corpora, implementations, memory) {
   const rounds = manifest.build.samples;
   // Start from a busy cluster: the first process after an idle spell otherwise
   // runs on a clock that is still ramping up.
@@ -360,13 +368,14 @@ async function runBenchmarks(binaries, corpora, implementations) {
   const htmlRaw = empty(), raw = empty(), nativeRaw = empty();
   for (let round = 0; round < rounds; round++) {
     const order = implementations.map((_, index) => implementations[(index + round) % implementations.length]);
+    if (!process.stderr.isTTY) console.error(`Round ${round + 1}/${rounds}`);
     for (const corpus of corpora) {
+      if (process.stderr.isTTY) process.stderr.write(`\rRound ${round + 1}/${rounds}  ${corpus.padEnd(20)}`);
       // One mode at a time across all implementations, so the processes a
       // paired ratio compares run within a couple of seconds of each other.
       for (const implementation of order) {
         const sample = await timedSample(binaries, implementation, "html", corpus);
         htmlRaw[corpus][implementation].push(sample);
-        console.error(`round ${round + 1}/${rounds} ${corpus} ${implementation} html: ${sample.mibPerSecond.toFixed(1)} MiB/s`);
       }
       for (const implementation of order) {
         const sample = await timedSample(binaries, implementation, "sample", corpus);
@@ -383,13 +392,23 @@ async function runBenchmarks(binaries, corpora, implementations) {
           });
         }
         raw[corpus][implementation].push(sample);
-        console.error(`round ${round + 1}/${rounds} ${corpus} ${implementation} stream: ${sample.mibPerSecond.toFixed(1)} MiB/s`);
       }
       for (const implementation of order) {
         const nativeResult = await runImplementation(binaries, implementation, "native", corpusList(corpus), manifest.build.sampleTargetMs);
         nativeRaw[corpus][implementation].push({ ...JSON.parse(nativeResult.stdout),
           boundary: ["md4c", "pulldown-cmark"].includes(implementation) ? "event-floor" : "retained-native-ast" });
       }
+    }
+  }
+  if (process.stderr.isTTY) process.stderr.write("\n");
+  for (const corpus of corpora) {
+    const { stdout } = await execute(memory, ["mausmark", "memory", corpusList(corpus)], { capture: true });
+    const { nativeCapacityBytes, nativePeakBytes, streamChecksum } = JSON.parse(stdout);
+    for (const sample of raw[corpus].mausmark) {
+      if (sample.streamChecksum !== streamChecksum ||
+          !(sample.nativePayloadBytes > 0 && sample.nativePayloadBytes <= nativePeakBytes && nativePeakBytes <= nativeCapacityBytes))
+        throw new Error(`${corpus}: inconsistent Mausmark arena probe: ${stdout}`);
+      Object.assign(sample, { nativeCapacityBytes, nativePeakBytes });
     }
   }
   return {
@@ -401,22 +420,54 @@ async function runBenchmarks(binaries, corpora, implementations) {
 
 const signed = (x) => `${x > 0 ? "+" : ""}${x.toFixed(1)}`;
 
-// One timing table. The verdict uses the paired ratio; the layout band still
-// applies, since code-layout bias is systematic and pairing cannot remove it.
-// An interval that crosses zero is inconclusive whatever its median.
-function timingTable(lines, report, raw, implementations, details) {
-  lines.push("implementation       median MiB/s      min..max    spread       docs/s       vs Mausmark   paired per round, median [interval]");
+function table(headers, rows) {
+  const widths = headers.map((header, i) => Math.max(header.length, ...rows.map(row => row[i].length)));
+  return [headers, ...rows].map(row => row.map((cell, i) =>
+    i ? cell.padStart(widths[i]) : cell.padEnd(widths[i])).join("  ")).join("\n");
+}
+
+function delta(value) {
+  const pair = value.pairedVsMausmark;
+  return pair ? `${signed(pair.medianPercent)}%` : "-";
+}
+
+function summaryReport(report) {
+  const lines = [`Median MiB/s, ${report.methodology.samples} rounds. Paired differences vs Mausmark.`];
+  for (const [corpus, agreement] of Object.entries(report.htmlAgreement)) {
+    const raw = report.raw[corpus];
+    const count = raw.cmark[0].documents;
+    lines.push("", `${corpus} (${count} document${count === 1 ? "" : "s"})`);
+    lines.push(table(["Parser", "Stream", "vs MM", "HTML", "vs MM", "Stream diff", "HTML diff"],
+      report.implementations.map(name => {
+        const stream = report.summary[corpus][name], html = report.htmlSummary[corpus][name];
+        const differs = raw[name].some((s, i) => s.streamChecksum !== raw.cmark[i].streamChecksum);
+        return [name, stream.medianMiBPerSecond.toFixed(1), delta(stream),
+          html.medianMiBPerSecond.toFixed(1), delta(html), differs ? "yes" : "no",
+          String(agreement[name].documents - agreement[name].equivalent)];
+      })));
+  }
+  lines.push("", "Diff vs cmark: stream byte mismatch (yes/no), HTML mismatches (documents).");
+  return lines.join("\n");
+}
+
+function timingTable(lines, raw, implementations, details) {
+  const rows = [], diagnostics = [];
   for (const [name, value] of Object.entries(implementations)) {
     const samples = raw[name];
     const sample = [...samples].sort((a, b) => a.mibPerSecond - b.mibPerSecond)[Math.floor(samples.length / 2)];
     const paired = value.pairedVsMausmark;
-    const delta = paired ? paired.medianPercent : 0;
-    const straddles = paired && paired.lowPercent < 0 && paired.highPercent > 0;
-    const outcome = name === "mausmark" ? "baseline" : straddles || Math.abs(delta) < report.methodology.layoutSensitivityPercent ? "inconclusive" : `${signed(delta)}%`;
-    const range = paired ? `${signed(paired.medianPercent)}% [${signed(paired.lowPercent)}..${signed(paired.highPercent)}, ${(paired.coverage * 100).toFixed(0)}%]${paired.clockMismatchedRounds ? `, clock differed in ${paired.clockMismatchedRounds} of ${samples.length} rounds` : ""}` : "";
-    lines.push(`${name.padEnd(18)} ${value.medianMiBPerSecond.toFixed(1).padStart(12)} ${`${value.minMiBPerSecond.toFixed(1)}..${value.maxMiBPerSecond.toFixed(1)}`.padStart(14)} ${(`${value.spreadPercent.toFixed(1)}%`).padStart(9)} ${sample.documentsPerSecond.toFixed(0).padStart(12)} ${outcome.padStart(17)}   ${range}`);
-    details?.(name, sample);
+    rows.push([name, value.medianMiBPerSecond.toFixed(1), value.minMiBPerSecond.toFixed(1),
+      value.maxMiBPerSecond.toFixed(1), `${value.spreadPercent.toFixed(1)}%`, sample.documentsPerSecond.toFixed(0),
+      delta(value),
+      paired ? `${signed(paired.lowPercent)}..${signed(paired.highPercent)}` : "-",
+      paired ? `${paired.clockMismatchedRounds}/${samples.length}` : "-"]);
+    diagnostics.push([name, ...details(name, sample)]);
   }
+  lines.push(table(["Parser", "MiB/s", "Min", "Max", "Spread", "Docs/s", "vs MM", "Interval %", "Clock diff"], rows), "");
+  return diagnostics;
+}
+
+function clockRange(lines, raw) {
   const clocks = Object.values(raw).flat().map((sample) => sample.clockGHz).filter(Boolean);
   if (clocks.length) {
     const span = (values) => `${Math.min(...values).toFixed(2)}..${Math.max(...values).toFixed(2)}`;
@@ -426,27 +477,20 @@ function timingTable(lines, report, raw, implementations, details) {
 }
 
 function humanReport(report) {
-  const lines = ["Mausmark native benchmark", ""];
-  lines.push("HEADLINE: source to a retained render stream (stream.h): flat records, text already decoded and references",
-    "resolved -- enough structure for any consumer, a GPU or terminal renderer as much as an HTML one, to use the",
-    "document without knowing Markdown. It shows how quickly a parser's structure becomes usable, not only how",
-    "quickly a tree exists, which can mislead depending on what that tree provides. Every parser pays for its own",
-    "representation plus this harness's adapter into the shared stream writers.",
+  const method = report.methodology;
+  const coverage = report.summary[report.corpora[0]].cmark.pairedVsMausmark.coverage;
+  const lines = [summaryReport(report), "",
+    `Paired intervals: ${(coverage * 100).toFixed(1)}% coverage. Clock diff: rounds with post-run probes >3% apart.`, ""];
+  lines.push(method.streamTiming, method.streamAllocationPolicy, method.streamLifetime,
+    method.mausmarkArenaPolicy, method.rustArenaPolicy,
     "Each process's rate is its median pass; rows are compared with the Mausmark process of the same round.",
-    "Differences below 8.5%, or whose interval crosses zero, are inconclusive.",
-    "Mausmark reuses its arena; sample-end decommit is reported separately. Ox Content and Ferromark reuse one",
-    "pre-sized arena, reset per document. A row marked DIFFERS produced a different buffer.",
-    "Bytes are the stream itself: retained is the records written, capacity the reservation every implementation",
-    "sizes by the same formula from input length, so the footprint column compares producers rather than allocators.",
+    "Stream MiB counts bytes written; Cap MiB counts buffer capacity. DIFFERS marks a mismatch with cmark.",
     "",
     "Parser settings: MD4C on MD_DIALECT_COMMONMARK (which is 0 -- each of its flags either adds an extension or",
     "removes CommonMark behaviour), pulldown-cmark on Options::empty(), Comrak and Ox Content on default parser",
     "options, Ferromark on commonmark() with image_alt_content enabled, and Mausmark on",
     "MM_PARSE_COMMONMARK | MM_PARSE_NO_TABLE. No extension or permissive mode is enabled for any of them.",
-    "", "Stream correctness (byte-exact cmark HTML rendered from each implementation's own stream)");
-  for (const [suite, implementations] of Object.entries(report.correctness)) {
-    lines.push(`${suite}: ${Object.entries(implementations).map(([name, value]) => `${name} ${value.passed}/${value.total}`).join(", ")}`);
-  }
+    "", "Stream correctness: exact rendered HTML and byte-identical buffers vs cmark");
   // Same buffer, not just the same rendering. The second number is what makes a
   // timing row like-for-like: a producer can render correct HTML from a buffer
   // that still disagrees with cmark's on representation.
@@ -457,7 +501,8 @@ function humanReport(report) {
   // it (a representation choice not matched to cmark's). All three are known to
   // occur here, so a non-zero count is not by itself a finding about the parser.
   for (const [suite, implementations] of Object.entries(report.correctness)) {
-    lines.push(`${suite}, buffers identical to cmark: ${Object.entries(implementations).map(([name, value]) => `${name} ${value.identical}/${value.total}`).join(", ")}`);
+    lines.push(table([suite, "HTML", "Buffers"], Object.entries(implementations).map(([name, value]) =>
+      [name, `${value.passed}/${value.total}`, `${value.identical}/${value.total}`])), "");
   }
   lines.push("",
     "Known causes of a buffer difference, by implementation, so the number is not read as a conformance score:",
@@ -472,33 +517,42 @@ function humanReport(report) {
   for (const [corpus, implementations] of Object.entries(report.summary)) {
     const reference = report.raw[corpus].cmark?.[0]?.streamChecksum;
     lines.push(`${corpus}: source to render stream`);
-    timingTable(lines, report, report.raw[corpus], implementations, (name, sample) => {
+    const rows = timingTable(lines, report.raw[corpus], implementations, (name, sample) => {
       // Rows that disagree are not timing the same result. Nothing here says
       // cmark's reading is the correct one; it is the reference because it is
       // the representation every adapter targets.
       const agrees = sample.streamChecksum === reference;
-      lines.push(`  buffer ${name === "cmark" ? "reference" : agrees ? "identical to cmark" : "DIFFERS from cmark"}, ${sample.nodes} records; stream ${(sample.retainedBytes / 1048576).toFixed(2)} MiB written, ${(sample.capacityBytes / 1048576).toFixed(2)} MiB reserved${sample.nativeCapacityBytes ? `, arena reservation ${(sample.nativeCapacityBytes / 1048576).toFixed(0)} MiB` : ""}`);
-      lines.push(`  traversal ${(sample.traversalSeconds * 1000 / sample.iterations).toFixed(2)} ms, free ${(sample.destructionSeconds * 1000 / sample.iterations).toFixed(2)} ms per batch`);
+      const row = [name === "cmark" ? "ref" : agrees ? "same" : "DIFFERS", String(sample.nodes),
+        (sample.retainedBytes / 1048576).toFixed(2), (sample.capacityBytes / 1048576).toFixed(2),
+        (sample.traversalSeconds * 1000 / sample.iterations).toFixed(2),
+        (sample.destructionSeconds * 1000 / sample.iterations).toFixed(2)];
       if (sample.instrumentedSeconds) {
         // Medians over every round's instrumented process: one process is one
         // draw of the machine's state, so taking the median-throughput sample's
         // split could report a disturbed run.
         const all = report.raw[corpus][name].filter((s) => s.instrumentedSeconds);
         const per = (key) => median(all.map((s) => s[key] * 1000 / (s.componentIterations || s.iterations)));
-        const headline = median(all.map((s) => s.seconds * 1000 / s.iterations));
-        const overhead = (per("instrumentedSeconds") / headline - 1) * 100;
-        lines.push(`  components (separate instrumented pass, median of ${all.length} rounds): native/first-pass ${per("nativeSeconds").toFixed(2)} ms, conversion/build ${per("conversionSeconds").toFixed(2)} ms per batch; that pass costs ${overhead.toFixed(1)}% over the headline${name === "mausmark" ? `; separate sample-end arena decommit ${(median(all.map((s) => s.cleanupSeconds || 0)) * 1000).toFixed(3)} ms` : ""}${sample.teardownSeconds ? `; scratch teardown ${per("teardownSeconds").toFixed(2)} ms of that, inside the build` : ""}`);
-      }
+        const headline = median(all.map(s => s.seconds * 1000 / s.iterations));
+        row.push(per("nativeSeconds").toFixed(2), per("conversionSeconds").toFixed(2),
+          per("teardownSeconds").toFixed(2), `${signed((per("instrumentedSeconds") / headline - 1) * 100)}%`,
+          name === "mausmark" ? (median(all.map(s => s.cleanupSeconds)) * 1000).toFixed(3) : "-");
+      } else row.push("-", "-", "-", "-", "-");
+      return row;
     });
+    lines.push(table(["Parser", "cmark", "Records", "Stream MiB", "Cap MiB", "Walk", "Free", "Parse", "Convert", "Teardown", "Overhead", "Decommit"], rows),
+      "ms/batch; overhead compares instrumented and regular batch means. Decommit: ms/sample.");
+    const arena = report.raw[corpus].mausmark[0];
+    lines.push("", table(["Arena", "Reserved MiB", "Peak KiB", "Post-parse max KiB"],
+      [["mausmark", (arena.nativeCapacityBytes / 1048576).toFixed(2), (arena.nativePeakBytes / 1024).toFixed(2),
+        (arena.nativePayloadBytes / 1024).toFixed(2)]]));
+    clockRange(lines, report.raw[corpus]);
   }
-  lines.push("CONTEXT: source to HTML through each parser's own renderer. HTML is one consumer among many, and not what",
-    "Mausmark optimizes; this is the classic Markdown-to-HTML path, with no adapter code of this harness timed.",
+  lines.push(method.htmlTiming, method.htmlAllocationPolicy,
     "Every row is the parser and renderer its users call. CommonMark serialization, raw HTML allowed, extensions",
     "off: Mausmark mm_render_html(MM_HTML_FRAGMENT | MM_HTML_COMMONMARK); cmark cmark_markdown_to_html(CMARK_OPT_UNSAFE);",
     "MD4C md_html(MD_DIALECT_COMMONMARK, MD_HTML_FLAG_XHTML); pulldown-cmark html::push_html; Comrak format_html with",
     "render.unsafe; Ferromark and Ox Content HtmlRenderer with xhtml, `<br />` breaks, and no autolinking, link",
-    "targets, heading ids, callouts or fence metadata (Ox Content always adds heading ids). Output goes to one buffer",
-    "reused across documents; cmark allocates its own and frees it. One timer per batch.", "",
+    "targets, heading ids, callouts or fence metadata (Ox Content always adds heading ids).", "",
     "HTML correctness: the 652 CommonMark examples, compared with the spec's HTML after normalization (character",
     "references, attribute order, void-tag spelling, whitespace around block tags; URLs as written)");
   for (const [name, value] of Object.entries(report.htmlCorrectness)) {
@@ -508,13 +562,16 @@ function humanReport(report) {
   for (const [corpus, implementations] of Object.entries(report.htmlSummary)) {
     lines.push(`${corpus}: source to HTML`);
     const agreement = report.htmlAgreement[corpus];
-    timingTable(lines, report, report.htmlRaw[corpus], implementations, (name, sample) => {
+    const rows = timingTable(lines, report.htmlRaw[corpus], implementations, (name, sample) => {
       const agrees = agreement?.[name];
-      lines.push(`  ${(sample.htmlBytes / 1048576).toFixed(2)} MiB of HTML per batch${agrees ? `; ${agrees.equivalent}/${agrees.documents} documents equivalent to cmark's HTML, ${agrees.exact} byte-identical` : ""}`);
+      return [(sample.htmlBytes / 1048576).toFixed(2), agrees ? `${agrees.equivalent}/${agrees.documents}` : "-",
+        agrees ? `${agrees.exact}/${agrees.documents}` : "-"];
     });
+    lines.push(table(["Parser", "HTML MiB", "Equivalent to cmark", "Byte-identical"], rows));
+    clockRange(lines, report.htmlRaw[corpus]);
   }
 
-  lines.push("Native-output diagnostics (not a cross-parser ranking)", "");
+  lines.push("Native-output diagnostics (not a cross-parser ranking)", method.nativeTiming, "");
   for (const [corpus, implementations] of Object.entries(report.nativeSummary)) {
     lines.push(corpus, "retained native representation: each engine's own AST (not equivalent output work)");
     for (const name of ["mausmark", "cmark", "comrak", "ox-content", "ferromark"].filter(name => implementations[name])) lines.push(`${name.padEnd(18)} ${implementations[name].medianMiBPerSecond.toFixed(1).padStart(12)} MiB/s`);
@@ -556,6 +613,7 @@ if (command === "setup") {
   await verifySetup({ download: true, progit });
   console.log(`Benchmark cache ready: ${cache}`);
 } else if (command === "check" || command === "run") {
+  if (command === "run") console.error("Building runners and checking correctness...");
   await ensureBulkList();
   const checkCorpora = selectedCorpora(args);
   const corpora = command === "run" ? selectedCorpora(args, true) : checkCorpora;
@@ -569,11 +627,12 @@ if (command === "setup") {
     binaries[name] = await buildRust(name === "pulldown-cmark" ? "pulldown" : name);
   }
   if (command === "check") {
+    await execute(process.execPath, ["--test", join(benchmarkDir, "native/html-normalize.test.mjs")]);
     for (const name of ["ox-content", "ferromark"]) await buildRust(name, true);
   }
   const { correctness, htmlCorrectness, htmlAgreement } = await checkAll(binaries, checkCorpora, implementations);
   if (command === "run") {
-    const benchmark = await runBenchmarks(binaries, corpora, implementations);
+    const benchmark = await runBenchmarks(binaries, corpora, implementations, build.memory);
     const report = {
       schema: 1,
       methodology: manifest.build,
@@ -593,7 +652,8 @@ if (command === "setup") {
     const text = humanReport(report);
     await writeFile(jsonPath, `${JSON.stringify(report, null, 2)}\n`);
     await writeFile(textPath, text);
-    process.stdout.write(text);
+    console.log(summaryReport(report));
+    console.log(`\nFull report: ${textPath}`);
     console.log(`JSON: ${jsonPath}`);
   }
 } else {

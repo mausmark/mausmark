@@ -333,6 +333,9 @@ static inline void *arena_alloc_nozero(Arena *a, isize n) {
     a->ptr += pad;
     void *p = a->ptr;
     a->ptr += n;
+#ifdef MM_ARENA_OBSERVE
+    MM_ARENA_OBSERVE();
+#endif
     return p;
 }
 
@@ -353,6 +356,9 @@ static inline void *arena_alloc_tail_nozero(Arena *a, isize n) {
     uintptr_t aligned = ((uintptr_t)a->end - (uintptr_t)n) & ~(uintptr_t)(ALIGN - 1);
     if ((u8 *)aligned < a->ptr) { a->oom = 1; return NULL; }
     a->end = (u8 *)aligned;
+#ifdef MM_ARENA_OBSERVE
+    MM_ARENA_OBSERVE();
+#endif
     return a->end;
 }
 

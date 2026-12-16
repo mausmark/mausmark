@@ -100,11 +100,6 @@
       "selection": "pages/**/*.md",
       "fileCount": 5519,
       "bytes": 3101216,
-      "buckets": {
-        "small": 5519,
-        "medium": 0,
-        "large": 0
-      },
       "manifestSha256": "13117b4f23c681875f024faa3491c87c18f75498063e2f4afb10bf3dc62a2b42"
     },
     "progit": {
@@ -226,10 +221,14 @@
     ],
     "cmarkOptions": "CMARK_OPT_DEFAULT",
     "renderOptions": "CMARK_OPT_UNSAFE",
-    "layoutSensitivityPercent": 8.5,
-    "commonTreeAllocatorPolicy": "shared retained 4 MiB slabs; allocations and frees tracked logically; slabs reset when no common-tree allocations remain live",
-    "mausmarkConversionAllocationPolicy": "one-pass node-count-derived contiguous node and string reservation hints with safe allocator fallback",
-    "mausmarkArenaPolicy": "reuse between documents and timed iterations; one sample-end decommit outside the headline",
+    "streamTiming": "Headline: source to retained render stream, including parsing, conversion and parser teardown or reset.",
+    "streamAllocationPolicy": "One buffer per document, initially 4 × input bytes + 256 bytes, doubling as needed during construction.",
+    "streamLifetime": "All streams survive the batch. Traversal, checksums and stream release follow the build timer.",
+    "mausmarkArenaPolicy": "Mausmark reuses its arena and conversion buffers. Arena decommit is timed separately at sample end.",
+    "rustArenaPolicy": "Ox Content and Ferromark reset a pre-sized arena per document. Comrak creates a fresh arena per document.",
+    "htmlTiming": "Context: source to HTML through each parser's own renderer, timed once per batch.",
+    "htmlAllocationPolicy": "Renderers reuse output capacity except cmark, which allocates each result and frees it on the next call.",
+    "nativeTiming": "Diagnostics: AST construction or MD4C callbacks per document; pulldown-cmark events per batch.",
     "sampleTargetMs": 250,
     "samples": 9
   }

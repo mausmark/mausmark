@@ -7,8 +7,7 @@
 
 // The product boundary is the retained flat render stream (stream.h). Every
 // parser's own representation -- cmark's linked nodes, Mausmark's packed array,
-// MD4C's callbacks, pulldown's events -- is scratch that produces it, and no
-// implementation builds a cmark node tree on the way.
+// MD4C’s callbacks, pulldown’s events -- is scratch that produces it.
 typedef struct {
   Stream stream;
   int error;
@@ -43,9 +42,7 @@ StreamResult stream_from_mausmark_diagnostic(const unsigned char *source, size_t
 StreamResult stream_from_cmark_diagnostic(const unsigned char *source, size_t len, StreamPhases *phases);
 
 // Native-representation floor: what each parser costs before anything is
-// converted. Not a cross-parser ranking -- the representations are not the same
-// deliverable. cmark is the deliberate exception: its native representation IS
-// a cmark tree, so its row is the only place one is still built.
+// converted. Not a cross-parser ranking -- the representations differ.
 typedef struct {
   double seconds;
   uint64_t checksum;
@@ -59,10 +56,13 @@ NativeResult adapter_md4c_native(const unsigned char *source, size_t len);
 NativeResult adapter_mausmark_native(const unsigned char *source, size_t len);
 
 int adapter_mausmark_prepare(size_t largest_input);
+#ifdef MM_BENCH_ARENA
+extern size_t mausmark_peak_bytes;
+#endif
 void adapter_mausmark_decommit(void);
 void adapter_mausmark_release(void);
 
-// HTML headline: source to HTML through each parser's own renderer, with
+// HTML context: source to HTML through each parser's own renderer, with
 // CommonMark serialization and raw HTML allowed. The view borrows a buffer the
 // adapter reuses across documents, as a caller that writes each page out would;
 // it stays valid until the next call. A renderer that allocates its own output
