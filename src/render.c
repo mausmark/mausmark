@@ -412,126 +412,68 @@ static int entity_next(EntityIter *it) {
     return it->source.data[it->pos++];
 }
 
-// Escape HTML specials, flushing clean runs in one buf_write. Always escapes
-// &, <, >; quote!=0 also escapes ". Attributes always pass 1 (a literal " would
-// close them). Text and code contexts pass MM_HTML_COMMONMARK: cmark escapes " there
-// too, from one houdini table shared with its attribute path, and the spec's
-// expected output inherits that -- while Markdown.pl leaves body-text " alone.
-// The tell that it is an escaper artifact rather than a rule is that cmark does
-// NOT escape ', which needs it exactly as little and exactly as much; no spec
-// example contains &#39;. So it rides the CM bit, like item 0's newline
-// convention. Input slices jump candidate-to-candidate via the esc bitmap (which
-// marks all of & < > ", so a " costs a wasted re-entry when quote is 0); other
-// strings scan word/vector-at-a-time. keep_entities leaves complete HTML
-// entities untouched (text/attrs); code contexts pass 0.
-static void html_escape(Buf *hb, String s, const RenderSrc *src, int quote, int keep_entities) {
-    if (s.len <= 0) return;
-    isize base = esc_offset(s, src);
-    int use_bits = base >= 0;
-    BSTAT(esc_calls, 1); BSTAT(esc_bytes, s.len);
-    BSTAT(esc_bitmap, use_bits); BSTAT(esc_short, s.len < 16);
-    isize run = 0, i = 0;
-    while (i < s.len) {
-        if (use_bits) {
-            i = bits_next(src->esc, base + i, base + s.len) - base;
-        } else {
-#if defined(__aarch64__)
-            while (i + 16 <= s.len) {
-                uint8x16_t x = vld1q_u8(s.data + i);
-                uint8x16_t sp = vorrq_u8(
-                    vorrq_u8(vceqq_u8(x, vdupq_n_u8('&')), vceqq_u8(x, vdupq_n_u8('<'))),
-                    vorrq_u8(vceqq_u8(x, vdupq_n_u8('>')), vceqq_u8(x, vdupq_n_u8('"')))
-                );
-                u64 m = neon_nonzero_mask(sp);
-                if (m) {
-                    i += __builtin_ctzll(m) >> 2;
-                    break;
-                }
-                i += 16;
-            }
-#endif
-            // SWAR step covers the sub-16-byte tail (and everything on
-            // non-NEON); landing on a candidate found above costs one load.
-            while (i + 8 <= s.len) {
-                u64 x = load8(s.data + i);
-                u64 m = HASZERO(x ^ BCAST('&')) | HASZERO(x ^ BCAST('<'))
-                      | HASZERO(x ^ BCAST('>')) | HASZERO(x ^ BCAST('"'));
-                if (m) {
-                    i += __builtin_ctzll(m) >> 3;
-                    break;
-                }
-                i += 8;
-            }
-        }
-        if (i >= s.len) break;
+static void html_byte(Buf *hb, u8 c, int quote, int secure) {
+    if (c == '&') buf_write(hb, S("&amp;"));
+    else if (c == '<') buf_write(hb, S("&lt;"));
+    else if (c == '>') buf_write(hb, S("&gt;"));
+    else if (c == '"' && quote) buf_write(hb, S("&quot;"));
+    else if (c == '\'' && secure) buf_write(hb, S("&#x27;"));
+    else buf_byte(hb, c);
+}
+
+typedef enum { ENTITY_LITERAL, ENTITY_KEEP, ENTITY_DECODE } EntityMode;
+
+static inline isize escape_next(String s, const RenderSrc *src, isize base, isize i) {
+    return base >= 0 ? bits_next(src->esc, base + i, base + s.len) - base
+                     : find_any4(s.data, i, s.len, '&', '<', '>', '"');
+}
+
+// Keep entity handling off the clean path. Resume at the first candidate.
+static __attribute__((noinline)) void html_escape_from(Buf *hb, String s, const RenderSrc *src,
+                                                       int quote, EntityMode entities, isize base, isize i) {
+    isize run = 0;
+    for (; i < s.len; i = escape_next(s, src, base, i)) {
         u8 c = s.data[i];
-        // A candidate that turns out not to need escaping costs a full re-entry
-        // into the scan above (a fresh bits_next on the bitmap path). Two kinds
-        // produce that, and both are counted so their real frequency is known
-        // before either is optimized: a '"' in a quote==0 context (the bitmap
-        // marks '"' unconditionally; under MM_HTML_COMMONMARK text and code escape it, so
-        // this one only fires in the default mode), and a '&' that begins a
-        // complete entity being kept verbatim.
         BSTAT(esc_cand, 1);
-        if (c != '&' && c != '<' && c != '>' && !(quote && c == '"')) {
-            BSTAT(esc_fp_quote, c == '"');
+        if (c == '"' && !quote) {
+            BSTAT(esc_fp_quote, 1);
             i += 1;
             continue;
         }
-        if (c == '&' && keep_entities && entity_len(s, i)) {
+        if (c == '&' && entities == ENTITY_KEEP && entity_len(s, i)) {
             BSTAT(esc_fp_entity, 1);
             i++;
             continue;
         } // stays in the run
         BSTAT(esc_real, 1);
         if (i > run) buf_write(hb, (String){s.data + run, i - run});
-        switch (c) {
-            case '&': buf_write(hb, S("&amp;"));  break;
-            case '<': buf_write(hb, S("&lt;"));   break;
-            case '>': buf_write(hb, S("&gt;"));   break;
-            case '"': buf_write(hb, S("&quot;")); break;
-        }
-        i += 1;
-        run = i;
-    }
-    if (i > run) buf_write(hb, (String){s.data + run, i - run});
-}
-
-// CommonMark decodes entities in text, so this pass finds each '&' and hands the
-// runs on either side to html_escape. The search goes through the same escape
-// bitmap html_escape itself uses, not a byte walk: without it, CM text was
-// scanned twice over -- once here for '&', once again inside html_escape for the
-// same bitmap's candidates. The bitmap marks '&' along with < > ", so a
-// non-'&' candidate costs one re-entry, which is the trade html_escape already
-// makes and already counts. A generated string (an entity replacement) has no
-// bitmap and keeps the byte walk.
-static void html_escape_cm(Buf *hb, String s, const RenderSrc *src, int quote) {
-    if (s.len <= 0) return;
-    isize run = 0;
-    RenderSrc generated = {0};
-    isize base = esc_offset(s, src);
-    const u64 *bits = base >= 0 ? src->esc : NULL;
-    isize i = bits ? bits_next(bits, base, base + s.len) - base : 0;
-    // Both passes use the same bitmap: the prefix needs neither entity
-    // decoding nor HTML escaping. For ordinary prose this is the whole slice.
-    if (i) buf_write(hb, (String){s.data, i});
-    run = i;
-    while (i < s.len) {
-        isize consumed = 0;
-        if (s.data[i] == '&') {
+        if (c == '&' && entities == ENTITY_DECODE) {
             String replacement = {0};
             u8 numeric[4];
-            consumed = cm_entity_decode(s, i, &replacement, numeric);
+            isize consumed = cm_entity_decode(s, i, &replacement, numeric);
             if (consumed) {
-                html_escape(hb, (String){s.data + run, i - run}, src, quote, 0);
-                html_escape(hb, replacement, &generated, quote, 0);
-                run = i + consumed;
+                for (isize j = 0; j < replacement.len; j++) html_byte(hb, replacement.data[j], quote, 0);
+                i += consumed;
+                run = i;
+                continue;
             }
         }
-        i += consumed ? consumed : 1;
-        if (bits) i = bits_next(bits, base + i, base + s.len) - base;
+        html_byte(hb, c, quote, 0);
+        run = ++i;
     }
-    if (run < s.len) html_escape(hb, (String){s.data + run, s.len - run}, src, quote, 0);
+    if (run < s.len) buf_write(hb, (String){s.data + run, s.len - run});
+}
+
+// Code treats '&' literally, Markdown preserves references, and CommonMark
+// text decodes them once. Attributes and CommonMark body text also escape '"'.
+static inline void html_escape(Buf *hb, String s, const RenderSrc *src, int quote, EntityMode entities) {
+    if (s.len <= 0) return;
+    isize base = esc_offset(s, src);
+    BSTAT(esc_calls, 1); BSTAT(esc_bytes, s.len);
+    BSTAT(esc_bitmap, base >= 0); BSTAT(esc_short, s.len < 16);
+    isize i = escape_next(s, src, base, 0);
+    if (i == s.len) buf_write(hb, s);
+    else html_escape_from(hb, s, src, quote, entities, base, i);
 }
 
 // Bytes that survive a URL verbatim (cmark's houdini HREF_SAFE set). Note '&'
@@ -614,22 +556,18 @@ static isize href_first_unsafe(const u8 *d, isize n) {
 // let the browser normalize.
 // The scan is split out so a caller that has already located the first unsafe
 // byte does not repeat it (see html_escape_destination).
-static void href_write_at(Buf *hb, String s, const RenderSrc *src, isize run, int keep_entities) {
-    if (run >= s.len) { // overwhelmingly the common case
-        html_escape(hb, s, src, 1, keep_entities);
-        return;
-    }
+static void href_write_at(Buf *hb, String s, const RenderSrc *src, isize run) {
     static const char hex[] = "0123456789ABCDEF";
-    html_escape(hb, (String){s.data, run}, src, 1, keep_entities);
+    html_escape(hb, (String){s.data, run}, src, 1, ENTITY_KEEP);
     for (isize i = run; i < s.len; i += 1) {
         if (href_is_safe(s.data[i])) continue;
-        if (i > run) html_escape(hb, (String){s.data + run, i - run}, src, 1, keep_entities);
+        if (i > run) html_escape(hb, (String){s.data + run, i - run}, src, 1, ENTITY_KEEP);
         buf_byte(hb, '%');
         buf_byte(hb, (u8)hex[s.data[i] >> 4]);
         buf_byte(hb, (u8)hex[s.data[i] & 15]);
         run = i + 1;
     }
-    if (s.len > run) html_escape(hb, (String){s.data + run, s.len - run}, src, 1, keep_entities);
+    if (s.len > run) html_escape(hb, (String){s.data + run, s.len - run}, src, 1, ENTITY_KEEP);
 }
 
 // Destinations are kept losslessly in the AST, but Markdown backslash escapes
@@ -643,13 +581,13 @@ static void html_escape_destination(Buf *hb, String s, const RenderSrc *src) {
     // conclusion.
     isize bad = href_first_unsafe(s.data, s.len);
     if (bad >= s.len) {
-        html_escape(hb, s, src, 1, 1);
+        html_escape(hb, s, src, 1, ENTITY_KEEP);
         return;
     }
     // Unsafe bytes present, so a backslash is now possible -- and cannot precede
     // `bad`, since a backslash would itself have stopped the scan there.
     if (find_any4(s.data, bad, s.len, '\\', '\\', '\\', '\\') >= s.len) {
-        href_write_at(hb, s, src, bad, 1);
+        href_write_at(hb, s, src, bad);
         return;
     }
     // Escape-bearing destination: each piece between stripped backslashes is a
@@ -658,25 +596,16 @@ static void html_escape_destination(Buf *hb, String s, const RenderSrc *src) {
     for (isize i = 0; i < s.len; i += 1) {
         if (s.data[i] != '\\' || i + 1 >= s.len || !md_html_escapee(s.data[i + 1])) continue;
         String p = {s.data + start, i - start};
-        href_write_at(hb, p, src, href_first_unsafe(p.data, p.len), 1);
+        href_write_at(hb, p, src, href_first_unsafe(p.data, p.len));
         start = ++i;
     }
     String p = {s.data + start, s.len - start};
-    href_write_at(hb, p, src, href_first_unsafe(p.data, p.len), 1);
+    href_write_at(hb, p, src, href_first_unsafe(p.data, p.len));
 }
 
 static int cm_is_escapee(u8 c) {
     return (c >= 0x21 && c <= 0x2F) || (c >= 0x3A && c <= 0x40)
         || (c >= 0x5B && c <= 0x60) || (c >= 0x7B && c <= 0x7E);
-}
-
-static void html_byte(Buf *hb, u8 c, int quote, int secure) {
-    if (c == '&') buf_write(hb, S("&amp;"));
-    else if (c == '<') buf_write(hb, S("&lt;"));
-    else if (c == '>') buf_write(hb, S("&gt;"));
-    else if (c == '"' && quote) buf_write(hb, S("&quot;"));
-    else if (c == '\'' && secure) buf_write(hb, S("&#x27;"));
-    else buf_byte(hb, c);
 }
 
 static void href_byte(Buf *hb, u8 c) {
@@ -716,9 +645,9 @@ static void html_escape_destination_cm(Buf *hb, String s, const RenderSrc *src, 
 // escapes resolved under CommonMark, then HTML-escaped. Used for titles,
 // reference labels and info strings alike.
 static void html_escape_field(Buf *hb, String s, const RenderSrc *src, int cm) {
-    if (!cm) { html_escape(hb, s, src, 1, 1); return; }
+    if (!cm) { html_escape(hb, s, src, 1, ENTITY_KEEP); return; }
     if (find_any4(s.data, 0, s.len, '&', '\\', '&', '\\') == s.len) {
-        html_escape(hb, s, src, 1, 0);
+        html_escape(hb, s, src, 1, ENTITY_LITERAL);
         return;
     }
     EntityIter it = {.source = s};
@@ -848,8 +777,7 @@ static void render_child_range(const MmDoc *da, isize first, isize end, Buf *hb,
             // of them whose breaks were merged above because nothing needed
             // stripping. A '\n' left inside is then ordinary content, and the
             // escaper copies it through in a clean run.
-            if (cm) html_escape_cm(hb, text, src, 1);
-            else html_escape(hb, text, src, 0, 1);
+            html_escape(hb, text, src, cm, cm ? ENTITY_DECODE : ENTITY_KEEP);
             j = next;
             continue;
         }
@@ -872,8 +800,29 @@ static void render_children(const MmDoc *da, isize i, Buf *hb, MmHtmlMode mode, 
 // leading field run (a code block's info string) is not emitted as content.
 static void chunk_run_from(const MmDoc *da, isize i, isize first, Buf *hb, const RenderSrc *src, int cm) {
     KIDS_FROM(da, i, j, first) {
-        if (ND(da, j).level == MM_JOIN_SPACE) buf_byte(hb, ' ');
-        else if (ND(da, j).level == MM_JOIN_NL) buf_byte(hb, '\n');
+        MmNode chunk = ND(da, j);
+        if (chunk.level == MM_JOIN_SPACE) buf_byte(hb, ' ');
+        else if (chunk.level == MM_JOIN_NL) buf_byte(hb, '\n');
+        // Copy short clean chunks directly, but keep contiguous fenced
+        // lines together for the single escape and copy below.
+        isize off = chunk.text_off, len = chunk.text_len;
+        if (src->esc && len && len <= 64 && off <= src->len - len && len <= hb->cap - hb->len &&
+            (chunk.skip >= j_end || ND(da, chunk.skip).text_off != off + len + 1) &&
+            bits_next(src->esc, off, off + len) == off + len) {
+            const u8 *from = src->base + off;
+            u8 *to = hb->data + hb->len;
+            // Overlapping fixed-size stores stay inside the exact slice.
+            if (len >= 32) {
+                mem_copy(to, from, 32);
+                mem_copy(to + len - 32, from + len - 32, 32);
+            } else if (len >= 16) {
+                mem_copy(to, from, 16);
+                mem_copy(to + len - 16, from + len - 16, 16);
+            } else mem_copy(to, from, len);
+            BSTAT(buf_writes, 1); BSTAT(buf_bytes, len);
+            hb->len += len;
+            continue;
+        }
         String text = node_text(da, j);
         // Consecutive code lines often still contain their join in the source.
         // Don't copy through stripped indentation or a normalized line break.
@@ -887,7 +836,7 @@ static void chunk_run_from(const MmDoc *da, isize i, isize first, Buf *hb, const
             text.len += gap + n.text_len;
             j = next;
         }
-        html_escape(hb, text, src, cm, 0);
+        html_escape(hb, text, src, cm, ENTITY_LITERAL);
     }
 }
 
@@ -956,8 +905,7 @@ static void image_text(const MmDoc *da, isize i, isize first, Buf *hb, const Ren
         if (alt_break && next < end && ND(da, next).level == MM_JOIN_NL &&
             (ND(da, next).type == MM_NODE_TEXT || ND(da, next).type == MM_NODE_LITERAL_TEXT))
             while (text.len && (text.data[text.len - 1] == ' ' || text.data[text.len - 1] == '\t')) text.len -= 1;
-        if (cm && nd.type == MM_NODE_TEXT) html_escape_cm(hb, text, src, quote);
-        else html_escape(hb, text, src, quote, 0);
+        html_escape(hb, text, src, quote, cm && nd.type == MM_NODE_TEXT ? ENTITY_DECODE : ENTITY_LITERAL);
         j = next;
     }
 }
@@ -983,7 +931,7 @@ static void render_ref_literal(const MmDoc *da, isize i, Buf *hb, MmHtmlMode mod
         // html_escape_field is that exact transform (entity decode, then drop a
         // backslash before an escapee).
         if (cm) html_escape_field(hb, ld.label, src, 1);
-        else html_escape(hb, ld.label, src, 0, 1);
+        else html_escape(hb, ld.label, src, 0, ENTITY_KEEP);
         buf_byte(hb, ']');
     } else if (ND(da, i).level == MM_REF_COLLAPSED) {
         buf_write(hb, S("[]"));
@@ -1002,7 +950,7 @@ static void title_text(const MmDoc *da, isize i, isize end, Buf *hb, const Rende
         // A chunk's join is text too: `a` / `b` titles as "a b", not "ab".
         if (*wrote && ND(da, j).level != MM_JOIN_NONE) buf_byte(hb, ' ');
         if (ND(da, j).text_len == 0) continue;
-        html_escape(hb, node_text(da, j), src, 0, type != MM_NODE_LITERAL_TEXT);
+        html_escape(hb, node_text(da, j), src, 0, type == MM_NODE_LITERAL_TEXT ? ENTITY_LITERAL : ENTITY_KEEP);
         *wrote = 1;
     }
 }
@@ -1148,7 +1096,7 @@ static void render_node(const MmDoc *da, isize i, Buf *hb, MmHtmlMode mode, cons
         case MM_NODE_LITERAL_TEXT:
             // The escaped '&' is not an entity introducer. A distinct node
             // already stopped the coalescing loop from absorbing its suffix.
-            html_escape(hb, node_text(da, i), src, cm, 0);
+            html_escape(hb, node_text(da, i), src, cm, ENTITY_LITERAL);
             break;
 
         case MM_NODE_EMPH:
@@ -1266,7 +1214,7 @@ static void render_node(const MmDoc *da, isize i, Buf *hb, MmHtmlMode mode, cons
                 chunk_run_from(da, i, content, hb, src, cm);
                 buf_byte(hb, '\n'); // lines carry no ending; the last one's is implied
             } else if (nd.skip == i + 1) {
-                html_escape(hb, node_text(da, i), src, cm, 0);
+                html_escape(hb, node_text(da, i), src, cm, ENTITY_LITERAL);
             }
             buf_write(hb, S("</code></pre>"));
             if (cm) buf_byte(hb, '\n');

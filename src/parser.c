@@ -4169,6 +4169,17 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                 }
                 u8 join = code_line_join(e, &indented.has_line, residual);
                 emit_one(e, (String){(u8 *)d + j, le - j}, (u8)MM_NODE_TEXT, join);
+                // Root code needs no container matching. Leave blank lines
+                // to the pending-blank and trailing-trim logic.
+                while (!depth && adv < n && !a->oom) {
+                    isize width = indent_unit(d, adv, n);
+                    if (!width) break;
+                    isize end = bits_next(nl, adv, n);
+                    isize start = adv + width;
+                    if (is_blank((String){(u8 *)d + start, end - start})) break;
+                    emit_slice_node(e, (u32)start, (u32)(end - start), MM_NODE_TEXT, MM_JOIN_NL, 0);
+                    adv = end < n ? end + 1 : n;
+                }
                 pos = adv;
                 continue;
             }

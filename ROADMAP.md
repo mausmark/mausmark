@@ -450,26 +450,24 @@ it to parity when the demo work starts (found in the 2026-11 review):
 
 -   [ ] **Small-document parsing: `resolve_segs`.** In tldr’s stream
     batch, `resolve_segs` is about a fifth of the time and parsing about
-    half (2026-12-16 profile, `sample` with `atos -i`). Mausmark already
-    parses tldr 16% faster than Ferromark, but converts it about 9%
-    slower; what remains of that conversion is the per-node walk and
+    half (2026-12-16 profile, `sample` with `atos -i`). Mausmark
+    spent 15% less time parsing tldr than Ferromark but 9% more time
+    converting it (4.17 vs 4.93 ms and 2.48 vs 2.27 ms per batch in
+    the December 16 run at `ecf3371`). Conversion is the per-node walk and
     about 340,000 small record writes, with no waste found. Profile
     `resolve_segs` on small documents before changing it.
 
 -   [ ] **Benchmark: per-document timers in native diagnostics.** The
     own-AST diagnostics time each document separately, about 40 ns of
     clock reads per document: roughly 5% of a tldr pass for the fastest
-    engines, while the event floors (MD4C, pulldown-cmark) time whole
-    batches and pay nothing. Timing whole batches needs a policy for
+    engines. MD4C’s event diagnostic also times each document, while
+    pulldown-cmark times the batch. Timing whole batches needs a policy for
     each engine’s AST teardown, which the per-document timers keep
     outside the measurement.
 
--   [ ] **Benchmark: remeasure or retire the December 5 corpora.** The
-    benchmark README still shows Pro Git, Bible and Moby-Dick from
-    before the December 16 harness changes (hosted flags for the other C
-    parsers, reused arenas for Ox Content and Ferromark, newer Ox
-    Content and Comrak, faster adapters), which moved stream results by
-    up to 15%.
+-   [x] **Benchmark: remeasure the December 5 corpora.** Repeated all
+    five extended workloads with seven parsers and nine rounds at
+    `ecf3371`. [Stream and HTML results](benchmark/README.md#native-results-pro-git-bible-and-moby-dick).
 
 ## Evidence and retained decisions
 

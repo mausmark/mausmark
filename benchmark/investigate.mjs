@@ -107,7 +107,7 @@ if (process.argv[2] === '--worker') {
   const mode = process.argv[2] || '--wasm';
   if (!['--wasm', '--native', '--stats', '--html', '--render-first', '--render-repeat'].includes(mode)) throw new Error('unknown investigation mode');
   const rows = [];
-  for (const { name, args: inputs } of selectWorkloads()) for (const dialect of [0, 1]) {
+  for (const { name, files, args: inputs } of selectWorkloads()) for (const dialect of [0, 1]) {
     console.error(`${mode}: ${name} ${dialect ? 'CM' : 'MD'}`);
     if (mode === '--wasm') {
       const parts = ['api', 'core'].map(phase => {
@@ -130,12 +130,27 @@ if (process.argv[2] === '--worker') {
       if (checked.error || checked.status !== 0) throw new Error(checked.error?.message || checked.stderr);
       astHash = checked.stdout.trim();
     }
-    rows.push({ name, dialect, output: result.stdout, astHash });
+    const row = { name, dialect, output: result.stdout, astHash };
+    if (mode === '--native' || mode === '--html') {
+      const us = median(result.stdout.match(/(?:AST|HTML) samples \(us\/doc\):([^\n]+)/)[1].trim().split(/\s+/).map(Number));
+      const bytes = Number(result.stdout.match(/\d+ docs, (\d+) bytes:/)[1]);
+      row.mibPerSecond = bytes * 1e6 / (1024 * 1024 * files.length * us);
+    }
+    rows.push(row);
+  }
+  const handbook = [];
+  for (const dialect of [0, 1]) {
+    const parts = rows.filter(r => r.dialect === dialect && r.name.startsWith('handbook') && r.mibPerSecond);
+    if (parts.length !== 3) continue;
+    const mibPerSecond = 3 / parts.reduce((sum, r) => sum + 1 / r.mibPerSecond, 0);
+    handbook.push({ dialect, mibPerSecond });
+    console.error(`${dialect ? 'CM' : 'MD'} ${mode} MiB/s: ${parts.map(r => `${r.name} ${r.mibPerSecond.toFixed(1)}`).join(', ')}, combined ${mibPerSecond.toFixed(1)}`);
   }
   const artifacts = mode === '--wasm' ? ['js/core.ts', 'dist/mausmark.wasm'] : ['src/render.c', 'mausmark_bench_ast_batch'];
   const hashes = Object.fromEntries(['src/parser.c', 'src/base.h', ...artifacts].map(file =>
     [file, createHash('sha256').update(readFileSync(file)).digest('hex')]));
   const revision = spawnSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim();
   console.log(JSON.stringify({ mode, revision, hashes, runtime: process.version, versions: process.versions,
-    platform: process.platform, arch: process.arch, osRelease: release(), cpu: cpus()[0]?.model, rows }, null, 2));
+    platform: process.platform, arch: process.arch, osRelease: release(), cpu: cpus()[0]?.model,
+    ...(handbook.length ? { handbook } : {}), rows }, null, 2));
 }

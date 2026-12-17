@@ -2111,7 +2111,41 @@ TEST(para_interrupt_cm_excludes) {
 }
 
 TEST(tab_code_block) {
+    if (check_html("    a\n\t# b\n\t\tc\n    d\n\t\n\tend",
+                   "<pre><code>a\n# b\n\tc\nd\n\nend\n</code></pre>")) return 1;
+    if (check_commonmark("\ta\r\n\t> b\r\n  \tc\r\n\t  \r\n\td\r\n\t \r\nplain",
+                         "<pre><code>a\n&gt; b\nc\n  \nd\n</code></pre>\n<p>plain</p>\n")) return 1;
     return check_html("\tcode", "<pre><code>code\n</code></pre>");
+}
+
+TEST(short_code_chunks) {
+    u8 input[512], arena[16384];
+    char expected[1024], out[1024];
+    for (isize len = 1; len <= 65; len += 1) {
+        Buf b = buf_make(input, sizeof input);
+        for (int line = 0; line < 5; line += 1) {
+            buf_byte(&b, '\t');
+            for (isize j = 0; j < len; j += 1) buf_byte(&b, (u8)('a' + j % 26));
+            if (line == 1) input[b.len - 1] = '&';
+            if (line == 3) input[b.len - len] = '<';
+            buf_byte(&b, '\n');
+        }
+        MmDoc *doc = mm_parse((String){input, b.len}, arena, sizeof arena, MM_DIALECT_COMMONMARK);
+        ASSERT(doc != NULL);
+        Arena *a = doc->arena;
+        u8 *saved = a->ptr;
+        a->ptr = a->end;
+        isize n = mm_render_html(doc, expected, sizeof expected, MM_HTML_FRAGMENT);
+        ASSERT(n > 0 && !doc->esc_bits);
+        a->ptr = saved;
+        out[n] = '!';
+        ASSERT(mm_render_html(doc, out, n, MM_HTML_FRAGMENT) == n && doc->esc_bits);
+        ASSERT(out[n] == '!' && str_eq((String){(u8 *)out, n}, (String){(u8 *)expected, n}));
+        isize cap = S("<pre><code>").len + len - 1;
+        out[cap] = '!';
+        ASSERT(mm_render_html(doc, out, cap, MM_HTML_FRAGMENT) == -1 && out[cap] == '!');
+    }
+    return 0;
 }
 
 TEST(tab_inside_code_block_preserved) {
@@ -6236,6 +6270,7 @@ int run_all_tests(void) {
     failed += test_list_in_blockquote();
     failed += test_setext_in_blockquote();
     failed += test_tab_code_block();
+    failed += test_short_code_chunks();
     failed += test_tab_inside_code_block_preserved();
     failed += test_hr_not_list();
     failed += test_indented_para_continuation();
