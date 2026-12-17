@@ -807,7 +807,7 @@ static void chunk_run_from(const MmDoc *da, isize i, isize first, Buf *hb, const
         // lines together for the single escape and copy below.
         isize off = chunk.text_off, len = chunk.text_len;
         if (src->esc && len && len <= 64 && off <= src->len - len && len <= hb->cap - hb->len &&
-            (chunk.skip >= j_end || ND(da, chunk.skip).text_off != off + len + 1) &&
+            (chunk.skip >= j_end || (isize)ND(da, chunk.skip).text_off != off + len + 1) &&
             bits_next(src->esc, off, off + len) == off + len) {
             const u8 *from = src->base + off;
             u8 *to = hb->data + hb->len;
