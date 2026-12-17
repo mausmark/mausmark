@@ -1361,6 +1361,10 @@ static void emit_table_unescaped(Parser *p, isize start, isize end, u8 type, u8 
     if (pos < end) emit_slice_as(p, pos, end, type, join);
 }
 
+// The npm build otherwise duplicates the bitmap search at seven call sites.
+#if defined(__wasm__) && defined(MAUSMARK_AST_ONLY)
+__attribute__((noinline))
+#endif
 static inline isize next_line_end(Parser *p, const u8 *D, isize s, isize e);
 
 static void emit_inline_link_field(Parser *p, MmNodeType type, String s, int keep_empty) {

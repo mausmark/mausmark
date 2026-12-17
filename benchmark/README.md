@@ -220,7 +220,8 @@ build policy.
 ## WASM build experiments
 
 The [package performance table](../README.md#performance) uses the
-December 17 run at `7d5ae52` (`benchmark/results/wasm-7d5ae52-readme.json`).
+December 17 run with WASM SHA-256 prefix `a6d1831fa301`
+(`benchmark/results/wasm-a6d1831fa301-readme.json`).
 After `npm run build`, the `wasm-build.mjs --measure` worker timed
 `dist/mausmark.wasm` in Node and Bun, alternating runtime order across
 three passes. Each pass used a fresh process per runtime and dialect,
