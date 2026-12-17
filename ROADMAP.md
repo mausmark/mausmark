@@ -452,8 +452,8 @@ it to parity when the demo work starts (found in the 2026-11 review):
     batch, `resolve_segs` is about a fifth of the time and parsing about
     half (2026-12-16 profile, `sample` with `atos -i`). Mausmark
     spent 15% less time parsing tldr than Ferromark but 9% more time
-    converting it (4.17 vs 4.93 ms and 2.48 vs 2.27 ms per batch in
-    the December 16 run at `ecf3371`). Conversion is the per-node walk and
+    converting it (4.24 vs 4.96 ms and 2.50 vs 2.29 ms per batch in
+    the December 17 run at `7d5ae52`). Conversion is the per-node walk and
     about 340,000 small record writes, with no waste found. Profile
     `resolve_segs` on small documents before changing it.
 
@@ -467,7 +467,7 @@ it to parity when the demo work starts (found in the 2026-11 review):
 
 -   [x] **Benchmark: remeasure the December 5 corpora.** Repeated all
     five extended workloads with seven parsers and nine rounds at
-    `ecf3371`. [Stream and HTML results](benchmark/README.md#native-results-pro-git-bible-and-moby-dick).
+    `7d5ae52`. [Stream and HTML results](benchmark/README.md#native-results-pro-git-bible-and-moby-dick).
 
 ## Evidence and retained decisions
 

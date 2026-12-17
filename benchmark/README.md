@@ -219,6 +219,15 @@ build policy.
 
 ## WASM build experiments
 
+The [package performance table](../README.md#performance) uses the
+December 17 run at `7d5ae52` (`benchmark/results/wasm-7d5ae52-readme.json`).
+After `npm run build`, the `wasm-build.mjs --measure` worker timed
+`dist/mausmark.wasm` in Node and Bun, alternating runtime order across
+three passes. Each pass used a fresh process per runtime and dialect,
+with Moby-Dick, line-wrapped Moby-Dick and the nine Pro Git English
+chapters in Markdown, then curl and tldr in CommonMark. Input and AST
+signatures matched across runtimes and passes.
+
 The build-matrix experiment is separate from the native comparison
 below:
 
@@ -359,7 +368,7 @@ Before timing, `check` and `run` compare every implementation’s
 HTML for the 652 CommonMark examples against the spec and pin the misses
 in `benchmark/manifest.json` (`commonmark-html`), and report per corpus
 document whether each HTML is equivalent, and byte-identical, to
-cmark’s. On December 16 every implementation was equivalent to cmark on
+cmark’s. On December 17 every implementation was equivalent to cmark on
 all 910 curl and 5,519 tldr documents except one curl document for Ox
 Content, which does not percent-encode link destinations (12 spec
 examples). Mausmark and Comrak were byte-identical to cmark on every
@@ -371,54 +380,56 @@ performance table.
 
 ### Native results: curl and tldr
 
-December 16, 2026, Apple M3 Pro, commit `ecf3371`, nine rounds with the
-six default parsers (`benchmark/results/2026-12-16T22-53-32.033Z.json`).
+The following native tables use the December 17, 2026 run on an Apple
+M3 Pro at `7d5ae52`: nine rounds with all seven parsers across 13 workloads
+(`benchmark/results/2026-12-17T12-32-26.047Z.json`).
 Stream throughput in median MiB/s. Percentages compare each parser with
 Mausmark in the same round. Brackets show the nominal 96% interval.
 
 | Implementation |  curl |           vs Mausmark |  tldr |          vs Mausmark |
 | -------------- | ----: | --------------------: | ----: | -------------------: |
-| Mausmark       | 626.5 |                       | 440.9 |                      |
-| Ferromark      | 527.3 | −14.7% [−16.2, −13.9] | 406.8 |   −8.5% [−8.8, −7.3] |
-| Ox Content     | 528.2 | −15.7% [−16.5, −15.2] | 398.9 | −10.1% [−11.0, −9.0] |
-| pulldown-cmark | 365.1 | −42.0% [−42.4, −40.4] | 243.1 | −45.0% [−45.7, −44.7] |
-| MD4C           | 341.4 | −45.5% [−46.3, −44.3] | 228.7 | −48.5% [−48.7, −47.4] |
-| cmark          | 165.8 | −73.6% [−73.9, −72.7] | 148.3 | −66.5% [−67.0, −66.2] |
+| Mausmark       | 613.8 |                       | 436.3 |                       |
+| Ferromark      | 527.9 | −14.3% [−14.5, −13.8] | 403.0 |    −7.5% [−7.7, −7.0] |
+| Ox Content     | 518.7 | −15.4% [−17.3, −15.1] | 389.1 | −10.8% [−11.3, −10.4] |
+| pulldown-cmark | 360.7 | −41.3% [−41.7, −41.1] | 243.9 | −44.1% [−44.4, −44.0] |
+| MD4C           | 337.0 | −45.2% [−45.6, −45.0] | 226.0 | −48.2% [−48.5, −48.1] |
+| cmark          | 164.5 | −73.2% [−73.4, −73.1] | 147.8 | −66.2% [−66.4, −65.9] |
+| Comrak         | 164.7 | −73.2% [−73.5, −73.0] | 126.6 | −71.0% [−71.1, −70.9] |
 
-Mausmark’s stream matched cmark’s on both corpora. All six streams
+Mausmark’s stream matched cmark’s on both corpora. All seven streams
 matched on tldr. On curl, pulldown-cmark, Ferromark and Ox Content
 produced a different stream from cmark in the small bucket only.
-On the six large curl documents Mausmark reached 1,002.2 MiB/s,
-Ferromark 805.2 and Ox Content 780.2.
+On the six large curl documents Mausmark reached 994.6 MiB/s,
+Ferromark 769.1 and Ox Content 723.1.
 
 Median time per batch from the separate instrumented pass:
 
 | Implementation | curl parse | curl conversion | tldr parse | tldr conversion |
 | -------------- | ---------: | --------------: | ---------: | --------------: |
-| Mausmark       |    2.26 ms |         1.45 ms |    4.17 ms |         2.48 ms |
-| Ferromark      |    2.66 ms |         1.61 ms |    4.93 ms |         2.27 ms |
-| Ox Content     |    2.76 ms |         1.63 ms |    5.20 ms |         2.25 ms |
-| cmark          |   11.21 ms |         1.08 ms |   15.59 ms |         1.82 ms |
+| Mausmark       |    2.29 ms |         1.48 ms |    4.24 ms |         2.50 ms |
+| Ferromark      |    2.67 ms |         1.62 ms |    4.96 ms |         2.29 ms |
+| Ox Content     |    2.78 ms |         1.65 ms |    5.25 ms |         2.29 ms |
+| cmark          |   11.36 ms |         1.09 ms |   15.64 ms |         1.89 ms |
 
-On tldr, Mausmark spent 0.76 ms less than Ferromark parsing the batch
-and 0.21 ms more converting it. Peak Mausmark arena usage was 645.41 KiB
-on curl and 9.14 KiB on tldr, out of 64 MiB reserved for each workload.
+On tldr, Mausmark spent 0.73 ms less than Ferromark parsing the batch
+and 0.22 ms more converting it, using unrounded medians. Peak Mausmark
+arena usage was 645.41 KiB on curl and 9.14 KiB on tldr, out of 64 MiB
+reserved for each workload.
 
 Source to HTML through each parser’s own renderer, median MiB/s:
 
 | Implementation |  curl | vs Mausmark |  tldr | vs Mausmark |
 | -------------- | ----: | ----------: | ----: | ----------: |
-| Mausmark       | 656.7 |             | 437.9 |             |
-| Ferromark      | 630.9 |       −3.8% | 462.9 |       +5.7% |
-| Ox Content     | 581.2 |      −11.4% | 431.0 |       −1.6% |
-| pulldown-cmark | 356.7 |      −45.7% | 246.9 |      −43.6% |
-| MD4C           | 304.0 |      −53.7% | 196.2 |      −55.1% |
-| cmark          | 146.2 |      −77.7% | 123.2 |      −71.9% |
+| Mausmark       | 670.6 |             | 458.0 |             |
+| Ferromark      | 629.2 |       −6.2% | 462.0 |       +0.8% |
+| Ox Content     | 579.1 |      −13.7% | 429.8 |       −6.1% |
+| pulldown-cmark | 355.7 |      −47.0% | 247.0 |      −46.0% |
+| MD4C           | 302.7 |      −54.9% | 195.4 |      −57.4% |
+| cmark          | 145.7 |      −78.3% | 122.2 |      −73.3% |
+| Comrak         | 143.1 |      −78.7% | 106.2 |      −76.8% |
 
 ### Native results: Pro Git, Bible and Moby-Dick
 
-December 16, 2026 (UTC), Apple M3 Pro, commit `ecf3371`, nine rounds
-with all seven parsers (`benchmark/results/2026-12-16T23-22-37.867Z.json`).
 Pro Git bulk is one concatenated document; English is nine separate
 chapters. The current bulk input includes 63 more separator bytes than
 the December 5 run. Each book fixture is a single document.
@@ -427,35 +438,52 @@ the December 5 run. Each book fixture is a single document.
 
 | Implementation | Pro Git bulk | Pro Git English | Bible | Moby-Dick | Line-wrapped Moby-Dick |
 | -------------- | -----------: | --------------: | ----: | --------: | ---------------------: |
-| Mausmark       |      1,247.6 |         1,509.1 | 925.6 |   5,058.6 |                2,346.3 |
-| Ferromark      |      1,254.0 |         1,651.2 | 725.6 |   4,148.0 |                1,602.8 |
-| Ox Content     |      1,149.3 |         1,451.8 | 721.6 |   4,151.7 |                1,575.6 |
-| pulldown-cmark |        768.1 |           729.7 | 497.3 |   1,828.7 |                  846.4 |
-| MD4C           |        678.9 |           655.3 | 531.9 |   1,448.0 |                  793.6 |
-| cmark          |        373.1 |           403.4 | 220.4 |     634.4 |                  312.2 |
-| Comrak         |        447.7 |           499.3 | 289.6 |     955.7 |                  379.1 |
-
-Ferromark’s paired stream difference from Mausmark was +0.5% on Pro Git
-bulk and +8.7% on the English chapters. On each Pro Git workload the
-post-run clock probes differed by more than 3% in five of nine paired
-rounds. All rounds are included.
+| Mausmark       |      1,327.5 |         1,733.3 | 936.5 |   5,149.3 |                2,346.3 |
+| Ferromark      |      1,261.0 |         1,631.8 | 727.8 |   4,053.4 |                1,590.0 |
+| Ox Content     |      1,153.9 |         1,553.6 | 725.7 |   4,080.4 |                1,562.4 |
+| pulldown-cmark |        772.5 |           731.2 | 504.2 |   1,828.9 |                  850.4 |
+| MD4C           |        682.5 |           657.1 | 535.8 |   1,448.0 |                  796.9 |
+| cmark          |        375.0 |           407.1 | 220.6 |     634.8 |                  314.1 |
+| Comrak         |        451.7 |           501.6 | 292.6 |     960.2 |                  380.6 |
 
 **Source to HTML**, median MiB/s:
 
 | Implementation | Pro Git bulk | Pro Git English | Bible | Moby-Dick | Line-wrapped Moby-Dick |
 | -------------- | -----------: | --------------: | ----: | --------: | ---------------------: |
-| Mausmark       |      1,145.7 |         1,398.8 | 930.8 |   4,252.9 |                3,205.5 |
-| Ferromark      |      1,340.5 |         1,799.3 | 804.0 |   3,678.5 |                2,193.7 |
-| Ox Content     |      1,080.3 |         1,512.3 | 804.6 |   3,546.4 |                2,090.9 |
-| pulldown-cmark |        697.6 |           661.0 | 476.0 |   1,234.3 |                  715.3 |
-| MD4C           |        615.7 |           597.2 | 472.3 |   1,027.1 |                  625.6 |
-| cmark          |        316.2 |           331.7 | 200.0 |     501.4 |                  274.7 |
-| Comrak         |        392.6 |           413.0 | 256.2 |     837.9 |                  333.0 |
+| Mausmark       |      1,303.4 |         1,791.7 | 977.0 |   4,382.8 |                3,317.7 |
+| Ferromark      |      1,364.1 |         1,702.9 | 808.1 |   3,578.2 |                2,191.9 |
+| Ox Content     |      1,090.7 |         1,415.5 | 810.6 |   3,488.9 |                2,083.7 |
+| pulldown-cmark |        704.2 |           660.4 | 479.3 |   1,237.1 |                  715.1 |
+| MD4C           |        620.7 |           597.2 | 475.7 |   1,032.6 |                  628.0 |
+| cmark          |        319.4 |           333.8 | 201.1 |     501.2 |                  276.0 |
+| Comrak         |        395.3 |           416.2 | 260.2 |     847.2 |                  336.0 |
+
+On Pro Git bulk, Ferromark’s paired difference from Mausmark was −5.1%
+for stream throughput and +4.5% for HTML. On the English chapters the
+intervals included zero for both stream (−3.5% [−8.3, +3.3]) and HTML
+(−6.3% [−11.5, +9.3]). Post-run clocks differed by more than 3% in
+three of nine English rounds for each measure. All rounds are included.
 
 Mausmark matched cmark’s stream checksums and produced byte-identical
 HTML on all five workloads. Only MD4C differed from cmark in stream
 checksum or normalized HTML: the bulk Pro Git document and one English
 chapter.
+
+### Native results: synthetic field handbook
+
+Median MiB/s for the [same text at three document sizes](#synthetic-field-handbook).
+The native comparison disables table parsing. All seven parsers matched
+cmark’s stream checksums and normalized HTML across all three workloads.
+
+| Implementation | Book stream | Chapters stream | Snippets stream | Book HTML | Chapters HTML | Snippets HTML |
+| -------------- | ----------: | --------------: | --------------: | --------: | ------------: | ------------: |
+| Mausmark       |       969.2 |           990.3 |           899.8 |   1,039.5 |       1,057.0 |         973.0 |
+| Ferromark      |       743.4 |           734.0 |           701.3 |     821.5 |         816.4 |         827.6 |
+| Ox Content     |       785.4 |           765.8 |           772.0 |     870.1 |         857.3 |         906.4 |
+| pulldown-cmark |       544.4 |           530.0 |           415.7 |     514.6 |         507.3 |         434.9 |
+| MD4C           |       510.7 |           497.6 |           343.2 |     473.2 |         461.5 |         255.8 |
+| cmark          |       251.9 |           259.5 |           248.3 |     230.7 |         232.2 |         205.8 |
+| Comrak         |       302.9 |           299.1 |           220.7 |     265.0 |         261.8 |         185.3 |
 
 ### December 16 adapter experiments
 
@@ -555,19 +583,22 @@ is optional:
     ./benchmark/bench.sh run --corpus=progit-bulk
     ./benchmark/bench.sh run --corpus=progit-english
 
-To reproduce the extended comparison, run setup with Pro Git as above.
-From the repository root, point the runner at the three checked-in
-single-document fixtures and select all five workloads:
+To reproduce the December 17 comparison, run setup with Pro Git as above.
+From the repository root, generate the handbook and point the runner at
+the three checked-in single-document fixtures. curl adds three size buckets.
 
 ```sh
 cache=${MAUSMARK_BENCH_CACHE:-.benchmark-cache}
+node benchmark/handbook.mjs
 for file in Bible mobydick mobydick-hard; do
     corpus=$(printf '%s' "$file" | tr '[:upper:]' '[:lower:]')
     mkdir -p "$cache/corpora/$corpus"
     printf '%s\n' "$PWD/test/cases/$file.md" > "$cache/corpora/$corpus/files.txt"
 done
-./benchmark/bench.sh run --all --corpus=progit-bulk --corpus=progit-english \
-    --corpus=bible --corpus=mobydick --corpus=mobydick-hard
+./benchmark/bench.sh run --all --corpus=curl --corpus=tldr \
+    --corpus=progit-bulk --corpus=progit-english \
+    --corpus=bible --corpus=mobydick --corpus=mobydick-hard \
+    --corpus=handbook --corpus=handbook-chapters --corpus=handbook-snippets
 ```
 
 Use `--corpus=curl` or `--corpus=tldr` to run one public workload.
@@ -807,6 +838,13 @@ and after every HTML and stream process. The report gives the range of
 readings per corpus and marks rounds whose two processes ended more than
 3% apart in clock; the reading before a process also shows a cluster
 that was still idle.
+
+Native AST diagnostics have no clock probes. On December 17, a separate
+run with probes inside the process measured the same Mausmark build at
+738–743 MiB/s on tldr near 3.78 GHz and 791–798 MiB/s near 4.03 GHz.
+The apparent 6% AST drop on curl and tldr between the December 16 and 17
+reports did not reproduce in ten paired rounds of `ecf3371` and `7d5ae52`
+(median changes +0.6% and +0.3%, respectively).
 
 This was established on December 16, after five-process runs had moved
 by up to 8% with no code change. Within one process, eight different
