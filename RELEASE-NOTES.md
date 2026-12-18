@@ -1,5 +1,10 @@
 # Mausmark npm release notes
 
+## v0.7.3
+
+-   Faster parsing of consecutive lines in top-level indented code
+    blocks.
+
 ## v0.7.2
 
 -   Faster parsing of plain single-line paragraphs, links, text with
