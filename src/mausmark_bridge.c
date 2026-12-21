@@ -6,11 +6,12 @@
 #include "parser.h"
 #include "document.c"
 #include "parser.c"
+#include "formatter.c"
 #include "render.c"
 
 struct MB_Document { unsigned char *bytes; void *arena; size_t arena_size; MmDoc *doc; LinkRef *refs; int failed; };
 
-MB_Document *mb_create(const uint8_t *bytes, size_t length) {
+static MB_Document *parse_document(const uint8_t *bytes, size_t length, MmParseMode dialect) {
     // mm_parse's own input bound; there is no preview-specific size limit.
     if (length > (size_t)INT32_MAX - 64 || (!bytes && length)) return NULL;
     MB_Document *d = calloc(1, sizeof(*d));
@@ -21,8 +22,35 @@ MB_Document *mb_create(const uint8_t *bytes, size_t length) {
     d->arena = mmap(NULL, d->arena_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (!d->bytes || d->arena == MAP_FAILED) { if (d->arena == MAP_FAILED) d->arena = NULL; mb_destroy(d); return NULL; }
     if (length) memcpy(d->bytes, bytes, length);
-    d->doc = mm_parse((String){d->bytes, (isize)length}, d->arena, (isize)d->arena_size, MM_DIALECT_COMMONMARK);
+    d->doc = mm_parse((String){d->bytes, (isize)length}, d->arena, (isize)d->arena_size, dialect);
     if (!d->doc) { mb_destroy(d); return NULL; }
+    return d;
+}
+
+char *mb_format(const uint8_t *bytes, size_t length, size_t *written) {
+    if (!written) return NULL;
+    *written = 0;
+    MB_Document *d = parse_document(bytes, length, MM_DIALECT_MARKDOWN);
+    if (!d) return NULL;
+    size_t limit = length * 64 + 65536;
+    char *out = NULL;
+    for (size_t cap = length * 2 + 65536;; cap *= 2) {
+        if (cap > limit) cap = limit;
+        out = malloc(cap);
+        if (!out) break;
+        isize n = mm_render_fmt(d->doc, out, (isize)cap);
+        if (n >= 0) { *written = (size_t)n; break; }
+        free(out);
+        out = NULL;
+        if (d->doc->arena->oom || cap == limit) break;
+    }
+    mb_destroy(d);
+    return out;
+}
+
+MB_Document *mb_create(const uint8_t *bytes, size_t length) {
+    MB_Document *d = parse_document(bytes, length, MM_DIALECT_COMMONMARK);
+    if (!d) return NULL;
     d->refs = collect_refs(d->doc, d->doc->arena);
     if (d->doc->arena->oom) { mb_destroy(d); return NULL; }
     return d;

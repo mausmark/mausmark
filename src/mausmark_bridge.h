@@ -48,6 +48,8 @@ char *mb_destination(MB_Document *document, size_t index);
 char *mb_title(MB_Document *document, size_t index);
 size_t mb_content(MB_Document *document, size_t index);
 void mb_free(void *p);
+// Same defaults as `mausmark format`. Free the length-delimited result with mb_free.
+char *mb_format(const uint8_t *bytes, size_t length, size_t *written);
 // The parser ABI version the library was built with; compare with MB_ABI_VERSION.
 int mb_abi_version(void);
 #endif
