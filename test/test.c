@@ -2819,6 +2819,8 @@ TEST(fmt_pipe_table_semantic_roundtrips) {
     // A header of dashes right under a paragraph would be taken for its delimiter.
     if (check_fmt("- p\n  | \\- |\n  | - |", "-   p\n    | \\-  |\n    | --- |\n")) return 1;
     // Only a whole delimiter row needs the escape.
+    if (check_fmt("p  \n| -- -- |", "p  \n| -- -- |\n")) return 1;
+    if (check_fmt("| -- -- |\n| --- |", "| -- -- |\n| ----- |\n")) return 1;
     return check_fmt("p  \n:-) hi  \n| - x", "p  \n:-) hi  \n| - x\n");
 }
 

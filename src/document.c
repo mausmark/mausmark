@@ -3,6 +3,29 @@
 #ifndef MM_DOCUMENT_C
 #define MM_DOCUMENT_C
 
+// Parser and formatter must agree on which trimmed lines can divide a table.
+#if defined(__wasm__) && defined(MAUSMARK_AST_ONLY)
+__attribute__((noinline))
+#endif
+static isize mm_pipe_columns(String rule) {
+    if (!rule.len) return 0;
+    u8 last = rule.data[rule.len - 1];
+    if (last != '|' && last != '-' && last != ':') return 0;
+    isize i = rule.data[0] == '|', columns = 0;
+    while (i < rule.len) {
+        while (i < rule.len && (rule.data[i] == ' ' || rule.data[i] == '\t')) i++;
+        if (i < rule.len && rule.data[i] == ':') i++;
+        if (i == rule.len || rule.data[i] != '-') return 0;
+        do { i++; } while (i < rule.len && rule.data[i] == '-');
+        if (i < rule.len && rule.data[i] == ':') i++;
+        while (i < rule.len && (rule.data[i] == ' ' || rule.data[i] == '\t')) i++;
+        columns++;
+        if (i == rule.len) break;
+        if (rule.data[i++] != '|') return 0;
+    }
+    return columns;
+}
+
 // -----------------------------------------------------------------------------
 // Strict structural equality, spelling included. `format` output is canonical,
 // so its check is the semantic dump below, not this.

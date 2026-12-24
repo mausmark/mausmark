@@ -3786,31 +3786,21 @@ static __attribute__((noinline)) void pipe_emit_row(Emit *e, PipeRow row, isize 
     node_close(e, parent);
 }
 
-static __attribute__((noinline)) int pipe_table_fits(String header, String rule, const ParseRules *dl) {
-    u8 last = rule.data[rule.len - 1];
-    if (last != '|' && last != '-' && last != ':') return 0;
-    isize i = rule.data[0] == '|', columns = 0;
-    while (i < rule.len) {
-        while (i < rule.len && (rule.data[i] == ' ' || rule.data[i] == '\t')) i++;
-        if (i < rule.len && rule.data[i] == ':') i++;
-        if (i == rule.len || rule.data[i] != '-') return 0;
-        do { i++; } while (i < rule.len && rule.data[i] == '-');
-        if (i < rule.len && rule.data[i] == ':') i++;
-        while (i < rule.len && (rule.data[i] == ' ' || rule.data[i] == '\t')) i++;
-        columns++;
-        if (i == rule.len) break;
-        if (rule.data[i++] != '|') return 0;
-    }
-    if (!columns) return 0;
+static MM_PARSER_HOT int pipe_header_fits(String header, String rule, isize columns, const ParseRules *dl) {
     if (header.data[0] == '#' && atx(header, NULL, NULL, NULL, dl)) return 0;
     PipeRow head = pipe_row(header);
-    if (!head.start && head.end == head.line.len && rule.data[0] != '|' && last != '|') return 0;
+    if (!head.start && head.end == head.line.len && rule.data[0] != '|' && rule.data[rule.len - 1] != '|') return 0;
     isize boundary = head.end;
     while (--columns) {
         if (boundary + 1 >= head.line.len) return 0;
         boundary = pipe_boundary(head.line, boundary + 1);
     }
     return head.line.len && boundary + 1 >= head.line.len;
+}
+
+static __attribute__((noinline)) int pipe_table_fits(String header, String rule, const ParseRules *dl) {
+    isize columns = mm_pipe_columns(rule);
+    return columns && pipe_header_fits(header, rule, columns, dl);
 }
 
 static __attribute__((noinline)) isize pipe_table(Emit *e, String header, String rule,
@@ -3862,25 +3852,25 @@ static __attribute__((noinline)) isize pipe_table(Emit *e, String header, String
     return pos;
 }
 
-// A delimiter row takes the paragraph's last line as its header, as in GFM. Cuts
-// that line off if asked to and returns it, or returns an empty string.
+// Validate the delimiter before walking back through a potentially long line.
+// Only detach the paragraph's last line when it matches the column count.
 static __attribute__((noinline)) String paragraph_table_header(ParagraphState *paragraph, const u8 *d,
-                                                               String rule, const ParseRules *dl, int cut) {
-    rule = str_trim(rule);
-    if (setext_underline(rule)) return (String){0};
+                                                               String rule, const ParseRules *dl) {
+    if (rule.data[0] == '-') {
+        if (setext_underline(rule)) return (String){0};
+        if (dl->para_interrupt_cm && (rule.data[1] == ' ' || rule.data[1] == '\t')) return (String){0};
+    }
+    isize columns = mm_pipe_columns(rule);
+    if (!columns) return (String){0};
     Seg *last = &paragraph->segments[paragraph->count - 1];
     isize off = last->off, end = off + last->len, start = end;
     while (start > off && d[start - 1] != '\n') start -= 1;
     // A one-line paragraph was already compared with the line after it.
     if (start == off && paragraph->count - 1 == paragraph->first) return (String){0};
-    // A list marker comes first where it may interrupt.
-    if (dl->para_interrupt_cm && rule.data[0] == '-' && (rule.data[1] == ' ' || rule.data[1] == '\t')) return (String){0};
     String header = str_trim((String){(u8 *)d + start, end - start});
-    if (!header.len || !pipe_table_fits(header, rule, dl)) return (String){0};
-    if (cut) {
-        if (start == off) paragraph->count -= 1;
-        else last->len = (u32)(start - 1 - off);
-    }
+    if (!header.len || !pipe_header_fits(header, rule, columns, dl)) return (String){0};
+    if (start == off) paragraph->count -= 1;
+    else last->len = (u32)(start - 1 - off);
     return header;
 }
 
@@ -4291,10 +4281,9 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
         };
         f0 = content.data[0];
         if (paragraph.node && tables && rcol < 4 && (f0 == '|' || f0 == ':' || f0 == '-')) {
-            table_header = paragraph_table_header(&paragraph, d, content, dl, 1);
+            table_rule = str_trim_right(content);
+            table_header = paragraph_table_header(&paragraph, d, table_rule, dl);
             if (table_header.len) {
-                FLUSH_PARA();
-                table_rule = str_trim(content);
                 table_next = adv;
                 goto table;
             }
@@ -4582,10 +4571,7 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                     table_header = content;
                     table_rule = u2;
                     table_next = le2 < n ? le2 + 1 : n;
-                table:
-                    pos = pipe_table(e, table_header, table_rule, input, table_next,
-                                     stk, depth, a, scratch, doc_sp, nl, wsnl, dl);
-                    continue;
+                    goto emit_table;
                 }
             }
         }
@@ -4664,10 +4650,15 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                         break;
                     }
                 }
-                // The main loop parses the table: one call site keeps parse_doc fast.
                 if (tables && cs <= 3 && !lead_tab &&
-                    (c2.data[0] == '|' || c2.data[0] == ':' || c2.data[0] == '-') &&
-                    paragraph_table_header(&paragraph, d, c2, dl, 0).len) break;
+                    (c2.data[0] == '|' || c2.data[0] == ':' || c2.data[0] == '-')) {
+                    table_rule = str_trim_right(c2);
+                    table_header = paragraph_table_header(&paragraph, d, table_rule, dl);
+                    if (table_header.len) {
+                        table_next = le2 < n ? le2 + 1 : n;
+                        goto table;
+                    }
+                }
                 if (!dl->para_interrupt_cm) {
                     // As in Markdown.pl, an underline takes only the line above it, and
                     // it and `#` interrupt from the first column. A rule may be indented.
@@ -4723,6 +4714,12 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                 pos = le2 < n ? le2 + 1 : n;
             }
         }
+        continue;
+    table:
+        FLUSH_PARA();
+    emit_table:
+        pos = pipe_table(e, table_header, table_rule, input, table_next,
+                         stk, depth, a, scratch, doc_sp, nl, wsnl, dl);
     }
     if (fence.node || (html.node && html.type <= 5)) {
         raw_end = before_line_ending(d, (u32)n);
