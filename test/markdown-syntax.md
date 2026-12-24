@@ -173,6 +173,9 @@ suite. Known differences are deliberate and visible, not automatically blessed:
   We also accept an immediately following paragraph and lightly indented block
   tags, despite the page's blank-after/unindented restrictions. These permissive
   cases are explicitly named divergences.
+- **Nested block HTML:** a block ends at its closing tag at the opener's
+  indentation or less, following the page's unindented end tag. Perl counts
+  nested tags (see `ROADMAP.md`).
 - **Single-quoted reference titles:** follow the page, not Perl's rejection.
   The page warns of this bug in 1.0.1; the checked 1.0.2b7 also rejects this probe.
 - **Reference split across lines:** `[text]` and `[label]` on consecutive lines

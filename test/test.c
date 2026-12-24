@@ -1525,6 +1525,29 @@ static int check_html_cm(const char *in, const char *expected) {
     return check_dialect(in, expected, MM_DIALECT_COMMONMARK);
 }
 
+TEST(html_block_closer_level) {
+    int failed = 0;
+    // Like a fence: the block ends at its closing tag, indented no more than the opening one.
+    failed += check_html("<div>\n    <div>\n    foo\n    </div>\n\n    *bar*\n</div>\n\n*p*",
+        "<div>\n    <div>\n    foo\n    </div>\n\n    *bar*\n</div>\n\n<p><em>p</em></p>");
+    failed += check_html("<div>\n\t<div>\n\n\t</div>\n  <div>\n\n  </div>\n</div>\n\n*p*",
+        "<div>\n\t<div>\n\n\t</div>\n  <div>\n\n  </div>\n</div>\n\n<p><em>p</em></p>");
+    failed += check_html("  <div>\n    <div>\n\n    </div>\n  </div>\n\n*p*",
+        "<div>\n    <div>\n\n    </div>\n  </div>\n\n<p><em>p</em></p>");
+    failed += check_html("  <div>\na\n\nb\n</div>\n\n*p*", "<div>\na\n\nb\n</div>\n\n<p><em>p</em></p>");
+    // One line holds a whole block, wherever its closer is.
+    failed += check_html("<div>a</div>\n\n*p*", "<div>a</div>\n\n<p><em>p</em></p>");
+    // A deeper closer is not the block's: unclosed, it ends at the first blank line.
+    failed += check_html("<div>\na\n  </div>\n\n*p*", "<div>\na\n  </div>\n\n<p><em>p</em></p>");
+    // Nested tags on one level are not told apart: the first closer ends the block.
+    failed += check_html("<div>\n<div>\n</div>\n</div>\n\n*p*",
+        "<div>\n<div>\n</div>\n\n</div>\n\n<p><em>p</em></p>");
+    // Openers at different depths do not share a remembered closer.
+    failed += check_html("<div>\n\n  <div>\n\nx\n\n  </div>\n\n*p*",
+        "<div>\n\n<div>\n\nx\n\n  </div>\n\n<p><em>p</em></p>");
+    return failed;
+}
+
 TEST(cm_destination_boundaries) {
     int failed = 0;
     // No blank inside a bare destination, even within parentheses.
@@ -2885,6 +2908,10 @@ TEST(fmt_shortcut_brackets_when_needed) {
 }
 TEST(fmt_bang_before_link) { return check_fmt("\\![foo]\n\n[foo]: /u", "\\![foo]\n\n  [foo]: /u\n"); }
 TEST(fmt_image_alt_verbatim) { return check_fmt("![a *b*](u)", "![a *b*](u)\n"); }
+TEST(fmt_html_block_indent) { // dropping it would leave the closer deeper than its opener
+    int failed = check_fmt("  <div>\na\n\nb\n  </div>\n\np", "  <div>\na\n\nb\n  </div>\n\np\n");
+    return failed + check_roundtrip("  <div>\na\n\nb\n  </div>\n\np");
+}
 TEST(fmt_html_block_verbatim) { return check_fmt("<div>\n  x\n</div>", "<div>\n  x\n</div>\n"); }
 
 // Reference definitions: lifted to the top level, after the block holding the
@@ -6391,6 +6418,7 @@ int run_all_tests(void) {
     // Raw HTML
     failed += test_html_block();
     failed += test_html_block_interior_blank();
+    failed += test_html_block_closer_level();
     failed += test_html_comment_blank_terminated();
     failed += test_html_inline_continuation_indent();
     failed += test_html_table_block();
@@ -6598,6 +6626,7 @@ int run_all_tests(void) {
     failed += test_fmt_shortcut_brackets_when_needed();
     failed += test_fmt_bang_before_link();
     failed += test_fmt_image_alt_verbatim();
+    failed += test_fmt_html_block_indent();
     failed += test_fmt_html_block_verbatim();
     failed += test_fmt_def_after_first_reference();
     failed += test_fmt_def_unreferenced_stays();

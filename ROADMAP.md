@@ -289,37 +289,15 @@ so we also compared after collapsing whitespace between tags.
 | Comparison                      | mausmark  | Markdown.pl 1.0.2b7 |
 | ------------------------------- | --------- | ------------------- |
 | `MarkdownTest.pl`, exact        | 5/19      | 14/19               |
-| whitespace between tags ignored | **14/19** | 19/19               |
+| whitespace between tags ignored | **15/19** | 19/19               |
 
 Matching after normalization: Auto links, Blockquotes with code blocks,
-Horizontal rules, Inline HTML (Advanced), Inline HTML comments, Links
-inline style, Literal quotes in titles, Markdown Documentation - Basics,
-Markdown Documentation -
-Syntax, Nested blockquotes, Ordered and unordered lists, Strong and em
-together, Tabs, Tidyness. The remaining five are listed below. Every
+Horizontal rules, Inline HTML (Advanced), Inline HTML (Simple), Inline
+HTML comments, Links inline style, Literal quotes in titles, Markdown
+Documentation - Basics, Markdown Documentation - Syntax, Nested
+blockquotes, Ordered and unordered lists, Strong and em together, Tabs,
+Tidyness. The remaining four are listed below. Every
 behaviour in them was rechecked with minimal probes against Markdown.pl.
-
-### Gaps (no recorded decision; fix toward Markdown.pl)
-
--   [ ] **Nested same-name HTML block tags.** (*Inline HTML (Simple)*)
-    Markdown.pl 1.0.2b7 extracts block HTML with `Text::Balanced`,
-    counting nested `<div>`s, so the block ends at the balancing close
-    tag. In the Markdown dialect, mausmark ends a named block at the
-    first line that starts (after whitespace) with the close tag, with
-    no nesting count (`line_has_close_tag` in `src/parser.c`). The
-    remaining closers fall out of the block:
-
-    | Input                                                             | Markdown.pl    | mausmark                                                                   |
-    | ----------------------------------------------------------------- | -------------- | -------------------------------------------------------------------------- |
-    | `<div>` / `<div>` / `<div>` / `foo` / `</div>` ×3, unindented     | one HTML block | three HTML blocks; output looks right only because raw HTML passes through |
-    | same with closers indented by tabs or 4 spaces (the suite's case) | one HTML block | the leftover indented `</div>` becomes `<pre><code>&lt;/div&gt;`           |
-    | two levels deep, any indent                                       | one block      | looks right, but the tree is still split                                   |
-
-    Fix: count opens and closes of the opening tag's name while
-    scanning, and keep the `CloseSeek` cache correct when a seek can no
-    longer stop at the first close tag. The AST must have one
-    `HTML_BLOCK` per balanced region. CommonMark's type-6 rule (ends at
-    a blank line) is unaffected.
 
 ### Conflicts with existing decisions (revisit with this evidence)
 
@@ -343,8 +321,17 @@ behaviour in them was rechecked with minimal probes against Markdown.pl.
     whether to adopt `>` into the escape set and update the exception
     note either way.
 
-### Deliberate difference
+### Deliberate differences
 
+-   **HTML blocks close like a fence** (decided 2026-12-24). HTML blocks
+    are a legacy affordance, so the parser does not look inside them. A
+    block ends at the first line that starts with its closing tag,
+    indented no more than the opening tag. Markdown.pl counts nested
+    tags instead. The results differ when nested tags of one name share
+    a level, where the first closer ends the block, and when the closer
+    is deeper than its opener. That block counts as unclosed: it runs to
+    a later closer at the right level, or else ends at the first blank
+    line.
 -   *Links, reference style*: Markdown.pl joins `[text]` and `[label]`
     across a line break (decided 2026-12-24). It first checks that the
     label is defined. Our parser cannot, so joining would turn

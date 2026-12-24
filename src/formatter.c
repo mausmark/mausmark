@@ -119,7 +119,8 @@ static inline b32 fmt_escapee(u8 c) {
 //   autolink       <url>
 //   image          ![alt] plus the tail for its style; alt verbatim, since
 //                  Markdown does not parse it.
-//   HTML, custom   verbatim ({...} around custom).
+//   HTML, custom   verbatim ({...} around custom). An HTML block's opening tag
+//                  keeps its indentation only when the closing tag relies on it.
 //   hard break     two spaces, newline.
 //   title          "...", else '...', else (...), else the first
 //                  delimiter that reads back whole.
@@ -975,9 +976,24 @@ static void fmt_block(Fmt *f, isize i, String first, String cont, int ldepth) {
             fmt_lines(out, fmt_logical(f, i, content, 1), first, cont, S("    "));
             break;
         }
-        case MM_NODE_HTML_BLOCK:
-            fmt_lines(out, fmt_logical(f, i, i + 1, 0), first, cont, S(""));
+        case MM_NODE_HTML_BLOCK: {
+            // The payload starts at `<`, without the indentation before it. A block
+            // that reaches an indented closer across a blank line needs it back:
+            // a closer deeper than its opener would not end the block.
+            u8 fb[FMT_PFX_MAX];
+            isize indent = nd.skip > i + 1 ? (isize)ND(doc, i + 1).text_off - (isize)nd.text_off : 0;
+            int blank = 0, closer = 0;
+            if (indent > 0) KIDS(doc, i, c) {
+                String line = node_text(doc, c), text = str_trim(line);
+                blank |= !text.len;
+                closer = line.len > text.len && text.len > 1 && line.data[0] == ' '
+                      && text.data[0] == '<' && text.data[1] == '/';
+            }
+            String lead = blank && closer && indent <= 3
+                ? fmt_pfx(fb, first, str_slice(S("   "), 0, indent)) : first;
+            fmt_lines(out, fmt_logical(f, i, i + 1, 0), lead, cont, S(""));
             break;
+        }
         case MM_NODE_CUSTOM: {
             buf_write(out, first);
             buf_byte(out, '{');

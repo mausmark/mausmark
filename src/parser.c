@@ -959,10 +959,11 @@ static int line_has_rawtext_close(String line) {
     return 0;
 }
 
-static int line_has_close_tag(String line, String name, int anywhere) {
-    if (!anywhere) {
+// Past the opening line only the indentation tells a block's own closer from a nested one.
+static int line_has_close_tag(String line, String name, int indent, int opening) {
+    if (!opening) {
         int i = 0;
-        while (i < line.len && (line.data[i] == ' ' || line.data[i] == '\t')) i += 1;
+        while (i < line.len && i < indent && line.data[i] == ' ') i += 1;
         return close_tag_at(line, i, name);
     }
     for (int i = 0; i + 2 + (int)name.len < line.len + 1; i += 1) {
@@ -972,8 +973,9 @@ static int line_has_close_tag(String line, String name, int anywhere) {
 }
 
 // Cache failed seeks too: otherwise every unclosed tag scans to EOF.
-typedef struct { isize from, at, at_end; } CloseSeek;
-typedef struct { CloseSeek tag[sizeof g_block_tags / sizeof *g_block_tags]; } CloseSeeks;
+// An opener's indentation, 0-3, decides which closers count, so each has its own entry.
+typedef struct { i32 from, at; } CloseSeek;
+typedef struct { CloseSeek tag[sizeof g_block_tags / sizeof *g_block_tags][4]; } CloseSeeks;
 
 static String html_block_ender(String first) {
     if (first.len < 2 || first.data[0] != '<') return (String){0};
@@ -1039,7 +1041,7 @@ static MM_PARSER_HOT u32 before_line_ending(const u8 *source, u32 next) {
 }
 
 static isize scan_html_block(String input, const u64 *nl, isize start, String first, isize first_end, isize *pos_out,
-                             int type, CloseSeeks *seeks, int *open_at_eof) {
+                             int type, isize indent, CloseSeeks *seeks, int *open_at_eof) {
     const u8 *d = input.data;
     isize n = input.len;
     String ender = {0};
@@ -1088,7 +1090,7 @@ static isize scan_html_block(String input, const u64 *nl, isize start, String fi
             if ((isize)g_block_tags[t].len != name.len) continue;
             isize j = 0;
             while (j < name.len && ascii_lower(name.data[j]) == (u8)g_block_tags[t].name[j]) j += 1;
-            if (j == name.len) { seek = &seeks->tag[t]; break; }
+            if (j == name.len) { seek = &seeks->tag[t][indent]; break; }
         }
     }
     isize seek_from = first_end < n ? first_end + 1 : n;
@@ -1097,10 +1099,10 @@ static isize scan_html_block(String input, const u64 *nl, isize start, String fi
         if (seek && blank_end >= 0 && seek->from && line_start >= seek->from && line_start <= seek->at) {
             if (seek->at < n) {
                 found = 1;
-                end = seek->at_end;
-                pos = seek->at_end < n ? seek->at_end + 1 : n;
+                end = bits_next(nl, seek->at, n);
+                pos = end < n ? end + 1 : n;
             }
-            if (seek_from < seek->from) seek->from = seek_from;
+            if (seek_from < seek->from) seek->from = (i32)seek_from;
             seek = NULL;
             break;
         }
@@ -1119,15 +1121,15 @@ static isize scan_html_block(String input, const u64 *nl, isize start, String fi
             continue;
         }
         end = line_start + line.len;
-        if (has_close && line_has_close_tag(line, name, (int)opening)) {
+        if (has_close && line_has_close_tag(line, name, (int)indent, opening)) {
             found = 1;
-            if (seek && !opening) *seek = (CloseSeek){seek_from, line_start, end};
+            if (seek && !opening) *seek = (CloseSeek){(i32)seek_from, (i32)line_start};
             seek = NULL;
             break;
         }
         opening = 0;
     }
-    if (seek && seek_from < n) *seek = (CloseSeek){seek_from, n, n};
+    if (seek && seek_from < n) *seek = (CloseSeek){(i32)seek_from, (i32)n};
     if (has_close && !found && blank_end >= 0) {
         end = blank_end;
         pos = blank_pos;
@@ -3892,7 +3894,8 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
     int memo_matched = 0;
     IndentCursor memo_cursor = {0};
 
-    CloseSeeks close_seeks = {0};
+    CloseSeeks close_seeks; // cleared at the first HTML block: short documents feel its size
+    b32 close_seeks_ready = 0;
     isize pos = 0;
     u32 raw_end = 0;
     while (pos < n) {
@@ -4329,7 +4332,8 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                 isize hstart = dl->html_block_cm ? rbase : abs_cs;
                 isize hpos = hstart;
                 int open_at_eof = 0;
-                isize end = scan_html_block(input, nl, hstart, content, le, &hpos, cm_type, &close_seeks, &open_at_eof);
+                if (!close_seeks_ready) { close_seeks = (CloseSeeks){0}; close_seeks_ready = 1; }
+                isize end = scan_html_block(input, nl, hstart, content, le, &hpos, cm_type, rcs, &close_seeks, &open_at_eof);
                 MmNode *html_block = node_create(e, MM_NODE_HTML_BLOCK);
                 if (html_block) {
                     html_block->text_off = (u32)rbase;
