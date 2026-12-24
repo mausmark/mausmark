@@ -2547,6 +2547,12 @@ static int quote_count(const Container *stk, int k) {
     return q;
 }
 
+// Markdown.pl starts a list right after a paragraph line only inside another list.
+static int in_list(const Container *stk, int depth) {
+    for (int k = 0; k < depth; k += 1) if (stk[k].kind == C_LIST) return 1;
+    return 0;
+}
+
 static MM_PARSER_HOT int match_prefix(const Container *stk, int depth, String raw, isize *off) {
     isize o = 0;
     int m = 0;
@@ -3586,8 +3592,9 @@ static int paragraph_interrupts(String content, isize indent, b32 lead_tab,
                                 const u8 *d, isize abs_cs, isize le,
                                 const ParseRules *dl, ParagraphContext context) {
     if (!content.len) return 0;
-    b32 markdown_root = context == PARA_ROOT && !dl->para_interrupt_cm;
-    if (!markdown_root && (indent >= 4 || (context == PARA_ROOT && lead_tab))) return 0;
+    // Markdown's root paragraphs yield only to what their own loop checks.
+    if (context == PARA_ROOT && !dl->para_interrupt_cm) return 0;
+    if (indent >= 4 || (context == PARA_ROOT && lead_tab)) return 0;
 
     u8 f = content.data[0];
     if (context != PARA_MD_QUOTE) {
@@ -3598,7 +3605,6 @@ static int paragraph_interrupts(String content, isize indent, b32 lead_tab,
             while (i < content.len && (content.data[i] == ' ' || content.data[i] == '\t')) i += 1;
             if (i < content.len && (!m.ordered || m.is_one)) return 1;
         }
-        if (markdown_root) return 0;
         if (f == '>') return 1;
         if (f == '#') { int lvl; isize hs, he; if (atx(content, &lvl, &hs, &he, dl)) return 1; }
         if (dl->html_block_cm && f == '<' && html_block_type_cm(content, 1)) return 1;
@@ -4453,6 +4459,7 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
 
         {
             ListMarker lm = list_marker(content, dl);
+            if (lm.len && paragraph.node && !dl->para_interrupt_cm && !in_list(stk, depth)) lm.len = 0;
             if (lm.len && !(lm.empty && paragraph.node) && depth + 2 <= CONT_MAX) {
                 u8 partial_indent = indent_cm ? 4 : list_partial_indent(rest, rcs, lm.len, rcs_tab);
                 FLUSH_PARA();

@@ -2160,9 +2160,18 @@ TEST(para_interrupt_markdown) {
     if (check_html("foo\n#\nbar", "<p>foo\n#\nbar</p>")) return 1;
     if (check_html("foo\n#1 bar", "<p>foo\n#1 bar</p>")) return 1;
     if (check_html("foo\n    ***", "<p>foo\n    ***</p>")) return 1;
-    // The CommonMark indentation guard must not change the existing Markdown
-    // dialect: its root paragraph loop allows this list to interrupt.
-    if (check_html("foo\n    - x", "<p>foo</p>\n\n<ul>\n  <li>x</li>\n</ul>")) return 1;
+    // A list needs a blank line before it, unless it nests in another list.
+    if (check_html("foo\n- x\nbar", "<p>foo\n- x\nbar</p>")) return 1;
+    if (check_html("foo\n+ x", "<p>foo\n+ x</p>")) return 1;
+    if (check_html("foo\n* x", "<p>foo\n* x</p>")) return 1;
+    if (check_html("foo\n1. x\n2. y", "<p>foo\n1. x\n2. y</p>")) return 1;
+    if (check_html("> foo\n> - x", "<blockquote>\n  <p>foo\n- x</p>\n</blockquote>")) return 1;
+    if (check_html("> foo\n> 2. x", "<blockquote>\n  <p>foo\n2. x</p>\n</blockquote>")) return 1;
+    if (check_html("foo\n    - x", "<p>foo\n    - x</p>")) return 1;
+    if (check_html("# foo\n- x", "<h1>foo</h1>\n\n<ul>\n  <li>x</li>\n</ul>")) return 1;
+    if (check_html("- foo\n    - x", "<ul>\n  <li>foo\n    <ul>\n      <li>x</li>\n    </ul>\n  </li>\n</ul>")) return 1;
+    if (check_html("- a\n\n    > foo\n    > - x",
+        "<ul>\n  <li>\n    <p>a</p>\n    <blockquote>\n      <p>foo</p>\n      <ul>\n        <li>x</li>\n      </ul>\n    </blockquote>\n  </li>\n</ul>")) return 1;
     return check_html("foo\n> q", "<p>foo\n&gt; q</p>");
 }
 
@@ -5959,8 +5968,8 @@ TEST(image_alt_line_chunks_markdown) {
 //     `>[\n- ]`); a lazy `=` after a hard break becomes an underline
 //     (`>d  \n=`).
 enum { GEN_BIG = 16 << 20, GEN_SMALL = 65536, OUT_GEN = 1 << 20 };
-enum { GEN_KNOWN_FORMAT = 1880 };
-static const u32 GEN_KNOWN_FORMAT_FP = 2521694804u;
+enum { GEN_KNOWN_FORMAT = 1662 };
+static const u32 GEN_KNOWN_FORMAT_FP = 3809851661u;
 
 typedef struct {
     void *big, *small, *again;

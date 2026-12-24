@@ -289,26 +289,17 @@ so we also compared after collapsing whitespace between tags.
 | Comparison                      | mausmark  | Markdown.pl 1.0.2b7 |
 | ------------------------------- | --------- | ------------------- |
 | `MarkdownTest.pl`, exact        | 5/19      | 14/19               |
-| whitespace between tags ignored | **15/19** | 19/19               |
+| whitespace between tags ignored | **16/19** | 19/19               |
 
 Matching after normalization: Auto links, Blockquotes with code blocks,
-Horizontal rules, Inline HTML (Advanced), Inline HTML (Simple), Inline
+Hard-wrapped paragraphs with list-like lines, Horizontal rules, Inline HTML (Advanced), Inline HTML (Simple), Inline
 HTML comments, Links inline style, Literal quotes in titles, Markdown
 Documentation - Basics, Markdown Documentation - Syntax, Nested
 blockquotes, Ordered and unordered lists, Strong and em together, Tabs,
-Tidyness. The remaining four are listed below. Every
+Tidyness. The remaining three are listed below. Every
 behaviour in them was rechecked with minimal probes against Markdown.pl.
 
 ### Conflicts with existing decisions (revisit with this evidence)
-
--   [ ] **A bullet or `1.` interrupts a root paragraph.** (*Hard-wrapped
-    paragraphs with list-like lines*) Markdown.pl never lets a list
-    interrupt a root paragraph. Mausmark lets `-`, `+`, `*` and `1.`
-    interrupt, but not `2.`. The test was written to check exactly this
-    (`Here's one with a bullet.` / `* criminey.`). This is deliberate
-    and pinned by `para_interrupt_markdown` (`test/test.c`). The table
-    in the interruption decision below only covers `2.`, so its rows
-    were added there. Decide it together with that item.
 
 -   [ ] **`\>` keeps the backslash.** (*Backslash escapes*) This is a
     recorded divergence (`test/markdown-syntax.md`, "Non-escape-set
@@ -354,28 +345,18 @@ behaviour in them was rechecked with minimal probes against Markdown.pl.
 
 ## Open dialect decisions
 
--   [ ] **Default-dialect paragraph interruption versus
-    Markdown.pl 1.0.2b7.** Measured 2026-11-27. Markdown.pl treats root
-    paragraphs and blockquote paragraphs alike; mausmark does not, and
-    each side matches Markdown.pl in different places:
+-   [x] **Default-dialect paragraph interruption versus
+    Markdown.pl 1.0.2b7** (decided 2026-12-24). Headings, rules and
+    setext underlines interrupt a paragraph. Lists do not, unless they
+    nest in another list. Both follow Markdown.pl. The remaining
+    differences are kept; the list-item ones look like Markdown.pl bugs:
 
     | Input                                               | Markdown.pl                                                   | mausmark                                                         |
     | --------------------------------------------------- | ------------------------------------------------------------- | ---------------------------------------------------------------- |
-    | `a` / `2. b` at root                                | one paragraph                                                 | matches Markdown.pl                                              |
-    | `a` / `- b`, `+ b`, `* b`, `1. b` at root           | one paragraph                                                 | paragraph, then list (MarkdownTest 1.0 fails on this; see above) |
-    | `> a` / `> 2. b`                                    | one paragraph                                                 | paragraph, then list                                             |
     | `a` / `[x]: /u` at root                             | definition stripped, even mid-paragraph                       | paragraph text                                                   |
     | `> a` / `> [x]: /u`                                 | paragraph text (definitions are stripped from root text only) | definition                                                       |
     | `- a` / `  ***`                                     | list ends, rule after it                                      | rule inside the item                                             |
     | `- a` / `  # h`                                     | item text                                                     | heading inside the item                                          |
-
-    Headings, rules and setext underlines interrupt root paragraphs since
-    2026-12-24, as in Markdown.pl. Questions: (1) should a container
-    paragraph stop starting lists on `2.` (a container fix toward
-    Markdown.pl); (2) definitions: follow Markdown.pl (root only,
-    mid-paragraph allowed) or keep the current rule. Markdown.pl's
-    list-item results look like its own bugs, not intent. CommonMark
-    already follows cmark here.
 
 ## Web demo renderer
 
