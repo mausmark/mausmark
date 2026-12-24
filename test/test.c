@@ -2991,6 +2991,26 @@ TEST(unresolved_reference_text_and_image_alt_chunks) {
         "<p>![*x* &amp;amp; &lt;b&gt;][missing]</p>");
 }
 
+TEST(cm_shortcut_before_malformed_label) {
+    int failed = 0;
+    failed += check_html_cm("[x][unfinished\n\n[x]: /u", "<p><a href=\"/u\">x</a>[unfinished</p>");
+    failed += check_html_cm("[x][y[z]]\n\n[x]: /u\n[z]: /z",
+        "<p><a href=\"/u\">x</a>[y<a href=\"/z\">z</a>]</p>");
+    failed += check_html_cm("[x][[y]]\n\n[x]: /u\n[y]: /y",
+        "<p><a href=\"/u\">x</a>[<a href=\"/y\">y</a>]</p>");
+    failed += check_html_cm("![x][unfinished\n\n[x]: /u", "<p><img src=\"/u\" alt=\"x\" />[unfinished</p>");
+    failed += check_html_cm("> [x][a\n> b\n\n[x]: /u",
+        "<blockquote>\n  <p><a href=\"/u\">x</a>[a\nb</p>\n</blockquote>");
+    // A blank label is malformed; an empty one is the collapsed form.
+    failed += check_html_cm("[x][ ]\n\n[x]: /u", "<p><a href=\"/u\">x</a>[ ]</p>");
+    failed += check_html_cm("[x][]\n\n[x]: /u", "<p><a href=\"/u\">x</a></p>");
+    // Undefined, everything stays text; a well-formed label is still the reference.
+    failed += check_html_cm("[q][unfinished", "<p>[q][unfinished</p>");
+    failed += check_html_cm("[q][y[z]]\n\n[z]: /z", "<p>[q][y<a href=\"/z\">z</a>]</p>");
+    failed += check_html_cm("[x][y][z\n\n[x]: /u\n[y]: /y", "<p><a href=\"/y\">x</a>[z</p>");
+    return failed;
+}
+
 TEST(cm_inner_link_after_blank) { // whitespace before the destination must not hide an inner link
     int failed = 0;
     failed += check_html_cm("[a [x]( /u) b](/v)", "<p>[a <a href=\"/u\">x</a> b](/v)</p>");
@@ -6659,6 +6679,7 @@ int run_all_tests(void) {
     failed += test_dump_without_definitions_needs_no_sorting_scratch();
 
     // Nested references and definition precedence
+    failed += test_cm_shortcut_before_malformed_label();
     failed += test_cm_inner_link_after_blank();
     failed += test_inner_explicit_ref_precedes_outer_ref();
     failed += test_unresolved_reference_text_and_image_alt_chunks();

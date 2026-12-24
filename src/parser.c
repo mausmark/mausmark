@@ -732,10 +732,14 @@ static int scan_destination(String s, int i, int require_close, String *url, Str
 
 static int ref_label_end(String s, int i, const ParseRules *dl) {
     if (!dl->link_cm) return (int)find_any4(s.data, i, s.len, ']', ']', ']', ']');
+    int start = i, blank = 1;
     for (; i < s.len; i += 1) {
-        if (s.data[i] == '\\' && i + 1 < s.len && dl->escapee[s.data[i + 1]]) { i += 1; continue; }
-        if (s.data[i] == '[') return (int)s.len;
-        if (s.data[i] == ']') return i;
+        u8 c = s.data[i];
+        if (c == '\\' && i + 1 < s.len && dl->escapee[s.data[i + 1]]) { i += 1; blank = 0; continue; }
+        if (c == '[') break;
+        // `[]` is the collapsed form, but a label of blanks alone is malformed.
+        if (c == ']') return blank && i > start ? (int)s.len : i;
+        if (!cm_tag_ws(c)) blank = 0;
     }
     return (int)s.len;
 }
@@ -1472,7 +1476,8 @@ static MmNode *parse_link_slice(Parser *p, String text, int *consumed, int *txt_
                 return link;
             }
         }
-        return NULL;
+        // CommonMark: a malformed label leaves the first one free to be a shortcut.
+        if (!p->dl->link_cm) return NULL;
     }
 
     if (i < text.len && text.data[i] == '(') {
