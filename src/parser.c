@@ -408,7 +408,7 @@ html_tag_tail:
     }
 }
 
-static inline isize indent_unit(const u8 *d, isize pos, isize e) {
+static MM_WASM_NOINLINE inline isize indent_unit(const u8 *d, isize pos, isize e) {
     isize i = pos;
     isize sp = 0;
     while (sp < 4 && i < e && d[i] == ' ') {
@@ -1175,7 +1175,7 @@ static void inline_trim(InlineTokens *g) {
     g->end = e;
 }
 
-static inline isize code_span_match(Token *tk, isize n, isize i) {
+static MM_WASM_NOINLINE inline isize code_span_match(Token *tk, isize n, isize i) {
     isize j = i + 1;
     while (j < n && !(tk[j].kind == (u8)TOK_CODE && tk[j].len == tk[i].len)) j += 1;
     return j;
@@ -2557,7 +2557,7 @@ static int scan_quote(String s, int off) {
     return i - off;
 }
 
-static int quote_count(const Container *stk, int k) {
+static MM_WASM_NOINLINE int quote_count(const Container *stk, int k) {
     int q = 0;
     for (int i = 0; i < k; i += 1) q += stk[i].kind == C_QUOTE;
     return q;
