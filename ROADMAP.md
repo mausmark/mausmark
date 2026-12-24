@@ -361,8 +361,6 @@ behaviour in them was rechecked with minimal probes against Markdown.pl.
 
     | Input                                               | Markdown.pl                                                   | mausmark                                                         |
     | --------------------------------------------------- | ------------------------------------------------------------- | ---------------------------------------------------------------- |
-    | `a` / `***`, `a` / `# h`, `a` / `b` / `===` at root | paragraph, then rule / heading                                | one paragraph                                                    |
-    | same inside `>`                                     | paragraph, then rule / heading                                | matches Markdown.pl                                              |
     | `a` / `2. b` at root                                | one paragraph                                                 | matches Markdown.pl                                              |
     | `a` / `- b`, `+ b`, `* b`, `1. b` at root           | one paragraph                                                 | paragraph, then list (MarkdownTest 1.0 fails on this; see above) |
     | `> a` / `> 2. b`                                    | one paragraph                                                 | paragraph, then list                                             |
@@ -371,12 +369,10 @@ behaviour in them was rechecked with minimal probes against Markdown.pl.
     | `- a` / `  ***`                                     | list ends, rule after it                                      | rule inside the item                                             |
     | `- a` / `  # h`                                     | item text                                                     | heading inside the item                                          |
 
-    The root-paragraph comment in `parse_doc` calls the root behaviour
-    Markdown.pl's; it is not. Questions: (1) should root paragraphs
-    yield to headings, rules and setext underlines as Markdown.pl's do
-    (needs a corpus diff first, as it changes real output); (2) should a
-    container paragraph stop starting lists on `2.` (a container fix
-    toward Markdown.pl); (3) definitions: follow Markdown.pl (root only,
+    Headings, rules and setext underlines interrupt root paragraphs since
+    2026-12-24, as in Markdown.pl. Questions: (1) should a container
+    paragraph stop starting lists on `2.` (a container fix toward
+    Markdown.pl); (2) definitions: follow Markdown.pl (root only,
     mid-paragraph allowed) or keep the current rule. Markdown.pl's
     list-item results look like its own bugs, not intent. CommonMark
     already follows cmark here.

@@ -231,7 +231,7 @@
       "cm": "b558c32ef29fda2c"
     },
     "58": {
-      "default": "cf9242ced89e0b42",
+      "default": "20c7ead47a9dac81",
       "cm": "20a72a8c7bc61a4a"
     },
     "59": {
@@ -311,7 +311,7 @@
       "cm": "93aeb2525b8330f8"
     },
     "78": {
-      "default": "797f0501f7ef4e36",
+      "default": "00f9fdbeb9bff109",
       "cm": "784936149e7e6307"
     },
     "79": {
@@ -323,11 +323,11 @@
       "cm": "e4cb41e1f0b7399d"
     },
     "81": {
-      "default": "2d1a91300ca3da29",
+      "default": "fa33855d873479e2",
       "cm": "add7ca9b02a56d6f"
     },
     "82": {
-      "default": "26daa2f8ce4b31a5",
+      "default": "fa33855d873479e2",
       "cm": "add7ca9b02a56d6f"
     },
     "83": {
@@ -351,7 +351,7 @@
       "cm": "a1cdf7b14646fd6f"
     },
     "88": {
-      "default": "feddcd29f4a59dd5",
+      "default": "54701a3f95b06ac9",
       "cm": "939932dc68dc1653"
     },
     "89": {
@@ -379,7 +379,7 @@
       "cm": "0421b1755921f79a"
     },
     "95": {
-      "default": "f140082735889136",
+      "default": "bd2d84f20d9b3dc0",
       "cm": "acafe5e4539eb65f"
     },
     "96": {
@@ -563,7 +563,7 @@
       "cm": "20c6d852f9ce2c45"
     },
     "141": {
-      "default": "944e22ca090a0bcb",
+      "default": "574dd233d3ca7ce8",
       "cm": "b3d45364950daa0c"
     },
     "142": {
@@ -1111,7 +1111,7 @@
       "cm": "d1d847f9b04e22f0"
     },
     "278": {
-      "default": "53e2f398bf323593",
+      "default": "8ef70efadc008307",
       "cm": "b3e66975b186b4c4"
     },
     "279": {
@@ -2660,20 +2660,20 @@
       "default": "<p><strong><em>foo</em></strong></p>",
       "cm": "<p><em><strong>foo</strong></em></p>\n"
     },
-    "para-swallows-atx": {
-      "note": "Markdown-only: a depth-0 paragraph is blank-delimited (.pl) and swallows a glued block starter. CommonMark lets it interrupt",
+    "para-then-atx": {
+      "note": "an ATX heading ends the paragraph above it; all three agree",
       "markdown": "Foo bar\n# baz\nBar foo\n",
-      "default": "<p>Foo bar\n# baz\nBar foo</p>",
+      "default": "<p>Foo bar</p>\n\n<h1>baz</h1>\n\n<p>Bar foo</p>",
       "cm": "<p>Foo bar</p>\n<h1>baz</h1>\n<p>Bar foo</p>\n"
     },
-    "para-swallows-hr": {
-      "note": "same swallow loop",
+    "para-then-hr": {
+      "note": "so does a rule; all three agree",
       "markdown": "Foo\n***\nbar\n",
-      "default": "<p>Foo\n***\nbar</p>",
+      "default": "<p>Foo</p>\n\n<hr />\n\n<p>bar</p>",
       "cm": "<p>Foo</p>\n<hr />\n<p>bar</p>\n"
     },
     "para-swallows-quote": {
-      "note": "same, for the one interrupter Markdown.pl also rejects",
+      "note": "Markdown: a glued quote marker is paragraph text (= .pl). CommonMark starts a quote",
       "markdown": "foo\n> bar\n",
       "default": "<p>foo\n&gt; bar</p>",
       "cm": "<p>foo</p>\n<blockquote>\n<p>bar</p>\n</blockquote>\n"

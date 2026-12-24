@@ -4615,6 +4615,41 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                         break;
                     }
                 }
+                if (!dl->para_interrupt_cm) {
+                    // As in Markdown.pl, an underline takes only the line above it, and
+                    // it and `#` interrupt from the first column. A rule may be indented.
+                    u8 f2 = c2.data[0];
+                    if (cs == 0 && (f2 == '=' || f2 == '-')) {
+                        int lvl = setext_underline_cm(c2);
+                        if (lvl) {
+                            isize ls = pos - 1;
+                            while (d[ls - 1] != '\n') ls -= 1;
+                            while ((isize)paragraph.segments[paragraph.count - 1].off >= ls) paragraph.count -= 1;
+                            paragraph_extend(&paragraph, ls - 1);
+                            FLUSH_PARA();
+                            isize hs = ls, he = pos - 1;
+                            while (d[hs] == ' ' || d[hs] == '\t') hs += 1;
+                            while (d[he - 1] == ' ' || d[he - 1] == '\t') he -= 1;
+                            MmNode *h = node_create(e, MM_NODE_HEADING);
+                            if (h) {
+                                h->level = (u8)lvl;
+                                block_extent(h, hs, le2);
+                                Seg s = {(u32)hs, (u32)(he - hs)};
+                                resolve_segs(e, h, input, &s, 0, 1, 0, a, scratch, doc_sp, nl, wsnl, dl);
+                                node_close(e, h);
+                            }
+                            pos = le2 < n ? le2 + 1 : n;
+                            break;
+                        }
+                    }
+                    int hl;
+                    isize hs = 0, he = 0;
+                    if ((cs == 0 && f2 == '#' && atx(c2, &hl, &hs, &he, dl) && hs < he) ||
+                        (cs <= 3 && !lead_tab && is_hr(d, s0, le2))) {
+                        FLUSH_PARA();
+                        break;
+                    }
+                }
                 if (paragraph_interrupts(c2, cs, lead_tab, d, s0, le2, dl, PARA_ROOT)) break;
                 if (!dl->indent_cm) {
                     paragraph_extend(&paragraph, le2);

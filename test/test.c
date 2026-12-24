@@ -2146,8 +2146,20 @@ TEST(para_interrupt_cm) {
 
 // The same five bytes in the Markdown dialect: all literal paragraph content.
 TEST(para_interrupt_markdown) {
-    if (check_html("foo\n# h", "<p>foo\n# h</p>")) return 1;
-    if (check_html("foo\n***", "<p>foo\n***</p>")) return 1;
+    // Headings and rules interrupt, as in Markdown.pl.
+    if (check_html("foo\n# h\nbar", "<p>foo</p>\n\n<h1>h</h1>\n\n<p>bar</p>")) return 1;
+    if (check_html("foo\n   ***\nbar", "<p>foo</p>\n\n<hr />\n\n<p>bar</p>")) return 1;
+    if (check_html("foo\n- - -\nbar", "<p>foo</p>\n\n<hr />\n\n<p>bar</p>")) return 1;
+    // An underline takes the line above it, not the whole paragraph.
+    if (check_html("foo\nbar\nbaz\n===\nqux", "<p>foo\nbar</p>\n\n<h1>baz</h1>\n\n<p>qux</p>")) return 1;
+    if (check_html("*foo\n  bar*  \n--- \n", "<p>*foo</p>\n\n<h2>bar*</h2>")) return 1;
+    if (check_html("foo\r\nbar\r\n===\r\n", "<p>foo</p>\n\n<h1>bar</h1>")) return 1;
+    // Not from an indented marker, a bare or glued `#`, or a rule at code depth.
+    if (check_html("foo\n # h", "<p>foo\n # h</p>")) return 1;
+    if (check_html("foo\nbar\n ===", "<p>foo\nbar\n ===</p>")) return 1;
+    if (check_html("foo\n#\nbar", "<p>foo\n#\nbar</p>")) return 1;
+    if (check_html("foo\n#1 bar", "<p>foo\n#1 bar</p>")) return 1;
+    if (check_html("foo\n    ***", "<p>foo\n    ***</p>")) return 1;
     // The CommonMark indentation guard must not change the existing Markdown
     // dialect: its root paragraph loop allows this list to interrupt.
     if (check_html("foo\n    - x", "<p>foo</p>\n\n<ul>\n  <li>x</li>\n</ul>")) return 1;
@@ -5947,8 +5959,8 @@ TEST(image_alt_line_chunks_markdown) {
 //     `>[\n- ]`); a lazy `=` after a hard break becomes an underline
 //     (`>d  \n=`).
 enum { GEN_BIG = 16 << 20, GEN_SMALL = 65536, OUT_GEN = 1 << 20 };
-enum { GEN_KNOWN_FORMAT = 1891 };
-static const u32 GEN_KNOWN_FORMAT_FP = 3914266666u;
+enum { GEN_KNOWN_FORMAT = 1880 };
+static const u32 GEN_KNOWN_FORMAT_FP = 2521694804u;
 
 typedef struct {
     void *big, *small, *again;
