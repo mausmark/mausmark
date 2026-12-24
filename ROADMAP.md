@@ -301,20 +301,6 @@ behaviour in them was rechecked with minimal probes against Markdown.pl.
 
 ### Gaps (no recorded decision; fix toward Markdown.pl)
 
--   [ ] **Reference link with a line break between text and label.**
-    (*Links, reference style*) Markdown.pl allows optional whitespace,
-    including one newline, between `]` and `[`. Mausmark only accepts
-    spaces:
-
-    | Input                             | Markdown.pl       | mausmark                                                               |
-    | --------------------------------- | ----------------- | ---------------------------------------------------------------------- |
-    | `Foo [bar]` / `[1].` + `[1]: /u`  | `Foo <a>bar</a>.` | `Foo [bar]` then `<a>1</a>.` (the label alone becomes a shortcut link) |
-    | `Foo [bar]` / `[].` + `[bar]: /u` | `Foo <a>bar</a>.` | `<a>bar</a>` then literal `[].`                                        |
-    | `Foo [bar] [1].`                  | link              | link (already matches)                                                 |
-
-    The fix spans the soft break between lines, so it must work with
-    per-line text nodes and keep source slices valid.
-
 -   [ ] **Nested same-name HTML block tags.** (*Inline HTML (Simple)*)
     Markdown.pl 1.0.2b7 extracts block HTML with `Text::Balanced`,
     counting nested `<div>`s, so the block ends at the balancing close
@@ -356,6 +342,15 @@ behaviour in them was rechecked with minimal probes against Markdown.pl.
     both (`\&lt;`); inside code spans and blocks both keep `\>`. Decide
     whether to adopt `>` into the escape set and update the exception
     note either way.
+
+### Deliberate difference
+
+-   *Links, reference style*: Markdown.pl joins `[text]` and `[label]`
+    across a line break (decided 2026-12-24). It first checks that the
+    label is defined. Our parser cannot, so joining would turn
+    `[defined]` / `[undefined]`, which links correctly today, into plain
+    text unless every renderer had a fallback. About 68,000 local
+    Markdown files contain no such split.
 
 ### Not a defect
 

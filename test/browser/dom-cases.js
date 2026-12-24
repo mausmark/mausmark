@@ -85,6 +85,10 @@ export function domCases(test, assert, parser) {
         '[', ['strong', {}, 'x'], '][id]', ' ', '![cat', '][id]', ' ', '[', 'id', '][]', ' ', '[', 'id', ']']]);
     });
 
+    test(`DOM starter: missing references keep blanks between brackets (dialect ${dialect})`, () => {
+      assert.equal(render('[a] [b] ![c]  [d] [e] []', dialect).textContent, '[a] [b] ![c]  [d] [e] []');
+    });
+
     test(`DOM starter: reference links and images use lowercase labels (dialect ${dialect})`, () => {
       const root = render('[**x**][ID] ![cat][Id] [id][] [ID]\n\n[id]: /target "Title"', dialect);
       assert.deepEqual(snapshot(root), ['main', {}, ['p', {},

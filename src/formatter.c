@@ -514,7 +514,8 @@ static void p_inline(const MmDoc *doc, Para *p, isize j, isize end) {
                 if (ld.title.data) fmt_title(b, ld.title, 0);
                 buf_byte(b, ')');
             } else if (nd.level == MM_REF_FULL) {
-                buf_write(b, S("]["));
+                // An undefined label leaves text, where the blank shows.
+                buf_write(b, nd.aux ? S("] [") : S("]["));
                 buf_write(b, ld.label);
                 buf_byte(b, ']');
             } else {
@@ -536,7 +537,7 @@ static void p_inline(const MmDoc *doc, Para *p, isize j, isize end) {
                 if (ld.title.data) fmt_title(b, ld.title, 0);
                 buf_byte(b, ')');
             } else if (nd.level == MM_REF_FULL) {
-                buf_byte(b, '[');
+                buf_write(b, nd.aux ? S(" [") : S("["));
                 buf_write(b, ld.label);
                 buf_byte(b, ']');
             } else if (nd.level == MM_REF_COLLAPSED || fmt_short_needs_brackets(doc, next, end)) {

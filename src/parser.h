@@ -170,6 +170,10 @@ enum {
 #undef MM_REF_ENTRY
 };
 
+// Markdown allows blanks between the brackets of a FULL or COLLAPSED reference.
+// The node's `aux` counts them: an undefined label makes `[a] [b]` ordinary
+// text again, and a consumer restoring it must put them back.
+
 // Inline links and both autolink spellings carry their own destination.
 static inline int mm_ref_needs_lookup(int level) {
     return level != MM_REF_INLINE && level != MM_REF_AUTOLINK_EMAIL && level != MM_REF_AUTOLINK_URI;
@@ -249,7 +253,8 @@ typedef struct {
                    //             byte to emit before this chunk when concatenating
                    //             a run. Only the first piece of a further-split
                    //             chunk carries it.
-    i16 aux;       // offset 2  - MM_AUX_* for lists/items; MM_TEXT_NO_WS_NL for TEXT
+    i16 aux;       // offset 2  - MM_AUX_* for lists/items; MM_TEXT_NO_WS_NL for TEXT;
+                   //             blanks between the brackets for LINK/IMAGE
     i32 skip;      // offset 4  - one past this node's subtree end (preorder)
     u32 text_off;  // offset 8  - offset into the document's bytes
     union {

@@ -229,13 +229,16 @@ export function renderToDom(doc, parent) {
                     text("[", into);
                     children(index, into);
                 }
+                // Markdown allows blanks between the brackets; as text they show.
+                const gap = " ".repeat(doc.flags(index));
+
                 text(
                     (
                         style === ReferenceStyle.FULL
-                        ?  "][" + raw.label + "]"
+                        ?  "]" + gap + "[" + raw.label + "]"
                         : (
                             style === ReferenceStyle.COLLAPSED
-                            ? "][]"
+                            ? "]" + gap + "[]"
                             : "]"
                         )
                     ),

@@ -2978,6 +2978,7 @@ TEST(rt_title_every_delimiter) { // no quote style is free, yet the title must s
 }
 TEST(rt_reference_title_quotes) { return check_roundtrip("[a][id]\n\n[id]: /u 'say \"hi\"'"); }
 TEST(rt_reference_image)      { return check_roundtrip("![alt][img]\n\n  [img]: /pic.png"); }
+TEST(fmt_undefined_ref_blank) { return check_fmt("[a]  [b] ![c] [d]", "[a] [b] ![c] [d]\n"); }
 TEST(fmt_reference_link)      { return check_fmt("[a][1]\n\n[1]: /u", "[a][1]\n\n  [1]: /u\n"); }
 TEST(rt_refdefs_grouped)      { return check_roundtrip("[a]: 1\n[b]: 2\n\n[c]: 3"); }
 TEST(rt_refdef_positional)    { return check_roundtrip("p\n\n[x]: /u\n\nq uses [a][x]"); }
@@ -3024,6 +3025,25 @@ TEST(dup_ref_def_first_wins) {
 TEST(undef_shortcut_ref_html) { return check_html("see [x] now", "<p>see [x] now</p>"); }
 TEST(undef_full_ref_html)     { return check_html("see [a][b] now", "<p>see [a][b] now</p>"); }
 TEST(undef_collapsed_ref_html){ return check_html("see [a][] now", "<p>see [a][] now</p>"); }
+TEST(ref_blank_count) {
+    static u8 arena[1 << 16];
+    MmDoc *doc = mm_parse(S("[a]   [b] [c][d] [e] [] [f]"), arena, sizeof(arena), MM_DIALECT_MARKDOWN);
+    static const int want[] = {3, 0, 1, 0};
+    int seen = 0;
+    ASSERT(doc);
+    for (isize i = 0; i < doc->node_count; i += 1)
+        if (doc->nodes[i].type == MM_NODE_LINK) { ASSERT(seen < 4 && doc->nodes[i].aux == want[seen]); seen += 1; }
+    ASSERT(seen == 4);
+    return 0;
+}
+
+TEST(undef_ref_keeps_blanks) {
+    int failed = check_html("run [options] [output] now", "<p>run [options] [output] now</p>");
+    failed += check_html("![a]  [b] and [c] []", "<p>![a]  [b] and [c] []</p>");
+    failed += check_html("[*a*] [b]", "<p>[<em>a</em>] [b]</p>");
+    failed += check_html("[a] [b]\n\n[b]: /u", "<p><a href=\"/u\">a</a></p>");
+    return failed;
+}
 
 TEST(unresolved_reference_text_and_image_alt_chunks) {
     if (check_commonmark("[*x*][missing\\!]\n", "<p>[<em>x</em>][missing!]</p>\n")) return 1;
@@ -5377,7 +5397,9 @@ static int da_check_range(MmDoc *da, isize doc_len, isize lo, isize hi, int pare
                 seen_content = 1;
                 break;
             default:
-                ASSERT(nd->aux == 0);
+                if ((nd->type == MM_NODE_LINK || nd->type == MM_NODE_IMAGE) &&
+                    (nd->level == MM_REF_FULL || nd->level == MM_REF_COLLAPSED)) ASSERT(nd->aux >= 0);
+                else ASSERT(nd->aux == 0);
                 seen_content = 1;
                 break;
         }
@@ -6628,6 +6650,7 @@ int run_all_tests(void) {
     failed += test_rt_title_every_delimiter();
     failed += test_rt_reference_title_quotes();
     failed += test_rt_reference_image();
+    failed += test_fmt_undefined_ref_blank();
     failed += test_fmt_reference_link();
     failed += test_rt_refdefs_grouped();
     failed += test_rt_refdef_positional();
@@ -6643,6 +6666,8 @@ int run_all_tests(void) {
     failed += test_undef_shortcut_ref_html();
     failed += test_undef_full_ref_html();
     failed += test_undef_collapsed_ref_html();
+    failed += test_ref_blank_count();
+    failed += test_undef_ref_keeps_blanks();
     failed += test_ast_equal_shortcut_vs_full();
     failed += test_fmt_hr_canonical();
     failed += test_rt_former_failures();

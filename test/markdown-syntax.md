@@ -175,6 +175,9 @@ suite. Known differences are deliberate and visible, not automatically blessed:
   cases are explicitly named divergences.
 - **Single-quoted reference titles:** follow the page, not Perl's rejection.
   The page warns of this bug in 1.0.1; the checked 1.0.2b7 also rejects this probe.
+- **Reference split across lines:** `[text]` and `[label]` on consecutive lines
+  stay separate references. Perl joins them, but only when the label is defined,
+  which the parser does not know (see `ROADMAP.md`).
 - **Code tabs:** we preserve a remaining tab after removing the first indent;
   Perl detabs it to four spaces. The page's example uses spaces and does not
   specify a detabbing policy.

@@ -79,7 +79,11 @@ export interface MausmarkDocument {
    * or `TableAlignment` on a header TABLE_CELL.
    */
   level(index: number): number;
-  /** `ListFlags` bits on LIST and LIST_ITEM. Other bits and nodes are internal. */
+  /**
+   * `ListFlags` bits on LIST and LIST_ITEM. On a FULL or COLLAPSED reference,
+   * the number of blanks between its brackets, to restore when the label is
+   * undefined. Other bits and nodes are internal.
+   */
   flags(index: number): number;
   /** One past the node's last descendant, which is its next sibling's index. */
   subtreeEnd(index: number): number;

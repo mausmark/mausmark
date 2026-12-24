@@ -1511,6 +1511,7 @@ static MmNode *parse_link_slice(Parser *p, String text, int *consumed, int *txt_
             MmNode *link = node_create(p->e, is_image ? MM_NODE_IMAGE : MM_NODE_LINK);
             if (link) {
                 link->level = collapsed ? MM_REF_COLLAPSED : MM_REF_FULL;
+                link->aux = (i16)(after - i < INT16_MAX ? after - i : INT16_MAX);
                 emit_inline_link_fields(p, (String){0}, (String){0}, ref_id);
                 if (is_image && literal_alt) set_image_alt(p, link_text);
                 *consumed = j + 1;

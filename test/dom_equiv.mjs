@@ -197,7 +197,7 @@ function resolve(d, i, refs) {
 function refLiteral(d, i, out, emitKids, refs) {
   if (d.type(i) === T.IMAGE) out.push('![' + imageText(d, i, refs));
   else { out.push('['); emitKids(); }
-  out.push(']');
+  out.push(']' + ' '.repeat(d.aux(i)));
   const style = d.level(i);
   if (style === REF.FULL) out.push('[' + esc(referenceLabelText(d.link(i).label), true) + ']');
   else if (style === REF.COLLAPSED) out.push('[]');
@@ -479,6 +479,8 @@ for (const dialect of [0, 1]) {
     // CommonMark output decodes TEXT entities; a CommonMark parse drops markup.
     ['![*x* &amp; <b>][missing\\!]\n', dialect ? '<p>![x &amp; &lt;b&gt;][missing!]</p>\n'
                                                : '<p>![*x* &amp; &lt;b&gt;][missing!]</p>\n'],
+    // Only Markdown has the blank inside the reference; either way it survives.
+    ['[*x*] [y] ![z]  [y] [x] []\n', '<p>[<em>x</em>] [y] ![z]  [y] [x] []</p>\n'],
     ['[x][mis\nsing]\n', '<p>[x][mis\nsing]</p>\n'],
   ]) {
     const d = dom(md, dialect), out = [];

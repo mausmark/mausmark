@@ -74,7 +74,9 @@ numeric values.
 -   `level(index)` carries type-specific values such as heading depth,
     text join codes, or header cell alignment.
 -   `flags(index)` reports list properties such as `ListFlags.ORDERED`
-    and `ListFlags.LOOSE`.
+    and `ListFlags.LOOSE`. On a reference such as `[a] [b]` it counts the
+    blanks between the brackets; put them back when the label is
+    undefined.
 
 ## Writing a renderer
 

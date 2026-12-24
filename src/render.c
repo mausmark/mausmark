@@ -924,6 +924,7 @@ static void render_ref_literal(const MmDoc *da, isize i, Buf *hb, MmHtmlMode mod
     if (image) image_text(da, i, content, hb, src, cm, cm, 0);
     else render_child_range(da, content, ND(da, i).skip, hb, mode, src, depth);
     buf_byte(hb, ']');
+    for (int k = 0; k < ND(da, i).aux; k += 1) buf_byte(hb, ' ');
     if (ND(da, i).level == MM_REF_FULL) {
         buf_byte(hb, '[');
         // A failed reference's label reverts to ordinary inline content, so its

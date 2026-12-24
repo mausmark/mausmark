@@ -300,7 +300,7 @@ function build(d, i, parent) {
     case T.LINK: {
       const r = resolveLink(d, i);
       if (!r) { // unresolved reference: re-emit the literal source text
-        parent.append('['); children(d, i, parent); parent.append(']');
+        parent.append('['); children(d, i, parent); parent.append(']' + ' '.repeat(d.aux(i)));
         const style = d.level(i);
         if (style === REF.FULL) parent.append('[' + referenceLabelText(d.link(i).label) + ']');
         else if (style === REF.COLLAPSED) parent.append('[]');
@@ -318,7 +318,7 @@ function build(d, i, parent) {
       const alt = altText(d, i);
       const r = resolveLink(d, i);
       if (!r) {
-        let lit = '![' + alt + ']';
+        let lit = '![' + alt + ']' + ' '.repeat(d.aux(i));
         const style = d.level(i);
         if (style === REF.FULL) lit += '[' + referenceLabelText(d.link(i).label) + ']';
         else if (style === REF.COLLAPSED) lit += '[]';
