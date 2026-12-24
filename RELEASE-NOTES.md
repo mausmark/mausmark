@@ -1,5 +1,38 @@
 # Mausmark npm release notes
 
+## v0.8.0
+
+### Migration
+
+-   In the default Markdown dialect, **add a blank line before a list**
+    that follows a paragraph, including inside a blockquote. Without
+    the blank line, `- item` and `1. item` continue the paragraph.
+    Nested lists are unchanged.
+-   In the same dialect, a heading or thematic break can now interrupt
+    a top-level paragraph. A setext underline turns only the preceding
+    line into a heading. Escape a literal marker at the start of a line,
+    for example `\#` or `\>`. The latter now renders as `>`.
+-   In both dialects, a matching table delimiter can turn the last line
+    of a paragraph into a table header. Use `ParseMode.NO_TABLE` to
+    disable table recognition.
+-   Custom renderers: when a full or collapsed link or image reference
+    is undefined, restore the blanks between its bracket pairs using
+    `flags(index)`. For example, `[a]  [b]` has a count of two.
+    The WASM ABI remains at 9.
+
+### Other changes
+
+-   Markdown accepts blanks before link destinations and quotes inside
+    titles. A definition with a title, including an empty one, leaves
+    the next line alone.
+-   For multiline Markdown HTML blocks, a closing tag indented deeper
+    than its opener no longer ends the block.
+-   CommonMark counts the 999-character reference label limit in Unicode
+    code points, retries shortcut references after malformed labels, and
+    tightens destination and title parsing.
+-   The WASM scanner skips work on stretches of plain text with no
+    line endings or inline markers.
+
 ## v0.7.3
 
 -   Faster parsing of consecutive lines in top-level indented code

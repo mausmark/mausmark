@@ -289,7 +289,7 @@ so we also compared after collapsing whitespace between tags.
 
 | Comparison                      | mausmark  | Markdown.pl 1.0.2b7 |
 | ------------------------------- | --------- | ------------------- |
-| `MarkdownTest.pl`, exact        | 5/19      | 14/19               |
+| `MarkdownTest.pl`, exact        | 6/19      | 14/19               |
 | whitespace between tags ignored | **16/19** | 19/19               |
 
 Matching after normalization: Auto links, Blockquotes with code blocks,

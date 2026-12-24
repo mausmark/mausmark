@@ -96,17 +96,17 @@ check URL schemes and sanitize any raw HTML you choose to emit.
 
 ## Performance
 
-Built with Clang 23.1.7, the WebAssembly module in the npm package is 69.4
-KiB (30.4 KiB with gzip, 26.7 KiB with Brotli). On an Apple M3 Pro with
+Built with Clang 23.1.7, the WebAssembly module in the npm package is 70.3
+KiB (31.0 KiB with gzip, 27.3 KiB with Brotli). On an Apple M3 Pro with
 Node.js 26.14.0 and Bun 1.4.5, warmed source-to-AST throughput was:
 
 | Input                    | Node (GB/s) | Bun (GB/s) |
 | ------------------------ | ----------: | ---------: |
-| Moby-Dick (1.2 MB)       |        4.98 |       6.06 |
-| Line-wrapped Moby-Dick   |        3.33 |       4.37 |
-| Pro Git (9 chapters)     |        2.05 |       2.61 |
-| curl docs (910 files)    |        0.71 |       0.81 |
-| tldr pages (5,519 files) |        0.45 |       0.55 |
+| Moby-Dick (1.2 MB)       |        5.73 |       7.49 |
+| Line-wrapped Moby-Dick   |        3.59 |       4.56 |
+| Pro Git (9 chapters)     |        2.12 |       2.58 |
+| curl docs (910 files)    |        0.71 |       0.82 |
+| tldr pages (5,519 files) |        0.46 |       0.56 |
 
 The two Moby-Dick inputs and Pro Git use Markdown; curl and tldr use
 CommonMark. Each figure is the median of three runs, each reporting the
