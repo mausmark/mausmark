@@ -2991,6 +2991,17 @@ TEST(unresolved_reference_text_and_image_alt_chunks) {
         "<p>![*x* &amp;amp; &lt;b&gt;][missing]</p>");
 }
 
+TEST(cm_inner_link_after_blank) { // whitespace before the destination must not hide an inner link
+    int failed = 0;
+    failed += check_html_cm("[a [x]( /u) b](/v)", "<p>[a <a href=\"/u\">x</a> b](/v)</p>");
+    failed += check_html_cm("[a [x](\t/u) b](/v)", "<p>[a <a href=\"/u\">x</a> b](/v)</p>");
+    failed += check_html_cm("> [a [x](\n> /u) b](/v)",
+        "<blockquote>\n  <p>[a <a href=\"/u\">x</a> b](/v)</p>\n</blockquote>");
+    failed += check_html_cm("[a [x]( ) b](/v)", "<p>[a <a href=\"\">x</a> b](/v)</p>");
+    failed += check_html_cm("[a [x]( /u b](/v)", "<p><a href=\"/v\">a [x]( /u b</a></p>");
+    return failed;
+}
+
 TEST(inner_explicit_ref_precedes_outer_ref) {
     const char *in = "[foo *bar [baz][ref]*][ref]\n\n[ref]: /uri\n";
     const char *html = "<p>[foo <em>bar <a href=\"/uri\">baz</a></em>]<a href=\"/uri\">ref</a></p>";
@@ -6648,6 +6659,7 @@ int run_all_tests(void) {
     failed += test_dump_without_definitions_needs_no_sorting_scratch();
 
     // Nested references and definition precedence
+    failed += test_cm_inner_link_after_blank();
     failed += test_inner_explicit_ref_precedes_outer_ref();
     failed += test_unresolved_reference_text_and_image_alt_chunks();
     failed += test_inner_ref_inert_inside_code_html_or_image();

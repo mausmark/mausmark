@@ -401,6 +401,14 @@ behaviour in them was rechecked with minimal probes against Markdown.pl.
     definition with 500 `é` characters is rejected. Test the 999/1,000
     code point boundary for definitions and reference uses.
 
+-   [ ] **CommonMark: indented line after a definition.** `[x]: /u`
+    followed by a line indented with a tab or four spaces gives a code
+    block. cmark gives a paragraph: the line continues the paragraph the
+    definition was read from.
+-   [ ] **Markdown: blanks before an inline destination.** Markdown.pl
+    accepts spaces and tabs after `(`, so `[x]( /u)` is a link. Mausmark
+    leaves it as text in the default dialect.
+
 ## Open dialect decisions
 
 -   [ ] **Default-dialect paragraph interruption versus

@@ -1177,7 +1177,9 @@ static __attribute__((noinline)) int has_inner_link(const u8 *D, Token *tk, isiz
                 if (after >= end || D[after] != '(') continue;
                 String body = {(u8 *)D + after + 1, end - after - 1}, url, title;
                 int used = 0;
-                if (!scan_destination(body, 0, 1, &url, &title, &used, dl)) continue;
+                if (dl->link_cm)
+                    while (used < body.len && cm_tag_ws(body.data[used])) used += 1;
+                if (!scan_destination(body, used, 1, &url, &title, &used, dl)) continue;
                 until = after + 2 + used;
             }
             cache->witness = j;
