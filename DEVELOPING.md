@@ -466,9 +466,9 @@ archives are cached; setup verifies their hashes.
 
 `fmt-check` also includes benchmark corpora when cached. A fresh
 checkout runs the spec and checked-in cases; it does not implicitly
-reproduce a corpus-expanded run. Use `./benchmark/bench.sh setup` for
-those additional inputs, following the [benchmark setup
-instructions](benchmark/README.md).
+reproduce a corpus-expanded run. Use
+`./benchmark/bench.sh setup --with-progit` for those additional inputs,
+following the [benchmark setup instructions](benchmark/README.md).
 
 `--strict` matters on wasm32 as well as native: pointer-sized arithmetic
 and signedness differ. Do not change a golden snapshot or size budget
