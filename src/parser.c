@@ -1517,8 +1517,7 @@ static MmNode *parse_link_slice(Parser *p, String text, int *consumed, int *txt_
                 return link;
             }
         }
-        // CommonMark: a malformed label leaves the first one free to be a shortcut.
-        if (!p->dl->link_cm) return NULL;
+        // A malformed label leaves the first one free to be a shortcut.
     }
 
     if (i < text.len && text.data[i] == '(') {
@@ -1834,7 +1833,7 @@ static isize brace_link_end(Parser *p, const u8 *D, Token *tk, isize i,
     if (after < end && D[after] == '[') {
         String label = {(u8 *)D + after + 1, end - after - 1};
         int c = ref_label_end(label, 0, p->dl);
-        return c < label.len && label.data[c] == ']' ? after + c + 2 : -1;
+        if (c < label.len) return after + c + 2;
     }
     if (a < end && D[a] == '(') {
         String body = {(u8 *)D + a + 1, end - a - 1};

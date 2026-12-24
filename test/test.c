@@ -2306,6 +2306,17 @@ TEST(link_title_inner_quotes) {
     return failed;
 }
 
+TEST(shortcut_before_unclosed_label) {
+    int failed = 0;
+    failed += check_html("[x][un\n\n[x]: /u", "<p><a href=\"/u\">x</a>[un</p>");
+    failed += check_html("[x] [un\n\n[x]: /u", "<p><a href=\"/u\">x</a> [un</p>");
+    failed += check_html("> [x][un\n> more\n\n[x]: /u", "<blockquote>\n  <p><a href=\"/u\">x</a>[un\nmore</p>\n</blockquote>");
+    failed += check_html("[q][un", "<p>[q][un</p>");
+    failed += check_html("{[x][un} b\n\n[x]: /u", "<p>{<a href=\"/u\">x</a>[un} b</p>");
+    failed += check_html("[x][y]\n\n[x]: /u\n[y]: /y", "<p><a href=\"/y\">x</a></p>");
+    return failed;
+}
+
 TEST(link_blanks_before_destination) {
     int failed = 0;
     failed += check_html("[x]( /u)", "<p><a href=\"/u\">x</a></p>");
@@ -6379,6 +6390,7 @@ int run_all_tests(void) {
     failed += test_link_title_trailing_text();
     failed += test_link_def_next_line_title();
     failed += test_link_title_inner_quotes();
+    failed += test_shortcut_before_unclosed_label();
     failed += test_link_blanks_before_destination();
     failed += test_link_def_title_continuation();
     failed += test_link_destination_parens();
