@@ -2991,6 +2991,51 @@ TEST(unresolved_reference_text_and_image_alt_chunks) {
         "<p>![*x* &amp;amp; &lt;b&gt;][missing]</p>");
 }
 
+// Write `count` label characters: the unit repeated, then 'a' to fill.
+static isize label_fill(u8 *out, const char *unit, int unit_chars, int count) {
+    isize n = 0;
+    for (; count >= unit_chars; count -= unit_chars)
+        for (const char *c = unit; *c; c += 1) out[n++] = (u8)*c;
+    for (; count > 0; count -= 1) out[n++] = 'a';
+    return n;
+}
+
+TEST(cm_label_character_limit) {
+    // Characters per unit: an escape is two, whatever it renders as.
+    static const struct { const char *unit; int chars; } units[] = {
+        {"a", 1}, {"\xC3\xA9", 1}, {"\xE4\xB8\x96", 1}, {"\xF0\x9F\x90\xAD", 1}, {"\\]", 2}, {"\xC3\xA9\\[", 3},
+    };
+    // Each form wraps the label; `%` marks it. A definition elsewhere keeps [x] resolvable.
+    static const char *forms[] = {"[%]: /u\n", "> [%]: /u\n", "[%]\n\n[%]: /u\n", "[%][]\n\n[%]: /u\n", "[x][%]\n\n[%]: /u\n\n[x]: /x\n"};
+    static u8 src[16384], label[8192];
+    static char out[65536];
+    for (isize u = 0; u < countof(units); u += 1) for (int count = 998; count <= 1000; count += 1) {
+        isize len = label_fill(label, units[u].unit, units[u].chars, count);
+        for (isize f = 0; f < countof(forms); f += 1) {
+            isize n = 0;
+            for (const char *c = forms[f]; *c; c += 1) {
+                if (*c == '%') { mem_copy(src + n, label, len); n += len; }
+                else src[n++] = (u8)*c;
+            }
+            static u8 arena[1 << 20];
+            MmDoc *doc = mm_parse((String){src, n}, arena, sizeof(arena), MM_DIALECT_COMMONMARK);
+            ASSERT(doc);
+            isize written = mm_render_html(doc, out, sizeof(out), MM_HTML_FRAGMENT | MM_HTML_COMMONMARK);
+            ASSERT(written >= 0);
+            String html = {(u8 *)out, written};
+            int defs = 0;
+            for (isize i = 0; i < doc->node_count; i += 1) defs += doc->nodes[i].type == MM_NODE_REF_DEF;
+            int fits = count <= 999;
+            ASSERT(defs == fits + (f == 4));
+            if (f < 2) continue;
+            ASSERT(table_test_contains(html, S("href=\"/u\"")) == fits);
+            // Too long to be a label, the second bracket leaves [x] as a shortcut.
+            if (f == 4) ASSERT(table_test_contains(html, S("href=\"/x\"")) == !fits);
+        }
+    }
+    return 0;
+}
+
 TEST(cm_shortcut_before_malformed_label) {
     int failed = 0;
     failed += check_html_cm("[x][unfinished\n\n[x]: /u", "<p><a href=\"/u\">x</a>[unfinished</p>");
@@ -6679,6 +6724,7 @@ int run_all_tests(void) {
     failed += test_dump_without_definitions_needs_no_sorting_scratch();
 
     // Nested references and definition precedence
+    failed += test_cm_label_character_limit();
     failed += test_cm_shortcut_before_malformed_label();
     failed += test_cm_inner_link_after_blank();
     failed += test_inner_explicit_ref_precedes_outer_ref();

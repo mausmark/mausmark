@@ -730,6 +730,15 @@ static int scan_destination(String s, int i, int require_close, String *url, Str
     return 1;
 }
 
+enum { CM_LABEL_MAX = 999 }; // characters, not bytes
+
+static int cm_label_fits(String label) {
+    if (label.len <= CM_LABEL_MAX) return 1;
+    isize count = 0;
+    for (isize i = 0; i < label.len && count <= CM_LABEL_MAX; i += 1) count += (label.data[i] & 0xC0) != 0x80;
+    return count <= CM_LABEL_MAX;
+}
+
 static int ref_label_end(String s, int i, const ParseRules *dl) {
     if (!dl->link_cm) return (int)find_any4(s.data, i, s.len, ']', ']', ']', ']');
     int start = i, blank = 1;
@@ -738,7 +747,10 @@ static int ref_label_end(String s, int i, const ParseRules *dl) {
         if (c == '\\' && i + 1 < s.len && dl->escapee[s.data[i + 1]]) { i += 1; blank = 0; continue; }
         if (c == '[') break;
         // `[]` is the collapsed form, but a label of blanks alone is malformed.
-        if (c == ']') return blank && i > start ? (int)s.len : i;
+        if (c == ']') {
+            String label = {s.data + start, i - start};
+            return (blank && label.len) || !cm_label_fits(label) ? (int)s.len : i;
+        }
         if (!cm_tag_ws(c)) blank = 0;
     }
     return (int)s.len;
@@ -808,18 +820,19 @@ static int scan_ref_def_cm(String doc, isize start, CmRefDef *out, const ParseRu
     if (lead > 3 || i >= n || doc.data[i++] != '[') return 0;
     isize label = i, count = 0;
     int nonspace = 0;
-    for (; i < n && count <= 999; i += 1, count += 1) {
+    for (; i < n && count <= CM_LABEL_MAX; i += 1) {
         u8 c = doc.data[i];
+        count += (c & 0xC0) != 0x80;
         if (c == '\\' && i + 1 < n && dl->escapee[doc.data[i + 1]]) {
             i += 1; count += 1; nonspace = 1; continue;
         }
         if (c == '[') return 0;
-        if (c == ']') break;
+        if (c == ']') { count -= 1; break; }
         if (c == '\n') {
             if (ref_line_breaks(doc, i + 1, dl)) return 0;
         } else if (c != ' ' && c != '\t') nonspace = 1;
     }
-    if (i >= n || count > 999 || !nonspace || i + 1 >= n || doc.data[i + 1] != ':') return 0;
+    if (i >= n || count > CM_LABEL_MAX || !nonspace || i + 1 >= n || doc.data[i + 1] != ':') return 0;
     String id = {(u8 *)doc.data + label, i - label};
     i += 2;
     while (i < n && (doc.data[i] == ' ' || doc.data[i] == '\t')) i += 1;
@@ -1467,6 +1480,7 @@ static MmNode *parse_link_slice(Parser *p, String text, int *consumed, int *txt_
             String ref_id = str_slice(text, id_start, j - id_start);
             int collapsed = ref_id.len == 0;
             if (collapsed) ref_id = link_text;
+            if (collapsed && p->dl->link_cm && !cm_label_fits(link_text)) return NULL;
             MmNode *link = node_create(p->e, is_image ? MM_NODE_IMAGE : MM_NODE_LINK);
             if (link) {
                 link->level = collapsed ? MM_REF_COLLAPSED : MM_REF_FULL;
@@ -1507,6 +1521,7 @@ static MmNode *parse_link_slice(Parser *p, String text, int *consumed, int *txt_
             if (c == '[' || c == ']') return NULL;
         }
     }
+    if (p->dl->link_cm && !cm_label_fits(link_text)) return NULL;
 
     MmNode *link = node_create(p->e, is_image ? MM_NODE_IMAGE : MM_NODE_LINK);
     if (link) {

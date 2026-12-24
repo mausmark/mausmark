@@ -458,8 +458,10 @@ test('unresolved reference labels and image descriptions retain raw chunks', () 
   const alt = '*x* &amp; <b> ' + label;
   for (const dialect of [Dialect.MARKDOWN, Dialect.COMMONMARK]) {
     const link = parser.parse(`[x][${label}]`, dialect);
-    assert.equal(link.link(first(link, NodeType.LINK)).label, label);
-    assert.equal(link.text(first(link, NodeType.LABEL)), label);
+    // CommonMark labels hold at most 999 characters, so there [x] is a shortcut.
+    const expected = dialect === Dialect.COMMONMARK ? 'x' : label;
+    assert.equal(link.link(first(link, NodeType.LINK)).label, expected);
+    assert.equal(link.text(first(link, NodeType.LABEL)), expected);
     const image = parser.parse(`![${alt}][missing]`, dialect);
     assert.equal(image.joinedText(first(image, NodeType.IMAGE)),
       dialect === Dialect.COMMONMARK ? 'x &amp; <b> ' + label : alt);
