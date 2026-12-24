@@ -225,6 +225,7 @@ typedef struct {
     Buf b;
     u32 *brk;          // offsets in b of breakable spaces, ascending
     isize nbrk, brk_cap;
+    isize nhard;       // line starts after hard breaks, kept from the far end of brk
     int pending;       // a whitespace run waits to become one breakable space
     int started;       // this line has content, so a whitespace run is not leading
     isize open_at;     // start of the run of open markers just written, or -1
@@ -235,7 +236,7 @@ typedef struct {
 } Para;
 
 static void p_break_at(Para *p, isize at) {
-    if (p->nbrk >= p->brk_cap) { p->b.overflow = 1; return; }
+    if (p->nbrk + p->nhard >= p->brk_cap) { p->b.overflow = 1; return; }
     p->brk[p->nbrk++] = (u32)at;
 }
 
@@ -326,6 +327,10 @@ static void p_text(Para *p, String s, int bang_link, int glued) {
 static void p_hard_break(Para *p) {
     p->pending = 0;
     buf_write(&p->b, S("  \n"));
+    if (p->nbrk + p->nhard < p->brk_cap) {
+        p->nhard += 1;
+        p->brk[p->brk_cap - p->nhard] = (u32)p->b.len;
+    } else p->b.overflow = 1;
     p->started = 0;
     p->open_at = -1;
     p->line_state = 1;
@@ -600,13 +605,24 @@ static int fmt_unsafe_start(const u8 *s, isize n) {
     return i > 0 && i < n && s[i] == '.';
 }
 
+// The first '-' of a line that reads as a table's delimiter row, or -1. A fill can
+// avoid starting such a line, but not after a hard break: there the dash is escaped.
+static isize fmt_delimiter_dash(const u8 *s, isize n) {
+    isize dash = -1;
+    for (isize i = 0; i < n; i += 1) {
+        if (s[i] == '-') { if (dash < 0) dash = i; }
+        else if (s[i] != '|' && s[i] != ':' && s[i] != ' ' && s[i] != '\t') return -1;
+    }
+    return dash;
+}
+
 // Greedy fill of the built paragraph. Atoms are the runs between break offsets
 // and forced '\n's. A line takes atoms while they fit; at the first that does
 // not, it breaks there if that atom may start a line, else at the last earlier
 // atom that may, else it runs long to the next one that may.
 static void fmt_fill(Buf *out, const Para *p, String first, String cont) {
     const u8 *s = p->b.data;
-    isize n = p->b.len, bi = 0, pos = 0;
+    isize n = p->b.len, bi = 0, pos = 0, hard = 0;
     int line = 0;
     for (;;) {
         isize seg_end = pos;
@@ -614,6 +630,8 @@ static void fmt_fill(Buf *out, const Para *p, String first, String cont) {
         isize be = bi;
         while (be < p->nbrk && (isize)p->brk[be] < seg_end) be += 1;
         isize m = be - bi; // breaks in this segment; atoms 0..m
+        int after_hard = hard < p->nhard && (isize)p->brk[p->brk_cap - 1 - hard] == pos;
+        hard += after_hard;
 #define ATOM_START(k) ((k) == 0 ? pos : (isize)p->brk[bi + (k) - 1] + 1)
 #define ATOM_END(k) ((k) == m ? seg_end : (isize)p->brk[bi + (k)])
 #define ATOM_W(k) fmt_cols(s + ATOM_START(k), ATOM_END(k) - ATOM_START(k))
@@ -635,7 +653,14 @@ static void fmt_fill(Buf *out, const Para *p, String first, String cont) {
                 w += 1 + wj;
                 j += 1;
             }
-            buf_write(out, (String){(u8 *)s + ATOM_START(i), ATOM_END(j - 1) - ATOM_START(i)});
+            String text = {(u8 *)s + ATOM_START(i), ATOM_END(j - 1) - ATOM_START(i)};
+            isize dash = after_hard && i == 0 ? fmt_delimiter_dash(text.data, text.len) : -1;
+            if (dash >= 0) {
+                buf_write(out, (String){text.data, dash});
+                buf_byte(out, '\\');
+                text = (String){text.data + dash, text.len - dash};
+            }
+            buf_write(out, text);
             line += 1;
             if (j <= m) buf_byte(out, '\n');
             i = j;
@@ -816,8 +841,26 @@ static isize fmt_decimal_tail(String s) {
 
 typedef struct { isize width, tail; } FmtCellSize;
 
+// A header of nothing but dashes, as `| - |`, is itself a delimiter row to a
+// paragraph right above it, as in a tight list item.
+static int fmt_header_is_delimiter(const MmDoc *doc, isize row) {
+    KIDS(doc, row, cell) {
+        int dash = 0;
+        KIDS(doc, cell, t) {
+            if (ND(doc, t).type != MM_NODE_TEXT) return 0;
+            String s = node_text(doc, t);
+            for (isize i = 0; i < s.len; i += 1) {
+                if (s.data[i] != '-' && s.data[i] != ':' && s.data[i] != ' ' && s.data[i] != '\t') return 0;
+                dash |= s.data[i] == '-';
+            }
+        }
+        if (!dash) return 0;
+    }
+    return 1;
+}
+
 // Pipe escaping belongs to the table layer, including inside verbatim inlines.
-static isize fmt_table_cell(Fmt *f, isize cell, int emit, isize *tail) {
+static isize fmt_table_cell(Fmt *f, isize cell, int emit, isize *tail, int escape_dash) {
     u8 *mark = f->a->end;
     Para p;
     isize width = 0;
@@ -830,6 +873,11 @@ static isize fmt_table_cell(Fmt *f, isize cell, int emit, isize *tail) {
             if (c == '|' && !(slashes & 1)) {
                 if (emit) buf_byte(f->out, '\\');
                 width += 1;
+            }
+            if (c == '-' && escape_dash) {
+                if (emit) buf_byte(f->out, '\\');
+                width += 1;
+                escape_dash = 0;
             }
             if (emit) buf_byte(f->out, c);
             slashes = c == '\\' ? slashes + 1 : 0;
@@ -859,7 +907,7 @@ static void fmt_table(Fmt *f, isize table, String first, String cont) {
         width[c] = 3; align[c] = MM_TABLE_ALIGN_DEFAULT;
         decimal[c] = (FmtCellSize){0};
     }
-    isize measured = 0;
+    isize measured = 0, dashes = fmt_header_is_delimiter(doc, table + 1) ? table + 2 : 0; // its first cell
     KIDS(doc, table, row) {
         int header = row == table + 1;
         isize c = 0;
@@ -869,7 +917,7 @@ static void fmt_table(Fmt *f, isize table, String first, String cont) {
                 width[c] = 3 + (align[c] == MM_TABLE_ALIGN_LEFT || align[c] == MM_TABLE_ALIGN_RIGHT ? 1 : align[c] == MM_TABLE_ALIGN_CENTER ? 2 : 0);
             }
             isize tail = -1;
-            isize n = fmt_table_cell(f, cell, 0, !header && align[c] == MM_TABLE_ALIGN_RIGHT ? &tail : NULL);
+            isize n = fmt_table_cell(f, cell, 0, !header && align[c] == MM_TABLE_ALIGN_RIGHT ? &tail : NULL, cell == dashes);
             if (f->out->overflow) return;
             sizes[measured++] = (FmtCellSize){n, tail};
             if (tail >= 0) {
@@ -899,7 +947,7 @@ static void fmt_table(Fmt *f, isize table, String first, String cont) {
             isize before = align[c] == MM_TABLE_ALIGN_RIGHT ? padding : align[c] == MM_TABLE_ALIGN_CENTER ? padding / 2 : 0;
             if (size.tail >= 0) before -= decimal[c].tail - size.tail;
             for (isize k = 0; k < before; k += 1) buf_byte(f->out, ' ');
-            fmt_table_cell(f, cell, 1, NULL);
+            fmt_table_cell(f, cell, 1, NULL, cell == dashes);
             for (isize k = before; k < padding; k += 1) buf_byte(f->out, ' ');
             buf_write(f->out, S(" |"));
             c += 1;

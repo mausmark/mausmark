@@ -127,9 +127,10 @@ dialect. Consider multiline cells, merged cells, captions, alternative
 authoring syntax, and richer consumer examples only with an explicit use
 case.
 
--   [ ] A table cannot interrupt a paragraph: `para` / `| a |` / `| - |`
-    stays one paragraph. GFM (cmark-gfm) is believed to take the
-    paragraph's last line as the header; confirm before deciding.
+A delimiter row takes a paragraph's last line as its header, in both
+dialects, as Comrak does (2026-12-24). One difference is kept: after a
+delimiter row that does not match, Comrak stops looking for tables in
+that paragraph; Mausmark checks each later row.
 
 ## 3. Explore formatting and linting through real workflows
 

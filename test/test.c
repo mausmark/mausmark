@@ -2805,10 +2805,21 @@ TEST(fmt_pipe_table_semantic_roundtrips) {
         "a | b\n--- | ---\n`x\\|y` | a\\|b\n",
         "> a | b\n> --- | ---\n> x | y\n",
         "- a | b\n  --- | ---\n  x | y\n",
+        // Formatting removes what kept these rows from being delimiters: a lazy
+        // line, or indentation. After a hard break it cannot refill the line either.
+        "> p  \n> | a |  \n| - |",
+        "p  \n| a |  \n    | - |",
+        "p  \na | b  \n    :--- | ---:",
+        "a | b  \n    --- | ---  \nc | d",
+        "- p  \n  | a |  \n      | - | ",
     };
     for (isize i = 0; i < countof(cases); i += 1)
         if (check_roundtrip(cases[i])) return 1;
-    return 0;
+    if (check_fmt("p  \n| a |  \n    | - |", "p  \n| a |  \n| \\- |\n")) return 1;
+    // A header of dashes right under a paragraph would be taken for its delimiter.
+    if (check_fmt("- p\n  | \\- |\n  | - |", "-   p\n    | \\-  |\n    | --- |\n")) return 1;
+    // Only a whole delimiter row needs the escape.
+    return check_fmt("p  \n:-) hi  \n| - x", "p  \n:-) hi  \n| - x\n");
 }
 
 TEST(pipe_table_containers_and_setext) {
@@ -2828,6 +2839,47 @@ TEST(pipe_table_containers_and_setext) {
                                                 : S("\n    </tbody>\n    </table>")));
     }
     return check_html("original heading\n---\n", "<h2>original heading</h2>");
+}
+
+TEST(pipe_table_after_paragraph_line) {
+    // A delimiter row takes the paragraph's last line as its header, in both dialects.
+    static const struct { const char *in, *html, *md; } cases[] = { // md: where Markdown differs
+        {"p\n| a |\n| - |\n| b |\n",
+         "<p>p</p>\n<table>\n<thead>\n<tr>\n<th>a</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>b</td>\n</tr>\n</tbody>\n</table>\n", NULL},
+        {"p\nq  \n    a | b\n--- | ---\n",
+         "<p>p\nq</p>\n<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n</table>\n", NULL},
+        {"> p\n| a |\n> | - |\n",
+         "<blockquote>\n<p>p</p>\n<table>\n<thead>\n<tr>\n<th>a</th>\n</tr>\n</thead>\n</table>\n</blockquote>\n", NULL},
+        // Markup does not reach across the split.
+        {"*p\n| a* |\n| - |\n",
+         "<p>*p</p>\n<table>\n<thead>\n<tr>\n<th>a*</th>\n</tr>\n</thead>\n</table>\n", NULL},
+        // Not from a lazy or code-deep delimiter, or with another column count.
+        {"> p\n> | a |\n| - |\n", "<blockquote>\n<p>p\n| a |\n| - |</p>\n</blockquote>\n", NULL},
+        {"p\n| a |\n    | - |\n", "<p>p\n| a |\n| - |</p>\n", "<p>p\n| a |\n    | - |</p>\n"},
+        {"p\n| a | b |\n| - |\n", "<p>p\n| a | b |\n| - |</p>\n", NULL},
+        // A delimiter that does not match leaves later ones a chance (Comrak gives up).
+        {"p\n| a | b |\n| - |\n| - |\n",
+         "<p>p\n| a | b |</p>\n<table>\n<thead>\n<tr>\n<th>-</th>\n</tr>\n</thead>\n</table>\n", NULL},
+    };
+    static u8 arena[1 << 20];
+    char out[2048];
+    for (isize i = 0; i < countof(cases); i += 1) for (int cm = 0; cm < 2; cm += 1) {
+        MmDoc *doc = mm_parse(str_from_cstr(cases[i].in), arena, sizeof(arena), cm ? MM_DIALECT_COMMONMARK : MM_DIALECT_MARKDOWN);
+        ASSERT(doc);
+        isize n = mm_render_html(doc, out, sizeof(out), MM_HTML_FRAGMENT | MM_HTML_COMMONMARK);
+        const char *want = !cm && cases[i].md ? cases[i].md : cases[i].html;
+        ASSERT(n > 0 && str_eq((String){(u8 *)out, n}, str_from_cstr(want)));
+        doc = mm_parse(str_from_cstr(cases[i].in), arena, sizeof(arena),
+                       (cm ? MM_DIALECT_COMMONMARK : MM_DIALECT_MARKDOWN) | MM_PARSE_NO_TABLE);
+        ASSERT(doc);
+        for (isize k = 0; k < doc->node_count; k += 1) ASSERT(doc->nodes[k].type != MM_NODE_TABLE);
+    }
+    // A bare `---` underlines a heading before it divides a table.
+    if (check_html_cm("> p\n> | a |\n> ---", "<blockquote>\n  <h2>p\n| a |</h2>\n</blockquote>")) return 1;
+    if (check_html("p\n| a |\n---", "<p>p</p>\n\n<h2>| a |</h2>")) return 1;
+    // In CommonMark a list marker comes first; in Markdown it cannot interrupt.
+    if (check_html_cm("p\na | b\n- | -", "<p>p\na | b</p>\n\n<ul>\n  <li>| -</li>\n</ul>")) return 1;
+    return check_roundtrip("p\na | b\n--- | ---\nc | d\n\n- p\n  | a |\n  | - |\n");
 }
 
 TEST(fmt_bullet_padded)   { return check_fmt("- a", "-   a\n"); }
@@ -6584,6 +6636,7 @@ int run_all_tests(void) {
     failed += test_pipe_table_escaped_pipe_raw_fields();
     failed += test_pipe_tables_recognition_and_dialects();
     failed += test_pipe_table_containers_and_setext();
+    failed += test_pipe_table_after_paragraph_line();
 
     // Fenced code blocks
     failed += test_fenced_code_basic();
