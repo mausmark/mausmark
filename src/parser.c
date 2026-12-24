@@ -616,6 +616,7 @@ typedef struct {
     // Nested brace and link probes can revisit the same input exponentially.
     // Share one budget per leaf; exhausted probes leave braces literal.
     isize *brace_fuel;
+    struct TitleSeeks *titles; // shared by the leaf's nested ranges
     // Cache the newline-free interval [nl_lo, nl_hi) to avoid rescanning long lines for each {.
     isize nl_lo, nl_hi;
     int nl_found;
@@ -644,27 +645,47 @@ static int setext_underline_cm(String line) {
     return setext_underline(line);
 }
 
+// A definition title runs to the last closer on its line, so it may hold its own quotes.
 static int parse_title_line(String line, String *title) {
-    int i = 0;
-    while (i < line.len && (line.data[i] == ' ' || line.data[i] == '\t')) i += 1;
-    if (i >= line.len) return 0;
+    isize i = 0, e = line.len;
+    while (i < e && (line.data[i] == ' ' || line.data[i] == '\t')) i += 1;
+    while (e > i && (line.data[e - 1] == ' ' || line.data[e - 1] == '\t')) e -= 1;
+    if (e - i < 2) return 0;
     u8 q = line.data[i];
     if (q != '"' && q != '\'' && q != '(') return 0;
-    u8 close = q == '(' ? ')' : q;
-    i += 1;
-    int ts = i;
-    i = (int)find_any4(line.data, i, line.len, close, close, close, close);
-    if (i >= line.len) return 0;
-    String found = str_slice(line, ts, i - ts);
-    i += 1;
-    while (i < line.len && (line.data[i] == ' ' || line.data[i] == '\t')) i += 1;
-    if (i < line.len) return 0;
-    *title = found;
+    if (line.data[e - 1] != (q == '(' ? ')' : q)) return 0;
+    *title = str_slice(line, i + 1, e - i - 2);
     return 1;
 }
 
+// The last search per delimiter. Without it, every unclosed title scans to the paragraph's end.
+typedef struct { const u8 *from, *close, *paren, *end; } TitleSeek;
+typedef struct TitleSeeks { TitleSeek by[3]; } TitleSeeks;
+
+// Markdown inline titles end at the first delimiter that only blanks separate from `)`.
+static int md_title_close(String s, int i, u8 close, TitleSeeks *seeks) {
+    TitleSeek *k = &seeks->by[close == '"' ? 0 : close == '\'' ? 1 : 2];
+    const u8 *from = s.data + i, *end = s.data + s.len;
+    int known = k->from && from >= k->from && (k->close ? from <= k->close : end <= k->end);
+    if (!known) {
+        *k = (TitleSeek){from, NULL, NULL, end};
+        for (isize j = i; (j = find_any4(s.data, j, s.len, close, close, close, close)) < s.len;) {
+            isize esc = j, t = j + 1;
+            if (close == ')') while (esc > i && s.data[esc - 1] == '\\') esc -= 1;
+            while (t < s.len && (s.data[t] == ' ' || s.data[t] == '\t')) t += 1;
+            if (t < s.len && s.data[t] == ')' && !((j - esc) & 1)) {
+                k->close = s.data + j;
+                k->paren = s.data + t;
+                break;
+            }
+            j = t;
+        }
+    }
+    return k->close && k->paren < end ? (int)(k->close - s.data) : (int)s.len;
+}
+
 static int scan_destination(String s, int i, int require_close, String *url, String *title, int *end,
-                            const ParseRules *dl) {
+                            const ParseRules *dl, TitleSeeks *seeks) {
     *title = (String){0};
     if (i >= s.len) return 0;
     int inline_cm = require_close && dl->link_cm;
@@ -709,12 +730,17 @@ static int scan_destination(String s, int i, int require_close, String *url, Str
     while (i < s.len && (s.data[i] == ' ' || s.data[i] == '\t' || (inline_cm && s.data[i] == '\n'))) i += 1;
     if (i < s.len && s.data[i] != ')') {
         if (inline_cm && i == url_end) return 0;
+        if (!require_close) {
+            *end = (int)s.len;
+            return parse_title_line(str_slice(s, i, s.len - i), title);
+        }
         u8 q = s.data[i];
         if (q != '"' && q != '\'' && q != '(') return 0;
         u8 close = q == '(' ? ')' : q;
         u8 invalid = inline_cm && q == '(' ? '(' : close;
         int start = ++i;
-        for (;;) {
+        if (!inline_cm) i = md_title_close(s, i, close, seeks);
+        else for (;;) {
             i = (int)find_any4(s.data, i, s.len, close, '\\', invalid, '\\');
             if (i >= s.len || s.data[i] == close) break;
             if (s.data[i] != '\\') return 0;
@@ -732,7 +758,8 @@ static int scan_destination(String s, int i, int require_close, String *url, Str
 
 enum { CM_LABEL_MAX = 999 }; // characters, not bytes
 
-static int cm_label_fits(String label) {
+// Inlining it grows the WASM parser.
+static __attribute__((noinline)) int cm_label_fits(String label) {
     if (label.len <= CM_LABEL_MAX) return 1;
     isize count = 0;
     for (isize i = 0; i < label.len && count <= CM_LABEL_MAX; i += 1) count += (label.data[i] & 0xC0) != 0x80;
@@ -774,7 +801,7 @@ static int parse_link_def_md(String line, String next, String *id, String *url,
     while (i < line.len && (line.data[i] == ' ' || line.data[i] == '\t')) i += 1;
 
     int end = 0;
-    if (!scan_destination(line, i, 0, url, title, &end, &g_md_rules) || end != line.len) return 0;
+    if (!scan_destination(line, i, 0, url, title, &end, &g_md_rules, NULL) || end != line.len) return 0;
     // An empty title is present: its slice has data but no length.
     if (!title->data) *used_next = parse_title_line(next, title);
     return 1;
@@ -1194,9 +1221,8 @@ static __attribute__((noinline)) int has_inner_link(const u8 *D, Token *tk, isiz
                 if (after >= end || D[after] != '(') continue;
                 String body = {(u8 *)D + after + 1, end - after - 1}, url, title;
                 int used = 0;
-                if (dl->link_cm)
-                    while (used < body.len && cm_tag_ws(body.data[used])) used += 1;
-                if (!scan_destination(body, used, 1, &url, &title, &used, dl)) continue;
+                while (used < body.len && cm_tag_ws(body.data[used])) used += 1;
+                if (!scan_destination(body, used, 1, &url, &title, &used, dl, NULL)) continue;
                 until = after + 2 + used;
             }
             cache->witness = j;
@@ -1211,6 +1237,7 @@ static __attribute__((noinline)) int has_inner_link(const u8 *D, Token *tk, isiz
 // A raw scan across a seam would include the next line's container prefix.
 // Use joined text whenever a construct might cross one.
 static int inline_zero_copy_ok(const u8 *d, isize dlen, Token *tk, isize n, const ParseRules *dl) {
+    TitleSeeks titles = {0};
     for (isize i = 0; i < n;) {
         Token t = tk[i];
         if (t.kind == (u8)TOK_ANGLE_OPEN) return 0;
@@ -1258,7 +1285,7 @@ static int inline_zero_copy_ok(const u8 *d, isize dlen, Token *tk, isize n, cons
                 int at = 0, end = 0;
                 while (at < line.len && (line.data[at] == ' ' || line.data[at] == '\t')) at += 1;
                 String url, title;
-                if (!scan_destination(line, at, 1, &url, &title, &end, dl)) return 0;
+                if (!scan_destination(line, at, 1, &url, &title, &end, dl, &titles)) return 0;
             }
         }
         i += 1;
@@ -1496,10 +1523,10 @@ static MmNode *parse_link_slice(Parser *p, String text, int *consumed, int *txt_
 
     if (i < text.len && text.data[i] == '(') {
         int k = i + 1;
-        if (p->dl->link_cm)
-            while (k < text.len && (text.data[k] == ' ' || text.data[k] == '\t' || text.data[k] == '\n')) k += 1;
+        while (k < text.len && (text.data[k] == ' ' || text.data[k] == '\t' ||
+                                (p->dl->link_cm && text.data[k] == '\n'))) k += 1;
         String url, title;
-        if (scan_destination(text, k, 1, &url, &title, &k, p->dl)) {
+        if (scan_destination(text, k, 1, &url, &title, &k, p->dl, p->titles)) {
             MmNode *link = node_create(p->e, is_image ? MM_NODE_IMAGE : MM_NODE_LINK);
             if (link) {
                 emit_inline_link_fields(p, url, title, (String){0});
@@ -1813,7 +1840,8 @@ static isize brace_link_end(Parser *p, const u8 *D, Token *tk, isize i,
         String body = {(u8 *)D + a + 1, end - a - 1};
         String url, title;
         int used = 0;
-        return scan_destination(body, 0, 1, &url, &title, &used, p->dl) ? a + used + 2 : -1;
+        while (used < body.len && (body.data[used] == ' ' || body.data[used] == '\t')) used += 1;
+        return scan_destination(body, used, 1, &url, &title, &used, p->dl, p->titles) ? a + used + 2 : -1;
     }
     if (tk[i].kind != (u8)TOK_BANG) {
         isize start = (isize)tk[i].off + 1;
@@ -3390,6 +3418,8 @@ static void resolve_segs(Emit *e, MmNode *node, String input, const Seg *segs, i
     pp.tk_end = g.t + g.n;
     isize brace_fuel = 64 * g.n + 1024;
     pp.brace_fuel = &brace_fuel;
+    TitleSeeks titles = {0};
+    pp.titles = &titles;
     resolve_tokens(&pp, node, g, dl->inline_mask);
 inline_done:
     sa->ptr = scratch_mark; // preserve sticky OOM while releasing transient bytes

@@ -121,7 +121,8 @@ static inline b32 fmt_escapee(u8 c) {
 //                  Markdown does not parse it.
 //   HTML, custom   verbatim ({...} around custom).
 //   hard break     two spaces, newline.
-//   title          "...", else '...', else (...).
+//   title          "...", else '...', else (...), else the first
+//                  delimiter that reads back whole.
 //
 // CommonMark input converts with losses: fences and info strings, the start
 // number and ')' delimiter; a backslash hard break becomes two spaces.
@@ -174,12 +175,24 @@ static void fmt_uint(Buf *b, int v) {
     while (n > 0) buf_byte(b, tmp[--n]);
 }
 
-static void fmt_title(Buf *b, String title) {
-    u8 open = '"', close = '"';
-    if (str_find_char(title, '"') >= 0) { open = '\''; close = '\''; }
-    if (str_find_char(title, '"') >= 0 && str_find_char(title, '\'') >= 0) { open = '('; close = ')'; }
-    if (close == ')' && str_find_char(title, ')') >= 0) { b->overflow = 1; return; }
-    buf_byte(b, ' '); buf_byte(b, open); buf_write(b, title); buf_byte(b, close);
+// Whether Markdown reads an inline title back whole: no delimiter inside may be followed by `)`.
+static int fmt_title_fits(String title, u8 close) {
+    for (isize i = 0; i < title.len; i += 1) {
+        if (title.data[i] != close) continue;
+        isize j = i + 1;
+        while (j < title.len && (title.data[j] == ' ' || title.data[j] == '\t')) j += 1;
+        if (j < title.len && title.data[j] == ')') return 0;
+    }
+    return 1;
+}
+
+static void fmt_title(Buf *b, String title, int definition) {
+    int dq = str_find_char(title, '"') >= 0, sq = str_find_char(title, '\'') >= 0;
+    // A definition's title ends at the last delimiter on its line, so any one will do.
+    int parens = str_find_char(title, ')') >= 0 || (title.len && title.data[title.len - 1] == '\\');
+    u8 open = !dq ? '"' : !sq ? '\'' : !parens ? '(' : definition || fmt_title_fits(title, '"') ? '"' : '\'';
+    if (dq && sq && parens && open == '\'' && !fmt_title_fits(title, open)) { b->overflow = 1; return; }
+    buf_byte(b, ' '); buf_byte(b, open); buf_write(b, title); buf_byte(b, open == '(' ? ')' : open);
 }
 
 // A bare destination runs to a space and needs balanced parentheses, and a
@@ -498,7 +511,7 @@ static void p_inline(const MmDoc *doc, Para *p, isize j, isize end) {
                 buf_write(b, S("]("));
                 if (ld.url.data) fmt_url(b, ld.url);
                 else if (ld.title.data) buf_write(b, S("<>"));
-                if (ld.title.data) fmt_title(b, ld.title);
+                if (ld.title.data) fmt_title(b, ld.title, 0);
                 buf_byte(b, ')');
             } else if (nd.level == MM_REF_FULL) {
                 buf_write(b, S("]["));
@@ -520,7 +533,7 @@ static void p_inline(const MmDoc *doc, Para *p, isize j, isize end) {
                 buf_byte(b, '(');
                 if (ld.url.data) fmt_url(b, ld.url);
                 else if (ld.title.data) buf_write(b, S("<>"));
-                if (ld.title.data) fmt_title(b, ld.title);
+                if (ld.title.data) fmt_title(b, ld.title, 0);
                 buf_byte(b, ')');
             } else if (nd.level == MM_REF_FULL) {
                 buf_byte(b, '[');
@@ -1047,7 +1060,7 @@ static void fmt_def(Buf *b, LinkData ld) {
     buf_write(b, S("]: "));
     if (ld.url.data) fmt_url(b, ld.url);
     else buf_write(b, S("<>"));
-    if (ld.title.data) fmt_title(b, ld.title);
+    if (ld.title.data) fmt_title(b, ld.title, 1);
 }
 
 isize mm_render_fmt(MmDoc *doc, char *output, isize output_len) {

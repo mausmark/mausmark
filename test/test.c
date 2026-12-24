@@ -2282,6 +2282,40 @@ TEST(link_def_next_line_title) { // title may sit alone on the following line
     return 0;
 }
 
+TEST(link_title_inner_quotes) {
+    int failed = 0;
+    // An inline title ends at the first delimiter that only blanks separate from `)`.
+    failed += check_html("[a](/u \"x \"y\" z\")", "<p><a href=\"/u\" title=\"x &quot;y&quot; z\">a</a></p>");
+    failed += check_html("[a](/u 'x 'y' z')", "<p><a href=\"/u\" title=\"x 'y' z\">a</a></p>");
+    failed += check_html("![a](/u \"x \"y\" z\" \t)", "<p><img src=\"/u\" alt=\"a\" title=\"x &quot;y&quot; z\" /></p>");
+    failed += check_html("[a](/u \"x \"y\" z\") and [b](/v \"q\")",
+        "<p><a href=\"/u\" title=\"x &quot;y&quot; z\">a</a> and <a href=\"/v\" title=\"q\">b</a></p>");
+    failed += check_html("[a](/u \"x (p) \"y\") z\")", "<p><a href=\"/u\" title=\"x (p) &quot;y\">a</a> z\")</p>");
+    failed += check_html("[a](/u \"x \"y\"\nz\")", "<p><a href=\"/u\" title=\"x &quot;y&quot;\nz\">a</a></p>");
+    failed += check_html("[a](/u \"open) [b](/v 'x' y)", "<p>[a](/u \"open) [b](/v 'x' y)</p>");
+    // An answer remembered for one link must not leak into the next.
+    failed += check_html("[a](/u \"p) [b](/v \"q\") [c](/w \"r\")",
+        "<p><a href=\"/u\" title=\"p) [b](/v &quot;q\">a</a> <a href=\"/w\" title=\"r\">c</a></p>");
+    // A definition title runs to the last delimiter on its line.
+    failed += check_html("[a]: /u \"x \"y\" z\"\n\n[a][]", "<p><a href=\"/u\" title=\"x &quot;y&quot; z\">a</a></p>");
+    failed += check_html("[a]: /u\n  \"x\" \"z\"  \n\n[a][]", "<p><a href=\"/u\" title=\"x&quot; &quot;z\">a</a></p>");
+    failed += check_html("[a]: /u (x (y) z)\n\n[a][]", "<p><a href=\"/u\" title=\"x (y) z\">a</a></p>");
+    failed += check_html("[a]: /u \"x\" y", "<p>[a]: /u \"x\" y</p>");
+    // CommonMark still needs inner quotes escaped.
+    failed += check_html_cm("[a](/u \"x \"y\" z\")", "<p>[a](/u \"x \"y\" z\")</p>");
+    return failed;
+}
+
+TEST(link_blanks_before_destination) {
+    int failed = 0;
+    failed += check_html("[x]( /u)", "<p><a href=\"/u\">x</a></p>");
+    failed += check_html("[x](\t /u \"t\")", "<p><a href=\"/u\" title=\"t\">x</a></p>");
+    failed += check_html("![x]( <u> )", "<p><img src=\"u\" alt=\"x\" /></p>");
+    failed += check_html("[x]( )", "<p><a href=\"\">x</a></p>");
+    failed += check_html("{a [x]( /u \"}\") b}", "<p>{a <a href=\"/u\" title=\"}\">x</a> b}</p>");
+    return failed;
+}
+
 TEST(link_def_title_continuation) {
     // A titled definition is complete, so the next line stays in the document.
     int failed = check_html("[x]: /u \"first\"\n\"second\"\n\n[x][]",
@@ -2928,6 +2962,9 @@ TEST(rt_custom_block_neighbours){ return check_roundtrip("before\n\n{\nx\n}\n\na
 TEST(rt_reference_link)       { return check_roundtrip("see [a][1] now\n\n[1]: /u"); }
 TEST(rt_reference_link_title) { return check_roundtrip("[a][1]\n\n[1]: /u \"t\""); }
 TEST(rt_titled_def_then_quoted_line) { return check_roundtrip("[x]: /u \"first\"\n\"second\"\n\n[x][]"); }
+TEST(rt_title_every_delimiter) { // no quote style is free, yet the title must survive formatting
+    return check_roundtrip("[a](/u \"it's \"so\" (x) y\")\n\n[b](/u 'it's \"so\") y')\n\n[c][]\n\n[c]: /u \"it's \"so\") y\"");
+}
 TEST(rt_reference_title_quotes) { return check_roundtrip("[a][id]\n\n[id]: /u 'say \"hi\"'"); }
 TEST(rt_reference_image)      { return check_roundtrip("![alt][img]\n\n  [img]: /pic.png"); }
 TEST(fmt_reference_link)      { return check_fmt("[a][1]\n\n[1]: /u", "[a][1]\n\n  [1]: /u\n"); }
@@ -6341,6 +6378,8 @@ int run_all_tests(void) {
     failed += test_image_trailing_text();
     failed += test_link_title_trailing_text();
     failed += test_link_def_next_line_title();
+    failed += test_link_title_inner_quotes();
+    failed += test_link_blanks_before_destination();
     failed += test_link_def_title_continuation();
     failed += test_link_destination_parens();
     failed += test_link_title_empty_vs_absent();
@@ -6574,6 +6613,7 @@ int run_all_tests(void) {
     failed += test_rt_reference_link();
     failed += test_rt_reference_link_title();
     failed += test_rt_titled_def_then_quoted_line();
+    failed += test_rt_title_every_delimiter();
     failed += test_rt_reference_title_quotes();
     failed += test_rt_reference_image();
     failed += test_fmt_reference_link();

@@ -271,7 +271,7 @@ reason.
 ## Default dialect versus Gruber's MarkdownTest 1.0
 
 Gruber's official test suite, `MarkdownTest_1.0.zip` (19 input/expected
-pairs plus `MarkdownTest.pl`), run 2026-12-05/09 against `./mausmark` in
+pairs plus `MarkdownTest.pl`), last run 2026-12-24 against `./mausmark` in
 the default dialect. The suite is not vendored and nothing in the repo
 runs it. To reproduce, fetch it and
 [Markdown.pl 1.0.2b7](https://daringfireball.net/projects/downloads/Markdown_1.0.2b7.tbz)
@@ -288,34 +288,18 @@ so we also compared after collapsing whitespace between tags.
 
 | Comparison                      | mausmark  | Markdown.pl 1.0.2b7 |
 | ------------------------------- | --------- | ------------------- |
-| `MarkdownTest.pl`, exact        | 4/19      | 14/19               |
-| whitespace between tags ignored | **12/19** | 19/19               |
+| `MarkdownTest.pl`, exact        | 5/19      | 14/19               |
+| whitespace between tags ignored | **14/19** | 19/19               |
 
 Matching after normalization: Auto links, Blockquotes with code blocks,
 Horizontal rules, Inline HTML (Advanced), Inline HTML comments, Links
-inline style, Markdown Documentation - Basics, Markdown Documentation -
+inline style, Literal quotes in titles, Markdown Documentation - Basics,
+Markdown Documentation -
 Syntax, Nested blockquotes, Ordered and unordered lists, Strong and em
-together, Tabs, Tidyness. The remaining seven are listed below. Every
+together, Tabs, Tidyness. The remaining five are listed below. Every
 behaviour in them was rechecked with minimal probes against Markdown.pl.
 
 ### Gaps (no recorded decision; fix toward Markdown.pl)
-
--   [ ] **Quotes inside link titles.** (*Literal quotes in titles*)
-    Markdown.pl's title ends at the last matching quote before `)`, or
-    before the end of the line in a definition. Mausmark rejects the
-    whole construct, so the link or definition stays literal text:
-
-    | Input                                 | Markdown.pl           | mausmark                                     |
-    | ------------------------------------- | --------------------- | -------------------------------------------- |
-    | `[a](/u "x "y" z")`                   | link, title `x "y" z` | literal `[a](...)`                           |
-    | `[a](/u 'x 'y' z')`                   | link, title `x 'y' z` | literal                                      |
-    | `[a](/u "x "y" z" )`                  | link, title `x "y" z` | literal                                      |
-    | `[a][]` / blank / `[a]: /u "x "y" z"` | link with that title  | `[a][]` text, definition becomes a paragraph |
-
-    Inline links and definitions both need the fix. Escape `"` as
-    `&quot;` in the attribute, as Markdown.pl does. Check whether
-    CommonMark output changes; CommonMark has its own title grammar and
-    should not change.
 
 -   [ ] **Reference link with a line break between text and label.**
     (*Links, reference style*) Markdown.pl allows optional whitespace,
@@ -381,33 +365,10 @@ behaviour in them was rechecked with minimal probes against Markdown.pl.
 
 ## Parser review: links and reference definitions
 
--   [ ] **Markdown: preserve an existing title.** After
-    `[x]: /u "first"`, a line containing `"second"` replaces the title
-    and disappears from the document. Only probe a continuation for an
-    untitled definition, distinguishing an empty title from an absent
-    one.
--   [ ] **Markdown: discard failed title probes.** After `[x]: /u`,
-    `"Hello" she said.` stays prose but also sets the title to `Hello`.
-    Commit the title only after `parse_title_line` accepts the whole
-    line.
--   [ ] **CommonMark: enforce destination and title boundaries.** Reject
-    `[x](foo(a b))`, `[x](<a<b>)` and `[x](<u>"title")` as inline links.
-    Check the same destination rules in definitions, e.g.
-    `[x]: /a(b c)`.
--   [ ] **CommonMark: retry shortcuts after malformed labels.** Given
-    `[x]: /u` and a blank line, `[x][unfinished` should resolve `[x]`
-    and leave `[unfinished` as text. Also cover `[x][y[z]]`.
--   [ ] **CommonMark: count label characters, not UTF-8 bytes.** A
-    definition with 500 `é` characters is rejected. Test the 999/1,000
-    code point boundary for definitions and reference uses.
-
 -   [ ] **CommonMark: indented line after a definition.** `[x]: /u`
     followed by a line indented with a tab or four spaces gives a code
     block. cmark gives a paragraph: the line continues the paragraph the
     definition was read from.
--   [ ] **Markdown: blanks before an inline destination.** Markdown.pl
-    accepts spaces and tabs after `(`, so `[x]( /u)` is a link. Mausmark
-    leaves it as text in the default dialect.
 
 ## Open dialect decisions
 
