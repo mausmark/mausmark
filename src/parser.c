@@ -1,6 +1,16 @@
 #ifndef MM_PARSER_C
 #define MM_PARSER_C
 
+// Share repeated helpers in the AST-only module. Keep native inlining decisions
+// separate: parse_doc is already past clang's normal inlining budget.
+#if defined(__wasm__) && defined(MAUSMARK_AST_ONLY)
+#define MM_WASM_NOINLINE __attribute__((noinline))
+#define MM_PARSER_HOT MM_WASM_NOINLINE
+#else
+#define MM_WASM_NOINLINE
+#define MM_PARSER_HOT inline __attribute__((always_inline))
+#endif
+
 typedef enum {
     // Text is implicit between tokens.
     TOK_SEAM = 0,  // includes the newline and any stripped prefix on the next line
@@ -114,7 +124,7 @@ static int cm_flank_utf8_next(String s, isize pos, u32 *cp) {
     return n;
 }
 
-static u32 cm_flank_after(String s, isize pos) {
+static MM_WASM_NOINLINE u32 cm_flank_after(String s, isize pos) {
     u32 cp;
     int used = cm_flank_utf8_next(s, pos, &cp);
     return used > 1 ? cp : 0xFFFD;
@@ -536,13 +546,6 @@ static inline __attribute__((always_inline)) MmNode *reserve_nodes(Emit *e, isiz
     return arena_alloc_array_nozero(e->a, count, sizeof(MmNode));
 }
 
-// Repeating these helpers at all call sites exceeds the npm WASM budget.
-#if defined(__wasm__) && defined(MAUSMARK_AST_ONLY)
-#define MM_PARSER_HOT __attribute__((noinline))
-#else
-#define MM_PARSER_HOT inline __attribute__((always_inline))
-#endif
-
 static MM_PARSER_HOT MmNode *node_create(Emit *e, MmNodeType type) {
     MmNode *n = reserve_nodes(e, 1);
     if (!n) return NULL;
@@ -575,7 +578,7 @@ static MmNode *emit_one(Emit *e, String s, u8 type, u8 join) {
     return emit_slice_node(e, s.len ? (u32)(s.data - e->doc) : 0, (u32)s.len, type, join, 0);
 }
 
-static void emit_link_field(Emit *e, MmNodeType type, String s, int keep_empty) {
+static MM_WASM_NOINLINE void emit_link_field(Emit *e, MmNodeType type, String s, int keep_empty) {
     if (!s.data || (s.len <= 0 && !keep_empty)) return;
     MmNode *n = node_create(e, type);
     if (!n) return;
@@ -624,12 +627,12 @@ typedef struct {
 
 enum { NEST_DEPTH_MAX = 32 };
 
-static int is_blank(String s) {
+static MM_WASM_NOINLINE int is_blank(String s) {
     for (isize i = 0; i < s.len; i += 1) if (!char_is_space(s.data[i])) return 0;
     return 1;
 }
 
-static inline __attribute__((always_inline)) int setext_underline(String line) {
+static MM_PARSER_HOT int setext_underline(String line) {
     if (line.len < 1) return 0;
     u8 c = line.data[0];
     if (c != '=' && c != '-') return 0;
@@ -1041,6 +1044,21 @@ static MM_PARSER_HOT u32 before_line_ending(const u8 *source, u32 next) {
     return next;
 }
 
+// Share secondary line searches in WASM; keep bits_next inline in the main
+// document, paragraph and token loops.
+static MM_PARSER_HOT isize block_line_end(const u64 *nl, isize pos, isize limit) {
+    return bits_next(nl, pos, limit);
+}
+
+static inline __attribute__((always_inline)) isize current_line_end(const u8 *d, const u64 *nl, isize pos, isize n) {
+#if defined(__wasm__)
+    if (d[pos] == '\n') return pos;
+#else
+    (void)d;
+#endif
+    return bits_next(nl, pos, n);
+}
+
 static isize scan_html_block(String input, const u64 *nl, isize start, String first, isize first_end, isize *pos_out,
                              int type, isize indent, CloseSeeks *seeks, int *open_at_eof) {
     const u8 *d = input.data;
@@ -1061,7 +1079,7 @@ static isize scan_html_block(String input, const u64 *nl, isize start, String fi
                 return end;
             }
             if (pos >= n) break;
-            le = bits_next(nl, pos, n);
+            le = block_line_end(nl, pos, n);
         }
         *open_at_eof = type > 0 && type < 6;
         *pos_out = pos;
@@ -1100,14 +1118,14 @@ static isize scan_html_block(String input, const u64 *nl, isize start, String fi
         if (seek && blank_end >= 0 && seek->from && line_start >= seek->from && line_start <= seek->at) {
             if (seek->at < n) {
                 found = 1;
-                end = bits_next(nl, seek->at, n);
+                end = block_line_end(nl, seek->at, n);
                 pos = end < n ? end + 1 : n;
             }
             if (seek_from < seek->from) seek->from = (i32)seek_from;
             seek = NULL;
             break;
         }
-        isize le = bits_next(nl, pos, n);
+        isize le = block_line_end(nl, pos, n);
         String line = {(u8 *)d + pos, le - pos};
         pos = le < n ? le + 1 : n;
         if (is_blank(line)) {
@@ -1415,10 +1433,7 @@ static void emit_table_unescaped(Parser *p, isize start, isize end, u8 type, u8 
 }
 
 // The npm build otherwise duplicates the bitmap search at seven call sites.
-#if defined(__wasm__) && defined(MAUSMARK_AST_ONLY)
-__attribute__((noinline))
-#endif
-static inline isize next_line_end(Parser *p, const u8 *D, isize s, isize e);
+static MM_WASM_NOINLINE inline isize next_line_end(Parser *p, const u8 *D, isize s, isize e);
 
 static void emit_inline_link_field(Parser *p, MmNodeType type, String s, int keep_empty) {
     if (!s.data) return;
@@ -2506,7 +2521,7 @@ static __attribute__((noinline)) int scan_quote_cm_tab(
     return 1;
 }
 
-static inline int scan_quote_cm(IndentCursor *c, const u8 *d, isize e) {
+static MM_WASM_NOINLINE inline int scan_quote_cm(IndentCursor *c, const u8 *d, isize e) {
     if (c->partial_tab) return scan_quote_cm_tab(c, d, e);
     IndentCursor q = *c;
     isize s = q.off;
@@ -2620,11 +2635,11 @@ static int scan_ref_def_contained(String doc, isize start, isize first_off, cons
                                   const Container *stk, int depth, Arena *scratch,
                                   const ParseRules *dl, CmRefLocated *result, CmRefCache *cache) {
     if (cache->view) goto cached;
-    isize first_end = bits_next(nl, start, doc.len);
+    isize first_end = block_line_end(nl, start, doc.len);
     isize next = first_end < doc.len ? first_end + 1 : doc.len;
     int next_may_be_title = 0;
     if (next < doc.len) {
-        isize le = bits_next(nl, next, doc.len);
+        isize le = block_line_end(nl, next, doc.len);
         String line = {(u8 *)doc.data + next, le - next};
         IndentCursor cur = {0};
         (void)match_prefix_cm(stk, depth, line, &cur);
@@ -2648,7 +2663,7 @@ static int scan_ref_def_contained(String doc, isize start, isize first_off, cons
     }
     isize n = doc.len, q = start, count = 0;
     while (q < n) {
-        isize le = bits_next(nl, q, n);
+        isize le = block_line_end(nl, q, n);
         String line = {(u8 *)doc.data + q, le - q};
         IndentCursor cur = {0};
         (void)match_prefix_cm(stk, depth, line, &cur);
@@ -2669,7 +2684,7 @@ static int scan_ref_def_contained(String doc, isize start, isize first_off, cons
     }
     isize p = start, v = 0, breakout = -1;
     for (isize k = 0; k < count; k += 1) {
-        isize le = bits_next(nl, p, n);
+        isize le = block_line_end(nl, p, n);
         String line = {(u8 *)doc.data + p, le - p};
         IndentCursor cur = {0};
         int matched = match_prefix_cm(stk, depth, line, &cur);
@@ -2718,7 +2733,7 @@ static void emit_ref_field_located(Emit *e, MmNodeType type, CmRefField field,
                                    const Container *stk, int depth) {
     if (!field.present || (field.start == field.end && type != MM_NODE_TITLE)) return;
     if (field.start == field.end ||
-        bits_next(nl, field.start, doc.len) >= field.end) {
+        block_line_end(nl, field.start, doc.len) >= field.end) {
         emit_link_field(e, type,
             (String){(u8 *)doc.data + field.start, field.end - field.start},
             type == MM_NODE_TITLE);
@@ -2729,12 +2744,12 @@ static void emit_ref_field_located(Emit *e, MmNodeType type, CmRefField field,
     isize p = field.start;
     u8 join = MM_JOIN_NONE;
     for (;;) {
-        isize le = bits_next(nl, p, doc.len);
+        isize le = block_line_end(nl, p, doc.len);
         isize hi = le < field.end ? le : field.end;
         emit_one(e, (String){(u8 *)doc.data + p, hi - p}, MM_NODE_TEXT, join);
         if (le >= field.end) break;
         p = le + 1;
-        String line = {(u8 *)doc.data + p, bits_next(nl, p, doc.len) - p};
+        String line = {(u8 *)doc.data + p, block_line_end(nl, p, doc.len) - p};
         IndentCursor cur = {0};
         (void)match_prefix_cm(stk, depth, line, &cur); // a lazy line keeps what it matched stripped
         p += cur.off;
@@ -2786,7 +2801,7 @@ static void emit_ref_def_located(Emit *e, MmNode *refs, CmRefLocated ref, String
 
 static String md_ref_line(String doc, const u64 *nl, isize pos, const Container *stk, int depth) {
     if (pos >= doc.len) return (String){0};
-    String line = {doc.data + pos, bits_next(nl, pos, doc.len) - pos};
+    String line = {doc.data + pos, block_line_end(nl, pos, doc.len) - pos};
     isize off = 0;
     if (depth && match_prefix(stk, depth, line, &off) < depth) return (String){0};
     return (String){line.data + off, line.len - off};
@@ -2895,8 +2910,14 @@ static inline u64 stop_bits(const u8 *d, isize j, isize n, u64 nlw, u64 *wsw, b3
         isize i = j + b;
         *cr |= d[i] == '\r';
         u8 c = (i + 1 < n) ? (u8)(d[i + 1] | 0x20) : 0;
+#if defined(__wasm__)
+        // Accumulate both flags without branching on the surrounding text.
+        sw |= (u64)!(c >= 'a' && c <= 'z') << b;
+        ww |= (u64)(i >= 1 && is_line_ws(d[i - 1])) << b;
+#else
         if (!(c >= 'a' && c <= 'z')) sw |= 1ULL << b;
         if (i >= 1 && is_line_ws(d[i - 1])) ww |= 1ULL << b;
+#endif
     }
     *wsw = ww;
     return sw;
@@ -3287,8 +3308,13 @@ static void resolve_segs(Emit *e, MmNode *node, String input, const Seg *segs, i
     if (nseg <= 0) return;
     isize lo = segs[s0].off, hi = segs[s0 + nseg - 1].off + segs[s0 + nseg - 1].len;
     if (node->type == MM_NODE_PARAGRAPH) block_extent(node, lo, hi);
+    int starts_with_tick = 0;
+#if defined(__wasm__)
+    // A code opener rules out plain text without loading the bitmap.
+    starts_with_tick = lo < hi && input.data[lo] == '`';
+#endif
     // Gaps between segments contain only quote prefixes and whitespace, never inline markers.
-    if (leaf_is_plain(input.data, doc_sp, lo, hi)) {
+    if (!starts_with_tick && leaf_is_plain(input.data, doc_sp, lo, hi)) {
         BSTAT(inline_plain, 1);
         BSTAT(inline_plain_bytes, hi - lo);
         BSTAT(inline_single, nseg == 1);
@@ -3447,7 +3473,7 @@ static void table_cell_inline(Emit *e, MmNode *cell, String input, String conten
     resolve_segs(e, cell, input, &seg, 0, 1, 0, a, scratch, doc_sp, nl, wsnl, dl);
 }
 
-static inline __attribute__((always_inline)) int atx(String rest, int *level, isize *hs, isize *he, const ParseRules *dl) {
+static MM_PARSER_HOT int atx(String rest, int *level, isize *hs, isize *he, const ParseRules *dl) {
     isize i = 0;
     while (i < rest.len && i < 3 && rest.data[i] == ' ') i += 1;
     isize h = i;
@@ -3818,7 +3844,7 @@ static __attribute__((noinline)) isize pipe_table(Emit *e, String header, String
     PipeRow divider = pipe_row(rule);
     pipe_emit_row(e, head, header.data - input.data + header.len, &divider, input, a, scratch, sp, nl, wsnl, &table_rules);
     while (pos < input.len && !a->oom && !scratch->oom) {
-        isize end = bits_next(nl, pos, input.len);
+        isize end = block_line_end(nl, pos, input.len);
         String line = {input.data + pos, end - pos};
         IndentCursor cur = {0};
         if (depth && (dl->indent_cm ? match_prefix_cm(stk, depth, line, &cur)
@@ -3925,7 +3951,7 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
     while (pos < n) {
         int raw_popped = 0;
         if (a->oom || scratch->oom) break;
-        isize le = bits_next(nl, pos, n);
+        isize le = current_line_end(d, nl, pos, n);
         String line = {(u8 *)d + pos, le - pos};
         isize adv = le < n ? le + 1 : n;
 
@@ -4225,7 +4251,7 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                 while (indented.blanks > 0) {
                     int spaces = 0;
                     if (indent_cm && indented.blank_at_root) {
-                        isize be = bits_next(nl, bp, n);
+                        isize be = block_line_end(nl, bp, n);
                         isize w = 0;
                         for (isize q = bp; q < be; q += 1) w += d[q] == '\t' ? 4 - (w & 3) : 1;
                         if (w > 4) spaces = (int)(w - 4);
@@ -4261,7 +4287,7 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                 while (!depth && adv < n && !a->oom) {
                     isize width = indent_unit(d, adv, n);
                     if (!width) break;
-                    isize end = bits_next(nl, adv, n);
+                    isize end = block_line_end(nl, adv, n);
                     isize start = adv + width;
                     if (is_blank((String){(u8 *)d + start, end - start})) break;
                     emit_slice_node(e, (u32)start, (u32)(end - start), MM_NODE_TEXT, MM_JOIN_NL, 0);
@@ -4370,7 +4396,7 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                 if (html_block) {
                     html_block->text_off = (u32)rbase;
                     html_block->block_end = (u32)(open_at_eof ? n : end);
-                    isize cut = bits_next(nl, hstart, end);
+                    isize cut = block_line_end(nl, hstart, end);
                     if (cut >= end && end == (isize)html_block->block_end) {
                         html_block->aux = (i16)(hstart - rbase);
                     } else {
@@ -4379,7 +4405,7 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                             emit_html_line(e, html_block, (String){(u8 *)d + ls, cut - ls});
                             if (cut >= end) break;
                             ls = cut + 1;
-                            cut = bits_next(nl, ls, end);
+                            cut = block_line_end(nl, ls, end);
                         }
                         node_close(e, html_block);
                     }
@@ -4418,7 +4444,7 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                     if (p2 >= n) break;
                     if (!depth && d[p2] != '[' && d[p2] != ' ') break;
                     if (depth) {
-                        isize e2 = bits_next(nl, p2, n);
+                        isize e2 = block_line_end(nl, p2, n);
                         String next = {(u8 *)d + p2, e2 - p2};
                         IndentCursor next_cur = {0};
                         if (match_prefix_cm(stk, depth, next, &next_cur) != depth) break;
@@ -4529,7 +4555,7 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                         d[adv] == '\t' || d[adv] == '>' ||
                         (tables && (d[adv] == '|' || d[adv] == ':'))) &&
             (!paragraph.node || !dl->para_interrupt_cm)) {
-            isize le2 = bits_next(nl, adv, n);
+            isize le2 = block_line_end(nl, adv, n);
             String l2 = {(u8 *)d + adv, le2 - adv};
             isize off2 = 0;
             int m2 = 0;
@@ -4606,7 +4632,7 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
             for (;;) {
                 isize c1 = quote_text_start(d, pos, n);
                 if (c1 < 0) break;
-                isize le1 = bits_next(nl, pos, n);
+                isize le1 = block_line_end(nl, pos, n);
                 if (le1 >= n || quote_text_start(d, le1 + 1, n) < 0) break;
                 paragraph.segments[paragraph.count++] = (Seg){(u32)c1, (u32)(le1 - c1)};
                 BSTAT(quote_hop_lines, 1);
@@ -4626,7 +4652,7 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                 }
             }
             while (pos < n) {
-                isize le2 = bits_next(nl, pos, n);
+                isize le2 = current_line_end(d, nl, pos, n);
                 String l2 = {(u8 *)d + pos, le2 - pos};
                 if (is_blank(l2)) {
                     FLUSH_PARA();
@@ -4836,5 +4862,6 @@ MmDoc *mm_parse(String input, void *arena_buf, isize arena_size, MmParseMode par
 
 #include "unicode_classification.inc"
 #undef MM_PARSER_HOT
+#undef MM_WASM_NOINLINE
 
 #endif // MM_PARSER_C

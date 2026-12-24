@@ -130,6 +130,8 @@ static inline u64 bits64(uint8x16_t v0, uint8x16_t v1, uint8x16_t v2, uint8x16_t
 // wasm_i8x16_bitmask extracts the high bit of each lane; the compares produce
 // 0xFF/0x00, so the high bit is exactly "matched".
 static inline u64 wasm_bits64(v128_t a, v128_t b, v128_t c, v128_t d) {
+    // Plain text often has no matches in 64 bytes. Avoid four lane extractions.
+    if (!wasm_v128_any_true(wasm_v128_or(wasm_v128_or(a, b), wasm_v128_or(c, d)))) return 0;
     u64 ma = (u16)wasm_i8x16_bitmask(a), mb = (u16)wasm_i8x16_bitmask(b);
     u64 mc = (u16)wasm_i8x16_bitmask(c), md = (u16)wasm_i8x16_bitmask(d);
     return ma | (mb << 16) | (mc << 32) | (md << 48);
