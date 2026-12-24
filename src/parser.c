@@ -655,10 +655,12 @@ static int parse_title_line(String line, String *title) {
     int ts = i;
     i = (int)find_any4(line.data, i, line.len, close, close, close, close);
     if (i >= line.len) return 0;
-    *title = str_slice(line, ts, i - ts);
+    String found = str_slice(line, ts, i - ts);
     i += 1;
     while (i < line.len && (line.data[i] == ' ' || line.data[i] == '\t')) i += 1;
-    return i >= line.len;
+    if (i < line.len) return 0;
+    *title = found;
+    return 1;
 }
 
 static int scan_destination(String s, int i, int require_close, String *url, String *title, int *end,
@@ -755,7 +757,8 @@ static int parse_link_def_md(String line, String next, String *id, String *url,
 
     int end = 0;
     if (!scan_destination(line, i, 0, url, title, &end, &g_md_rules) || end != line.len) return 0;
-    *used_next = parse_title_line(next, title);
+    // An empty title is present: its slice has data but no length.
+    if (!title->data) *used_next = parse_title_line(next, title);
     return 1;
 }
 

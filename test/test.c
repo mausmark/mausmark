@@ -2213,6 +2213,26 @@ TEST(link_def_next_line_title) { // title may sit alone on the following line
     return 0;
 }
 
+TEST(link_def_title_continuation) {
+    // A titled definition is complete, so the next line stays in the document.
+    int failed = check_html("[x]: /u \"first\"\n\"second\"\n\n[x][]",
+        "<p>\"second\"</p>\n\n<p><a href=\"/u\" title=\"first\">x</a></p>");
+    failed += check_html("[x]: /u \"\"\n\"second\"\n\n[x][]",
+        "<p>\"second\"</p>\n\n<p><a href=\"/u\" title=\"\">x</a></p>");
+    failed += check_html("> [x]: /u \"first\"\n> 'second'\n\n[x][]",
+        "<blockquote>\n  <p>'second'</p>\n</blockquote>\n\n<p><a href=\"/u\" title=\"first\">x</a></p>");
+    // A quoted start of a prose line is not a title.
+    failed += check_html("[x]: /u\n\"Hello\" she said.\n\n[x][]",
+        "<p>\"Hello\" she said.</p>\n\n<p><a href=\"/u\">x</a></p>");
+    failed += check_html("[x]: /u\n(aside) more\n\n[x][]",
+        "<p>(aside) more</p>\n\n<p><a href=\"/u\">x</a></p>");
+    failed += check_html("[x]: /u\n\"open\n\n[x][]",
+        "<p>\"open</p>\n\n<p><a href=\"/u\">x</a></p>");
+    failed += check_html("[x]: /u\n  \"T\"  \n[y]: /v \"V\"\n[z]: /w\n\n[x][] [y][] [z][]",
+        "<p><a href=\"/u\" title=\"T\">x</a> <a href=\"/v\" title=\"V\">y</a> <a href=\"/w\">z</a></p>");
+    return failed;
+}
+
 TEST(link_destination_parens) {
     return check_html("[x](/a(b)c) [y](/a\\)b)",
                       "<p><a href=\"/a(b)c\">x</a> <a href=\"/a)b\">y</a></p>");
@@ -2838,6 +2858,7 @@ TEST(rt_custom_block_neighbours){ return check_roundtrip("before\n\n{\nx\n}\n\na
 // preserved (not flattened to inline), so format round-trips.
 TEST(rt_reference_link)       { return check_roundtrip("see [a][1] now\n\n[1]: /u"); }
 TEST(rt_reference_link_title) { return check_roundtrip("[a][1]\n\n[1]: /u \"t\""); }
+TEST(rt_titled_def_then_quoted_line) { return check_roundtrip("[x]: /u \"first\"\n\"second\"\n\n[x][]"); }
 TEST(rt_reference_title_quotes) { return check_roundtrip("[a][id]\n\n[id]: /u 'say \"hi\"'"); }
 TEST(rt_reference_image)      { return check_roundtrip("![alt][img]\n\n  [img]: /pic.png"); }
 TEST(fmt_reference_link)      { return check_fmt("[a][1]\n\n[1]: /u", "[a][1]\n\n  [1]: /u\n"); }
@@ -6173,6 +6194,7 @@ int run_all_tests(void) {
     failed += test_image_trailing_text();
     failed += test_link_title_trailing_text();
     failed += test_link_def_next_line_title();
+    failed += test_link_def_title_continuation();
     failed += test_link_destination_parens();
     failed += test_link_title_empty_vs_absent();
     failed += test_consecutive_quoted_definitions();
@@ -6404,6 +6426,7 @@ int run_all_tests(void) {
     failed += test_rt_custom_block_neighbours();
     failed += test_rt_reference_link();
     failed += test_rt_reference_link_title();
+    failed += test_rt_titled_def_then_quoted_line();
     failed += test_rt_reference_title_quotes();
     failed += test_rt_reference_image();
     failed += test_fmt_reference_link();
