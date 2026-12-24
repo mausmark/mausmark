@@ -164,7 +164,7 @@ const imageText = (d, i, refs) => {
 
 // Backslash unescaping for a link destination/title, mirroring render.c's
 // destination_unescape: the flat AST stores the raw source slice.
-const ESCAPEE = new Set([...`\\\`*_{}[]()#+-.!`]);
+const ESCAPEE = new Set([...`\\\`*_{}[]()#+-.!>`]);
 const unescape = s => {
   let out = '';
   for (let i = 0; i < s.length; i += 1) {

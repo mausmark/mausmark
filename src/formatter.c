@@ -39,7 +39,7 @@ static inline b32 fmt_escapee(u8 c) {
     static const u8 escapee[256] = {
         ['\\'] = 1, ['`'] = 1, ['*'] = 1, ['_'] = 1, ['{'] = 1, ['}'] = 1,
         ['['] = 1, [']'] = 1, ['('] = 1, [')'] = 1, ['#'] = 1, ['+'] = 1,
-        ['-'] = 1, ['.'] = 1, ['!'] = 1,
+        ['-'] = 1, ['.'] = 1, ['!'] = 1, ['>'] = 1,
     };
     return escapee[c] != 0;
 }
@@ -72,7 +72,7 @@ static inline b32 fmt_escapee(u8 c) {
 //
 // Blocks
 //   paragraph      refilled. Its first line and the line after a hard break
-//                  escape a leading block starter: \# \- \+ 1986\.
+//                  escape a leading block starter: \> \# \- \+ 1986\.
 //   heading        ATX "# text", never wrapped. Level 1-2 text ending in '#'
 //                  goes setext, since ATX strips a trailing '#' run even when
 //                  it is escaped.
@@ -304,7 +304,7 @@ static void p_text(Para *p, String s, int bang_link, int glued) {
                || (c == ']' && p->link_text)
                || (c == '!' && bang_link && i + 1 == s.len);
         if (p->line_state == 1) {
-            if (c == '#' || c == '-' || c == '+') esc = 1;
+            if (c == '#' || c == '-' || c == '+' || c == '>') esc = 1;
             p->line_state = char_is_digit(c) ? 2 : 0;
         } else if (p->line_state == 2) {
             if (c == '.') {
@@ -580,9 +580,8 @@ static void p_inlines(const MmDoc *doc, Para *p, isize first, isize end) {
     for (isize j = first; j < end; j = ND(doc, j).skip) p_inline(doc, p, j, end);
 }
 
-// A line may not start where the parser would read a block opener. Escaping is
-// no help for '>' and '=', which this dialect cannot escape, so the fill avoids
-// these starts instead. ("[x]:" cannot occur: a shortcut before ':' is written
+// A line may not start where the parser would read a block opener. '=' cannot be
+// escaped in this dialect, so the fill avoids these starts instead. ("[x]:" cannot occur: a shortcut before ':' is written
 // "[x][]".)
 static int fmt_unsafe_start(const u8 *s, isize n) {
     if (n <= 0) return 0;

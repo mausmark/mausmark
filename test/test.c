@@ -2929,6 +2929,19 @@ TEST(fmt_shortcut_brackets_when_needed) {
 }
 TEST(fmt_bang_before_link) { return check_fmt("\\![foo]\n\n[foo]: /u", "\\![foo]\n\n  [foo]: /u\n"); }
 TEST(fmt_image_alt_verbatim) { return check_fmt("![a *b*](u)", "![a *b*](u)\n"); }
+TEST(escaped_greater_than) {
+    int failed = check_html("a \\> b", "<p>a &gt; b</p>");
+    failed += check_html("\\> q", "<p>&gt; q</p>");
+    failed += check_html("`\\>` \\\\> \\<", "<p><code>\\&gt;</code> \\&gt; \\&lt;</p>");
+    failed += check_html("[a](<b\\>) [c](d\\>e)", "<p><a href=\"b%5C\">a</a> <a href=\"d%3Ee\">c</a></p>");
+    // Formatting drops the escape where it is idle and keeps it from opening a quote.
+    failed += check_fmt("a \\> b", "a > b\n");
+    failed += check_fmt("\\> q", "\\> q\n");
+    failed += check_fmt("a  \n\\> q", "a  \n\\> q\n");
+    failed += check_fmt("- \\> q", "-   \\> q\n");
+    failed += check_roundtrip("> \\> q\n\n\\\\> \\\\\\>");
+    return failed;
+}
 TEST(fmt_html_block_indent) { // dropping it would leave the closer deeper than its opener
     int failed = check_fmt("  <div>\na\n\nb\n  </div>\n\np", "  <div>\na\n\nb\n  </div>\n\np\n");
     return failed + check_roundtrip("  <div>\na\n\nb\n  </div>\n\np");
@@ -5968,8 +5981,8 @@ TEST(image_alt_line_chunks_markdown) {
 //     `>[\n- ]`); a lazy `=` after a hard break becomes an underline
 //     (`>d  \n=`).
 enum { GEN_BIG = 16 << 20, GEN_SMALL = 65536, OUT_GEN = 1 << 20 };
-enum { GEN_KNOWN_FORMAT = 1662 };
-static const u32 GEN_KNOWN_FORMAT_FP = 3809851661u;
+enum { GEN_KNOWN_FORMAT = 1661 };
+static const u32 GEN_KNOWN_FORMAT_FP = 1223616138u;
 
 typedef struct {
     void *big, *small, *again;
@@ -6647,6 +6660,7 @@ int run_all_tests(void) {
     failed += test_fmt_shortcut_brackets_when_needed();
     failed += test_fmt_bang_before_link();
     failed += test_fmt_image_alt_verbatim();
+    failed += test_escaped_greater_than();
     failed += test_fmt_html_block_indent();
     failed += test_fmt_html_block_verbatim();
     failed += test_fmt_def_after_first_reference();

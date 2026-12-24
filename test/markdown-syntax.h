@@ -223,7 +223,8 @@ static int test_markdown_syntax(void) {
         {"backslash/minus", "\\- item", "<p>- item</p>"},
         {"backslash/dot", "1\\. item", "<p>1. item</p>"},
         {"backslash/bang", "\\![alt](/u)", "<p>!<a href=\"/u\">alt</a></p>"},
-        {"backslash/not-all-punctuation", "\\> \\$ \\&", "<p>\\&gt; \\$ \\&amp;</p>"},
+        {"backslash/greater-than", "\\> not a quote", "<p>&gt; not a quote</p>"},
+        {"backslash/not-all-punctuation", "\\$ \\&", "<p>\\$ \\&amp;</p>"},
     };
     int failed = 0;
     for (isize i = 0; i < (isize)(sizeof cases / sizeof cases[0]); i += 1) {

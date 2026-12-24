@@ -60,7 +60,7 @@ enum {
 static const u8 g_escapee_md[256] = {
     ['\\'] = 1, ['`'] = 1, ['*'] = 1, ['_'] = 1, ['{'] = 1, ['}'] = 1,
     ['['] = 1, [']'] = 1, ['('] = 1, [')'] = 1, ['#'] = 1, ['+'] = 1,
-    ['-'] = 1, ['.'] = 1, ['!'] = 1,
+    ['-'] = 1, ['.'] = 1, ['!'] = 1, ['>'] = 1,
 };
 
 static const u8 g_escapee_cm[256] = {
@@ -695,7 +695,8 @@ static int scan_destination(String s, int i, int require_close, String *url, Str
             i = (int)find_any4(s.data, i, s.len, '>', '\\', inline_cm ? '\n' : '>', inline_cm ? '<' : '>');
             if (i >= s.len || s.data[i] == '>') break;
             if (s.data[i] != '\\') return 0;
-            i += (i + 1 < s.len && dl->escapee[s.data[i + 1]]) ? 2 : 1;
+            // Markdown.pl ends the destination at `\>`, as in <C:\dir\>.
+            i += (i + 1 < s.len && dl->escapee[s.data[i + 1]] && (dl->link_cm || s.data[i + 1] != '>')) ? 2 : 1;
         }
         if (i >= s.len) return 0;
         *url = str_slice(s, start, i - start);

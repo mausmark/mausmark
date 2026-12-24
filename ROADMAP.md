@@ -292,25 +292,13 @@ so we also compared after collapsing whitespace between tags.
 | whitespace between tags ignored | **16/19** | 19/19               |
 
 Matching after normalization: Auto links, Blockquotes with code blocks,
-Hard-wrapped paragraphs with list-like lines, Horizontal rules, Inline HTML (Advanced), Inline HTML (Simple), Inline
-HTML comments, Links inline style, Literal quotes in titles, Markdown
-Documentation - Basics, Markdown Documentation - Syntax, Nested
-blockquotes, Ordered and unordered lists, Strong and em together, Tabs,
-Tidyness. The remaining three are listed below. Every
-behaviour in them was rechecked with minimal probes against Markdown.pl.
-
-### Conflicts with existing decisions (revisit with this evidence)
-
--   [ ] **`\>` keeps the backslash.** (*Backslash escapes*) This is a
-    recorded divergence (`test/markdown-syntax.md`, "Non-escape-set
-    punctuation"), because the syntax page's list of escapable
-    characters leaves out `>`. Gruber's own suite expects
-    `Greater-than: \>` to render `Greater-than: >`, and
-    Markdown.pl 1.0.2b7 does that. That is evidence the page's list is
-    incomplete rather than authoritative. `\<` keeps its backslash in
-    both (`\&lt;`); inside code spans and blocks both keep `\>`. Decide
-    whether to adopt `>` into the escape set and update the exception
-    note either way.
+Hard-wrapped paragraphs with list-like lines, Horizontal rules, Inline
+HTML (Advanced), Inline HTML (Simple), Inline HTML comments, Links
+inline style, Literal quotes in titles, Markdown Documentation - Basics,
+Markdown Documentation - Syntax, Nested blockquotes, Ordered and
+unordered lists, Strong and em together, Tabs, Tidyness. The remaining
+three are listed below. Every behaviour in them was rechecked with
+minimal probes against Markdown.pl.
 
 ### Deliberate differences
 
@@ -332,9 +320,9 @@ behaviour in them was rechecked with minimal probes against Markdown.pl.
 
 ### Not a defect
 
--   *Amps and angle encoding*: `6 > 5.` renders as `6 &gt; 5.`, where
-    the expected file has a bare `>`. Equivalent HTML; mausmark always
-    encodes `>` in text.
+-   *Amps and angle encoding* and *Backslash escapes*: `6 > 5.` renders
+    as `6 &gt; 5.`, where the expected files have a bare `>`. Equivalent
+    HTML; mausmark always encodes `>` in text.
 
 ## Parser review: links and reference definitions
 

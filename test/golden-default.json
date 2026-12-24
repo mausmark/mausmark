@@ -47,7 +47,7 @@
       "cm": "b4fe3c811d3b40ba"
     },
     "12": {
-      "default": "5e19413ccef5ac42",
+      "default": "69067d1dbc2cd374",
       "cm": "6190ed92201f0d5f"
     },
     "13": {
@@ -407,7 +407,7 @@
       "cm": "949a593d20e11bfe"
     },
     "102": {
-      "default": "a9bbd211c8ff4e16",
+      "default": "d7979778a25874ca",
       "cm": "ecdf10111b0bbae2"
     },
     "103": {
@@ -2763,9 +2763,9 @@
       "cm": "<p>{\nraw <em>stuff</em>\n}</p>\n"
     },
     "escape-set-original": {
-      "note": "original-Markdown escape set: \\* \\_ \\# consume the backslash, \\> \\$ keep it. CommonMark escapes all ASCII punctuation",
+      "note": "original-Markdown escape set: \\* \\_ \\# \\> consume the backslash, \\$ keeps it. CommonMark escapes all ASCII punctuation",
       "markdown": "\\* \\_ \\# \\> \\$\n",
-      "default": "<p>* _ # \\&gt; \\$</p>",
+      "default": "<p>* _ # &gt; \\$</p>",
       "cm": "<p>* _ # &gt; $</p>\n"
     },
     "hard-break-two-space": {

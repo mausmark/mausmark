@@ -6,7 +6,7 @@ CommonMark. The page is descriptive rather than a formal specification; its
 examples, restrictions and behavioral sentences are requirements to examine,
 not a reason to silently change established dialect decisions.
 
-`markdown-syntax.h` supplies 171 named input/expected-HTML cases, plus a raw-field
+`markdown-syntax.h` supplies 172 named input/expected-HTML cases, plus a raw-field
 AST test, through the existing native test runner:
 
 ```sh
@@ -188,8 +188,9 @@ suite. Known differences are deliberate and visible, not automatically blessed:
 - **Email obfuscation:** HTML output is deterministic and unobfuscated. The AST
   retains the bare email; mailto and encoding are renderer choices. A randomized
   byte-string expectation would test neither the parser nor clickability.
-- **Non-escape-set punctuation:** we retain the backslash before greater-than;
-  Perl drops it in this probe, despite omitting it from the page's escape list.
+- **Escaped greater-than:** `\>` is an escape although the page's list omits
+  it. Perl and Gruber's own MarkdownTest suite treat it as one
+  (`backslash/greater-than`).
 - **HTML presentation whitespace:** retain the existing renderer's block/list
   indentation and its space before br, rather than copying the page's HTML
   layout. These exact bytes are regression expectations, not syntax requirements.

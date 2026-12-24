@@ -60,7 +60,7 @@ const SHAPES = [
   { name: 'nested-brace-spans',      markdown: '{a {**b**} c} {}\n', note: 'Nested and empty containers own their inline subtrees' },
   { name: 'brace-boundaries',        markdown: '**a {b} c** {a **b} c**\n', note: 'Formatting can wrap a whole container but cannot pair across its boundary' },
   { name: 'custom-block',            markdown: '{\nraw *stuff*\n}\n', note: 'block form of the same extension; likewise Markdown only' },
-  { name: 'escape-set-original',     markdown: '\\* \\_ \\# \\> \\$\n', note: 'original-Markdown escape set: \\* \\_ \\# consume the backslash, \\> \\$ keep it. CommonMark escapes all ASCII punctuation' },
+  { name: 'escape-set-original',     markdown: '\\* \\_ \\# \\> \\$\n', note: 'original-Markdown escape set: \\* \\_ \\# \\> consume the backslash, \\$ keeps it. CommonMark escapes all ASCII punctuation' },
   { name: 'hard-break-two-space',    markdown: 'foo  \nbar\n',      note: 'both dialects: the hard-break spelling Markdown.pl has' },
   { name: 'hard-break-backslash',    markdown: 'foo\\\nbar\n',      note: 'CommonMark-only second spelling (2026-09-16): a break under --cm, a literal backslash in the default dialect, which Markdown.pl has no such rule for' },
   { name: 'hard-break-backslash-parity', markdown: 'foo\\\\\nbar\n', note: 'an escaped backslash is not a break: the pair collapses and nothing is left at the line ending' },

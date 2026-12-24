@@ -132,7 +132,7 @@ function parse(md, referenceMatching = 'markdown', dialect = 0) {
 }
 
 // Backslash unescaping for a Markdown destination/title.
-const ESCAPEE = new Set([...`\\\`*_{}[]()#+-.!`]);
+const ESCAPEE = new Set([...`\\\`*_{}[]()#+-.!>`]);
 function unescapeDest(s) {
   if (!s.includes('\\')) return s;
   let out = '';
