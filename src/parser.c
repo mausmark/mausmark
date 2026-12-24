@@ -671,9 +671,9 @@ static int scan_destination(String s, int i, int require_close, String *url, Str
     if (s.data[i] == '<') {
         int start = ++i;
         for (;;) {
-            i = (int)find_any4(s.data, i, s.len, '>', '\\', inline_cm ? '\n' : '>', '\\');
+            i = (int)find_any4(s.data, i, s.len, '>', '\\', inline_cm ? '\n' : '>', inline_cm ? '<' : '>');
             if (i >= s.len || s.data[i] == '>') break;
-            if (inline_cm && s.data[i] == '\n') return 0;
+            if (s.data[i] != '\\') return 0;
             i += (i + 1 < s.len && dl->escapee[s.data[i + 1]]) ? 2 : 1;
         }
         if (i >= s.len) return 0;
@@ -699,14 +699,16 @@ static int scan_destination(String s, int i, int require_close, String *url, Str
                     depth -= 1;
                     continue;
                 }
-                if ((c == ' ' || c == '\t') && depth == 0) break;
+                if ((c == ' ' || c == '\t') && (depth == 0 || inline_cm)) break;
             }
         }
         if ((i == start && !(require_close && i < s.len && s.data[i] == ')')) || depth != 0) return 0;
         *url = str_slice(s, start, i - start);
     }
+    int url_end = i;
     while (i < s.len && (s.data[i] == ' ' || s.data[i] == '\t' || (inline_cm && s.data[i] == '\n'))) i += 1;
     if (i < s.len && s.data[i] != ')') {
+        if (inline_cm && i == url_end) return 0;
         u8 q = s.data[i];
         if (q != '"' && q != '\'' && q != '(') return 0;
         u8 close = q == '(' ? ')' : q;
@@ -828,7 +830,7 @@ static int scan_ref_def_cm(String doc, isize start, CmRefDef *out, const ParseRu
         ds = ++i;
         for (; i < n && doc.data[i] != '\n'; i += 1) {
             if (doc.data[i] == '\\' && i + 1 < n && dl->escapee[doc.data[i + 1]]) { i += 1; continue; }
-            if (doc.data[i] == '>') break;
+            if (doc.data[i] == '>' || doc.data[i] == '<') break;
         }
         if (i >= n || doc.data[i] != '>') return 0;
         de = i;
@@ -855,8 +857,7 @@ static int scan_ref_def_cm(String doc, isize start, CmRefDef *out, const ParseRu
             if (c == '\\' && i + 1 < n && dl->escapee[doc.data[i + 1]]) { i += 1; continue; }
             if (c == '(') { depth += 1; continue; }
             if (c == ')') { if (depth == 0) break; depth -= 1; continue; }
-            if ((c == ' ' || c == '\t' || c == '\n') && depth == 0) break;
-            if (c == '\n') return 0;
+            if (c == ' ' || c == '\t' || c == '\n') break;
         }
         if (depth || ds == i) return 0;
         de = i;

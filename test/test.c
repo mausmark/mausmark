@@ -811,6 +811,50 @@ TEST(cm_ref_long_destinations) {
     return 0;
 }
 
+TEST(cm_ref_destination_boundaries) {
+    // The vector loop starts after 16 bytes and needs 16 more: straddle its edges.
+    static const int lens[] = {15, 16, 17, 31, 32, 33, 47, 48, 49};
+    u8 data[160];
+    for (isize k = 0; k < countof(lens); k += 1) for (isize near = -1; near <= 1; near += 1) {
+        isize len = lens[k], at = len + near;
+        for (int tail = 0; tail <= 24; tail += 24) {
+            isize n = at + 2 + tail;
+            mem_copy(data, "[x]: ", 5);
+            for (isize i = 0; i < n; i += 1) data[5 + i] = 'a';
+            data[5 + n] = '\n';
+            String input = {data, 6 + n};
+            u8 *d = data + 5;
+            CmRefDef ref = {0};
+            // Balanced and escaped parentheses belong to the destination.
+            d[at] = '('; d[at + 1] = ')';
+            ASSERT(scan_ref_def_cm(input, 0, &ref, &g_cm_rules) && ref.url.len == n);
+            d[at] = '\\'; d[at + 1] = '(';
+            ASSERT(scan_ref_def_cm(input, 0, &ref, &g_cm_rules) && ref.url.len == n);
+            // A blank inside parentheses ends an unbalanced destination.
+            d[1] = '('; d[at + 1] = ')';
+            d[at] = ' ';
+            ASSERT(!scan_ref_def_cm(input, 0, &ref, &g_cm_rules));
+            d[at] = '\t';
+            ASSERT(!scan_ref_def_cm(input, 0, &ref, &g_cm_rules));
+            d[at] = 'a';
+            ASSERT(scan_ref_def_cm(input, 0, &ref, &g_cm_rules) && ref.url.len == n);
+            d[1] = 'a'; d[at + 1] = 'a';
+            // Unparenthesized, it separates the destination from trailing text.
+            d[at] = ' ';
+            ASSERT(!scan_ref_def_cm(input, 0, &ref, &g_cm_rules));
+            d[at + 1] = ' ';
+            if (!tail) ASSERT(scan_ref_def_cm(input, 0, &ref, &g_cm_rules) && ref.url.len == at);
+            // Angle form: only an unescaped '<' is excluded.
+            d[0] = '<'; d[n - 1] = '>'; d[at] = '<';
+            if (at + 1 < n - 1) d[at + 1] = 'a';
+            ASSERT(!scan_ref_def_cm(input, 0, &ref, &g_cm_rules));
+            d[at - 1] = '\\';
+            ASSERT(scan_ref_def_cm(input, 0, &ref, &g_cm_rules) && ref.url.len == n - 2);
+        }
+    }
+    return 0;
+}
+
 TEST(reference_link) {
     char output[1024];
     String input = S("see [a][1] now\n\n[1]: /u");
@@ -1479,6 +1523,31 @@ static int check_html(const char *in, const char *expected) {
 // answers stay pinned rather than one silently replacing the other.
 static int check_html_cm(const char *in, const char *expected) {
     return check_dialect(in, expected, MM_DIALECT_COMMONMARK);
+}
+
+TEST(cm_destination_boundaries) {
+    int failed = 0;
+    // No blank inside a bare destination, even within parentheses.
+    failed += check_html_cm("[x](foo(a b))", "<p>[x](foo(a b))</p>");
+    failed += check_html_cm("[x](foo(a\tb))", "<p>[x](foo(a\tb))</p>");
+    failed += check_html_cm("[x](foo(a(b)c))", "<p><a href=\"foo(a(b)c)\">x</a></p>");
+    failed += check_html_cm("[x](a\\(b)", "<p><a href=\"a(b\">x</a></p>");
+    // No unescaped '<' inside the angle form.
+    failed += check_html_cm("[x](<a<b>)", "<p>[x](&lt;a<b>)</p>");
+    // This HTML mode decodes only Markdown's escapes, so the backslash shows in the href.
+    failed += check_html_cm("[x](<a\\<b>)", "<p><a href=\"a%5C%3Cb\">x</a></p>");
+    // A title needs whitespace before it.
+    failed += check_html_cm("[x](<u>\"t\")", "<p>[x](<u>\"t\")</p>");
+    failed += check_html_cm("[x](<u>\t\"t\")", "<p><a href=\"u\" title=\"t\">x</a></p>");
+    failed += check_html_cm("[x](<u>\n\"t\")", "<p><a href=\"u\" title=\"t\">x</a></p>");
+    // A rejected destination still leaves a defined shortcut, and definitions follow the same rules.
+    failed += check_html_cm("[x](foo(a b))\n\n[x]: /u", "<p><a href=\"/u\">x</a>(foo(a b))</p>");
+    failed += check_html_cm("[x]: /a(b c)", "<p>[x]: /a(b c)</p>");
+    failed += check_html_cm("[x]: <a<b>", "<p>[x]: &lt;a<b></p>");
+    failed += check_html_cm("> [x]: /a(b c)", "<blockquote>\n  <p>[x]: /a(b c)</p>\n</blockquote>");
+    // Markdown keeps its own rules.
+    failed += check_html("[x](<u>\"t\")", "<p><a href=\"u\" title=\"t\">x</a></p>");
+    return failed;
 }
 
 // Match HTML tokens without imposing a particular indentation policy.
@@ -6185,6 +6254,8 @@ int run_all_tests(void) {
     failed += test_nested_list_links();
     failed += test_reference_link();
     failed += test_cm_ref_long_destinations();
+    failed += test_cm_ref_destination_boundaries();
+    failed += test_cm_destination_boundaries();
     failed += test_link_text_emphasis();
     failed += test_link_text_inline_html();
     failed += test_link_def_false_positive();
