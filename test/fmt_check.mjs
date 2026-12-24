@@ -12,6 +12,8 @@
 //   - test/cases/*.md;
 //   - the pinned corpora in .benchmark-cache/corpora/*/files.txt, when
 //     ./benchmark/bench.sh setup has fetched them;
+//   - the Pro Git bulk file, which ./benchmark/bench.sh setup --with-progit
+//     generates without a files.txt;
 //   - any file or directory given as an argument (a directory contributes its
 //     .md files).
 //
@@ -47,6 +49,8 @@ if (existsSync(corpora)) {
     const paths = readFileSync(list, 'utf8').split('\n').filter(Boolean);
     groups.push({ name: `corpus ${c}`, jobs: paths.map(p => ({ key: p, path: p })) });
   }
+  const progit = join(corpora, 'progit/bulk.md');
+  if (existsSync(progit)) groups.push({ name: 'corpus progit', jobs: [{ key: progit, path: progit }] });
 }
 for (const arg of process.argv.slice(2)) {
   const paths = statSync(arg).isDirectory() ? mdFiles(arg) : [arg];

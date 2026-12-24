@@ -142,6 +142,13 @@ which capabilities are worth providing.
 -   **Linter:** identify useful checks enabled by the tree and source
     information. Determine which existing checks can be replaced and
     which require project-specific knowledge or richer source positions.
+    -   **Undefined link references:** consider warning when `[text][id]`
+        has no matching `[id]: …` definition anywhere in the document.
+        Mausmark retains reference candidates in the tree, so a linter
+        can flag the label without rescanning prose. Compare this with
+        CommonMark parsers that expose undefined references only as
+        text. Test for false positives on ordinary bracketed prose,
+        especially shortcut references like `[id]`.
 -   **Integration:** establish how projects invoke these capabilities—in
     a build, editor, CI check, or command line—and what output and
     failure conventions make replacement straightforward.
@@ -166,6 +173,74 @@ reason.
     loading, initialization cost, and bundle size. Defer GFM comparisons
     until the required syntax is supported. Treat upstream inclusion as
     subject to maintainer interest.
+
+-   [ ] **Cross-parser benchmark for JS: server and browser.** Replaces
+    the `markdown-wasm` suite, which we stop using for comparisons
+    (decided 2026-12-22, design only, nothing built). That suite pins
+    marked 0.7.0 and markdown-it 10.0.0 from 2019 and commonmark 0.29.3
+    from 2020; 24 of its 27 samples are under 1 KB; and it times
+    `mm_to_html`, which the npm package does not ship. Its last run
+    (2026-12-12, v0.7.2) had Mausmark ahead of markdown-wasm on all 27
+    samples, 1.87× by geometric mean. v0.7.3 was not measured there.
+
+    *   **Requirement:** the same run must work on the server and in the
+        browser. Share one core (timing, adapters, stream format,
+        checks) that uses only APIs present in both. Keep the Node/Bun
+        and browser launchers thin; the browser one reuses the WebDriver
+        harness in `test/browser/`. Proposed location: `benchmark/js/`,
+        with its own pinned dependencies.
+    *   **Main ranking:** parsers that run in both environments. Native
+        addons and Bun go in a separate server-only table.
+    *   **Test 1, render stream:** JS string → the flat records of
+        `benchmark/native/stream.h`, checked against the cmark stream.
+        Trees, tokens, events and callbacks can all take part. Time
+        parsing and conversion separately, so a slow adapter is visible.
+    *   **Test 2, native AST:** JS string → each parser's fastest public
+        tree, then read every node, string and link. Parse-only time is
+        a diagnostic: parsers defer different amounts of work.
+    *   **Test 3, mdast objects:** needs a Mausmark-to-mdast converter,
+        shared with the Inkdrop item above. No converter exists yet.
+        Check it node by node against mdast-util-from-markdown; include
+        conversion in the timing. Reuse Test 1's text decoding and
+        reference handling.
+    *   **Rules:** start from a JS string; test packages as shipped;
+        CommonMark with extensions off where possible; pin and record
+        parser and runtime versions; show conformance beside speed;
+        report curl, tldr, Pro Git and Moby-Dick separately, without a
+        combined average. Time batches, since browser clocks are coarse.
+        Run timings only on an idle machine.
+    *   **First step:** Test 1 with Mausmark, mdast-util-from-markdown
+        and marked, passing its checks in Node and Chrome. Then add
+        satteri, then the rest.
+
+    Contenders, from npm metadata, type definitions and source read on
+    2026-12-22; none has been run:
+
+    | Parser                           | Output                        | Environment                   |
+    | -------------------------------- | ----------------------------- | ----------------------------- |
+    | mdast-util-from-markdown 2.1.0   | mdast                         | both                          |
+    | marked 18.4.4                    | token tree (lexer)            | both                          |
+    | markdown-it 15.2.0               | flat tokens                   | both                          |
+    | micromark 4.0.3                  | events; Test 1 only           | both                          |
+    | md4x 0.0.30                      | AST (`parseAST`)              | both (native or WASM)         |
+    | satteri 0.12.0                   | mdast, or a packed buffer     | native; browser WASM unproven |
+    | `@ox-content/napi` 3.16.2        | mdast as JSON or a raw buffer | server                        |
+    | Bun `markdown.render`            | callbacks with joined strings | Bun; awkward for Test 1       |
+    | ferromark, `@ox-content/wasm`    | HTML only                     | excluded for now              |
+
+    satteri notes:
+
+    *   Its parser derives from pulldown-cmark but is now its own
+        single-pass SIMD parser writing an mdast arena, so our native
+        pulldown-cmark results do not predict it.
+    *   In 0.12.0 `markdownToMdast` builds all objects eagerly. The lazy
+        fields, and Inkdrop's published "lazy" timings, belong to older
+        versions such as 0.5.1. For Test 2 use `createMdastHandle`,
+        `serializeHandle` and `MdastReader`, the closest match to
+        `MausmarkDocument`; `position: false` skips positions in Test 3.
+    *   Its WASM build needs shared memory, so the test server must send
+        cross-origin isolation headers. The newest WASM package is
+        0.11.7; whether it works with 0.12.0 is unknown.
 
 -   Publish usable capabilities with entry-point documentation,
     examples, support scope, and release notes. Make source publication
@@ -375,68 +450,118 @@ it to parity when the demo work starts (found in the 2026-11 review):
 
 ## Future research
 
--   [ ] **Opaque runs: Obsidian and iA Writer.** Investigate a parser
-    option for custom inline delimiter pairs such as `[[wiki]]` and
-    `==highlight==`. Like `BRACE_SPAN`, expose the exact interior source
-    slice, but skip Markdown parsing inside the run. Emit one leaf in
-    the tree and leave interpretation and rendering to the consumer.
-    Verify that custom renderers can identify the delimiter pair and
-    recover the exact bytes they need. Compare tree ranges and rendered
-    output against each app, including editing and export modes.
+-   [ ] **App syntax behind parser flags: wikilinks, math, highlight.**
+    Design settled 2026-12-23, nothing built. Goal: adoption in existing
+    environments (Obsidian, iA Writer, math-heavy sites). A renderer
+    should use the node it gets, never guess where to rescan or reparse.
 
-    **First try a renderer over the existing tree.** Compared [Obsidian
-    syntax](https://help.obsidian.md/obsidian-flavored-markdown),
-    [basic](https://help.obsidian.md/syntax) and [advanced
-    formatting](https://help.obsidian.md/advanced-syntax) with [iA
-    Writer's guide](https://ia.net/writer/support/basics/markdown-guide)
-    and [wikilinks](https://ia.net/writer/support/library/wikilinks).
-    Inspected the WASM tree and native HTML in both dialects; app
-    internals and live output remain unverified.
+    **What goes in the parser.** The renderer owns anything decided by a
+    constant-time check on a node: type, level, first bytes. Anything
+    that needs searching inside text or pairing markers across nodes
+    belongs in the parser, behind a flag. A renderer-only prototype over
+    the current CommonMark tree matched Obsidian on 51 of 61 probe cases,
+    but was rejected: it rescans every text node, and each adopter would
+    have to repeat the pairing and escape rules.
 
-    *   **Interpret labels in context.** The [Mausmark
-        demos](https://myshkin.eu/mausmark) use unresolved links for
-        tasks and paragraph-local `[*]` notes. Similarly, `[!note]-` at
-        the start of a blockquote gives a link labeled `!note` followed
-        by the fold marker. Keep the parsed title and body.
-        `[%customer]` gives a `%customer` label for metadata lookup.
-        Test adjacent links: in Markdown mode `- [x] [link](url)`
-        becomes one link labeled `link` with text `x`, then literal
-        `(url)`.
+    | Syntax                                | Owner       | Node                                                                                   |
+    | ------------------------------------- | ----------- | -------------------------------------------------------------------------------------- |
+    | `[[wiki]]`, `![[embed]]`              | parser flag | raw interior slice, target field, parsed display text as children; `level` marks embed |
+    | `$math$`, `$$math$$`                  | parser flag | exact raw interior, no parsing inside; `level` marks inline or display                 |
+    | `==mark==`                            | parser flag | container with parsed children                                                         |
+    | `//` lines, `[!note]` callouts        | renderer    | none; check the first bytes or the link label                                          |
+    | `%%comment%%`                         | deferred    | Obsidian only; its block form spans blank lines and needs block parsing                |
 
-    *   **Index first, render second.** Collect headings for `{{TOC}}`
-        and `# Title [id]` for `[See][id]`. Resolve citations from
-        `[p. 23][#Doe]` (locator text plus label). For `[^1]`, collect
-        both `REF_DEF` nodes (`[^1]: Note`) and paragraphs beginning
-        with a labeled link and colon (`[^1]: A *long* note.`). Preserve
-        the parsed body, number references and emit backlinks. Test
-        multiline definitions and collisions with ordinary references.
+    **API.** One named `MM_PARSE_*` flag per syntax, in both dialects, so
+    `mm_parse` and `mm_parse_dom` keep their signatures. No caller-supplied
+    delimiters. New node kinds need an ABI bump and support in the HTML
+    renderer, formatter, AST dump, JS, bridge and benchmark adapters.
+    `fmt-check` must reparse with the same flags.
 
-    *   **Inspect text and block context.** Try tags and trailing `^id`
-        in prose, `+++` and file paths in standalone paragraphs, and
-        Mermaid via CommonMark's labeled code blocks. Check escapes and
-        exclude code when scanning prose.
+    **Shared rules.** A backslash escapes the opener; `\$` and `\=` must
+    work in the default dialect too when their flag is on. Wikilinks and
+    math win over emphasis and links; against code spans the leftmost
+    opener wins. Table cells still split at every unescaped `|`.
 
-    *   **Raw slices:** both dialects parse emphasis inside
-        `[[*Note*|alias]]` and `$a*b*c$`. Runs could protect wikilinks,
-        Obsidian embeds (`![[...]]`) and inline comments (`%%...%%`),
-        and inline math. Check iA Writer's math whitespace rules and
-        wikilink suffixes: in `[[two link]]s` the label includes the
-        trailing `s`, outside the slice. In Obsidian tables, test the
-        documented `[[note\|alias]]`: both dialects keep it in one cell;
-        an unescaped pipe splits the cell before inline parsing.
+    *   **Wikilinks.** End at the first `]]`, on one line, not empty.
+        Obsidian shows the alias raw and iA Writer parses it, so the node
+        carries both. The parser splits target from display text at the
+        first `|`, or at `\|` in a table cell. Suffix letters
+        (`[[link]]s`) stay in the following text. With the flag on,
+        `array[[0]]` becomes a wikilink and `[[foo]]` stops being a
+        bracketed reference link.
+    *   **Math.** Pandoc's rule: no whitespace just inside either `$`, no
+        digit right after the closer. `x$a$` and `$n$th` are math;
+        `$5 and $10` is text; `$HOME/$PATH` becomes math, as in Obsidian.
+        `\$` does not close. Keep `\|` intact in table cells: both apps
+        pass it to the math engine.
+    *   **Highlight.** Another delimiter in the emphasis resolver, not a
+        run. No whitespace just inside the markers; may cross a soft
+        break; `==*one== two*` highlights `*one`; `*one ==two* three==`
+        is only emphasis. `a==b and c==d` becomes a highlight, as in both
+        apps.
 
-    *   **Formatting:** a renderer can wrap the emphasis node between
-        the two `==` text nodes in `==*hi*==`. But in `==*one== two*`
-        emphasis crosses the closing marker. Check the apps' precedence
-        rules for highlights and `~~strike~~` before choosing opaque
-        leaves or containers with parsed children like `BRACE_SPAN`.
+    **Evidence (2026-12-22).** A 61-case probe exported to PDF from both
+    apps (`.research/opaque-runs-probe*`, local and uncommitted), plus
+    edge cases in comrak 1.4.0, pulldown-cmark 0.13.6 and md4c:
 
-    *   **Where the tree needs source context:** `| merged ||` and
-        `| merged | |` both end in an empty cell. Inspect the original
-        separators for iA Writer colspan. Test a source pass for front
-        matter, multiline `%%` comments, display math and `//` comment
-        lines: inline runs cannot prevent block parsing. For example,
-        headings inside hidden comments must stay out of the TOC.
+    | Case                         | Obsidian  | iA Writer | Chosen                       |
+    | ---------------------------- | --------- | --------- | ---------------------------- |
+    | `[[Note\|one *two*]]`        | raw alias | parsed    | both views                   |
+    | line break inside `[[ ]]`    | text      | wikilink  | text                         |
+    | `[[1, 2], [3, 4]]`           | wikilink  | wikilink  | wikilink                     |
+    | `x$a$`, `$a$x`               | math      | text      | math                         |
+    | `$ a$`, `$a $`               | text      | math      | text                         |
+    | `$a$5`                       | text      | text      | text                         |
+    | 14 highlight cases           | same      | same      | same                         |
+    | unescaped pipe in a cell     | splits    | splits    | splits                       |
+    | `*one [[two* three]]`        | emphasis  | emphasis  | wikilink, as all 3 parsers   |
+    | `*one $a* b$`                | emphasis  | emphasis  | math, so `*for $a*b$ we*` works |
+
+    The current tree loses math when markup pairs across formulas:
+    `$A^*$ and $B^*$` becomes emphasis. freeCodeCamp has none of these in
+    4,329 CommonMark matches, but its authors may have avoided math that
+    breaks. In the default dialect `[[a]] [[b]]` fuses into one reference
+    link.
+
+    **Cost gate.** With the flags off, no measurable slowdown on the
+    article row or in the win counts; that is the condition for landing
+    any of this. `[` is already in the special-byte scan. `$` and `=` are
+    not, and need a second set of SIMD tables chosen by flag. Bound the
+    search for unclosed openers so it stays linear.
+
+    **Order:** wikilinks (proves the flag, node kind and ABI bump), then
+    math, then highlight. When starting, reword the "only symbols
+    Markdown defines as special" rule in [DEVELOPING.md](DEVELOPING.md):
+    it governs the dialects, and named compatibility flags may go beyond
+    it.
+
+    **Still open:**
+
+    *   Math across a soft break: all three parsers allow it; the probe
+        case was invalid (its `+` line started a list), so the apps are
+        untested.
+    *   Multi-line `$$` blocks: a line starting with `- ` becomes a list
+        today. Decide between inline display math only and a block
+        construct; probe the apps first, including a blank line inside.
+    *   Empty target or alias (`[[|x]]`, `[[Note|]]`): the apps differ.
+    *   `~~strike~~`: probably the same mechanism as highlight; not
+        probed.
+
+    **Other renderer work for these apps**, using the existing tree:
+
+    *   Callouts: `[!note]-` at the start of a blockquote is a link
+        labelled `!note` followed by the fold marker. `[%customer]` gives
+        a `%customer` label for metadata lookup.
+    *   Index first, render second: headings for `{{TOC}}` and
+        `# Title [id]`; citations from `[p. 23][#Doe]`; footnotes from
+        both `REF_DEF` nodes (`[^1]: Note`) and paragraphs starting with
+        a labelled link and colon (`[^1]: A *long* note.`).
+    *   In the default dialect `- [x] [link](url)` becomes one link
+        labelled `link` with text `x`, then literal `(url)`.
+    *   Needs source context: iA Writer colspan (`| merged ||` and
+        `| merged | |` give the same tree) and front matter.
+    *   Not yet examined: tags, trailing `^id`, `+++`, and file paths in
+        standalone paragraphs.
 
 -   [ ] **Inline code-span performance in Markdown and CommonMark.**
     Profile recognition and shared resolution/node emission separately.
