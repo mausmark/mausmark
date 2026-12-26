@@ -81,9 +81,9 @@ static int fail(String prog, String msg) {
 static int usage(String prog) {
     eprint(S("usage: "));
     eprint(prog);
-    eprint(S(" [--full] [--cm|--cm-parse|--cm-render] [--no-table] [file|-]\n       "));
+    eprint(S(" [--full] [--cm|--cm-parse|--cm-render] [--no-table] [--wikilink] [--math] [file|-]\n       "));
     eprint(prog);
-    eprint(S(" format [--cm-parse] [--no-table] [file|-]\n"));
+    eprint(S(" format [--cm-parse] [--no-table] [--wikilink] [--math] [file|-]\n"));
     return 2;
 }
 
@@ -154,6 +154,10 @@ int main(int argc, char **argv) {
                 dialect |= MM_PARSE_COMMONMARK;
             } else if (str_eq(a, S("--no-table"))) {
                 dialect |= MM_PARSE_NO_TABLE;
+            } else if (str_eq(a, S("--wikilink"))) {
+                dialect |= MM_PARSE_WIKILINK;
+            } else if (str_eq(a, S("--math"))) {
+                dialect |= MM_PARSE_MATH;
             } else if (format) {
                 return usage(prog);
             } else if (str_eq(a, S("--full"))) {

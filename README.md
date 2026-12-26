@@ -17,7 +17,7 @@ Browser bundlers must emit the package-relative `.wasm` asset.
 
 ## Usage
 
-    import {createParser, NodeType} from "mausmark";
+    import {createParser, Dialect, NodeType, ParseMode} from "mausmark";
     
     const parser = await createParser();
     const doc = parser.parse("# Hello\n\nThis is **Mausmark**.");
@@ -48,6 +48,56 @@ CommonMark 0.31.2. Braces are ordinary text in this dialect. Mausmark
 matches 649 of 652 spec examples; the remaining three depend on
 resolving reference links during parsing.
 
+Wikilinks and math are off by default in both dialects. Combine flags
+with `|` to enable either or both for a single parse:
+
+    const mode = Dialect.COMMONMARK | ParseMode.WIKILINK | ParseMode.MATH;
+    const doc = parser.parse("See [[Notes|the proof]] for $x^2$.", mode);
+
+### Wikilinks
+
+Pass `ParseMode.WIKILINK`, alone or combined with a dialect, to parse
+`[[target]]`, `[[target|display *text*]]`, and `![[embed]]`:
+
+    const doc = parser.parse(markdown, Dialect.COMMONMARK | ParseMode.WIKILINK);
+
+On a `WIKILINK` node, `link(index).url` is the target as written: a note
+name for your app to resolve, not a URL. `level(index)` is `1` for an
+embed. The children hold the display text, and `text(index)` the whole
+raw interior. `[[target|]]` has no children, so show its target.
+
+A wikilink ends at the first `]]` on the same line. Inside a table cell,
+write the separator as `\|`. Escape the opening bracket (`\[[Notes]]`)
+to keep literal brackets. With the flag on, `array[[0]]` contains a link.
+
+### Math
+
+Pass `ParseMode.MATH` to parse `$inline$` and `$$display$$` math. A
+`MATH` node keeps its source untouched: `joinedText(index)` returns it
+without the dollar signs, and `level(index)` is `1` for display math.
+Pass both to a library such as KaTeX or MathJax.
+
+`$5 and $10` stays text: a space or tab just inside either single `$`
+prevents a match, as does a digit after the closer. Write `\$` for a
+literal dollar sign. Math can span several lines of a paragraph, but
+not a blank line.
+
+A line starting with `$$` opens a `MATH_BLOCK` if the next unescaped `$$`
+ends its line in the same list item or quote:
+
+```md
+$$
+a = b
+
+- c
+$$
+```
+
+`joinedText(index)` returns the formula with its internal blank lines.
+Inside a paragraph, `$$x$$` stays inline, and an open display formula gets
+the next `$$`. A multiline block can otherwise interrupt a paragraph.
+Without a matching closer, normal Markdown parsing continues.
+
 ## AST
 
 The root is node `0`. In index order, each node is followed by all its
@@ -70,7 +120,8 @@ numeric values.
     block range return `undefined`. Table cell ranges exclude delimiter
     pipes and surrounding whitespace but include inline Markdown syntax.
 -   `link(index)` returns the raw URL, title, label, and reference style
-    for a link, image, or reference definition.
+    for a link, image, or reference definition, and the target of a
+    wikilink.
 -   `level(index)` carries type-specific values such as heading depth,
     text join codes, or header cell alignment.
 -   `flags(index)` reports list properties such as `ListFlags.ORDERED`
@@ -96,17 +147,17 @@ check URL schemes and sanitize any raw HTML you choose to emit.
 
 ## Performance
 
-Built with Clang 23.1.7, the WebAssembly module in the npm package is 70.3
-KiB (31.0 KiB with gzip, 27.3 KiB with Brotli). On an Apple M3 Pro with
+Built with Clang 23.1.7, the 0.9.0 WebAssembly module is 74.5
+KiB (33.1 KiB with gzip, 29.1 KiB with Brotli). On an Apple M3 Pro with
 Node.js 26.14.0 and Bun 1.4.5, warmed source-to-AST throughput was:
 
 | Input                    | Node (GB/s) | Bun (GB/s) |
 | ------------------------ | ----------: | ---------: |
-| Moby-Dick (1.2 MB)       |        5.73 |       7.49 |
-| Line-wrapped Moby-Dick   |        3.59 |       4.56 |
-| Pro Git (9 chapters)     |        2.12 |       2.58 |
-| curl docs (910 files)    |        0.71 |       0.82 |
-| tldr pages (5,519 files) |        0.46 |       0.56 |
+| Moby-Dick (1.2 MB)       |        5.80 |       7.58 |
+| Line-wrapped Moby-Dick   |        3.51 |       4.64 |
+| Pro Git (9 chapters)     |        2.05 |       2.70 |
+| curl docs (910 files)    |        0.70 |       0.80 |
+| tldr pages (5,519 files) |        0.45 |       0.54 |
 
 The two Moby-Dick inputs and Pro Git use Markdown; curl and tldr use
 CommonMark. Each figure is the median of three runs, each reporting the

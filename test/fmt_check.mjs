@@ -10,6 +10,7 @@
 //   - every CommonMark spec example, read as Markdown (the fixture ./build.sh
 //     spec fetches) -- adversarial shapes the corpora rarely have;
 //   - test/cases/*.md;
+//   - the spec examples, WIKILINKS and MATH below, with that syntax on;
 //   - the pinned corpora in .benchmark-cache/corpora/*/files.txt, when
 //     ./benchmark/bench.sh setup has fetched them;
 //   - the Pro Git bulk file, which ./benchmark/bench.sh setup --with-progit
@@ -21,6 +22,7 @@
 import { readFileSync, readdirSync, existsSync, statSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { join } from 'node:path';
+import { ParseMode } from '../web/abi.js';
 
 const SPEC_PATH = new URL('spec-0.31.2.json', import.meta.url);
 const CHECK = new URL('../mausmark_fmt_check', import.meta.url).pathname;
@@ -41,6 +43,31 @@ const groups = [];
 const spec = JSON.parse(readFileSync(SPEC_PATH, 'utf8'));
 groups.push({ name: 'spec examples', jobs: spec.map(e => ({ key: `#${e.example}`, markdown: e.markdown })) });
 groups.push({ name: 'test/cases', jobs: mdFiles(join(ROOT, 'test/cases')).map(p => ({ key: p, path: p })) });
+const WIKILINKS = [
+  '[[Note]] ![[a b.png|one *two*]]s [[n|]] [[|x]] [[]] [[ ]]',
+  '\\[[a]] \\![[a]] !\\[[a]] ![\\[a]] !![[a]] \\[[[a]] [[[a]]]',
+  '[a [[b]] c](/u) ![a [[b|*q*]] c](/u) [x][[a]] [x] [[a]] [[a]][x] [[a]](/u)\n\n[x]: /x\n[a]: /a',
+  '`[[a` b]] [[a ` b]] `x` [[a <b]] *c* d> *one [[two* three]] {a [[b}]] c} {[[q]]}',
+  '| [[a\\|b]] | [[c|d]] | [[\\|e]] | [[g\\|]] | ![[a\\|b\\|*c*]] |\n|-|-|-|-|-|-|',
+  '[[foo]]: bar\n\n> x [[a|b\n> c]] [[d]]\n\n1.[[a]] 1\\. [[b]]\n\n# [[a]] #\n\n- [[a]]\n- [[- b]]',
+  `${'word '.repeat(12)}[[a long target|with a long display text]] ${'word '.repeat(12)}[[x]]: y`,
+];
+groups.push({ name: 'wikilinks', jobs: [...WIKILINKS, ...spec.map(e => e.markdown)]
+  .map((markdown, i) => ({ key: i < WIKILINKS.length ? `wikilinks[${i}]` : `#${spec[i - WIKILINKS.length].example}`,
+    markdown, mode: ParseMode.WIKILINK })) });
+const MATH = [
+  '$x_1 * y$ $$ a $$ $$x$$5 $5 and $10 $a$5 $ a$ \\$x$ \\$$x$ $$$$ $$$x$$$ $a$$b$ $$a$$$b$',
+  '> $a\n> b$ $$c\n> % d\n> e$$ $f\n> g\n\n- $\n  x\n  $ $5\n- $$y$$',
+  '$a `b$ c` `d $e` f$ $<b$ *q* c> *a $b* c$ [a $]$ b](/u$v) ![$x$](/u) {a $}$ b} [$x$]\n\n[$x$]: /u',
+  '| $a\\|b$ | $c|d$ |\n|-|-|\n\n# $x$ $5 #\n\n$5. a\n\n1. $x$',
+  `${'word '.repeat(13)}$a + b + c$ $5 $6 ${'word '.repeat(12)}$$- a\n+ b$$ x`,
+  '$$\n\na\n- b\n\n===\n    c\n$$\ntext\n$$\nd\n$$\ntext $$e\nf$$\n$$x$$\n\n$$ x $$\n\n$$a\nb$$\n\n$$\n$$\n\n$$\nunclosed\n\n$ $$x$$ y',
+  '> $$\n> a\n>\n>   b\n> $$\n> c\n\n> $$\nlazy\n$$\n\n- $$\n  a\n\n      b\n  $$\n- c\n  $$\n  d\n  $$\n- $$\nlazy\n$$\n\n1. $$x$$\n\n   $$y$$',
+  `${'word '.repeat(13)}$$\na\n$$\n\n$$x$$ ${'w'.repeat(80)}\n\n${'word '.repeat(13)}$$a\nb$$ ${'w'.repeat(80)}`,
+];
+groups.push({ name: 'math', jobs: [...MATH, ...spec.map(e => e.markdown)]
+  .map((markdown, i) => ({ key: i < MATH.length ? `math[${i}]` : `#${spec[i - MATH.length].example}`,
+    markdown, mode: ParseMode.MATH })) });
 const corpora = join(ROOT, '.benchmark-cache/corpora');
 if (existsSync(corpora)) {
   for (const c of readdirSync(corpora).sort()) {
@@ -59,7 +86,7 @@ for (const arg of process.argv.slice(2)) {
 
 function run(job) {
   return new Promise(resolve => {
-    const child = execFile(CHECK, [], { encoding: 'buffer', maxBuffer: 1 << 26 },
+    const child = execFile(CHECK, [String(job.mode ?? ParseMode.MARKDOWN)], { encoding: 'buffer', maxBuffer: 1 << 26 },
       (err, _stdout, stderr) => resolve(err ? { crashed: !!err.signal, stderr: stderr.toString() } : null));
     child.stdin.end(job.path ? readFileSync(job.path) : job.markdown);
   });

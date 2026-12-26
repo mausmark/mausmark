@@ -35,6 +35,7 @@ static isize table_display_width(String s) {
 }
 
 // Canonical Markdown output policy, not the input parser's selected dialect.
+// `$` joins it when math is on (Para.math).
 static inline b32 fmt_escapee(u8 c) {
     static const u8 escapee[256] = {
         ['\\'] = 1, ['`'] = 1, ['*'] = 1, ['_'] = 1, ['{'] = 1, ['}'] = 1,
@@ -83,6 +84,8 @@ static inline b32 fmt_escapee(u8 c) {
 //   HTML block     depth 0 only; verbatim.
 //   custom block   "{", verbatim lines, "}". First in an item: marker and one
 //                  space, since the opener must not be indented.
+//   math block     "$$", verbatim lines, "$$", without blank lines at the edges; on
+//                  one line if it was.
 //   blockquote     "> " on every line, ">" on blank ones; an empty quote is ">".
 //   list           bullet '-' at even list depth, '*' at odd; ordered 1. 2. ...
 //                  (Markdown gives the numbers no meaning). Markers padded to
@@ -121,6 +124,9 @@ static inline b32 fmt_escapee(u8 c) {
 //                  Markdown does not parse it.
 //   HTML, custom   verbatim ({...} around custom). An HTML block's opening tag
 //                  keeps its indentation only when the closing tag relies on it.
+//   math           $...$ or $$...$$, verbatim, line breaks included; on one line
+//                  in a heading. A literal $ is escaped when math is on.
+//   wikilink       [[...]] or ![[...]], interior verbatim, never wrapped.
 //   hard break     two spaces, newline.
 //   title          "...", else '...', else (...), else the first
 //                  delimiter that reads back whole.
@@ -131,7 +137,11 @@ static inline b32 fmt_escapee(u8 c) {
 // Known limits (format refuses): a reference label wrapped across a prefixed
 // line in a container has no LABEL node, so nothing can reproduce it (parser);
 // lifting a definition out of a one-item list can remove the only blank line
-// that made the list loose.
+// that made the list loose. With wikilinks on, a `[[` inside a reference label or
+// braces goes out verbatim, and the refill can join it with a later line's `]]`.
+// A math line that reads as a definition or table divider can become one when the
+// lines before it are refilled; so can a lazy one that reads as a list item. Display
+// math that starts a paragraph and ends its line at a backslash break becomes a block.
 // =============================================================================
 
 enum { FMT_PFX_MAX = 512, FMT_WIDTH = 72 };
@@ -233,6 +243,8 @@ typedef struct {
     int line_state;    // 1 at a fixed line start, 2 in its leading digit run
     int link_text;     // inside inline/full link text: ']' is escaped
     int emph_depth;
+    int math;          // '$' is syntax: escape it in text
+    int one_line;      // a heading: no '\n' may go out
 } Para;
 
 static void p_break_at(Para *p, isize at) {
@@ -303,7 +315,7 @@ static void p_text(Para *p, String s, int bang_link, int glued) {
         p->open_at = -1;
         int esc = c == '\\' || c == '`' || c == '*' || c == '_' || c == '[' || c == '{'
                || (c == ']' && p->link_text)
-               || (c == '!' && bang_link && i + 1 == s.len);
+               || (c == '!' && bang_link && i + 1 == s.len) || (c == '$' && p->math);
         if (p->line_state == 1) {
             if (c == '#' || c == '-' || c == '+' || c == '>') esc = 1;
             p->line_state = char_is_digit(c) ? 2 : 0;
@@ -417,6 +429,11 @@ static int is_bracket_link(MmNode nd) {
     return nd.type == MM_NODE_LINK && nd.level <= MM_REF_SHORTCUT;
 }
 
+// Output starting with '[', which a preceding '!' would turn into an image or embed.
+static int opens_bracket(MmNode nd) {
+    return is_bracket_link(nd) || (nd.type == MM_NODE_WIKILINK && !nd.level);
+}
+
 // A shortcut reference is only safe bare when what follows cannot extend it:
 // '(' would make it an inline link, a '[' -- directly or after whitespace, which
 // a rewrap may turn into a space -- a full one, and ':' a definition at a line
@@ -445,7 +462,8 @@ static int fmt_glued(const MmDoc *doc, isize next, isize end) {
         String s = node_text(doc, next);
         return nd.level == MM_JOIN_NONE && s.len > 0 && !char_is_space(s.data[0]);
     }
-    return nd.type == MM_NODE_CODE_SPAN || nd.type == MM_NODE_IMAGE || nd.type == MM_NODE_HTML_INLINE;
+    return nd.type == MM_NODE_CODE_SPAN || nd.type == MM_NODE_IMAGE || nd.type == MM_NODE_HTML_INLINE ||
+           nd.type == MM_NODE_WIKILINK || nd.type == MM_NODE_MATH;
 }
 
 static void p_emph(const MmDoc *doc, Para *p, isize j, int strong) {
@@ -473,7 +491,7 @@ static void p_inline(const MmDoc *doc, Para *p, isize j, isize end) {
         case MM_NODE_TEXT:
         case MM_NODE_LITERAL_TEXT:
             if (nd.level != MM_JOIN_NONE) p_ws(p);
-            p_text(p, node_text(doc, j), next < end && is_bracket_link(ND(doc, next)), fmt_glued(doc, next, end));
+            p_text(p, node_text(doc, j), next < end && opens_bracket(ND(doc, next)), fmt_glued(doc, next, end));
             break;
         case MM_NODE_EMPH:
         case MM_NODE_STRONG:
@@ -571,6 +589,32 @@ static void p_inline(const MmDoc *doc, Para *p, isize j, isize end) {
             buf_write(b, node_text(doc, j));
             buf_byte(b, '}');
             break;
+        case MM_NODE_MATH: {
+            p_atom(p);
+            String fence = nd.level ? S("$$") : S("$");
+            buf_write(b, fence);
+            isize at = b->len;
+            p_chunks(doc, j + 1, nd.skip, b);
+            if (p->one_line) {
+                // A space just inside either single dollar disables math on reparse.
+                isize stop = b->len;
+                b->len = at;
+                if (!nd.level) {
+                    while (at < stop && char_is_space(b->data[at])) at += 1;
+                    while (at < stop && char_is_space(b->data[stop - 1])) stop -= 1;
+                }
+                for (; at < stop; at += 1)
+                    b->data[b->len++] = b->data[at] == '\n' ? ' ' : b->data[at];
+            }
+            buf_write(b, fence);
+            break;
+        }
+        case MM_NODE_WIKILINK:
+            p_atom(p);
+            buf_write(b, nd.level ? S("![[") : S("[["));
+            buf_write(b, node_text(doc, j));
+            buf_write(b, S("]]"));
+            break;
         case MM_NODE_URL:
         case MM_NODE_TITLE:
         case MM_NODE_LABEL:
@@ -614,6 +658,11 @@ static isize fmt_delimiter_dash(String text) {
     return dash;
 }
 
+// Display math alone on its lines would be a block, so a fill breaks on neither side.
+static int fmt_beside_display(const u8 *s, isize at, isize end) {
+    return (at + 1 < end && s[at] == '$' && s[at + 1] == '$') || (at >= 3 && s[at - 3] == '$' && s[at - 2] == '$');
+}
+
 // Greedy fill of the built paragraph. Atoms are the runs between break offsets
 // and forced '\n's. A line takes atoms while they fit; at the first that does
 // not, it breaks there if that atom may start a line, else at the last earlier
@@ -633,7 +682,8 @@ static void fmt_fill(Buf *out, const Para *p, String first, String cont) {
 #define ATOM_START(k) ((k) == 0 ? pos : (isize)p->brk[bi + (k) - 1] + 1)
 #define ATOM_END(k) ((k) == m ? seg_end : (isize)p->brk[bi + (k)])
 #define ATOM_W(k) fmt_cols(s + ATOM_START(k), ATOM_END(k) - ATOM_START(k))
-#define ATOM_UNSAFE(k) fmt_unsafe_start(s + ATOM_START(k), seg_end - ATOM_START(k))
+#define ATOM_UNSAFE(k) (fmt_unsafe_start(s + ATOM_START(k), seg_end - ATOM_START(k)) || \
+                        (p->math && fmt_beside_display(s, ATOM_START(k), seg_end)))
         for (isize i = 0; i <= m;) {
             String pf = line == 0 ? first : cont;
             buf_write(out, pf);
@@ -711,6 +761,8 @@ static int fmt_build(Fmt *f, Para *p, isize first, isize end, int line_state) {
     p->brk_cap = brk_cap;
     p->open_at = -1;
     p->line_state = line_state;
+    p->math = (doc->mode & MM_PARSE_MATH) != 0;
+    p->one_line = ND(doc, first - 1).type == MM_NODE_HEADING;
     p_inlines(doc, p, first, end);
     if (p->b.overflow) { f->out->overflow = 1; return 0; }
     return 1;
@@ -720,18 +772,18 @@ static int fmt_build(Fmt *f, Para *p, isize first, isize end, int line_state) {
 // join bytes, or its own slice. Off the arena tail; the caller rewinds.
 // `lines`: code and custom blocks, whose lines carry no endings; the last
 // line's is implied and spelled out here.
-static String fmt_logical(Fmt *f, isize i, isize first, int lines) {
+static String fmt_logical(Fmt *f, isize i, isize first, isize end, int lines) {
     const MmDoc *doc = f->doc;
     if (ND(doc, i).skip == i + 1) return node_text(doc, i);
     isize size = 0;
-    for (isize j = first; j < ND(doc, i).skip; j += 1)
+    for (isize j = first; j < end; j += 1)
         size = arena_size_sum(size, (isize)ND(doc, j).text_len + 1);
     size = arena_size_sum(size, 1);
     u8 *mem = arena_alloc_tail_nozero(f->a, size);
     if (!mem) { f->out->overflow = 1; return (String){0}; }
     Buf b = buf_make(mem, size);
-    p_chunks(doc, first, ND(doc, i).skip, &b);
-    if (lines && first < ND(doc, i).skip) buf_byte(&b, '\n');
+    p_chunks(doc, first, end, &b);
+    if (lines && first < end) buf_byte(&b, '\n');
     return (String){mem, b.len};
 }
 
@@ -971,6 +1023,28 @@ static void fmt_block(Fmt *f, isize i, String first, String cont, int ldepth) {
     Buf *out = f->out;
     MmNode nd = ND(doc, i);
     u8 *mark = f->a->end;
+    isize math, math_end;
+    if (math_lines(doc, i, &math, &math_end)) {
+        int one_line = nd.type == MM_NODE_MATH_BLOCK && math + 1 == math_end &&
+                       ND(doc, math).text_off == nd.text_off + 2 &&
+                       doc->base[ND(doc, math).text_off + ND(doc, math).text_len] == '$';
+        buf_write(out, first);
+        buf_write(out, S("$$"));
+        if (one_line) buf_write(out, node_text(doc, math));
+        else {
+            buf_byte(out, '\n');
+            if (math < math_end) {
+                String s = fmt_logical(f, i, math, math_end, 1);
+                if (s.len && ND(doc, math).level == MM_JOIN_NL) s = str_slice(s, 1, s.len - 1);
+                fmt_lines(out, s, cont, cont, S(""));
+                buf_byte(out, '\n');
+            }
+            buf_write(out, cont);
+        }
+        buf_write(out, S("$$"));
+        f->a->end = mark;
+        return;
+    }
     switch (nd.type) {
         case MM_NODE_TABLE:
             fmt_table(f, i, first, cont);
@@ -1011,7 +1085,7 @@ static void fmt_block(Fmt *f, isize i, String first, String cont, int ldepth) {
             // input), which Markdown cannot say and is dropped.
             isize content = i + 1;
             node_link(doc, i, &content);
-            fmt_lines(out, fmt_logical(f, i, content, 1), first, cont, S("    "));
+            fmt_lines(out, fmt_logical(f, i, content, nd.skip, 1), first, cont, S("    "));
             break;
         }
         case MM_NODE_HTML_BLOCK: {
@@ -1029,13 +1103,13 @@ static void fmt_block(Fmt *f, isize i, String first, String cont, int ldepth) {
             }
             String lead = blank && closer && indent <= 3
                 ? fmt_pfx(fb, first, str_slice(S("   "), 0, indent)) : first;
-            fmt_lines(out, fmt_logical(f, i, i + 1, 0), lead, cont, S(""));
+            fmt_lines(out, fmt_logical(f, i, i + 1, nd.skip, 0), lead, cont, S(""));
             break;
         }
         case MM_NODE_CUSTOM: {
             buf_write(out, first);
             buf_byte(out, '{');
-            String s = fmt_logical(f, i, i + 1, 1);
+            String s = fmt_logical(f, i, i + 1, nd.skip, 1);
             if (s.len) {
                 buf_byte(out, '\n');
                 fmt_lines(out, s, cont, cont, S(""));

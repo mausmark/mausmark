@@ -66,7 +66,8 @@ export function renderToDom(doc, parent) {
 
     /** @param {number} index @param {ParentNode} into */
     function render(index, into) {
-        switch (doc.type(index)) {
+        const type = doc.type(index);
+        switch (type) {
 
         case NodeType.DOC:
         case NodeType.SPAN:
@@ -267,6 +268,30 @@ export function renderToDom(doc, parent) {
             }
 
             into.appendChild(el);
+            return;
+        }
+
+        // Only with ParseMode.MATH: hand the source to KaTeX, MathJax, etc.
+        case NodeType.MATH:
+        case NodeType.MATH_BLOCK: {
+            const block = type === NodeType.MATH_BLOCK;
+            const math = document.createElement(block ? "div" : "span");
+            math.className = block || doc.level(index) ? "math display" : "math inline";
+            math.textContent = doc.joinedText(index);
+            into.appendChild(math);
+            return;
+        }
+
+        // Only with ParseMode.WIKILINK. The target is a name: replace this
+        // href with your own lookup, and show an embed (level 1) as you like.
+        case NodeType.WIKILINK: {
+            const target = doc.link(index).url;
+            const el = element("a", index, into);
+            el.className = doc.level(index) ? "wikilink embed" : "wikilink";
+            el.setAttribute("href", encodeURIComponent(target)
+                .replace(/[!'()*]/g, c => "%" + c.charCodeAt(0).toString(16).toUpperCase())
+                .replace(/%2F/g, "/").replace(/%23/g, "#").replace(/^\/\//, "/%2F"));
+            if (!el.childNodes.length) text(target, el);
             return;
         }
 

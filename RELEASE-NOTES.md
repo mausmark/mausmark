@@ -1,5 +1,28 @@
 # Mausmark npm release notes
 
+## v0.9.0
+
+### Migration
+
+-   Update the JS bindings and WASM asset together. **ABI 10** adds
+    three node kinds. Existing kind numbers and the 16-byte node layout
+    are unchanged. Update exhaustive renderers for `WIKILINK`, `MATH`
+    and `MATH_BLOCK`.
+-   Both extensions are off by default in Markdown and CommonMark.
+    Existing callers can keep their parse modes. To enable both, pass
+    `ParseMode.WIKILINK | ParseMode.MATH` along with any dialect and
+    `NO_TABLE` flags.
+
+### New syntax
+
+-   `[[Note|alias]]` and `![[image]]` expose a raw target through
+    `link(index).url`. Resolve the name in your application. Level 1
+    marks an embed. Escape the first bracket to keep `\[[Note]]` literal.
+-   `$x$` and `$$x$$` in prose produce `MATH`; level 1 requests display
+    rendering. A standalone display formula can produce `MATH_BLOCK`
+    with internal blank lines. Read either with `joinedText(index)`.
+    Mausmark leaves typesetting to the application.
+
 ## v0.8.0
 
 ### Migration

@@ -251,6 +251,42 @@ builds remain future work; there is no dialect-disable switch today.
 emits Markdown: CommonMark input conversion can be lossy, such as losing
 fence info.
 
+## Opt-in syntax
+
+ABI 10 adds `WIKILINK`, `MATH` and `MATH_BLOCK`. The 16-byte node
+layout and existing kind numbers are unchanged. Rebuild native consumers
+and deploy the JS bindings and WASM together. Update exhaustive switches
+and any tables indexed by node kind through `MM_NODE_TYPE_MAX`.
+
+| Syntax | Native | JS | CLI |
+| --- | --- | --- | --- |
+| Wikilinks and embeds | `MM_PARSE_WIKILINK` | `ParseMode.WIKILINK` | `--wikilink` |
+| Inline and display math | `MM_PARSE_MATH` | `ParseMode.MATH` | `--math` |
+
+Both flags default to off. Combine them with either dialect and with
+`NO_TABLE`. For example, `./mausmark --cm --wikilink --math notes.md`
+reads CommonMark with both extensions. The formatter takes `--cm-parse`
+for CommonMark input. Its output is Markdown; retain the extension and
+table flags when parsing that output again.
+
+-   `[[target|alias]]` needs a nonblank target and closes at the first
+    `]]` on the line. `\[[` escapes the opener. The target is raw URL
+    metadata for the application to resolve. `![[target]]` sets level 1.
+    Render the alias children if present, otherwise the target.
+-   `$x$` and `$$x$$` inside a paragraph produce `MATH` with level 0
+    and 1 respectively. A soft break is allowed. Single dollars reject
+    adjacent interior spaces or tabs and a digit following the closer.
+    An odd run of backslashes escapes a dollar. Leave TeX untouched.
+-   At a block boundary `$$` produces `MATH_BLOCK` when the next
+    unescaped `$$` ends its line within the same container. Blank lines
+    and list markers inside the block are formula text. An unmatched
+    opener leaves normal Markdown parsing in effect. A multiline block
+    can interrupt prose unless a display span is already open.
+-   Both extensions take precedence over crossing emphasis and links.
+    Against code spans, inline tags and each other, the earlier opener
+    wins. Tables split first: `\|` separates a wikilink alias in a cell
+    and remains literal TeX inside math.
+
 ## Parser and renderer policy
 
 Parsing describes structure and retains raw field spelling. Reference
@@ -291,17 +327,14 @@ side effect of other work.
 
 ### Source availability
 
-The native source opens at 1.0. Until then the design forms without
-outside influence. Only binaries are public (the npm WASM package);
-anything published before 1.0 links a prebuilt artifact, not source.
+The [roadmap](ROADMAP.md) schedules public source access during 0.9
+and production readiness for 1.0.
 
-### Parser scope: Markdown only
+### Parser scope
 
-The parser marks up input by recognising Markdown syntax. It is not
-HTML-aware: embedded foreign syntax (HTML today, possibly math later)
-passes through without validation or repair. Only symbols Markdown
-itself defines as special are the parser's business. Anything more works
-with the tree, which is why time to AST is the main goal.
+Each dialect defines its special characters. Named flags opt into
+additional syntax. The parser identifies the boundaries of embedded
+HTML and math; consumers handle validation, rendering and repair.
 
 For a conformance gap, ask what the parser must recognise versus what a
 consumer must process. Entity resolution is a consumer's job; fields are

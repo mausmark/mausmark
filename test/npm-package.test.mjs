@@ -384,8 +384,11 @@ test('public constants expose the C wire values', () => {
   assert.equal(NodeType.TABLE, 26);
   assert.equal(NodeType.TABLE_ROW, 27);
   assert.equal(NodeType.TABLE_CELL, 28);
-  assert.equal(NODE_TYPE_MAX, NodeType.TABLE_CELL);
-  assert.equal(ABI_VERSION, 9);
+  assert.equal(NodeType.WIKILINK, 29);
+  assert.equal(NodeType.MATH, 30);
+  assert.equal(NodeType.MATH_BLOCK, 31);
+  assert.equal(NODE_TYPE_MAX, NodeType.MATH_BLOCK);
+  assert.equal(ABI_VERSION, 10);
   assert.equal(ReferenceStyle.AUTOLINK_EMAIL, 4);
   assert.equal(ReferenceStyle.AUTOLINK_URI, 5);
   assert.equal(Join.NL, 2);
@@ -412,8 +415,48 @@ test('NO_TABLE disables tables without changing the input dialect', () => {
   }
 });
 
+test('WIKILINK exposes target, display children and raw interior in both dialects', () => {
+  const source = '[[Note]] ![[a.png|one *two*]] [[x|]] [[é b|&amp;]]';
+  for (const dialect of [Dialect.MARKDOWN, Dialect.COMMONMARK]) {
+    const off = parser.parse(source, dialect);
+    assert.ok(!Array.from({length: off.nodeCount}, (_, i) => off.type(i)).includes(NodeType.WIKILINK));
+    const doc = parser.parse(source, dialect | ParseMode.WIKILINK);
+    const links = [...doc.children(1)].filter(i => doc.type(i) === NodeType.WIKILINK);
+    assert.deepEqual(links.map(i => doc.text(i)), ['Note', 'a.png|one *two*', 'x|', 'é b|&amp;']);
+    assert.deepEqual(links.map(i => doc.link(i).url), ['Note', 'a.png', 'x', 'é b']);
+    assert.deepEqual(links.map(i => doc.level(i)), [0, 1, 0, 0]);
+    assert.deepEqual(links.map(i => doc.link(i).style), Array(4).fill(ReferenceStyle.INLINE));
+    assert.deepEqual(links.map(i => [...doc.children(i)].map(c => doc.type(c))),
+      [[NodeType.LITERAL_TEXT], [NodeType.TEXT, NodeType.EMPH], [], [NodeType.TEXT]]);
+  }
+});
+
+test('MATH exposes its untouched source in both dialects', () => {
+  const source = '> $a_1 *\n> b\\$$ and $$ \\frac{x}{y} $$ \\$ $5 $10';
+  for (const dialect of [Dialect.MARKDOWN, Dialect.COMMONMARK]) {
+    const all = doc => Array.from({length: doc.nodeCount}, (_, i) => i).filter(i => doc.type(i) === NodeType.MATH);
+    assert.deepEqual(all(parser.parse(source, dialect)), []);
+    const doc = parser.parse(source, dialect | ParseMode.MATH);
+    assert.deepEqual(all(doc).map(i => [doc.level(i), doc.joinedText(i)]), [[0, 'a_1 *\nb\\$'], [1, ' \\frac{x}{y} ']]);
+  }
+});
+
+test('MATH_BLOCK exposes its lines and source range in both dialects', () => {
+  const block = '$$\r\n> a\r\n>\r\n>   - b\r\n> $$';
+  const source = `> é\n> ${block}\n\n`;
+  for (const dialect of [Dialect.MARKDOWN, Dialect.COMMONMARK]) {
+    const doc = parser.parse(source, dialect | ParseMode.MATH);
+    const i = first(doc, NodeType.MATH_BLOCK);
+    assert.equal(doc.joinedText(i), 'a\n\n  - b');
+    const start = Buffer.from(source).indexOf('$$');
+    assert.deepEqual(doc.blockRange(i), {start, end: start + block.length});
+    const line = parser.parse('$$ x $$', dialect | ParseMode.MATH);
+    assert.equal(line.joinedText(first(line, NodeType.MATH_BLOCK)), ' x ');
+  }
+});
+
 test('parse rejects a mode that is not ParseMode flags', () => {
-  for (const mode of ['cm', 'commonmark', 1.5, -1, 4, NaN, null]) {
+  for (const mode of ['cm', 'commonmark', 1.5, -1, 16, NaN, null]) {
     assert.throws(() => parser.parse('a', mode), TypeError, String(mode));
   }
   assert.equal(parser.parse('a', ParseMode.COMMONMARK | ParseMode.NO_TABLE).type(0), NodeType.DOC);

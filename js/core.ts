@@ -1,8 +1,7 @@
-import { ABI_VERSION, Join, NODE_SIZE, NODE_TYPE_MAX, NodeLayout, NodeType, ParseMode } from './abi.js';
-import type { ReferenceStyle } from './abi.js';
+import { ABI_VERSION, Join, NODE_SIZE, NODE_TYPE_MAX, NodeLayout, NodeType, ParseMode, ReferenceStyle } from './abi.js';
 export { ABI_VERSION, Dialect, HtmlMode, Join, ListFlags, NODE_SIZE, NODE_TYPE_MAX, NodeLayout, NodeType, ParseMode, ReferenceStyle, TableAlignment } from './abi.js';
 
-const PARSE_MODE_FLAGS = ParseMode.COMMONMARK | ParseMode.NO_TABLE;
+const PARSE_MODE_FLAGS = ParseMode.COMMONMARK | ParseMode.NO_TABLE | ParseMode.WIKILINK | ParseMode.MATH;
 
 /** Raw, unresolved LINK/IMAGE/REF_DEF fields. In table cells the table-syntax
  * backslash before an escaped pipe is removed, including in these fields.
@@ -28,7 +27,7 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', {ignoreBOM: true});
 
 function hasBlockRange(type: number): boolean {
-  return (type >= NodeType.PARAGRAPH && type <= NodeType.REF_DEF) || type === NodeType.CUSTOM ||
+  return (type >= NodeType.PARAGRAPH && type <= NodeType.REF_DEF) || type === NodeType.CUSTOM || type === NodeType.MATH_BLOCK ||
     type === NodeType.TABLE || type === NodeType.TABLE_ROW || type === NodeType.TABLE_CELL;
 }
 
@@ -75,8 +74,8 @@ export interface MausmarkDocument {
   type(index: number): NodeType;
   /**
    * Type-specific value: the heading level on HEADING, the `ReferenceStyle` on
-   * LINK and IMAGE, the `Join` code on TEXT/LITERAL_TEXT, the marker on LIST,
-   * or `TableAlignment` on a header TABLE_CELL.
+   * LINK and IMAGE, `1` on a WIKILINK embed or display MATH, the `Join` code on
+   * TEXT/LITERAL_TEXT, the marker on LIST, or `TableAlignment` on a header TABLE_CELL.
    */
   level(index: number): number;
   /**
@@ -94,20 +93,27 @@ export interface MausmarkDocument {
   /** Complete syntax for paragraphs, headings, thematic breaks, quotes, lists/items, code, HTML, custom blocks, reference definitions/groups and tables/rows/cells; UTF-8 bytes, end exclusive. */
   blockRange(index: number): {start: number; end: number} | undefined;
   /**
-   * The node's own source slice. On BRACE_SPAN this is the exact raw interior,
-   * excluding its braces and overlapping its parsed children's source ranges.
+   * The node's own source slice. On BRACE_SPAN and WIKILINK this is the exact
+   * raw interior, excluding the brackets and overlapping its parsed children's source ranges.
    * Choose either this raw view or children(); do not concatenate both.
    */
   text(index: number): string;
-  /** Direct content children, skipping the leading URL, TITLE and LABEL fields. */
+  /**
+   * Direct content children, skipping the leading URL, TITLE and LABEL fields.
+   * A WIKILINK written `[[target|]]` has none; show its target instead.
+   */
   children(index: number): Iterable<number>;
   /**
    * The node's text chunks joined with their `Join` codes; not recursive.
+   * On MATH and MATH_BLOCK this is the untouched source between the dollar signs.
    * Use text() for a BRACE_SPAN's raw interior. Image descriptions with
    * reference containers need renderer-side traversal and resolution instead.
    */
   joinedText(index: number): string;
-  /** Raw link fields of a LINK, IMAGE or REF_DEF; throws for other nodes. */
+  /**
+   * Raw link fields of a LINK, IMAGE, REF_DEF or WIKILINK; throws for other
+   * nodes. A WIKILINK's `url` is its target: a name to resolve, not a URL.
+   */
   link(index: number): LinkFields;
 }
 
@@ -219,7 +225,7 @@ class PackedDocument implements MausmarkDocument {
   link(index: number): LinkFields {
     this.checkIndex(index);
     const type = this.type(index);
-    if (type !== NodeType.LINK && type !== NodeType.IMAGE && type !== NodeType.REF_DEF) {
+    if (type !== NodeType.LINK && type !== NodeType.IMAGE && type !== NodeType.REF_DEF && type !== NodeType.WIKILINK) {
       throw new TypeError(`mausmark: node ${index} is not a link, image, or reference definition`);
     }
 
@@ -232,7 +238,7 @@ class PackedDocument implements MausmarkDocument {
       else if (this.type(child) === NodeType.TITLE) title = this.joinedText(child);
       else label = this.joinedText(child);
     }
-    return { url, title, label, style: this.level(index) as ReferenceStyle };
+    return { url, title, label, style: type === NodeType.WIKILINK ? ReferenceStyle.INLINE : this.level(index) as ReferenceStyle };
   }
 
   private checkIndex(index: number): void {

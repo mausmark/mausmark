@@ -1,7 +1,8 @@
 // Canonical-format check for one document on stdin, driven by fmt_check.mjs.
 // Formats it, re-parses the output and requires the same mm_ast_dump, then
 // formats again and requires the same bytes. Exit 0 = pass, 1 = fail with the
-// first difference on stderr, 2 = could not run.
+// first difference on stderr, 2 = could not run. An optional argument gives the
+// MM_PARSE_* flags, as a number, for both parses.
 #include "base.h"
 #include "parser.h"
 #include "document.c"
@@ -27,7 +28,8 @@ static void report_diff(const char *la, String a, const char *lb, String b) {
     }
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    MmParseMode mode = argc > 1 ? (MmParseMode)strtoul(argv[1], NULL, 0) : MM_DIALECT_MARKDOWN;
     isize cap = 1 << 20, n = 0;
     u8 *src = malloc((size_t)cap);
     for (;;) {
@@ -45,13 +47,13 @@ int main(void) {
     void *arena_a = malloc((size_t)arena_size), *arena_b = malloc((size_t)arena_size);
     if (!out || !again || !dump_a || !dump_b || !arena_a || !arena_b) { fprintf(stderr, "out of memory\n"); return 2; }
 
-    MmDoc *a = mm_parse((String){src, n}, arena_a, arena_size, MM_DIALECT_MARKDOWN);
+    MmDoc *a = mm_parse((String){src, n}, arena_a, arena_size, mode);
     if (!a) { fprintf(stderr, "parse failed\n"); return 2; }
     isize wrote = mm_render_fmt(a, out, out_cap);
     if (wrote < 0) { fprintf(stderr, "format failed\n"); return 2; }
     String formatted = {(u8 *)out, wrote};
 
-    MmDoc *b = mm_parse(formatted, arena_b, arena_size, MM_DIALECT_MARKDOWN);
+    MmDoc *b = mm_parse(formatted, arena_b, arena_size, mode);
     if (!b) { fprintf(stderr, "re-parse failed\n"); return 2; }
     isize na = mm_ast_dump(a, dump_a, out_cap), nb = mm_ast_dump(b, dump_b, out_cap);
     if (na < 0 || nb < 0) { fprintf(stderr, "dump failed\n"); return 2; }

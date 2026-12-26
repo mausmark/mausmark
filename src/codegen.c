@@ -57,7 +57,7 @@ int main(int argc, char **argv) {
     EMIT("Dialect", dialects);
     EMIT("ParseMode", parse_modes);
     EMIT("HtmlMode", html_modes);
-    printf("export const NODE_TYPE_MAX = NodeType.TABLE_CELL;\n");
+    printf("export const NODE_TYPE_MAX = NodeType.MATH_BLOCK;\n");
     printf("export const NODE_SIZE = %zu;\n", sizeof(MmNode));
     printf("export const NodeLayout = Object.freeze({\n");
     printf("  TYPE: %zu, LEVEL: %zu, FLAGS: %zu, SUBTREE_END: %zu,\n",

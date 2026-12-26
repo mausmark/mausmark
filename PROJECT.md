@@ -21,9 +21,10 @@ Run commands from the repository root. See
 
 The default dialect targets Markdown.pl 1.0.2b7 and adds brace spans and
 raw custom blocks. The second dialect targets CommonMark 0.31.2. Both
-recognize pipe tables by default. The CLI accepts `--cm` and
-`--no-table`. The Vim helper uses Markdown; the macOS bridge uses
-CommonMark.
+recognize pipe tables by default. The CLI accepts `--cm`, `--no-table`,
+`--wikilink` and `--math`. The last two enable independent
+[syntax extensions](DEVELOPING.md#opt-in-syntax). The Vim helper uses
+Markdown and the macOS bridge uses CommonMark, both without extensions.
 
 [The parser](src/parser.c) scans the input into bitmaps, identifies
 blocks, and resolves inline syntax within each block. It writes 16-byte

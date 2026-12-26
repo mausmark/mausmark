@@ -30,6 +30,9 @@ export const NodeType = Object.freeze({
   TABLE: 26,
   TABLE_ROW: 27,
   TABLE_CELL: 28,
+  WIKILINK: 29,
+  MATH: 30,
+  MATH_BLOCK: 31,
 } as const);
 export type NodeType = (typeof NodeType)[keyof typeof NodeType];
 
@@ -74,6 +77,8 @@ export const ParseMode = Object.freeze({
   MARKDOWN: 0,
   COMMONMARK: 1,
   NO_TABLE: 2,
+  WIKILINK: 4,
+  MATH: 8,
 } as const);
 export type ParseMode = number;
 
@@ -84,10 +89,10 @@ export const HtmlMode = Object.freeze({
 } as const);
 export type HtmlMode = (typeof HtmlMode)[keyof typeof HtmlMode];
 
-export const NODE_TYPE_MAX = NodeType.TABLE_CELL;
+export const NODE_TYPE_MAX = NodeType.MATH_BLOCK;
 export const NODE_SIZE = 16;
 export const NodeLayout = Object.freeze({
   TYPE: 0, LEVEL: 1, FLAGS: 2, SUBTREE_END: 4,
   OFFSET: 8, LENGTH: 12, BLOCK_END: 12,
 });
-export const ABI_VERSION = 9;
+export const ABI_VERSION = 10;

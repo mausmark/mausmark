@@ -44,7 +44,7 @@ function ensureMemory(needed) {
 // every walk that wants content children starts past them (d.fieldsEnd).
 const isField = t => t === T.URL || t === T.TITLE || t === T.LABEL;
 const hasBlockRange = t => (t >= T.PARAGRAPH && t <= T.REF_DEF) ||
-  t === T.CUSTOM || t === T.TABLE || t === T.TABLE_ROW || t === T.TABLE_CELL;
+  t === T.CUSTOM || t === T.MATH_BLOCK || t === T.TABLE || t === T.TABLE_ROW || t === T.TABLE_CELL;
 
 // Parse `md` and return accessors over the flat AST, or null on failure.
 //
@@ -263,6 +263,11 @@ function children(d, i, parent) {
   }
 }
 
+// The C renderer's encoding: a note name, always a relative reference.
+const wikiHref = target => encodeURIComponent(target)
+  .replace(/[!'()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase())
+  .replace(/%2F/g, '/').replace(/%23/g, '#').replace(/^\/\//, '/%2F');
+
 const tableAlign = ['', 'left', 'center', 'right'];
 
 // Build node i and append it to `parent`. Mirrors render_node's element mapping.
@@ -311,6 +316,25 @@ function build(d, i, parent) {
       a.setAttribute('href', semanticText(r.url));
       if (r.titlePresent) a.setAttribute('title', semanticText(r.title));
       children(d, i, a);
+      parent.appendChild(a);
+      return;
+    }
+    case T.MATH:
+    case T.MATH_BLOCK: {
+      const math = document.createElement(t === T.MATH ? 'span' : 'div');
+      math.dataset.nodeIndex = i;
+      math.className = t === T.MATH && !d.level(i) ? 'math inline' : 'math display';
+      math.append(chunkText(d, i));
+      parent.appendChild(math);
+      return;
+    }
+    case T.WIKILINK: {
+      const target = d.link(i).url, a = document.createElement('a');
+      a.dataset.nodeIndex = i;
+      a.className = d.level(i) ? 'wikilink embed' : 'wikilink';
+      a.setAttribute('href', wikiHref(target));
+      children(d, i, a);
+      if (!a.firstChild) a.append(target);
       parent.appendChild(a);
       return;
     }

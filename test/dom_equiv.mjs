@@ -67,7 +67,7 @@ function dom(md, dialect = 0, referenceMatching = 'markdown') {
         return aux < 0 ? 0 : u32[i * NODE_SIZE / 4 + NodeLayout.BLOCK_END / 4] - d.off(i); // off skips the indent
       }
       if (type === T.LIST) return d.aux(i) >>> 2;
-      if ((type >= T.PARAGRAPH && type <= T.REF_DEF) || type === T.CUSTOM || type === T.TABLE || type === T.TABLE_ROW || type === T.TABLE_CELL) return 0;
+      if ((type >= T.PARAGRAPH && type <= T.REF_DEF) || type === T.CUSTOM || type === T.MATH_BLOCK || type === T.TABLE || type === T.TABLE_ROW || type === T.TABLE_CELL) return 0;
       return u32[i * NODE_SIZE / 4 + NodeLayout.LENGTH / 4];
     },
   };
@@ -258,6 +258,10 @@ function emitTable(d, i, out, refs, depth) {
   out.push(indent, '</table>');
 }
 
+const wikiHref = target => encodeURIComponent(target)
+  .replace(/[!'()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase())
+  .replace(/%2F/g, '/').replace(/%23/g, '#').replace(/^\/\//, '/%2F');
+
 // Re-emit HTML from the flat AST, mirroring render_node (fragment mode).
 // `depth` is the block nesting level; inline cases pass it through untouched.
 function emit(d, i, out, refs, depth = 0) {
@@ -295,6 +299,13 @@ function emit(d, i, out, refs, depth = 0) {
       out.push('<img src="'+escHref(r.url)+'" alt="'+imageText(d,i,refs));
       if (r.titlePresent) out.push('" title="'+esc(r.title,true));
       out.push('" />'); return; }
+    case T.MATH: out.push(`<span class="math ${d.level(i) ? 'display' : 'inline'}">`, escCode(chunks(d,i)), '</span>'); return;
+    case T.MATH_BLOCK: blkCr(out, depth); out.push('<div class="math display">', escCode(chunks(d,i)), '</div>'); return;
+    case T.WIKILINK: {
+      const target = d.link(i).url;
+      out.push(`<a class="wikilink${d.level(i) ? ' embed' : ''}" href="${wikiHref(target)}">`);
+      if (d.fieldsEnd(i) === d.skip(i)) out.push(escCode(target)); else kids(out);
+      out.push('</a>'); return; }
     case T.THEMATIC_BREAK: blkCr(out, depth); out.push('<hr />'); return;
     case T.CODE_BLOCK: { const txt = d.skip(i) > d.fieldsEnd(i) ? chunks(d,i) + '\n' : '';
       blkCr(out, depth); // open tag only: the body is verbatim
@@ -356,6 +367,11 @@ for (const [name, md, mode = ParseMode.MARKDOWN, expectTable] of [
     [`table-disabled mode=${mode}`, tables[0][1], mode | ParseMode.NO_TABLE, false],
   ]),
   ...['mobydick', 'mobydick-hard'].map(name => [name, readFileSync(new URL(`../test/cases/${name}.md`, import.meta.url), 'utf8')]),
+  ...[ParseMode.WIKILINK, ParseMode.WIKILINK | ParseMode.COMMONMARK].map(mode => [`wikilinks mode=${mode}`,
+    '[[Note]] ![[a b.png]] [[n|one *two* &amp;]]s [[n|]] [[//h/é?x#y%20&"|q]] [[|t]] [[javascript:x]]\n\n' +
+    '[a [[b]] c](/u) ![a [[b|c]] d](/u) `[[x` y]]\n\n| [[a\\|b]] | [[c\\|]] |\n|-|-|', mode, true]),
+  ...[ParseMode.MATH, ParseMode.MATH | ParseMode.COMMONMARK].map(mode => [`math mode=${mode}`,
+    '$x_1 * y_2 < z$ $5 and $10 \\$ $$ a\\\\b & c $$\n\n> $a\n>  b$ $$\n> c\n> $$\n\n![p $x$](/u) [q $]$](/u)\n\n> $$\n> a < b\n>\n>   - c\n> $$\n\n- $$ x $$\n\n$$\n$$\n\n| $a\\|b$ |\n|-|', mode, true]),
   ['unresolved-reference', 'x [missing][nope] y'],
   // Duplicate label: referenceTable must pick the same definition collect_refs does
   // (the first), or the two resolution policies have drifted apart.

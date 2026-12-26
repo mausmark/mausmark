@@ -313,6 +313,25 @@ static void dump_chunks(const MmDoc *doc, isize first, isize end, Buf *b) {
     }
 }
 
+// The display formula that is all of block `i`, as its lines [*first, *end) without
+// blank ones at either end. Markdown cannot tell a math block from a paragraph
+// holding one formula (possible with lazy continuation lines), so neither does this.
+static int math_lines(const MmDoc *doc, isize i, isize *first, isize *end) {
+    MmNode nd = ND(doc, i);
+    if (nd.type == MM_NODE_PARAGRAPH && nd.skip > i + 1) {
+        i += 1;
+        if (ND(doc, i).type != MM_NODE_MATH || !ND(doc, i).level || ND(doc, i).skip != nd.skip) return 0;
+    } else if (nd.type != MM_NODE_MATH_BLOCK) return 0;
+    *first = i + 1;
+    *end = nd.skip;
+    while (*first < *end && !str_trim(node_text(doc, *first)).len) *first += 1;
+    while (*first < *end && !str_trim(node_text(doc, *end - 1)).len) *end -= 1;
+    // A partially consumed tab emits spaces before the first nonblank slice.
+    if (*first < *end && ND(doc, *first).level == MM_JOIN_NONE)
+        while (*first > i + 1 && ND(doc, *first - 1).level == MM_JOIN_SPACE) *first -= 1;
+    return 1;
+}
+
 static void dump_field(Buf *b, String name, String v) {
     if (!v.data) return;
     buf_byte(b, ' ');
@@ -349,9 +368,10 @@ static void dump_inlines(const MmDoc *doc, isize first, isize end, DumpInl *d) {
                 dump_inlines(doc, j + 1, nd.skip, d);
                 di_close(d, S("\\)"));
                 break;
+            case MM_NODE_MATH:
             case MM_NODE_CODE_SPAN:
                 di_content(d);
-                buf_write(b, S("\\C\""));
+                buf_write(b, nd.type == MM_NODE_CODE_SPAN ? S("\\C\"") : nd.level ? S("\\Y\"") : S("\\X\""));
                 dump_chunks(doc, j + 1, nd.skip, b);
                 buf_byte(b, '"');
                 break;
@@ -406,8 +426,9 @@ static void dump_inlines(const MmDoc *doc, isize first, isize end, DumpInl *d) {
                 buf_byte(b, '"');
                 continue;
             }
+            case MM_NODE_WIKILINK:
             case MM_NODE_BRACE_SPAN:
-                di_open(d, S("\\U\""));
+                di_open(d, nd.type == MM_NODE_BRACE_SPAN ? S("\\U\"") : nd.level ? S("\\V\"") : S("\\W\""));
                 dump_quoted(b, node_text(doc, j));
                 buf_write(b, S("\"("));
                 dump_inlines(doc, j + 1, nd.skip, d);
@@ -471,6 +492,17 @@ static void dump_block(const MmDoc *doc, isize i, Buf *b, int depth) {
     MmNode nd = ND(doc, i);
     if (nd.type == MM_NODE_REF_DEFS) return;
     for (int k = 0; k < depth; k += 1) buf_write(b, S("  "));
+    isize first, end;
+    if (math_lines(doc, i, &first, &end)) {
+        buf_write(b, S("MATH \""));
+        if (first < end && ND(doc, first).level == MM_JOIN_NL) {
+            dump_quoted(b, node_text(doc, first));
+            first += 1;
+        }
+        dump_chunks(doc, first, end, b);
+        buf_write(b, S("\"\n"));
+        return;
+    }
     switch (nd.type) {
         case MM_NODE_TABLE:
             dump_table(doc, i, b, depth);

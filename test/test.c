@@ -3965,7 +3965,7 @@ TEST(inline_copy_scratch_allocation_failures) {
     String source = S("> `a\n> b`\n");
     Seg segs[] = {{2, 2}, {7, 2}};
     u64 specials[1], newlines[1] = {(1ULL << 4) | (1ULL << 9)}, whitespace[1] = {0};
-    leaf_sp(source.data, source.len, specials);
+    leaf_sp(source.data, source.len, specials, 0);
     for (isize stage = 0; stage < 4; stage += 1) {
         u8 main_buf[4096], scratch_buf[4096];
         Arena *main = arena_init(main_buf, sizeof(main_buf));
@@ -4134,7 +4134,7 @@ TEST(nested_inline_scratch_lifetime) {
         Token *outer = arena_alloc_nozero(scratch, capacity * (isize)sizeof(Token));
         ASSERT(joined != NULL && specials != NULL && outer != NULL);
         mem_copy(joined, view.data, view.len);
-        leaf_sp(joined, view.len, specials);
+        leaf_sp(joined, view.len, specials, 0);
         isize count = scan_inline((String){joined, view.len}, 0, view.len, specials,
                                   outer, 0, g_cm_rules.inline_mask, &g_cm_rules, 0, 0);
         Token saved[32];
@@ -5257,28 +5257,20 @@ TEST(block_hr_after_list_multi) {
         "<ul>\n  <li>nest\n    <ul>\n      <li>inner</li>\n    </ul>\n  </li>\n</ul>\n\n<hr />");
 }
 
-// The inline-special set is encoded three times (scalar g_special, NEON nibble
-// LUTs, the scan_inline switch). Assert they agree, so a future edit that
-// touches one site without the others fails here instead of silently mis-parsing
-// on the NEON path or the scalar tail.
 TEST(special_set_consistency) {
-#if defined(__aarch64__)
-    for (int c = 0; c < 256; c += 1) {
-        int scalar = g_special[c] ? 1 : 0;
-        int neon = (g_lo_lut[c & 0x0F] & g_hi_lut[c >> 4]) ? 1 : 0;
-        ASSERT(scalar == neon);
-    }
-#endif
-    // Every special byte must have a handler in scan_inline's switch.
     static const char handled[] = "\\`*_!<[]{}";
-    for (int c = 0; c < 256; c += 1) {
-        if (!g_special[c]) continue;
-        int found = 0;
-        for (const char *h = handled; *h; h += 1) if ((u8)*h == (u8)c) found = 1;
-        ASSERT(found);
+    u8 bytes[256];
+    u64 sp[4];
+    for (int c = 0; c < 256; c += 1) bytes[c] = (u8)c;
+    for (int math = 0; math <= 1; math += 1) {
+        leaf_sp(bytes, 256, sp, math);
+        for (int c = 0; c < 256; c += 1) {
+            int found = math && c == '$';
+            for (const char *h = handled; *h; h += 1) if (*h == c) found = 1;
+            ASSERT(is_special(math, (u8)c) == found);
+            ASSERT(!!(sp[c >> 6] & (1ULL << (c & 63))) == found);
+        }
     }
-    // And the reverse: every handled byte is in the set.
-    for (const char *h = handled; *h; h += 1) ASSERT(g_special[(u8)*h]);
     return 0;
 }
 
@@ -5309,7 +5301,7 @@ TEST(inline_consumed_ranges) {
     u8 memory[4096];
     for (isize c = 0; c < countof(cases); c += 1) {
         String input = str_from_cstr(cases[c].input);
-        NlStop ns = scan_nl_stop(input, arena_init(memory, (isize)sizeof(memory)));
+        NlStop ns = scan_nl_stop(input, arena_init(memory, (isize)sizeof(memory)), 0);
         ASSERT(ns.nl != NULL);
         for (int cm = 0; cm < 2; cm += 1) {
             Token tokens[32];
@@ -5332,21 +5324,24 @@ TEST(scan_tail_boundaries) {
     u8 data[192], memory[4096];
     static const u8 pattern[] = "a\n* \n#\n[\\]!";
     for (isize i = 0; i < (isize)sizeof(data); i += 1) data[i] = pattern[i % (countof(pattern) - 1)];
-    for (isize n = 63; n <= (isize)sizeof(data); n += 1) {
+    for (isize n = 1; n <= (isize)sizeof(data); n += 1) {
         String input = {data, n};
-        NlStop ns = scan_nl_stop(input, arena_init(memory, (isize)sizeof(memory)));
+        NlStop ns = scan_nl_stop(input, arena_init(memory, (isize)sizeof(memory)), 0);
         ASSERT(ns.nl && !ns.has_cr);
+        isize breaks = 0;
         for (isize i = 0; i < ((n + 63) & ~(isize)63); i += 1) {
             u64 bit = 1ULL << (i & 63);
             int nl = i < n && data[i] == '\n';
+            breaks += nl;
             ASSERT(!!(ns.nl[i >> 6] & bit) == nl);
-            ASSERT(!!(ns.sp[i >> 6] & bit) == (i < n && is_special(data[i])));
+            ASSERT(!!(ns.sp[i >> 6] & bit) == (i < n && is_special(0, data[i])));
             ASSERT(!!(ns.stop[i >> 6] & bit) == (nl && (i + 1 == n || data[i + 1] != 'a')));
             ASSERT(!!(ns.wsnl[i >> 6] & bit) == (nl && i && data[i - 1] == ' '));
         }
+        ASSERT(ns.breaks == breaks);
         u8 last = data[n - 1];
         data[n - 1] = '\r';
-        ns = scan_nl_stop(input, arena_init(memory, (isize)sizeof(memory)));
+        ns = scan_nl_stop(input, arena_init(memory, (isize)sizeof(memory)), 0);
         ASSERT(ns.has_cr);
         data[n - 1] = last;
     }
@@ -5362,7 +5357,7 @@ TEST(inline_bitmap_boundaries) {
         for (isize i = 0; i < (isize)sizeof(data); i += 1) data[i] = '`';
         data[82] = 'a';
         String input = {data, (isize)sizeof(data)};
-        NlStop ns = scan_nl_stop(input, arena_init(memory, (isize)sizeof(memory)));
+        NlStop ns = scan_nl_stop(input, arena_init(memory, (isize)sizeof(memory)), 0);
         ASSERT(ns.nl != NULL);
         Token tokens[32];
         isize n = scan_inline(input, 17, 131, ns.sp, tokens, 0, IM_ALL, rules, 0, 0);
@@ -5374,7 +5369,7 @@ TEST(inline_bitmap_boundaries) {
         for (isize i = 0; i < (isize)sizeof(data); i += 1) data[i] = '*';
         mem_copy(data, "a <i x=\"", 8);
         data[140] = '"'; data[141] = '>'; data[142] = 't'; data[143] = ' ';
-        ns = scan_nl_stop(input, arena_init(memory, (isize)sizeof(memory)));
+        ns = scan_nl_stop(input, arena_init(memory, (isize)sizeof(memory)), 0);
         ASSERT(ns.nl != NULL);
         n = scan_inline(input, 0, 144, ns.sp, tokens, 0, IM_ALL, rules, 0, 0);
         ASSERT(n == 1);
@@ -5418,11 +5413,45 @@ static int da_check_range(MmDoc *da, isize doc_len, isize lo, isize hi, int pare
         MmSlice payload = mm_node_payload(nd);
         ASSERT((isize)payload.off + payload.len <= doc_len);
         switch (nd->type) {
+            case MM_NODE_MATH: {
+                isize last = i + 1;
+                ASSERT(nd->skip > last && nd->level <= 1 && nd->aux == 0 && payload.len == 0);
+                while (ND(da, last).skip < nd->skip) last = ND(da, last).skip;
+                // A break next to either dollar leaves an empty or joined chunk there.
+                if (ND(da, i + 1).level == MM_JOIN_NONE)
+                    for (int k = 1; k <= 1 + nd->level; k += 1) ASSERT(da->base[(isize)ND(da, i + 1).text_off - k] == '$');
+                if (ND(da, last).text_len)
+                    for (int k = 0; k <= nd->level; k += 1) ASSERT(da->base[(isize)ND(da, last).text_off + ND(da, last).text_len + k] == '$');
+                seen_content = 1;
+                break;
+            }
+            case MM_NODE_MATH_BLOCK: {
+                ASSERT(nd->text_off + 4 <= nd->block_end && nd->block_end <= doc_len);
+                ASSERT(nd->level == 0 && nd->aux == 0 && payload.len == 0);
+                String block = str_trim_right((String){(u8 *)da->base + nd->text_off, nd->block_end - nd->text_off});
+                ASSERT(str_eq((String){block.data, 2}, S("$$")));
+                ASSERT(str_eq((String){block.data + block.len - 2, 2}, S("$$")));
+                for (isize child = i + 1; child < nd->skip; child += 1)
+                    ASSERT(ND(da, child).type == MM_NODE_TEXT && ND(da, child).skip == child + 1);
+                seen_content = 1;
+                break;
+            }
+            case MM_NODE_WIKILINK:
+                ASSERT(nd->aux == 0 && nd->level <= 1 && nd->text_off >= 2 + nd->level && nd->text_len);
+                ASSERT((isize)nd->text_off + nd->text_len + 2 <= doc_len);
+                ASSERT(str_eq((String){(u8 *)da->base + nd->text_off - 2, 2}, S("[[")));
+                ASSERT(str_eq((String){(u8 *)da->base + nd->text_off + nd->text_len, 2}, S("]]")));
+                ASSERT(!nd->level || da->base[nd->text_off - 3] == '!');
+                ASSERT(ND(da, i + 1).type == MM_NODE_URL && ND(da, i + 1).text_len);
+                ASSERT(ND(da, i + 1).text_off == nd->text_off);
+                __attribute__((fallthrough));
             case MM_NODE_BRACE_SPAN:
                 ASSERT(nd->text_off > 0);
                 ASSERT((isize)nd->text_off + nd->text_len < doc_len);
-                ASSERT(da->base[nd->text_off - 1] == '{');
-                ASSERT(da->base[nd->text_off + nd->text_len] == '}');
+                if (nd->type == MM_NODE_BRACE_SPAN) {
+                    ASSERT(da->base[nd->text_off - 1] == '{');
+                    ASSERT(da->base[nd->text_off + nd->text_len] == '}');
+                }
                 for (isize child = i + 1; child < nd->skip; child += 1) {
                     MmNode ch = da->nodes[child];
                     if (!ch.text_len) continue;
@@ -5433,7 +5462,8 @@ static int da_check_range(MmDoc *da, isize doc_len, isize lo, isize hi, int pare
                 break;
             case MM_NODE_URL: case MM_NODE_TITLE: case MM_NODE_LABEL:
                 ASSERT(parent_type == MM_NODE_LINK || parent_type == MM_NODE_IMAGE ||
-                       parent_type == MM_NODE_REF_DEF || (parent_type == MM_NODE_CODE_BLOCK && nd->type == MM_NODE_LABEL));
+                       parent_type == MM_NODE_REF_DEF || (parent_type == MM_NODE_WIKILINK && nd->type == MM_NODE_URL) ||
+                       (parent_type == MM_NODE_CODE_BLOCK && nd->type == MM_NODE_LABEL));
                 ASSERT(!seen_content);       // fields lead; link_fields_end relies on it
                 if (nd->skip != i + 1) {
                     ASSERT(nd->text_len == 0);
@@ -5514,7 +5544,8 @@ static int da_check_range(MmDoc *da, isize doc_len, isize lo, isize hi, int pare
             default:
                 if ((nd->type == MM_NODE_LINK || nd->type == MM_NODE_IMAGE) &&
                     (nd->level == MM_REF_FULL || nd->level == MM_REF_COLLAPSED)) ASSERT(nd->aux >= 0);
-                else ASSERT(nd->aux == 0);
+                // Code in a flattened image description keeps its TEXT fact.
+                else ASSERT(nd->aux == 0 || (nd->type == MM_NODE_LITERAL_TEXT && nd->aux == MM_TEXT_NO_WS_NL));
                 seen_content = 1;
                 break;
         }
@@ -5682,6 +5713,286 @@ TEST(da_custom_span) { // raw slice overlaps parsed children
     ASSERT(da->nodes[cn].text_off == 3);
     ASSERT(da->nodes[cn].text_len == 3);
     ASSERT(str_eq(node_text(da, cn), S("b c")));
+    return 0;
+}
+
+static u32 gen_next(u32 *seed);
+static void gen_put(u8 *text, isize *len, String s);
+#define WIKI(target, text) "<a class=\"wikilink\" href=\"" target "\">" text "</a>"
+#define EMBED(target, text) "<a class=\"wikilink embed\" href=\"" target "\">" text "</a>"
+TEST(wikilinks) { // the same in both dialects unless a second result is given
+    static const struct { const char *in, *want, *cm; } cases[] = {
+        {"[[Note]]s ![[a.png]]", "<p>" WIKI("Note", "Note") "s " EMBED("a.png", "a.png") "</p>", 0},
+        {"[[n|one *two* \\* &amp;]]", "<p>" WIKI("n", "one <em>two</em> * &amp;") "</p>", 0},
+        {"[[a *b* &amp; \\*]]", "<p>" WIKI("a%20%2Ab%2A%20%26amp%3B%20%5C%2A", "a *b* &amp;amp; \\*") "</p>", 0},
+        // A target is required; without display text it stands in.
+        {"[[n|]] [[|x]] [[]] [[ ]] [[ |x]]", "<p>" WIKI("n", "n") " [[|x]] [[]] [[ ]] [[ |x]]</p>", 0},
+        // Ends at the first `]]`, on one line.
+        {"[[1, 2], [3]] [[a]]]", "<p>" WIKI("1%2C%202%5D%2C%20%5B3", "1, 2], [3") " " WIKI("a", "a") "]</p>", 0},
+        {"[[a\nb]]", "<p>[[a\nb]]</p>", 0},
+        // Escaped openers
+        {"\\[[a]] \\![[a]] !\\[[a]]", "<p>[[a]] !" WIKI("a", "a") " ![[a]]</p>", 0},
+        // Over emphasis and links; leftmost against code spans and tags
+        {"*one [[two* three]]", "<p>*one " WIKI("two%2A%20three", "two* three") "</p>", 0},
+        {"`[[a` b]] [[a ` b]] `x`", "<p><code>[[a</code> b]] " WIKI("a%20%60%20b", "a ` b") " <code>x</code></p>", 0},
+        {"[[a <b]] *c* d>", "<p>" WIKI("a%20%3Cb", "a &lt;b") " <em>c</em> d&gt;</p>", 0},
+        {"[a [[b]] c](/u) [d `[[e]]`](/u)", "<p>[a " WIKI("b", "b") " c](/u) <a href=\"/u\">d <code>[[e]]</code></a></p>", 0},
+        {"[[a|b [c](/u)]]", "<p>" WIKI("a", "b [c](/u)") "</p>", 0},
+        {"![a [[b|*c*]] [[d|]]](/u)", "<p><img src=\"/u\" alt=\"a [[b|*c*]] [[d|]]\" /></p>",
+         "<p><img src=\"/u\" alt=\"a c d\" /></p>"},
+        {"[x][[a]] [x] [[a]] [[a]](/u)\n\n[x]: /x\n[a]: /a", "<p><a href=\"/x\">x</a>" WIKI("a", "a") " <a href=\"/x\">x</a> "
+         WIKI("a", "a") " " WIKI("a", "a") "(/u)</p>", 0},
+        {"[a](/u \"[[x]]\")", "<p><a href=\"/u\" title=\"[[x]]\">a</a></p>", 0},
+        {"[[a]]: b", "<p>" WIKI("a", "a") ": b</p>", 0},
+        // Always a relative reference
+        {"[[//h/a?b:c#d%20|x]]", "<p>" WIKI("/%2Fh/a%3Fb%3Ac#d%2520", "x") "</p>", 0},
+        {"[[javascript:x]] [[\xc3\xa9\"|x]]", "<p>" WIKI("javascript%3Ax", "javascript:x") " " WIKI("%C3%A9%22", "x") "</p>", 0},
+        // In a cell the pipe is escaped; an escaped pipe names no target.
+        {"[[a\\|b\\|c]] | [[d|e]]\n-|-|-", "<table>\n<thead>\n<tr>\n<th>" WIKI("a", "b|c") "</th>\n<th>[[d</th>\n<th>e]]</th>\n"
+         "</tr>\n</thead>\n</table>", 0},
+        {"[[\\|e]] | [[g\\|]]\n-|-", "<table>\n<thead>\n<tr>\n<th>[[|e]]</th>\n<th>" WIKI("g", "g") "</th>\n</tr>\n</thead>\n</table>", 0},
+        // Joined text: a link crossing a stripped prefix
+        {"> [a\n> b](/u) [[c|*d*]]", "<blockquote>\n  <p><a href=\"/u\">a\nb</a> " WIKI("c", "<em>d</em>") "</p>\n</blockquote>", 0},
+    };
+    char out[2048];
+    for (isize k = 0; k < countof(cases); k += 1) {
+        String in = str_from_cstr(cases[k].in);
+        for (MmParseMode d = MM_PARSE_MARKDOWN; d <= MM_PARSE_COMMONMARK; d++) {
+            MmDoc *doc = mm_parse(in, g_da_parse, sizeof g_da_parse, d | MM_PARSE_WIKILINK);
+            if (check_arena_invariants(doc, in.len)) return 1;
+            isize n = mm_render_html(doc, out, sizeof out, MM_HTML_FRAGMENT);
+            ASSERT(n >= 0);
+            String want = str_from_cstr(d && cases[k].cm ? cases[k].cm : cases[k].want);
+            if (!str_eq((String){(u8 *)out, n}, want)) {
+                eprint(S("wikilinks: want ")); eprint(want);
+                eprint(S("\n           got  ")); eprint((String){(u8 *)out, n}); eprint(S("\n"));
+                return 1;
+            }
+            doc = mm_parse(in, g_da_parse, sizeof g_da_parse, d);
+            for (isize i = 0; i < doc->node_count; i += 1) ASSERT(ND(doc, i).type != MM_NODE_WIKILINK);
+        }
+    }
+    // The raw interior, including table syntax
+    MmDoc *doc = mm_parse(S("a ![[b\\|c]] | d\n-|-"), g_da_parse, sizeof g_da_parse, MM_PARSE_WIKILINK);
+    ASSERT(doc && ND(doc, 5).type == MM_NODE_WIKILINK && ND(doc, 5).level == 1);
+    ASSERT(str_eq(node_text(doc, 5), S("b\\|c")) && str_eq(node_text(doc, 6), S("b")));
+    return 0;
+}
+
+#define MATH(text) "<span class=\"math inline\">" text "</span>"
+#define DISPLAY(text) "<span class=\"math display\">" text "</span>"
+TEST(math) { // the same in both dialects unless a second result is given
+    static const struct { const char *in, *want, *cm; } cases[] = {
+        {"a$x_1 * y_2$b $$ \\frac{a}{b} < c\\\\ $$ d", "<p>a" MATH("x_1 * y_2") "b " DISPLAY(" \\frac{a}{b} &lt; c\\\\ ") " d</p>", 0},
+        // The next dollar decides; no blank inside, no digit after.
+        {"$5 and $10 is $x$, $a$5, $ a$ $a $", "<p>$5 and $10 is " MATH("x") ", $a$5, $ a$ $a $</p>", 0},
+        {"$HOME/$PATH $$x$$5", "<p>" MATH("HOME/") "PATH " DISPLAY("x") "5</p>", 0},
+        {"$$x$ y", "<p>$$x$ y</p>", 0}, {"$$$$ $$ $$", "<p>$$$$ $$ $$</p>", 0},
+        {"$a$$b$ $$a$$$b$ $$$x$$$", "<p>" MATH("a") MATH("b") " " DISPLAY("a") MATH("b") " " DISPLAY("$x") "$</p>", 0},
+        {"[`$x`a$x$$]$](u)", "<p><a href=\"u\"><code>$x</code>a" MATH("x") MATH("]") "</a></p>", 0},
+        {"[[x$a]]b$x$$y$", "<p>" WIKI("x%24a", "x$a") "b" MATH("x") MATH("y") "</p>", 0},
+        {"[x](url$test)$x$$$y$$", "<p><a href=\"url$test\">x</a>" MATH("x") DISPLAY("y") "</p>", 0},
+        // Escapes
+        {"\\$a$ $a\\$b$ \\$$x$ $a\\\\$", "<p>$a$ " MATH("a\\$b") " $" MATH("x") " " MATH("a\\\\") "</p>", 0},
+        {"[a](/u\\$b)", "<p><a href=\"/u$b\">a</a></p>", 0},
+        // Over emphasis and links; leftmost against code, tags and wikilinks
+        {"*a $b* c$", "<p>*a " MATH("b* c") "</p>", 0},
+        {"$a `b$ c` `d $e` f$", "<p>" MATH("a `b") " c<code> </code>d " MATH("e` f") "</p>", 0},
+        {"$<b$ *q* c>", "<p>" MATH("&lt;b") " <em>q</em> c&gt;</p>", 0},
+        {"[a $]$](/u) [b $[c](/v)$](/u) [d](/u$x) [e](/u$y)", "<p><a href=\"/u\">a " MATH("]") "</a> <a href=\"/u\">b " MATH("[c](/v)")
+         "</a> <a href=\"/u$x\">d</a> <a href=\"/u$y\">e</a></p>", 0},
+        {"$a [[b$ c]] [[d $e]] f$", "<p>" MATH("a [[b") " c]] " WIKI("d%20%24e", "d $e") " f$</p>", 0},
+        {"![a $b$](/u)", "<p><img src=\"/u\" alt=\"a $b$\" /></p>", "<p><img src=\"/u\" alt=\"a b\" /></p>"},
+        // Across lines and container prefixes, never a blank line
+        {"$\na % b\nc$ $$\nd\n$$", "<p>" MATH("\na % b\nc") " " DISPLAY("\nd\n") "</p>", 0},
+        {"> $a\n> b$ $c", "<blockquote>\n  <p>" MATH("a\nb") " $c</p>\n</blockquote>", 0},
+        {"x $$a\n\nb$$", "<p>x $$a</p>\n\n<p>b$$</p>", 0},
+        // Table syntax stays in the source.
+        {"$a\\|b$ | $c|d$\n-|-|-", "<table>\n<thead>\n<tr>\n<th>" MATH("a\\|b") "</th>\n<th>$c</th>\n<th>d$</th>\n</tr>\n</thead>\n</table>", 0},
+    };
+    char out[2048];
+    for (isize k = 0; k < countof(cases); k += 1) {
+        String in = str_from_cstr(cases[k].in);
+        for (MmParseMode d = MM_PARSE_MARKDOWN; d <= MM_PARSE_COMMONMARK; d++) {
+            MmDoc *doc = mm_parse(in, g_da_parse, sizeof g_da_parse, d | MM_PARSE_MATH | MM_PARSE_WIKILINK);
+            if (check_arena_invariants(doc, in.len)) return 1;
+            isize n = mm_render_html(doc, out, sizeof out, MM_HTML_FRAGMENT);
+            ASSERT(n >= 0);
+            String want = str_from_cstr(d && cases[k].cm ? cases[k].cm : cases[k].want);
+            if (!str_eq((String){(u8 *)out, n}, want)) {
+                eprint(S("math: want ")); eprint(want);
+                eprint(S("\n      got  ")); eprint((String){(u8 *)out, n}); eprint(S("\n"));
+                return 1;
+            }
+            doc = mm_parse(in, g_da_parse, sizeof g_da_parse, d);
+            for (isize i = 0; i < doc->node_count; i += 1) ASSERT(ND(doc, i).type != MM_NODE_MATH);
+        }
+    }
+    // Blocks: the next `$$` decides, and has to end its line in the same container.
+#define BLOCK(text) "<div class=\"math display\">" text "</div>"
+    static const struct { const char *in, *want; } blocks[] = {
+        {"$$\na < b\n- c\n\n===\n    d\n$$\ntext", BLOCK("a &lt; b\n- c\n\n===\n    d") "\n\n<p>text</p>"},
+        {"$$ a\nb $$ ", BLOCK(" a\nb ")}, {"$$ x $$", BLOCK(" x ")}, {"$$\n$$", BLOCK("")}, {"$$\n\\$$\n$\n$$", BLOCK("\\$$\n$")},
+        {"   $$\n   a\n     b\n    $$", BLOCK("a\n  b")}, {"    $$\n    a\n", "<pre><code>$$\na\n</code></pre>"},
+        // Into a paragraph, but not when `$$` is open there or `$$x$$` is on one line
+        {"text\n$$\n- a\n$$\ntext", "<p>text</p>\n\n" BLOCK("- a") "\n\n<p>text</p>"},
+        {"$a$$b$ `x` $5\n$$\na\n$$", "<p>" MATH("a") MATH("b") " <code>x</code> $5</p>\n\n" BLOCK("a")},
+        {"text\n$$x$$\ntext", "<p>text\n" DISPLAY("x") "\ntext</p>"},
+        {"text $$\na\n$$", "<p>text " DISPLAY("\na\n") "</p>"},
+        {"`$$`\n$$\na\n$$", "<p><code>$$</code></p>\n\n" BLOCK("a")},
+        {"[x](u$$v)\n$$\na\n$$", "<p><a href=\"u$$v\">x</a></p>\n\n" BLOCK("a")},
+        {"a <b title=\"$$\">x</b>\n$$\na\n$$", "<p>a <b title=\"$$\">x</b></p>\n\n" BLOCK("a")},
+        {"`$$` $$x\n$$\n$$\ny\n$$", "<p><code>$$</code> " DISPLAY("x\n") "</p>\n\n" BLOCK("y")},
+        {"$$a\\$$b$$", BLOCK("a\\$$b")}, {"$$a\\\\$$", BLOCK("a\\\\")},
+        // Prose after the closer, or none: a paragraph
+        {"> $$ a\n> ===", "<blockquote>\n  <h1>$$ a</h1>\n</blockquote>"},
+        {"$$a$$ and $$b$$", "<p>" DISPLAY("a") " and " DISPLAY("b") "</p>"},
+        {"$$\na\n$$ b\n\n$$\nc\n$$", "<p>" DISPLAY("\na\n") " b</p>\n\n" BLOCK("c")},
+        {"$$\na\n\nb", "<p>$$\na</p>\n\n<p>b</p>"}, {"\\$$\n\na\n$$", "<p>$$</p>\n\n<p>a\n$$</p>"},
+        // Containers
+        {"> $$\n> a\n>\n> b\n> $$", "<blockquote>\n  " BLOCK("a\n\nb") "\n</blockquote>"},
+        {"> $$\n> a\n\n$$", "<blockquote>\n  <p>$$\na</p>\n</blockquote>\n\n<p>$$</p>"},
+        {"> $$\na\n$$", "<blockquote>\n  <p>" DISPLAY("\na\n") "</p>\n</blockquote>"},
+        {"> text\n$$\na\n$$", "<blockquote>\n  <p>text</p>\n</blockquote>\n\n" BLOCK("a")},
+        {"-   $$\n    a\n\n      b\n    $$\n- c", "<ul>\n  <li>\n    " BLOCK("a\n\n  b") "\n  </li>\n  <li>c</li>\n</ul>"},
+        {"a|b\n-|-\n$$c|d\n$$", "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n</table>\n\n" BLOCK("c|d")},
+    };
+    static char lines[2048], cm[2048];
+    for (isize k = 0; k < countof(blocks); k += 1) {
+        String in = str_from_cstr(blocks[k].in);
+        MmDoc *doc = mm_parse(in, g_da_parse, sizeof g_da_parse, MM_PARSE_MATH);
+        if (check_arena_invariants(doc, in.len)) return 1;
+        isize n = mm_render_html(doc, out, sizeof out, MM_HTML_FRAGMENT);
+        if (n < 0 || !str_eq((String){(u8 *)out, n}, str_from_cstr(blocks[k].want))) {
+            eprint(S("math block: want ")); eprint(str_from_cstr(blocks[k].want));
+            eprint(S("\n            got  ")); eprint((String){(u8 *)out, n > 0 ? n : 0}); eprint(S("\n"));
+            return 1;
+        }
+        // Both dialects agree on the tree, and CRLF changes no content.
+        n = mm_ast_dump(doc, out, sizeof out);
+        isize crlf = 0;
+        for (isize i = 0; i < in.len; i += 1) {
+            if (in.data[i] == '\n') lines[crlf++] = '\r';
+            lines[crlf++] = (char)in.data[i];
+        }
+        doc = mm_parse((String){(u8 *)lines, crlf}, g_da_parse, sizeof g_da_parse, MM_PARSE_MATH | MM_PARSE_COMMONMARK);
+        if (check_arena_invariants(doc, crlf)) return 1;
+        isize m = mm_ast_dump(doc, cm, sizeof cm);
+        ASSERT(str_eq((String){(u8 *)out, n}, (String){(u8 *)cm, m}));
+    }
+    for (MmParseMode d = MM_PARSE_MARKDOWN; d <= MM_PARSE_COMMONMARK; d++) {
+        MmDoc *doc = mm_parse(S("[[a$$b]]\n$$\nx\n$$"), g_da_parse, sizeof g_da_parse,
+                              d | MM_PARSE_WIKILINK | MM_PARSE_MATH);
+        isize n = mm_render_html(doc, out, sizeof out, MM_HTML_FRAGMENT);
+        ASSERT(n > 0 && str_eq((String){(u8 *)out, n}, S("<p>" WIKI("a%24%24b", "a$$b") "</p>\n\n" BLOCK("x"))));
+    }
+    MmDoc *tab = mm_parse(S("  $$\n\tx\n  $$"), g_da_parse, sizeof g_da_parse, MM_PARSE_COMMONMARK | MM_PARSE_MATH);
+    isize tab_len = mm_render_fmt(tab, out, sizeof out);
+    ASSERT(tab_len > 0 && str_eq((String){(u8 *)out, tab_len}, S("$$\n  x\n$$\n")));
+    MmDoc *heading = mm_parse(S("$\nx\n$\n==="), g_da_parse, sizeof g_da_parse, MM_PARSE_COMMONMARK | MM_PARSE_MATH);
+    isize formatted = mm_render_fmt(heading, out, sizeof out);
+    ASSERT(formatted > 0 && str_eq((String){(u8 *)out, formatted}, S("# $x$\n")));
+    // A dollar is escaped only for the flag that needs it.
+    static const struct { MmParseMode mode; const char *want; } escapes[] = {{0, "a $ *b*\n"}, {MM_PARSE_MATH, "a \\$ *b*\n"}};
+    for (int k = 0; k < 2; k += 1) {
+        isize n = mm_render_fmt(mm_parse(S("a $ _b_"), g_da_parse, sizeof g_da_parse, escapes[k].mode), out, sizeof out);
+        ASSERT(n > 0 && str_eq((String){(u8 *)out, n}, str_from_cstr(escapes[k].want)));
+    }
+    return 0;
+}
+
+TEST(app_syntax_modes) {
+    static const char *cases[] = {
+        "[[Note|*alias*]] ![[image.png]] $x_1$ and $$y$$\n\n$$\na\n\n- b\n$$\n",
+        "| [[target\\|alias]] | $a\\|b$ |\n| --- | --- |\n| ![[x]] | `$x$` |\n",
+        "> $a\n> b$ and [[x]]\n\n- $$\n  x\n  $$\n",
+        "\\$5 and $10, `[[a]]` [[b|$c$]] $[[d]]$ and [[unclosed\n",
+        "```js\n[[x]] $y$\n```\n\n$$\nunclosed\n",
+    };
+    static char out[8192], again[8192], before[8192], after[8192];
+    for (MmParseMode mode = 0; mode < 16; ++mode) {
+        for (isize k = 0; k < countof(cases); ++k) {
+            String in = str_from_cstr(cases[k]);
+            MmDoc *doc = mm_parse(in, g_da_parse, sizeof g_da_parse, mode);
+            if (check_arena_invariants(doc, in.len)) return 1;
+            ASSERT(skip_check(doc, 0));
+            b32 seen[MM_NODE_TYPE_MAX + 1] = {0};
+            for (isize i = 0; i < doc->node_count; ++i) seen[ND(doc, i).type] = 1;
+            if (k == 0) {
+                ASSERT(seen[MM_NODE_WIKILINK] == !!(mode & MM_PARSE_WIKILINK));
+                ASSERT(seen[MM_NODE_MATH] == !!(mode & MM_PARSE_MATH));
+                ASSERT(seen[MM_NODE_MATH_BLOCK] == !!(mode & MM_PARSE_MATH));
+            }
+            if (k == 1) ASSERT(seen[MM_NODE_TABLE] == !(mode & MM_PARSE_NO_TABLE));
+            isize n = mm_render_fmt(doc, out, sizeof out);
+            isize a = mm_ast_dump(doc, before, sizeof before);
+            ASSERT(n > 0 && a > 0);
+            if (k == 4 && (mode & MM_PARSE_COMMONMARK)) {
+                String prefix = S("    [[x]] $y$\n");
+                ASSERT(n >= prefix.len && str_eq((String){(u8 *)out, prefix.len}, prefix));
+            }
+            // CommonMark conversion emits Markdown, retaining the extension flags.
+            doc = mm_parse((String){(u8 *)out, n}, g_da_parse, sizeof g_da_parse,
+                           mode & ~(MmParseMode)MM_PARSE_COMMONMARK);
+            if (check_arena_invariants(doc, n)) return 1;
+            if (!(mode & MM_PARSE_COMMONMARK)) {
+                isize b = mm_ast_dump(doc, after, sizeof after);
+                ASSERT(b > 0 && str_eq((String){(u8 *)before, a}, (String){(u8 *)after, b}));
+            }
+            isize m = mm_render_fmt(doc, again, sizeof again);
+            ASSERT(m == n && str_eq((String){(u8 *)out, n}, (String){(u8 *)again, m}));
+        }
+    }
+    return 0;
+}
+
+// Overlapping openers, code, tags and links in every mode, down to small arenas.
+TEST(app_syntax_random_documents) {
+    static const char *parts[] = {"[[", "]]", "[", "]", "![[", "|", "\\", "`", "*", "**", "_", "<b ", ">", "<!--", "-->", "{", "}",
+                                  "\n", "\n> ", " ", "a", "b", "](/u)", "][", "\n|-|-|\n", "&amp;", "<http://a", "!", "\n\n",
+                                  "$", "$", "$$", "$x$", "5", "# ", "\n$$\n", "\n$$", "\n- ", "\n  "};
+    static char html[1 << 14];
+    u32 seed = 0x5171u;
+    for (int sample = 0; sample < 60000; sample += 1) {
+        u8 text[256];
+        isize len = 0;
+        for (int i = 0, n = 2 + (int)((gen_next(&seed) >> 8) % 20); i < n; i += 1)
+            gen_put(text, &len, str_from_cstr(parts[(gen_next(&seed) >> 8) % (u32)countof(parts)]));
+        MmParseMode mode = (MmParseMode)(sample & 15);
+        MmDoc *doc = mm_parse((String){text, len}, g_da_parse, sizeof g_da_parse, mode);
+        if (check_arena_invariants(doc, len) || mm_render_html(doc, html, sizeof html, MM_HTML_FRAGMENT) < 0) {
+            eprint(S("app syntax: failed for [")); eprint((String){text, len}); eprint(S("]\n"));
+            return 1;
+        }
+        isize size = 512 + (isize)((gen_next(&seed) >> 8) % 8192);
+        doc = mm_parse((String){text, len}, g_da_parse, size, mode);
+        if (doc && check_arena_invariants(doc, len)) return 1;
+    }
+    return 0;
+}
+
+// Quadratic work would take minutes here.
+TEST(app_syntax_linear_time) {
+    static const char *parts[] = {"[[", "![[", "[[a", "[[ ", "[[a]", "[a [[b]] ", "[ `[[a]]` ", "[[a|", "[a][[b]]", "[[a|b]]", "[[<b ", "{[[a]] ",
+                                  "$", "$a", "$a ", "$$a", "$$ $", "\\$$", "$a\n", "[$a$ ", "$[[a]]", "`$a$", "$<b ", "{$a$", "$$$a$ ", "$a$5",
+                                  "$$\n", "$$ a\n", "a\n$$ b\n", "> $$\n", "> $$ a\n>\n", "- $$ a\n\n  ", "> a\n$$ b\n", "$5\n$$ a $\n", "> > $$ a\n",
+                                  "\\\n$$\n", "a|b\n-|-\n$$ a|b\n", "a `b` $$\nx\n$$\n"};
+    isize cap = 1 << 19, arena = 256 << 20;
+    u8 *text = os_alloc(cap + 64);
+    void *mem = os_alloc(arena);
+    ASSERT(text && mem);
+    for (isize k = 0; k < countof(parts); k += 1) {
+        for (int close = 0; close < 3; close += 1) {
+            String part = str_from_cstr(parts[k]);
+            isize len = 0;
+            while (len + part.len <= cap) { mem_copy(text + len, part.data, part.len); len += part.len; }
+            if (close == 1) { text[len++] = ']'; text[len++] = ']'; }
+            if (close == 2) for (isize i = len / 2; i < len; i += 1) text[i] = ']';
+            for (MmParseMode d = 0; d <= 1; d += 1)
+                ASSERT(mm_parse((String){text, len}, mem, arena, d | MM_PARSE_WIKILINK | MM_PARSE_MATH));
+        }
+    }
+    os_free(text, cap + 64); os_free(mem, arena);
     return 0;
 }
 
@@ -6960,6 +7271,11 @@ int run_all_tests(void) {
     failed += test_da_links();
     failed += test_da_custom_span();
     failed += test_da_rich_brace_prefixes();
+    failed += test_wikilinks();
+    failed += test_math();
+    failed += test_app_syntax_modes();
+    failed += test_app_syntax_random_documents();
+    failed += test_app_syntax_linear_time();
     failed += test_da_custom_block();
     failed += test_da_copy_path_seam_link();
     failed += test_da_code_span_seam_is_chunked();

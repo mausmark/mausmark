@@ -1,25 +1,171 @@
 # Roadmap: Mausmark in real projects
 
-Working direction, not release commitments.
+Keep Markdown practical across applications, hardware and platforms.
+Preserve the structure applications need, spend as little time and memory
+as possible finding it, and keep the parser usable when the host changes.
 
-## Direction
+-   **0.9: open the source.** Anyone can inspect, build, test and try
+    Mausmark. Interfaces and parsing behaviour can still change.
+-   **1.0: declare production readiness.** Application maintainers know
+    what they can rely on, what an upgrade can change and what it costs
+    to use the parser on their target machines.
 
-Try Mausmark in various real-world use cases. Take a large, established
-project, inventory its Markdown tools, and attempt to replace them with
-Mausmark. Discover the pain points and what we would need to build to
-make the replacement close to drop-in.
+## 0.9 — Open the source
 
-Architecture and compliance are broadly settled. They are the baseline
-for this work, rather than the next major workstreams. New integrations
-may expose specific defects or missing contracts; address those with
-concrete evidence rather than reopening the overall design.
+### Ship opt-in wikilinks and math (0.9.0)
 
-The main question is now: what breaks, takes too much glue, or becomes
-burdensome when a real project adopts Mausmark?
+-   [x] Record the published npm 0.8.0 revision `e48acbb` (public history:
+    `dd81c60`) as the fixed comparison point. Save the binaries, build environment, package
+    inventory, corpus hashes, correctness results and timings.
+-   [x] Check multiline and unclosed display math and inline math across
+    a soft break in Obsidian and iA Writer.
+    Record the decisions in the [syntax notes](#app-syntax-behind-parser-flags).
+-   [x] Bump the ABI to 10. Add wikilinks and embeds, then inline
+    and block math. Give each family
+    its own flag, off by default in both dialects.
+-   [x] Update the tree API, CLI, formatter, renderers, JS bindings,
+    generated constants, examples and benchmark adapters together.
+    Keep the Vim helper and native bridge on their existing defaults.
+    Document scope, escapes, precedence and migration in the developer
+    guide and release notes.
+-   [x] Exercise all 16 mode combinations on focused fixtures. Check tree
+    validity and scalar/SIMD agreement. Verify Markdown formatting
+    preserves meaning and is idempotent. Review CommonMark conversion
+    output and check that formatting it again as Markdown with the same
+    flags, including `NO_TABLE`, leaves it unchanged.
+-   [x] With the new flags off, match both dialects' 0.8.0 trees on all
+    8,115 baseline files. Alternate benchmark runs against the fixed
+    baseline, report the article result and paired wins, and check for
+    significant losses with a sign test. Investigate any significant
+    loss or median slowdown over 1% on any row before proceeding.
+    [Local results and sizes](benchmark/README.md#090-comparison-with-npm-080).
+-   [x] Raise the 0.9.0 WASM budgets from 32,000 to 34,000 bytes gzip
+    and from 28,000 to 30,000 bytes Brotli. Keep raw at 80,000 bytes.
+    The release build measured 76,278 raw, 33,851 gzip and 29,807 Brotli.
+-   [ ] Verify the new limits on CI and compare per-feature sizes with
+    the release toolchain. Further increases require explicit approval.
 
-## Current baseline
+### Investigate WASM size and math parsing (later 0.9.x)
 
--   The v0.6 package includes an AST-only WASM parser, JS/TS bindings, a
+-   [ ] Investigate the 2,418-byte gzip and 2,082-byte Brotli increase
+    since 0.8.0. Measure how much comes from duplicated parser logic
+    and compiler inlining. Test whether the previous limits can be
+    restored without slowing parsing or changing syntax. Report size
+    and paired timings with extensions both off and on.
+
+-   [ ] Prototype simpler math parsing.
+    Reuse code-span handling for `$…$` and `$$…$$`, preserving math
+    escapes, currency rules and line breaks. Reuse fenced-block handling
+    for `MATH_BLOCK` only when each `$$` delimiter occupies its own line
+    within the container. Treat `$$x$$` as a display span. Decide how
+    a standalone `$$` interacts with an open span and test whether this
+    removes the speculative inline parse in `math_open()`. Compare
+    changed trees, formatter round trips, throughput and compressed
+    sizes with the current implementation before adopting the rule.
+
+### Make the repository public during 0.9
+
+-   [ ] Verify licence and redistribution terms for the implementation,
+    generated data, test excerpts, Bible and Moby-Dick fixtures. Replace
+    or remove material we cannot redistribute.
+-   [ ] Fuzz parsing, HTML, formatting and tree dumps across modes with
+    libFuzzer, ASan and UBSan. Allocate two CPU-hours per target. Require
+    a final hour per target without a new crash, sanitizer finding or
+    timeout; restart that hour after a fix. Minimize failures and replay
+    them in the regular test suite.
+-   [ ] Update README, PROJECT and DEVELOPING for public access. Add
+    contribution and security policies and issue and pull request
+    templates. Welcome issues; defer outside pull requests until 1.0.
+    Review open tasks, third-party references and ignored local files.
+-   [ ] Keep a private backup. Audit all refs, history and author data
+    for private material, secrets and redistribution rights. Rotate any
+    exposed credentials. Prepare a clean clone with selected tags,
+    remove obsolete binaries and restricted fixtures from history,
+    rescan by blob ID and record old-to-new release revisions. Check
+    historical builds and update revision links.
+-   [ ] Stage the cleaned history in a new private repository. Configure
+    permissions and branch and tag rules. Verify setup from an empty
+    cache, generated data, native and WASM builds, the full test suite,
+    benchmark adapters and CI from a fresh clone.
+-   [ ] Make the repository public, enable private vulnerability reporting
+    and verify the reporting instructions. Update website links. Publish
+    0.9.1 with npm repository and issue links, a tested tag workflow,
+    trusted publishing and provenance.
+
+### After the repository is public: highlight and strikethrough (0.9.2)
+
+-   [ ] Check single versus double tildes in Obsidian and iA Writer and
+    record the decision in the [syntax notes](#app-syntax-behind-parser-flags).
+-   [ ] Add `==highlight==`, then `~~strikethrough~~`, each behind its own
+    flag, off by default in both dialects. Bump the ABI for the new node
+    kinds and update all consumers and documentation together.
+-   [ ] Expand the 0.9.0 correctness checks to all 64 mode combinations.
+    Repeat the flags-off performance and WASM size checks after each feature.
+
+## 1.0 — Declare production readiness
+
+Use the public 0.9.x releases to gather evidence and make the decisions
+below. Record what maintainers actually had to change, measure or work
+around before promising compatibility.
+
+### Preserve document structure
+
+-   [ ] Specify the stable JS/TypeScript API and tree semantics: node
+    kinds, traversal, source ranges and units, text joins, flags,
+    unresolved references and snapshot lifetime. Test existing consumers
+    against upgrades and publish migration and deprecation rules.
+-   [ ] Document dialect defaults, optional syntax and known differences.
+    Decide how to handle CommonMark examples 523, 569 and 571 given
+    separate reference resolution. Resolve or document the
+    [indented-line case](#parser-review-links-and-reference-definitions).
+    Keep regression fixtures for each decision.
+-   [ ] For each requested convention, first try implementing it from the
+    existing tree. Document a working example through an upgrade. Add
+    parser syntax only where the tree loses a necessary distinction or
+    existing parsing breaks the construct.
+
+### Establish time and memory costs
+
+-   [ ] Provide one command to reproduce the README measurements. Report
+    compiler, runtime, hardware, corpus and units. Measure the public
+    string-to-document API separately from the warmed parser core,
+    including encoding, copies and snapshot allocation.
+-   [ ] Measure peak and retained memory, arena reuse and allocation
+    behaviour. Separate parser, adapter and view costs. Test small files,
+    long documents, a single large block and malformed inputs on desktop
+    and lower-powered hardware. Document limits and failure behaviour.
+-   [ ] In an editor, measure synchronous opening, time to usable syntax
+    after a jump to the end, full-tree availability and edit latency
+    separately. Publish the tradeoffs and set regression thresholds for
+    supported workloads from the results.
+
+### Keep integrations working across releases and hosts
+
+-   [ ] Test a real integration through a 0.9.x upgrade. Collect external
+    reports of integration cost, missing structure and resource limits.
+    Use the [migration checklist](#1-use-migrations-to-drive-development)
+    to record output differences, adapter code and end-to-end costs.
+-   [ ] Decide whether 1.0 guarantees a stable public C API or keeps
+    native consumers tied to a revision. Specify the WASM ABI policy
+    separately. Document supported hosts, toolchains, memory ownership,
+    version checks and what requires a rebuild.
+-   [ ] Demonstrate the same document and mode through native and WASM
+    consumers. Compare tree structure, ranges and text. Test the
+    published package and documented build paths on supported platforms.
+-   [ ] Review open correctness and security reports, rerun fuzzing and
+    regression suites, and publish supported use cases, known limits,
+    upgrade instructions and the policy for outside contributions.
+
+## Supporting notes and research
+
+The checklists above define the milestones. The projects, benchmarks and
+experiments below are candidates for gathering evidence. A particular
+migration, wider table syntax, a linter or a new distribution format
+needs a demonstrated use case before it enters the release plan.
+
+### Current baseline
+
+-   The v0.8.0 package includes an AST-only WASM parser, JS/TS bindings, a
     reference-label helper, and a DOM renderer example. Native HTML
     conversion and formatting exist through `build.sh cli`.
 -   Preserve the freestanding core, explicit memory ownership, unity
@@ -44,7 +190,7 @@ burdensome when a real project adopts Mausmark?
 These are recorded project facts and results, not a fresh validation
 run.
 
-## 1. Use migrations to drive development
+### 1. Use migrations to drive development
 
 Choose one established project for the next attempt; the target is still
 open. Start with its actual repository and build, rather than a
@@ -74,7 +220,7 @@ applications.
     remaining parser opportunity from the preview, workspace-filtering,
     and Orphans-panel fixes already reported upstream.
 
-### Inventory the existing pipeline
+#### Inventory the existing pipeline
 
 -   Identify every Markdown-related tool and its role: parsing,
     rendering, formatting, linting, transformations, and build
@@ -85,7 +231,7 @@ applications.
 -   Establish reproducible baseline output, checks, timings, and
     fixtures.
 
-### Attempt replacement end to end
+#### Attempt replacement end to end
 
 -   Replace the tools incrementally, aiming to cover the whole Markdown
     pipeline. Record what works directly, needs an adapter, needs custom
@@ -99,7 +245,7 @@ applications.
 -   Distinguish project-specific glue from functionality that belongs in
     Mausmark. Validate broader needs through further integrations.
 
-### Verify the result
+#### Verify the result
 
 Compare rendered output and extracted data, formatter changes,
 diagnostics, integration effort, and performance at the project's actual
@@ -112,7 +258,7 @@ account of its blockers, with measured results and a prioritized list of
 what would make adoption closer to drop-in. A useful negative result is
 also an outcome.
 
-## 2. Extend tables when use cases justify it
+### 2. Extend tables when use cases justify it
 
 The initial pipe-table subset supports a header and matching GFM-style
 divider, alignment, inline content, escaped pipes, and Markdown round
@@ -132,7 +278,7 @@ dialects, as Comrak does (2026-12-24). One difference is kept: after a
 delimiter row that does not match, Comrak stops looking for tables in
 that paragraph; Mausmark checks each later row.
 
-## 3. Explore formatting and linting through real workflows
+### 3. Explore formatting and linting through real workflows
 
 Use the freeCodeCamp findings and subsequent migrations to establish
 which capabilities are worth providing.
@@ -162,7 +308,7 @@ interface and scope.
 bounded implementation scope, or the candidate is deferred with a
 reason.
 
-## 4. Package and explain what the experiments establish
+### 4. Package and explain what the experiments establish
 
 -   [ ] **Inkdrop parser benchmark contribution.** Explore inclusion in
     [markdown-parser-benchmark](https://github.com/inkdropapp/markdown-parser-benchmark).
@@ -243,14 +389,6 @@ reason.
         cross-origin isolation headers. The newest WASM package is
         0.11.7; whether it works with 0.12.0 is unknown.
 
--   Publish usable capabilities with entry-point documentation,
-    examples, support scope, and release notes. Make source publication
-    a bounded task with explicit remaining blockers.
-
--   Keep fresh-checkout builds and correctness gates reproducible.
-    Extend platform coverage when choosing supported integration
-    targets.
-
 -   Document subsequent migrations in the same spirit, including failed
     approaches and the amount of custom glue required.
 
@@ -258,7 +396,7 @@ reason.
     evidence. A CLI or application should follow a demonstrated
     workflow.
 
-## Next steps
+### Suggested migration sequence
 
 1.  Review the freeCodeCamp findings for concrete formatter and linter
     opportunities and unresolved integration pain points.
@@ -269,7 +407,7 @@ reason.
 4.  Attempt the migration and prioritize implementation from its
     findings.
 
-## Default dialect versus Gruber's MarkdownTest 1.0
+### Default dialect versus Gruber's MarkdownTest 1.0
 
 Gruber's official test suite, `MarkdownTest_1.0.zip` (19 input/expected
 pairs plus `MarkdownTest.pl`), last run 2026-12-24 against `./mausmark` in
@@ -301,7 +439,7 @@ unordered lists, Strong and em together, Tabs, Tidyness. The remaining
 three are listed below. Every behaviour in them was rechecked with
 minimal probes against Markdown.pl.
 
-### Deliberate differences
+#### Deliberate differences
 
 -   **HTML blocks close like a fence** (decided 2026-12-24). HTML blocks
     are a legacy affordance, so the parser does not look inside them. A
@@ -319,20 +457,20 @@ minimal probes against Markdown.pl.
     text unless every renderer had a fallback. About 68,000 local
     Markdown files contain no such split.
 
-### Not a defect
+#### Not a defect
 
 -   *Amps and angle encoding* and *Backslash escapes*: `6 > 5.` renders
     as `6 &gt; 5.`, where the expected files have a bare `>`. Equivalent
     HTML; mausmark always encodes `>` in text.
 
-## Parser review: links and reference definitions
+### Parser review: links and reference definitions
 
 -   [ ] **CommonMark: indented line after a definition.** `[x]: /u`
     followed by a line indented with a tab or four spaces gives a code
     block. cmark gives a paragraph: the line continues the paragraph the
     definition was read from.
 
-## Open dialect decisions
+### Open dialect decisions
 
 -   [x] **Default-dialect paragraph interruption versus
     Markdown.pl 1.0.2b7** (decided 2026-12-24). Headings, rules and
@@ -347,7 +485,7 @@ minimal probes against Markdown.pl.
     | `- a` / `  ***`                                     | list ends, rule after it                                      | rule inside the item                                             |
     | `- a` / `  # h`                                     | item text                                                     | heading inside the item                                          |
 
-## Web demo renderer
+### Web demo renderer
 
 `web/renderer.js` is the demo's own renderer, not the shipped API. Bring
 it to parity when the demo work starts (found in the 2026-11 review):
@@ -365,10 +503,10 @@ it to parity when the demo work starts (found in the 2026-11 review):
 -   [ ] Payload/aux decoding is hand-copied from `parser.h`; generate it
     with the codegen like `js/core.ts` will be.
 
-## Future research
+### App syntax behind parser flags
 
--   [ ] **App syntax behind parser flags: wikilinks, math, highlight.**
-    Design settled 2026-12-23, nothing built. Goal: adoption in existing
+-   **Wikilinks, math, highlight and strikethrough.**
+    Design notes from 2026-12-23. Goal: adoption in existing
     environments (Obsidian, iA Writer, math-heavy sites). A renderer
     should use the node it gets, never guess where to rescan or reparse.
 
@@ -385,6 +523,7 @@ it to parity when the demo work starts (found in the 2026-11 review):
     | `[[wiki]]`, `![[embed]]`              | parser flag | raw interior slice, target field, parsed display text as children; `level` marks embed |
     | `$math$`, `$$math$$`                  | parser flag | exact raw interior, no parsing inside; `level` marks inline or display                 |
     | `==mark==`                            | parser flag | container with parsed children                                                         |
+    | `~~strike~~`                          | parser flag | container with parsed children; single tilde behaviour pending the probe              |
     | `//` lines, `[!note]` callouts        | renderer    | none; check the first bytes or the link label                                          |
     | `%%comment%%`                         | deferred    | Obsidian only; its block form spans blank lines and needs block parsing                |
 
@@ -392,7 +531,8 @@ it to parity when the demo work starts (found in the 2026-11 review):
     `mm_parse` and `mm_parse_dom` keep their signatures. No caller-supplied
     delimiters. New node kinds need an ABI bump and support in the HTML
     renderer, formatter, AST dump, JS, bridge and benchmark adapters.
-    `fmt-check` must reparse with the same flags.
+    `fmt-check` reparses formatted output as Markdown with the other
+    flags preserved.
 
     **Shared rules.** A backslash escapes the opener; `\$` and `\=` must
     work in the default dialect too when their flag is on. Wikilinks and
@@ -406,7 +546,7 @@ it to parity when the demo work starts (found in the 2026-11 review):
         (`[[link]]s`) stay in the following text. With the flag on,
         `array[[0]]` becomes a wikilink and `[[foo]]` stops being a
         bracketed reference link.
-    *   **Math.** Pandoc's rule: no whitespace just inside either `$`, no
+    *   **Math.** No space or tab just inside either single `$`, no
         digit right after the closer. `x$a$` and `$n$th` are math;
         `$5 and $10` is text; `$HOME/$PATH` becomes math, as in Obsidian.
         `\$` does not close. Keep `\|` intact in table cells: both apps
@@ -434,7 +574,7 @@ it to parity when the demo work starts (found in the 2026-11 review):
     | `*one [[two* three]]`        | emphasis  | emphasis  | wikilink, as all 3 parsers   |
     | `*one $a* b$`                | emphasis  | emphasis  | math, so `*for $a*b$ we*` works |
 
-    The current tree loses math when markup pairs across formulas:
+    With the flags off, markup can pair across formulas:
     `$A^*$ and $B^*$` becomes emphasis. freeCodeCamp has none of these in
     4,329 CommonMark matches, but its authors may have avoided math that
     breaks. In the default dialect `[[a]] [[b]]` fuses into one reference
@@ -446,23 +586,20 @@ it to parity when the demo work starts (found in the 2026-11 review):
     not, and need a second set of SIMD tables chosen by flag. Bound the
     search for unclosed openers so it stays linear.
 
-    **Order:** wikilinks (proves the flag, node kind and ABI bump), then
-    math, then highlight. When starting, reword the "only symbols
-    Markdown defines as special" rule in [DEVELOPING.md](DEVELOPING.md):
-    it governs the dialects, and named compatibility flags may go beyond
-    it.
+    **Releases:** wikilinks and math in 0.9.0. Highlight and strikethrough
+    follow the public launch in 0.9.2. See [opt-in syntax](DEVELOPING.md#opt-in-syntax).
 
-    **Still open:**
+    **Empty wikilinks:** `[[|x]]` stays text. `[[Note|]]` keeps its
+    target and has no display children; consumers can use the target.
 
-    *   Math across a soft break: all three parsers allow it; the probe
-        case was invalid (its `+` line started a list), so the apps are
-        untested.
-    *   Multi-line `$$` blocks: a line starting with `- ` becomes a list
-        today. Decide between inline display math only and a block
-        construct; probe the apps first, including a blank line inside.
-    *   Empty target or alias (`[[|x]]`, `[[Note|]]`): the apps differ.
-    *   `~~strike~~`: probably the same mechanism as highlight; not
-        probed.
+    **Follow-up, December 25:** Obsidian 1.15.1 and iA Writer 8.3.1
+    both recognise `$` across soft breaks, even immediately inside a
+    delimiter. Both recognise multiline `$$` formulas. Mausmark follows
+    Obsidian in preserving blank lines and list markers inside closed
+    blocks, and iA Writer in treating an unclosed block opener as text.
+    This keeps an unfinished formula from consuming the rest of the
+    document. Both apps support `~~strike~~`; only iA Writer treated
+    `H~2~O` as subscript.
 
     **Other renderer work for these apps**, using the existing tree:
 
@@ -480,6 +617,8 @@ it to parity when the demo work starts (found in the 2026-11 review):
     *   Not yet examined: tags, trailing `^id`, `+++`, and file paths in
         standalone paragraphs.
 
+### Performance research
+
 -   [ ] **Inline code-span performance in Markdown and CommonMark.**
     Profile recognition and shared resolution/node emission separately.
     Check output preservation and measure gains in both dialects,
@@ -495,7 +634,7 @@ it to parity when the demo work starts (found in the 2026-11 review):
     half (2026-12-16 profile, `sample` with `atos -i`). Mausmark
     spent 15% less time parsing tldr than Ferromark but 9% more time
     converting it (4.24 vs 4.96 ms and 2.50 vs 2.29 ms per batch in
-    the December 17 run at `7d5ae52`). Conversion is the per-node walk and
+    the December 17 run at `fabc02e`). Conversion is the per-node walk and
     about 340,000 small record writes, with no waste found. Profile
     `resolve_segs` on small documents before changing it.
 
@@ -509,9 +648,9 @@ it to parity when the demo work starts (found in the 2026-11 review):
 
 -   [x] **Benchmark: remeasure the December 5 corpora.** Repeated all
     five extended workloads with seven parsers and nine rounds at
-    `7d5ae52`. [Stream and HTML results](benchmark/README.md#native-results-pro-git-bible-and-moby-dick).
+    `fabc02e`. [Stream and HTML results](benchmark/README.md#native-results-pro-git-bible-and-moby-dick).
 
-## Evidence and retained decisions
+### Evidence and retained decisions
 
 -   [Contributor guide](DEVELOPING.md): build instructions and design
     decisions.

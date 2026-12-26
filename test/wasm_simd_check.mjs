@@ -136,15 +136,23 @@ if (existsSync(specPath)) {
         inputs.push({ name: `spec #${example.example}`, bytes: enc.encode(example.markdown) });
     }
 }
-for (const dialect of [Dialect.MARKDOWN, Dialect.COMMONMARK]) {
+const extensions = [
+    '[[note|*alias*]] ![[image]] $x_1$ $$y$$\n\n$$\na\n\n- b\n$$',
+    '| [[target\\|alias]] | $a\\|b$ |\n| --- | --- |\n| ![[x]] | `$x$` |',
+    '> $a\n> b$ and [[x]]\n\n- $$\n  x\n  $$\n',
+    '\\$5 and $10, `[[a]]` [[b|$c$]] $[[d]]$ and [[unclosed\n',
+    ...[15, 16, 63, 64, 65535, 65536].map(n => 'a'.repeat(n) + '$x$ [[y]]\n$$\nz\n$$'),
+].map((source, i) => ({ name: `extensions ${i}`, bytes: enc.encode(source), poison: true }));
+for (let dialect = 0; dialect < 16; ++dialect) {
+    const cases = dialect <= Dialect.COMMONMARK ? inputs.concat(extensions) : extensions;
     let matched = 0;
-    for (const { name, bytes, poison } of inputs) {
+    for (const { name, bytes, poison } of cases) {
         const a = parse(scalar, bytes, dialect, poison), b = parse(simd, bytes, dialect, poison);
         const ok = sig(a) === sig(b);
         allOk &&= ok;
         if (ok) matched++;
         else console.error(`${name}: dialect=${dialect} MISMATCH`);
     }
-    console.log(`dialect=${dialect}: ${matched}/${inputs.length} scalar/SIMD ASTs match`);
+    console.log(`mode=${dialect}: ${matched}/${cases.length} scalar/SIMD ASTs match`);
 }
 process.exit(allOk ? 0 : 1);

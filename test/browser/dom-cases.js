@@ -1,4 +1,4 @@
-import {Dialect, NodeType} from '../../dist/abi.js';
+import {Dialect, NodeType, ParseMode} from '../../dist/abi.js';
 import {renderToDom} from '../../dom-example.js';
 
 // Shared with the Node smoke tests; browser runs exercise the native DOM.
@@ -42,6 +42,16 @@ export function domCases(test, assert, parser) {
   });
 
   for (const dialect of [Dialect.MARKDOWN, Dialect.COMMONMARK]) {
+    test(`DOM starter: wikilinks and math (dialect ${dialect})`, () => {
+      const source = '[[A B|*alias*]] ![[file|]] $x$ $$y$$\n\n$$\na < b\n$$';
+      const mode = dialect | ParseMode.WIKILINK | ParseMode.MATH;
+      assert.deepEqual(snapshot(render(source, mode)), ['main', {},
+        ['p', {}, ['a', {href: 'A%20B', class: 'wikilink'}, ['em', {}, 'alias']], ' ',
+          ['a', {href: 'file', class: 'wikilink embed'}, 'file'], ' ',
+          ['span', {class: 'math inline'}, 'x'], ' ', ['span', {class: 'math display'}, 'y']],
+        ['div', {class: 'math display'}, 'a < b']]);
+    });
+
     test(`DOM starter: Unicode and mixed formatting (dialect ${dialect})`, () => {
       assert.deepEqual(snapshot(render('# Grüße 世界 ©\n\nHello **world** and *friends* 😀.', dialect)),
         ['main', {}, ['h1', {}, 'Grüße 世界 ©'],

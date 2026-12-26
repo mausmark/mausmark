@@ -29,6 +29,11 @@ typedef enum {
     TOK_CURLY_CLOSE,
     TOK_BREAK,      // unescaped backslash at a line ending
     TOK_RAW_AMP,    // escaped '&' cannot start an entity
+    TOK_MATH_OPEN,  // retry math across lines
+    TOK_MATH_CONT,  // a dollar inside a run; only valid just after a formula
+    // These cover their whole construct; tokens inside are kept.
+    TOK_WIKI,       // `[[...]]` or `![[...]]`
+    TOK_MATH,       // `$...$` or `$$...$$`
     TOK__COUNT
 } TokenKind;
 
@@ -65,6 +70,8 @@ enum {
     IM_ANGLE = 8,
     IM_CURLY = 16,
     IM_ALL   = IM_EMPH | IM_CODE | IM_LINK | IM_ANGLE | IM_CURLY,
+    IM_WIKI  = 32,
+    IM_MATH  = 64,
 };
 
 static const u8 g_escapee_md[256] = {
@@ -140,16 +147,6 @@ static u32 cm_flank_before(String s, isize end) {
 
 static inline b32 is_word_char(u8 c) {
     return c != 0 && c < 0x80 && !char_is_space(c) && !is_ascii_punct(c);
-}
-
-// Keep the scalar set in sync with the SIMD nibble tables and scan_inline.
-static const u8 g_special[256] = {
-    ['!'] = 1, ['*'] = 1, ['<'] = 1, ['['] = 1,
-    ['\\'] = 1, [']'] = 1, ['_'] = 1, ['`'] = 1, ['{'] = 1, ['}'] = 1,
-};
-
-static inline b32 is_special(u8 c) {
-    return g_special[c];
 }
 
 static inline b32 cm_tag_char(u8 c) { return char_is_alnum(c) || c == '-'; }
@@ -1050,15 +1047,6 @@ static MM_PARSER_HOT isize block_line_end(const u64 *nl, isize pos, isize limit)
     return bits_next(nl, pos, limit);
 }
 
-static inline __attribute__((always_inline)) isize current_line_end(const u8 *d, const u64 *nl, isize pos, isize n) {
-#if defined(__wasm__)
-    if (d[pos] == '\n') return pos;
-#else
-    (void)d;
-#endif
-    return bits_next(nl, pos, n);
-}
-
 static isize scan_html_block(String input, const u64 *nl, isize start, String first, isize first_end, isize *pos_out,
                              int type, isize indent, CloseSeeks *seeks, int *open_at_eof) {
     const u8 *d = input.data;
@@ -1200,6 +1188,31 @@ static void probe_mark_skipped(Token *tk, isize first, isize last) {
         if (tk[k].kind == (u8)TOK_LINK_OPEN) tk[k].flags |= TOKF_PROBE_SKIPPED;
 }
 
+// Skip adjacent formulas as a unit when probing link and brace boundaries.
+static __attribute__((noinline)) isize cover_last(const Token *tk, isize n, isize i) {
+    int math = tk[i].kind == TOK_MATH;
+    for (;;) {
+        u32 end = tk[i].off + tk[i].len;
+        while (i + 1 < n && tk[i + 1].off < end) i += 1;
+        if (!math || i + 1 == n || tk[i + 1].off != end || tk[i + 1].kind != TOK_MATH_CONT) return i;
+        i += 1;
+    }
+}
+
+// The first wikilink from token `i` on that no code span, tag or math covers.
+static isize wiki_next(Token *tk, isize n, isize i) {
+    for (; i < n && tk[i].kind != (u8)TOK_WIKI; i += 1) {
+        if (tk[i].kind == (u8)TOK_CODE && !(tk[i].flags & TOKF_ESCAPED)) {
+            isize c = code_span_match(tk, n, i);
+            if (c < n) i = c;
+        } else if (tk[i].kind == (u8)TOK_AUTOLINK || tk[i].kind == (u8)TOK_HTML_INLINE ||
+                   tk[i].kind == (u8)TOK_MATH) {
+            i = cover_last(tk, n, i);
+        }
+    }
+    return i;
+}
+
 typedef struct {
     isize no_end, witness, witness_end;
 } LinkProbe;
@@ -1249,6 +1262,10 @@ static __attribute__((noinline)) int has_inner_link(const u8 *D, Token *tk, isiz
             cache->witness = j;
             cache->witness_end = until;
             return 1;
+        } else if (tk[j].kind >= (u8)TOK_WIKI) {
+            isize first = j + 1;
+            j = cover_last(tk, n, j);
+            probe_mark_skipped(tk, first, j + 1);
         }
     }
     cache->no_end = outer_close;
@@ -1261,7 +1278,8 @@ static int inline_zero_copy_ok(const u8 *d, isize dlen, Token *tk, isize n, cons
     TitleSeeks titles = {0};
     for (isize i = 0; i < n;) {
         Token t = tk[i];
-        if (t.kind == (u8)TOK_ANGLE_OPEN) return 0;
+        if (t.kind == (u8)TOK_ANGLE_OPEN || t.kind == (u8)TOK_MATH_OPEN) return 0;
+        if (t.kind >= (u8)TOK_WIKI) { i = cover_last(tk, n, i) + 1; continue; }
         if (t.kind == (u8)TOK_AUTOLINK || t.kind == (u8)TOK_HTML_INLINE) {
             isize endo = (isize)t.off + t.len;
             i += 1;
@@ -1297,7 +1315,7 @@ static int inline_zero_copy_ok(const u8 *d, isize dlen, Token *tk, isize n, cons
                         break;
                     }
                     depth -= 1;
-                }
+                } else if (tk[j].kind >= (u8)TOK_WIKI) j = cover_last(tk, n, j);
             }
             if (close < 0) return 0;
             isize after = (isize)(tk[close].off + tk[close].len);
@@ -1624,7 +1642,7 @@ static void emit_text_lines(Parser *p, const u8 *D, isize ro, isize re) {
         if (first >= re) { BSTAT(text_no_cut, 1); emit_slice(p, ro, re, MM_JOIN_NONE); return; }
         {
             Emit *e = p->e;
-            isize cuts = bits_count(p->nl, ro, re);
+            isize cuts = 1 + bits_count(p->nl, first + 1, re);
             BSTAT(text_one_cut, cuts == 1);
             BSTAT(text_many_cuts, cuts > 1);
             BSTAT(text_cuts, cuts);
@@ -1777,6 +1795,8 @@ static isize bracket_close(Parser *p, const u8 *D, Token *tk, isize n,
                 tainted = top;
                 if (!plain) while (j + 1 < n && (isize)tk[j + 1].off < e) j += 1;
             }
+        } else if (t.kind >= (u8)TOK_WIKI) {
+            j = cover_last(tk, n, j);
         } else if (t.kind == (u8)TOK_CURLY_OPEN || t.kind == (u8)TOK_CURLY_CLOSE) {
             if (!plain && p->brace_fuel && *p->brace_fuel <= 0) continue;
             if (!plain && t.kind == (u8)TOK_CURLY_OPEN && !curly_close_ahead(p, tk, j)) continue;
@@ -1884,6 +1904,8 @@ static isize brace_close_match(Parser *p, const u8 *D, Token *tk, isize n,
             isize e = (isize)t.off + (isize)t.len;
             if (e > end) return n;
             while (j + 1 < n && (isize)tk[j + 1].off < e) j += 1;
+        } else if (t.kind >= (u8)TOK_WIKI) {
+            j = cover_last(tk, n, j);
         } else if ((mask & IM_LINK) && budget > 0 &&
                    (t.kind == (u8)TOK_BANG || (t.kind == (u8)TOK_LINK_OPEN && !p->no_inner_link))) {
             isize c = bracket_close(p, D, tk, n, j, end, mask, budget - depth, 1);
@@ -1948,6 +1970,11 @@ static void flatten_alt_range(Emit *e, isize r, isize end, isize *write) {
     while (r < end) {
         MmNode nd = nodes[r];
         switch (nd.type) {
+        case MM_NODE_WIKILINK:
+            // Without display children, the target stands in for them.
+            if (nodes[r + 1].skip == nd.skip) nodes[r + 1].type = (u8)MM_NODE_LITERAL_TEXT;
+            r += 1;
+            break;
         case MM_NODE_LINK:
         case MM_NODE_IMAGE:
             if (mm_ref_needs_lookup(nd.level)) {
@@ -1978,6 +2005,7 @@ static void flatten_alt_range(Emit *e, isize r, isize end, isize *write) {
             w += 1;
             r += 1;
             break;
+        case MM_NODE_MATH:
         case MM_NODE_CODE_SPAN:
             literal_end = nd.skip;
             r += 1;
@@ -2027,6 +2055,7 @@ static int resolve_link_label(Parser *p, MmNode *link, InlineTokens parent,
             bang = find_any4(parent.D, bang + 1, end, '!', '!', '!', '!');
         }
         if (!has_image) mask &= ~(u32)IM_LINK;
+        mask &= ~(u32)IM_WIKI;
     }
     Arena *scratch = p->scratch;
     u8 *mark = scratch->ptr;
@@ -2039,6 +2068,23 @@ static int resolve_link_label(Parser *p, MmNode *link, InlineTokens parent,
     resolve_tokens(&child, link, label, mask);
     scratch->ptr = mark;
     return !scratch->oom && !p->arena->oom;
+}
+
+static void resolve_wiki(Parser *p, InlineTokens g, Token t, u32 mask) {
+    int embed = g.D[t.off] == '!';
+    isize start = (isize)t.off + 2 + embed, end = (isize)t.off + t.len - 2;
+    MmNode *node = node_create(p->e, MM_NODE_WIKILINK);
+    if (!node) return;
+    node->level = (u8)embed;
+    String inner = p_doc(p, (String){(u8 *)g.D + start, end - start});
+    node_set_text(p->e, node, inner);
+    isize pipe = find_any4(g.D, start, end, '|', '|', '|', '|');
+    // Every pipe a cell still holds is escaped, and the backslash is table syntax.
+    inner.len = pipe - start - (p->dl->table_cell && pipe < end);
+    emit_link_field(p->e, MM_NODE_URL, inner, 0);
+    if (pipe == end) emit_one(p->e, inner, MM_NODE_LITERAL_TEXT, MM_JOIN_NONE);
+    else if (pipe + 1 < end) resolve_link_label(p, node, g, pipe + 1, end, mask);
+    node_close(p->e, node);
 }
 
 #if defined(__aarch64__) && !defined(__wasm__)
@@ -2057,9 +2103,10 @@ static void resolve_tokens(Parser *p, MmNode *out, InlineTokens g, u32 mask) {
 #define EMPH_RUNS (p->dl->emph_runs_cm)
     isize closer[2] = {0, 0};
     LinkProbe inline_probe = {0}, ref_probe = {0};
+    isize wiki = 0;
 
     isize ts = g.start;
-    isize seam = 0;
+    isize seam = p->multiline ? 0 : n;
 #define EMIT_TO(X) do { isize _x = (X); if (_x > ts) { emit_text_run(p, D, ts, _x); ts = _x; } } while (0)
     // Tags containing backticks also have interior tokens. Skip them when the tag wins.
 #define SKIP_COVERED(ENDOFF) do { \
@@ -2202,6 +2249,19 @@ static void resolve_tokens(Parser *p, MmNode *out, InlineTokens g, u32 mask) {
             if (close_tok == n) {
                 i += 1;
                 break;
+            }
+            if (mask & IM_WIKI) {
+                // Links do not nest, so a wikilink in the text wins.
+                if (t.kind == (u8)TOK_LINK_OPEN) {
+                    if (wiki <= i) wiki = wiki_next(tk, n, i + 1);
+                    if (wiki < close_tok) { i += 1; break; }
+                }
+                // Nor may one that follows be read as this link's label.
+                if (close_tok + 1 < n && tk[close_tok + 1].kind == (u8)TOK_WIKI &&
+                    D[tk[close_tok].off + 1] != '(') {
+                    lend = tk[close_tok + 1].off;
+                    sub.len = lend - t.off;
+                }
             }
             if (t.kind == (u8)TOK_LINK_OPEN && close_tok > i + 2) {
                 if ((p->dl->link_cm && has_inner_link(D, tk, n, i, close_tok, p->dl, 0, &inline_probe)) ||
@@ -2395,6 +2455,25 @@ static void resolve_tokens(Parser *p, MmNode *out, InlineTokens g, u32 mask) {
             }
             break;
         }
+        case TOK_WIKI:
+            EMIT_TO(t.off);
+            resolve_wiki(p, g, t, mask);
+            SKIP_COVERED(t.off + t.len);
+            break;
+        case TOK_MATH_CONT:
+            if (ts != (isize)t.off) { i += 1; break; }
+            __attribute__((fallthrough));
+        case TOK_MATH: {
+            EMIT_TO(t.off);
+            int display = D[t.off + 1] == '$';
+            MmNode *math = node_create(p->e, MM_NODE_MATH);
+            if (!math) return;
+            math->level = (u8)display;
+            emit_text_lines(p, D, (isize)t.off + 1 + display, (isize)t.off + t.len - 1 - display);
+            node_close(p->e, math);
+            SKIP_COVERED(t.off + t.len);
+            break;
+        }
         case TOK_CURLY_OPEN: {
             isize j = 0;
             String inner = {0};
@@ -2557,10 +2636,9 @@ static int scan_quote(String s, int off) {
     return i - off;
 }
 
-static MM_WASM_NOINLINE int quote_count(const Container *stk, int k) {
-    int q = 0;
-    for (int i = 0; i < k; i += 1) q += stk[i].kind == C_QUOTE;
-    return q;
+static MM_WASM_NOINLINE int next_quote(const Container *stk, int at, int end) {
+    while (at < end && stk[at].kind != C_QUOTE) at += 1;
+    return at;
 }
 
 // Markdown.pl starts a list right after a paragraph line only inside another list.
@@ -2867,16 +2945,21 @@ static void list_resolve_blank(Emit *e, Container *stk, int depth, int matched, 
         stk[owner].node->aux |= MM_AUX_LOOSE;
 }
 
-#if defined(__aarch64__) || defined(__wasm_simd128__)
 // A byte is special when its two nibble lookups share a set bit.
-static const u8 g_lo_lut[16] = {
-    0x08, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x01, 0x14, 0x06, 0x14, 0x00, 0x04,
+// '$' (0x24) adds bit 0 to entry 4 of the low table.
+static const u8 g_lo_lut[2][16] = {
+    {0x08, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x14, 0x06, 0x14, 0, 0x04},
+    {0x08, 0x01, 0, 0, 1, 0, 0, 0, 0, 0, 0x01, 0x14, 0x06, 0x14, 0, 0x04},
 };
 static const u8 g_hi_lut[16] = {
     0x00, 0x00, 0x01, 0x02, 0x00, 0x04, 0x08, 0x10,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 };
+static inline b32 is_special(int math, u8 c) {
+    return (g_lo_lut[math][c & 15] & g_hi_lut[c >> 4]) != 0;
+}
+
+#if defined(__aarch64__) || defined(__wasm_simd128__)
 static const u8 g_eol_lut[16] = {['\n'] = 255, ['\r'] = 255};
 #endif
 
@@ -2894,7 +2977,7 @@ static b32 is_hr(const u8 *d, isize cs, isize le) {
     return cnt >= 3;
 }
 
-typedef struct { u64 *nl; u64 *stop; u64 *sp; u64 *wsnl; b32 has_cr; } NlStop;
+typedef struct { u64 *nl; u64 *stop; u64 *sp; u64 *wsnl; b32 has_cr; isize breaks; } NlStop;
 
 #define WS_SET ((1ULL << '\t') | (1ULL << '\n') | (1ULL << '\v') | (1ULL << '\f') \
                 | (1ULL << '\r') | (1ULL << ' '))
@@ -2902,31 +2985,27 @@ static inline b32 is_line_ws(u8 c) { return c < 64 && ((WS_SET >> c) & 1); }
 
 // stop marks newlines not followed by an ASCII letter. wsnl marks preceding whitespace,
 // which may need stripping even when it does not form a hard break.
-static inline u64 stop_bits(const u8 *d, isize j, isize n, u64 nlw, u64 *wsw, b32 *cr) {
+static inline u64 stop_bits(const u8 *d, isize j, isize n, u64 nlw, u64 *wsw, b32 *cr, isize *breaks) {
     u64 sw = 0, ww = 0, m = nlw;
     while (m) {
         isize b = __builtin_ctzll(m);
         m &= m - 1;
         isize i = j + b;
+        *breaks += 1;
         *cr |= d[i] == '\r';
         u8 c = (i + 1 < n) ? (u8)(d[i + 1] | 0x20) : 0;
-#if defined(__wasm__)
         // Accumulate both flags without branching on the surrounding text.
         sw |= (u64)!(c >= 'a' && c <= 'z') << b;
         ww |= (u64)(i >= 1 && is_line_ws(d[i - 1])) << b;
-#else
-        if (!(c >= 'a' && c <= 'z')) sw |= 1ULL << b;
-        if (i >= 1 && is_line_ws(d[i - 1])) ww |= 1ULL << b;
-#endif
     }
     *wsw = ww;
     return sw;
 }
 
 #if defined(__aarch64__)
-static inline __attribute__((always_inline)) void scan_word(const u8 *block, u64 *nl, u64 *sp) {
+static inline __attribute__((always_inline)) void scan_word(const u8 *block, int math, u64 *nl, u64 *sp) {
     uint8x16_t eol = vld1q_u8(g_eol_lut);
-    uint8x16_t lo_lut = vld1q_u8(g_lo_lut), hi_lut = vld1q_u8(g_hi_lut);
+    uint8x16_t lo_lut = vld1q_u8(g_lo_lut[math]), hi_lut = vld1q_u8(g_hi_lut);
     uint8x16_t nib = vdupq_n_u8(0x0F);
     uint8x16_t a0 = vld1q_u8(block), a1 = vld1q_u8(block + 16);
     uint8x16_t a2 = vld1q_u8(block + 32), a3 = vld1q_u8(block + 48);
@@ -2941,9 +3020,9 @@ static inline __attribute__((always_inline)) void scan_word(const u8 *block, u64
                  vtstq_u8(l2, h2), vtstq_u8(l3, h3));
 }
 #elif defined(__wasm_simd128__)
-static inline __attribute__((always_inline)) void scan_word(const u8 *block, u64 *nl, u64 *sp) {
+static inline __attribute__((always_inline)) void scan_word(const u8 *block, int math, u64 *nl, u64 *sp) {
     v128_t eol = wasm_v128_load(g_eol_lut);
-    v128_t lo_lut = wasm_v128_load(g_lo_lut), hi_lut = wasm_v128_load(g_hi_lut);
+    v128_t lo_lut = wasm_v128_load(g_lo_lut[math]), hi_lut = wasm_v128_load(g_hi_lut);
     v128_t nib = wasm_i8x16_splat(0x0F), zero = wasm_i8x16_splat(0);
     v128_t a0 = wasm_v128_load(block), a1 = wasm_v128_load(block + 16);
     v128_t a2 = wasm_v128_load(block + 32), a3 = wasm_v128_load(block + 48);
@@ -2962,19 +3041,19 @@ static inline __attribute__((always_inline)) void scan_word(const u8 *block, u64
 
 #if defined(__aarch64__) || defined(__wasm_simd128__)
 // End the load at EOF and discard the prefix belonging to the previous word.
-static inline __attribute__((always_inline)) void scan_tail(NlStop *r, const u8 *d, isize n, isize tail) {
+static inline __attribute__((always_inline)) void scan_tail(NlStop *r, const u8 *d, isize n, isize tail, int math) {
     u64 nlw, spw;
     int overlap = (int)(64 - (n - tail));
-    scan_word(d + n - 64, &nlw, &spw);
+    scan_word(d + n - 64, math, &nlw, &spw);
     nlw >>= overlap;
     r->nl[tail >> 6] = nlw;
     r->sp[tail >> 6] = spw >> overlap;
-    r->stop[tail >> 6] = stop_bits(d, tail, n, nlw, &r->wsnl[tail >> 6], &r->has_cr);
+    r->stop[tail >> 6] = stop_bits(d, tail, n, nlw, &r->wsnl[tail >> 6], &r->has_cr, &r->breaks);
 }
 #endif
 
 // A CR invalidates all bitmaps. The caller normalizes and rescans.
-static NlStop scan_nl_stop(String input, Arena *a) {
+static NlStop scan_nl_stop(String input, Arena *a, int math) {
     NlStop r = {0};
     isize n = input.len;
     isize words = (n + 63) >> 6;
@@ -3003,17 +3082,17 @@ static NlStop scan_nl_stop(String input, Arena *a) {
 #if defined(__wasm_simd128__)
     isize tail = n & ~(isize)63;
     if (tail && tail < n) {
-        scan_tail(&r, d, n, tail);
+        scan_tail(&r, d, n, tail, math);
         if (r.has_cr) return (NlStop){.has_cr = 1};
     }
 #endif
 #if defined(__aarch64__) || defined(__wasm_simd128__)
     for (; j + 64 <= n; j += 64) {
         u64 nlw, spw;
-        scan_word(d + j, &nlw, &spw);
+        scan_word(d + j, math, &nlw, &spw);
         r.nl[j >> 6] = nlw;
         r.sp[j >> 6] = spw;
-        r.stop[j >> 6] = stop_bits(d, j, n, nlw, &r.wsnl[j >> 6], &r.has_cr);
+        r.stop[j >> 6] = stop_bits(d, j, n, nlw, &r.wsnl[j >> 6], &r.has_cr, &r.breaks);
         if (r.has_cr) return (NlStop){.has_cr = 1};
     }
 #endif
@@ -3021,16 +3100,17 @@ static NlStop scan_nl_stop(String input, Arena *a) {
     if (tail) return r;
 #elif defined(__aarch64__)
     if (j && j < n) {
-        scan_tail(&r, d, n, j);
+        scan_tail(&r, d, n, j, math);
         if (r.has_cr) return (NlStop){.has_cr = 1};
     }
     if (j) return r;
 #endif
     for (; j < n; j += 1) {
         u8 ch = d[j];
-        if (is_special(ch)) r.sp[j >> 6] |= 1ULL << (j & 63);
+        if (is_special(math, ch)) r.sp[j >> 6] |= 1ULL << (j & 63);
         if (ch != '\n' && ch != '\r') continue;
         if (ch == '\r') return (NlStop){.has_cr = 1};
+        r.breaks += 1;
         r.nl[j >> 6] |= 1ULL << (j & 63);
         u8 c = (j + 1 < n) ? (u8)(d[j + 1] | 0x20) : 0;
         if (!(c >= 'a' && c <= 'z')) r.stop[j >> 6] |= 1ULL << (j & 63);
@@ -3039,40 +3119,18 @@ static NlStop scan_nl_stop(String input, Arena *a) {
     return r;
 }
 
-static void leaf_sp(const u8 *d, isize nn, u64 *sp) {
-    isize words = (nn + 63) >> 6;
-    if (words == 0) words = 1;
-    sp[words - 1] = 0;
+static void leaf_sp(const u8 *d, isize nn, u64 *sp, int math) {
     isize j = 0;
-#if defined(__aarch64__)
-    uint8x16_t lo_lut = vld1q_u8(g_lo_lut), hi_lut = vld1q_u8(g_hi_lut);
-    uint8x16_t nib = vdupq_n_u8(0x0F);
+#if defined(__aarch64__) || defined(__wasm_simd128__)
     for (; j + 64 <= nn; j += 64) {
-        uint8x16_t a0 = vld1q_u8(d + j), a1 = vld1q_u8(d + j + 16);
-        uint8x16_t a2 = vld1q_u8(d + j + 32), a3 = vld1q_u8(d + j + 48);
-        uint8x16_t l0 = vqtbl1q_u8(lo_lut, vandq_u8(a0, nib)), h0 = vqtbl1q_u8(hi_lut, vshrq_n_u8(a0, 4));
-        uint8x16_t l1 = vqtbl1q_u8(lo_lut, vandq_u8(a1, nib)), h1 = vqtbl1q_u8(hi_lut, vshrq_n_u8(a1, 4));
-        uint8x16_t l2 = vqtbl1q_u8(lo_lut, vandq_u8(a2, nib)), h2 = vqtbl1q_u8(hi_lut, vshrq_n_u8(a2, 4));
-        uint8x16_t l3 = vqtbl1q_u8(lo_lut, vandq_u8(a3, nib)), h3 = vqtbl1q_u8(hi_lut, vshrq_n_u8(a3, 4));
-        sp[j >> 6] = bits64(vtstq_u8(l0, h0), vtstq_u8(l1, h1), vtstq_u8(l2, h2), vtstq_u8(l3, h3));
-    }
-#elif defined(__wasm_simd128__)
-    v128_t lo_lut = wasm_v128_load(g_lo_lut), hi_lut = wasm_v128_load(g_hi_lut);
-    v128_t nib = wasm_i8x16_splat(0x0F), zero = wasm_i8x16_splat(0);
-    for (; j + 64 <= nn; j += 64) {
-        v128_t a0 = wasm_v128_load(d + j), a1 = wasm_v128_load(d + j + 16);
-        v128_t a2 = wasm_v128_load(d + j + 32), a3 = wasm_v128_load(d + j + 48);
-        v128_t l0 = wasm_i8x16_swizzle(lo_lut, wasm_v128_and(a0, nib)), h0 = wasm_i8x16_swizzle(hi_lut, wasm_u8x16_shr(a0, 4));
-        v128_t l1 = wasm_i8x16_swizzle(lo_lut, wasm_v128_and(a1, nib)), h1 = wasm_i8x16_swizzle(hi_lut, wasm_u8x16_shr(a1, 4));
-        v128_t l2 = wasm_i8x16_swizzle(lo_lut, wasm_v128_and(a2, nib)), h2 = wasm_i8x16_swizzle(hi_lut, wasm_u8x16_shr(a2, 4));
-        v128_t l3 = wasm_i8x16_swizzle(lo_lut, wasm_v128_and(a3, nib)), h3 = wasm_i8x16_swizzle(hi_lut, wasm_u8x16_shr(a3, 4));
-        sp[j >> 6] = wasm_bits64(
-            wasm_i8x16_ne(wasm_v128_and(l0, h0), zero), wasm_i8x16_ne(wasm_v128_and(l1, h1), zero),
-            wasm_i8x16_ne(wasm_v128_and(l2, h2), zero), wasm_i8x16_ne(wasm_v128_and(l3, h3), zero));
+        u64 unused;
+        scan_word(d + j, math, &unused, &sp[j >> 6]);
     }
 #endif
-    for (; j < nn; j += 1) sp[j >> 6] = (sp[j >> 6] & ~(1ULL << (j & 63)))
-                                        | ((u64)(is_special(d[j]) ? 1 : 0) << (j & 63));
+    for (; j < nn; j += 1) {
+        if (!(j & 63)) sp[j >> 6] = 0;
+        sp[j >> 6] |= (u64)is_special(math, d[j]) << (j & 63);
+    }
 }
 
 #if defined(__aarch64__)
@@ -3114,6 +3172,49 @@ static inline __attribute__((always_inline)) void inline_bits_skip(InlineBitmapC
 }
 #endif
 
+// End of the wikilink whose `[[` is at `p`, or 0. `*close` caches the first `]]`,
+// or the line end if none, so repeated openers do not search a line again.
+static __attribute__((noinline)) isize wiki_end(const u8 *d, isize p, isize hi, isize *close, int cell) {
+    isize s = p + 2, c = *close;
+    if (c < s) {
+        c = find_any4(d, s, hi, ']', '\n', ']', '\n');
+        while (c < hi && d[c] != '\n' && !(c + 1 < hi && d[c + 1] == ']'))
+            c = find_any4(d, c + 1, hi, ']', '\n', ']', '\n');
+        *close = c;
+    }
+    if (c >= hi || d[c] != ']') return 0;
+    while (s < c && (d[s] == ' ' || d[s] == '\t')) s += 1;
+    if (cell && d[s] == '\\' && d[s + 1] == '|') return 0;
+    return s < c && d[s] != '|' ? c + 2 : 0;
+}
+
+// TeX has many backslashes. Only count the ones directly before a candidate.
+static isize math_dollar(const u8 *d, isize from, isize hi, int display) {
+    for (isize c = from; (c = find_any4(d, c, hi, '$', '$', '$', '$')) < hi; c += 1) {
+        if (display && (c + 1 == hi || d[c + 1] != '$')) continue;
+        isize start = c;
+        while (start > from && d[start - 1] == '\\') start -= 1;
+        if (!((c - start) & 1)) return c;
+    }
+    return hi;
+}
+
+// End of the math opening at `p`, 0 if there is none, or -1 if a later line may
+// close it. `*close` caches the next `$$`, as in wiki_end.
+static __attribute__((noinline)) isize math_end(const u8 *d, isize p, isize hi, isize *close, int more) {
+    int display = p + 1 < hi && d[p + 1] == '$';
+    isize s = p + 1 + display, c = display ? *close : -1;
+    if (!display && s < hi && (d[s] == ' ' || d[s] == '\t')) return 0;
+    if (c < s) {
+        c = math_dollar(d, s, hi, display);
+        if (display) *close = c;
+    }
+    if (c >= hi) return more ? -1 : 0;
+    if (!display && (d[c - 1] == ' ' || d[c - 1] == '\t' || (c + 1 < hi && char_is_digit(d[c + 1])))) return 0;
+    while (s < c && char_is_space(d[s])) s += 1;
+    return s < c ? c + 1 + display : 0;
+}
+
 static isize scan_inline(String input, isize off, isize len, const u64 *sp,
                            Token *t, isize count, u32 mask,
                            const ParseRules *dl, int seg_has_next, int seg_bounded) {
@@ -3124,6 +3225,8 @@ static isize scan_inline(String input, isize off, isize len, const u64 *sp,
     int open_seen = 0;
     isize escaped_tick = -1;
     isize line_end = -1;
+    isize wiki_close = -1, math_close = -1;
+    isize cover_end = off; // of every wikilink and math so far, live or not
 #define NLR_PUSH(TK) do { t[count++] = (TK); } while (0)
 #if defined(__aarch64__)
     InlineBitmapCursor cursor = inline_bits_init(sp, off, hi);
@@ -3234,7 +3337,8 @@ static isize scan_inline(String input, isize off, isize len, const u64 *sp,
             if (alen > 0) {
                 NLR_PUSH(((Token){(u32)p, (u32)alen, akind, 0, {0}, 0}));
                 // A backtick inside a tag can close a code span opened before the tag.
-                if (!((mask & IM_CODE) &&
+                // One that starts inside a wikilink or math may end after it.
+                if (p >= cover_end && !((mask & IM_CODE) &&
                       find_any4(d, p + 1, p + alen, '`', '`', '`', '`') < p + alen)) {
 #if defined(__aarch64__)
                     inline_bits_skip(&cursor, p + alen);
@@ -3250,7 +3354,22 @@ static isize scan_inline(String input, isize off, isize len, const u64 *sp,
             }
             break;
         }
-        case '[': case ']': case '{': case '}': {
+        case '[':
+            if ((mask & IM_WIKI) && p + 1 < hi && d[p + 1] == '[') {
+                isize end = wiki_end(d, p, hi, &wiki_close, dl->table_cell);
+                if (end) {
+                    // A preceding TOK_BANG belongs to this embed. Escaped bangs stay text.
+                    isize start = p;
+                    if (count && t[count - 1].kind == TOK_BANG) start = t[--count].off;
+                    NLR_PUSH(((Token){(u32)start, (u32)(end - start), (u8)TOK_WIKI, 0, {0}, 0}));
+                    open_seen = 1;
+                    inert_until = p + 2;
+                    if (end > cover_end) cover_end = end;
+                    break;
+                }
+            }
+            __attribute__((fallthrough));
+        case ']': case '{': case '}': {
             int is_curly = ch == '{' || ch == '}';
             if (!(mask & (is_curly ? IM_CURLY : IM_LINK))) break;
             static const u8 one[128] = {
@@ -3260,6 +3379,16 @@ static isize scan_inline(String input, isize off, isize len, const u64 *sp,
             if (ch == '[') open_seen = 1;
             else if (ch == ']' && !open_seen) break;
             NLR_PUSH(((Token){(u32)p, 1, one[ch], 0, {0}, 0}));
+            break;
+        }
+        case '$': {
+            // Only resolution knows which earlier openers survived code, tags and links.
+            isize end = math_end(d, p, hi, &math_close, seg_has_next);
+            if (!end) break;
+            int adjacent = p > off && d[p - 1] == '$' && p != inert_until;
+            u8 kind = end < 0 ? TOK_MATH_OPEN : adjacent ? TOK_MATH_CONT : TOK_MATH;
+            NLR_PUSH(((Token){(u32)p, (u32)(end < 0 ? 1 : end - p), kind, 0, {0}, 0}));
+            if (end > cover_end) cover_end = end;
             break;
         }
         default:
@@ -3322,14 +3451,15 @@ static void resolve_segs(Emit *e, MmNode *node, String input, const Seg *segs, i
         while (lo < hi && (input.data[lo] == ' ' || input.data[lo] == '\t')) lo += 1;
         while (hi > lo && (input.data[hi - 1] == ' ' || input.data[hi - 1] == '\t')) hi -= 1;
         if (lo >= hi) return;
-        int multiline = bits_next(nl, lo, hi) < hi;
+        isize first_nl = bits_next(nl, lo, hi);
+        int multiline = first_nl < hi;
         if (!multiline) {
             BSTAT(text_runs, 1);
             BSTAT(text_single, 1);
             emit_slice_node(e, (u32)lo, (u32)(hi - lo), MM_NODE_TEXT, MM_JOIN_NONE, MM_TEXT_NO_WS_NL);
             return;
         }
-        int ws_at_nl = bits_next(wsnl, lo, hi) < hi;
+        int ws_at_nl = bits_next(wsnl, first_nl, hi) < hi;
         Parser pp = {0};
         pp.dl = dl;
         pp.e = e;
@@ -3339,7 +3469,7 @@ static void resolve_segs(Emit *e, MmNode *node, String input, const Seg *segs, i
         pp.nl = nl;
         pp.multiline = multiline;
 #ifdef BENCH_STATS
-        pp.first_nl = nl ? bits_next(nl, lo, hi) : hi;
+        pp.first_nl = first_nl;
 #endif
         pp.ws_at_nl = ws_at_nl;
         pp.allow_break = allow_break && ws_at_nl &&
@@ -3356,8 +3486,8 @@ static void resolve_segs(Emit *e, MmNode *node, String input, const Seg *segs, i
         emit_text_run(&pp, input.data, ro, hi);
         return;
     }
-    isize sum = 0;
-    for (isize s = 0; s < nseg; s += 1) sum += segs[s0 + s].len;
+    isize sum = segs[s0].len;
+    for (isize s = 1; s < nseg; s += 1) sum += segs[s0 + s].len;
     Arena *sa = scratch;
     u8 *scratch_mark = sa->ptr;
     Token code_tokens[2];
@@ -3419,7 +3549,7 @@ static void resolve_segs(Emit *e, MmNode *node, String input, const Seg *segs, i
             __builtin_memcpy(buf + bn, input.data + sg->off, sg->len);
             bn += sg->len;
         }
-        leaf_sp(buf, bn, lsp);
+        leaf_sp(buf, bn, lsp, (dl->inline_mask & IM_MATH) != 0);
         String cb = {buf, bn};
         isize c2 = scan_inline(cb, 0, bn, lsp, t, 0, dl->inline_mask, dl, 0, 0);
         g = (InlineTokens){buf, 0, bn, t, c2, bn, lsp};
@@ -3429,9 +3559,10 @@ static void resolve_segs(Emit *e, MmNode *node, String input, const Seg *segs, i
     }
     BSTAT(inline_zero_copy, nseg > 1 && !copied);
 
-    int ws_at_nl = bits_next(wsnl, lo, hi) < hi;
+    isize first_nl = bits_next(nl, lo, hi);
+    int multiline = first_nl < hi;
+    int ws_at_nl = multiline && bits_next(wsnl, first_nl, hi) < hi;
     int hard_break = allow_break && ws_at_nl && range_has_hard_break(input.data, wsnl, lo, hi);
-    int multiline = nl && bits_next(nl, lo, hi) < hi;
 
     inline_trim(&g);
     Parser pp = {0};
@@ -3446,7 +3577,7 @@ static void resolve_segs(Emit *e, MmNode *node, String input, const Seg *segs, i
     pp.nseg = copied ? nseg : 0;
     pp.nl = nl;
 #ifdef BENCH_STATS
-    pp.first_nl = nl ? bits_next(nl, lo, hi) : hi;
+    pp.first_nl = first_nl;
 #endif
     pp.multiline = multiline;
     pp.ws_at_nl = ws_at_nl;
@@ -3640,6 +3771,35 @@ static int paragraph_interrupts(String content, isize indent, b32 lead_tab,
     return fence_opener(content, dl) != 0;
 }
 
+static inline b32 starts_math(String s) { return s.len > 1 && s.data[0] == '$' && s.data[1] == '$'; }
+
+// The `$$` closing the math block opened at `p` on the line ending at `le`, or 0.
+// It is the next `$$`, as in a paragraph, and must end its line. A line that starts
+// with `$$` is where any search before it stopped, so all of them take linear time.
+static __attribute__((noinline)) isize math_block_close(String input, const u64 *nl, const Container *stk, int depth,
+                                                        isize p, isize le, const ParseRules *dl) {
+    const u8 *d = input.data;
+    isize n = input.len, from = p + 2, hi = depth ? le : n;
+    for (;;) {
+        isize c = math_dollar(d, from, hi, 1);
+        if (c < hi) {
+            isize end = c < le ? le : depth ? hi : block_line_end(nl, c, n);
+            if (c + 2 != end && !is_blank((String){(u8 *)d + c + 2, end - c - 2})) return 0;
+            return c < le && is_blank((String){(u8 *)d + p + 2, c - p - 2}) ? 0 : c;
+        }
+        if (hi >= n) return 0;
+        from = hi + 1;
+        hi = block_line_end(nl, from, n);
+        String line = {(u8 *)d + from, hi - from};
+        IndentCursor cur = {0};
+        int matched = dl->indent_cm ? match_prefix_cm(stk, depth, line, &cur) : match_prefix(stk, depth, line, &cur.off);
+        from += cur.off;
+        // As in code_block: only a blank line may leave out list indentation.
+        if (matched < depth && (next_quote(stk, matched, depth) < depth ||
+                                !is_blank((String){(u8 *)d + from, hi - from}))) return 0;
+    }
+}
+
 typedef struct {
     MmNode *node;
     String pending, ender;
@@ -3662,7 +3822,7 @@ static __attribute__((noinline)) b32 container_html_line(Emit *e, String rest, i
     const Container *stk, OpenHtmlBlock *html) {
     b32 blank = is_blank(rest);
     if ((blank && html->type >= 6) || (matched < html->depth &&
-        (!blank || quote_count(stk, matched) < quote_count(stk, html->depth)))) {
+        (!blank || next_quote(stk, matched, html->depth) < html->depth))) {
         close_container_html(e, html->node, html->pending, html->type <= 5 && is_blank(html->pending));
         html->node = NULL;
         return 0;
@@ -3684,6 +3844,7 @@ typedef struct {
     int count;          // marker run length; zero means a custom block
     u8 marker;
     isize indent;       // opener indent removed from content lines
+    isize math_close;   // offset of a math block's closing `$$`, else zero
     b32 has_line;
 } OpenFence;
 
@@ -3742,6 +3903,47 @@ typedef struct {
     isize count;
     isize first;
 } ParagraphState;
+
+// Does this line's `$$` close a display formula in the paragraph? Only the
+// inline resolver knows which earlier dollars belong to code, URLs, etc.
+// Probe through the marker in unused arena space. After a match the next
+// probe starts just past it, so a long paragraph is scanned only once here.
+static __attribute__((noinline)) int math_open(ParagraphState *para, isize *at, isize pos,
+        String input, Emit *e, Arena *scratch, const u64 *sp, const u64 *nl, const u64 *wsnl,
+        const ParseRules *dl) {
+    isize first = *at > para->first ? *at : para->first;
+    Seg *seg = para->segments + first;
+    Seg saved = *seg;
+    u32 skip = first > para->first ? 2 : 0;
+    isize start = (isize)seg->off + skip;
+    isize open = math_dollar(input.data, start, pos, 1);
+    if (open >= pos) return 0;
+    if (bits_next(sp, start, open) == open && math_dollar(input.data, open + 2, pos, 1) == pos) {
+        Seg last = para->segments[para->count - 1];
+        if (is_blank((String){input.data + open + 2, (isize)last.off + last.len - open - 2})) return 0;
+        *at = para->count;
+        return 1;
+    }
+    seg->off += skip;
+    seg->len -= skip;
+    para->segments[para->count] = (Seg){(u32)pos, 2};
+    Arena arena = *e->a;
+    Emit probe = *e;
+    probe.a = &arena;
+    MmNode node = {0};
+    resolve_segs(&probe, &node, input, para->segments, first, para->count + 1 - first,
+                 1, &arena, scratch, sp, nl, wsnl, dl);
+    *seg = saved;
+    if (arena.oom || scratch->oom) { e->a->oom = 1; return 0; }
+    const MmNode *nodes = (const MmNode *)arena.base;
+    for (isize i = e->n; i < probe.n; i = nodes[i].skip) {
+        if (nodes[i].type == MM_NODE_MATH && nodes[i].level && nodes[i].skip == probe.n) {
+            *at = para->count;
+            return 1;
+        }
+    }
+    return 0;
+}
 
 static inline isize quote_text_start(const u8 *d, isize p, isize n) {
     isize i = p;
@@ -3859,6 +4061,8 @@ static __attribute__((noinline)) isize pipe_table(Emit *e, String header, String
         if (first == '>' || (first == '<' && (dl->html_block_cm ? html_block_type_cm(text, 0)
                                             : is_html_block_start(text.data, 0, text.len)))) break;
         if (fence_opener(text, dl)) break;
+        if ((dl->inline_mask & IM_MATH) && starts_math(text) &&
+            math_block_close(input, nl, stk, depth, text.data - input.data, end, dl) > end) break;
         if (first == '#' && atx(text, NULL, NULL, NULL, dl)) break;
         if (first == '[' && dl->link_cm) {
             CmRefLocated ref;
@@ -3900,7 +4104,7 @@ static __attribute__((noinline)) String paragraph_table_header(ParagraphState *p
     return header;
 }
 
-static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
+static MmNode *parse_doc(Emit *e, String input, isize lines, const u64 *nl, const u64 *stop,
                            const u64 *doc_sp, const u64 *wsnl,
                            Arena *a, Arena *scratch, const ParseRules *dl, b32 tables) {
     const u8 *d = input.data;
@@ -3908,9 +4112,6 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
     MmNode *doc = node_create(e, MM_NODE_DOC);
     if (!doc) return NULL;
 
-    isize words = (n + 63) >> 6; if (words == 0) words = 1;
-    isize lines = 1;
-    for (isize w = 0; w < words; w += 1) lines += __builtin_popcountll(nl[w]);
     ParagraphState paragraph = {0};
     paragraph.segments = arena_alloc_tail_array_nozero(a, lines + 1, sizeof(Seg));
     if (!paragraph.segments) return doc;
@@ -3944,6 +4145,8 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
 
     CloseSeeks close_seeks; // cleared at the first HTML block: short documents feel its size
     b32 close_seeks_ready = 0;
+    b32 math = (dl->inline_mask & IM_MATH) != 0;
+    isize math_at = 0;
     isize pos = 0;
     String table_header, table_rule;
     isize table_next;
@@ -3951,7 +4154,11 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
     while (pos < n) {
         int raw_popped = 0;
         if (a->oom || scratch->oom) break;
-        isize le = current_line_end(d, nl, pos, n);
+        if (d[pos] == '\n' && !depth && !paragraph.node && !fence.node && !html.node && !indented.node) {
+            pos += 1;
+            continue;
+        }
+        isize le = bits_next(nl, pos, n);
         String line = {(u8 *)d + pos, le - pos};
         isize adv = le < n ? le + 1 : n;
 
@@ -4001,22 +4208,32 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
 
         if (fence.node) {
             if (matched >= fence.depth) {
+                b32 last = fence.math_close && le > fence.math_close;
+                if (last) {
+                    rest.len = d + fence.math_close - rest.data;
+                    if (is_blank(rest)) {
+                        close_fence(e, &fence, (u32)le);
+                        pos = adv; continue;
+                    }
+                }
                 isize k = 0;
                 while (k < rest.len && rest.data[k] == ' ') k += 1;
-                isize kb = k, kcol = k;
-                if (indent_cm && fence.count &&
-                    ((cursor_live && cursor.partial_tab) || (k < rest.len && rest.data[k] == '\t'))) {
-                    IndentCursor lead = cursor_live ? cursor : (IndentCursor){0};
-                    isize lead0 = lead.column;
-                    cm_cursor_indent(&lead, line.data, line.len);
-                    kb = lead.off - (isize)(rest.data - line.data);
-                    kcol = lead.column - lead0;
-                }
-                if (kcol < 4 && kb < rest.len && rest.data[kb] == fence.marker) {
-                    isize end = fence_closer(rest, kb, &fence);
-                    if (end >= 0) {
-                        close_fence(e, &fence, (u32)(rest.data - d + end));
-                        pos = adv; continue;
+                if (!fence.math_close && k < 4) {
+                    isize kb = k, kcol = k;
+                    if (indent_cm && fence.count &&
+                        ((cursor_live && cursor.partial_tab) || (k < rest.len && rest.data[k] == '\t'))) {
+                        IndentCursor lead = cursor_live ? cursor : (IndentCursor){0};
+                        isize lead0 = lead.column;
+                        cm_cursor_indent(&lead, line.data, line.len);
+                        kb = lead.off - (isize)(rest.data - line.data);
+                        kcol = lead.column - lead0;
+                    }
+                    if (kcol < 4 && kb < rest.len && rest.data[kb] == fence.marker) {
+                        isize end = fence_closer(rest, kb, &fence);
+                        if (end >= 0) {
+                            close_fence(e, &fence, (u32)(rest.data - d + end));
+                            pos = adv; continue;
+                        }
                     }
                 }
                 if (rest.len == 0) {
@@ -4037,11 +4254,12 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                 }
                 u8 join = code_line_join(e, &fence.has_line, residual);
                 emit_one(e, (String){rest.data + ded, rest.len - ded}, (u8)MM_NODE_TEXT, join);
+                if (last) close_fence(e, &fence, (u32)le);
                 pos = adv;
                 continue;
             }
             if (is_blank(rest) &&
-                quote_count(stk, matched) >= quote_count(stk, fence.depth)) {
+                next_quote(stk, matched, fence.depth) >= fence.depth) {
                 // A blank may omit list indentation but must still match the surrounding blockquotes.
                 emit_one(e, (String){0}, MM_NODE_TEXT, code_line_join(e, &fence.has_line, 0));
                 pos = adv;
@@ -4054,11 +4272,8 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
 
         if (is_blank(rest)) {
             FLUSH_PARA();
-            int mq = quote_count(stk, matched), oq = quote_count(stk, depth);
-            if (mq < oq) {
-                int seen = 0, target = 0;
-                for (int k = 0; k < depth; k += 1)
-                    if (stk[k].kind == C_QUOTE && ++seen == mq + 1) { target = k; break; }
+            int target = next_quote(stk, matched, depth);
+            if (target < depth) {
                 cont_pop_to(e, stk, &depth, target, (u32)pos, raw_end);
                 close_indented(e, &indented, pos);
             } else if (indented.node) {
@@ -4149,6 +4364,12 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
             ParagraphContext context = uc->kind == C_QUOTE && !dl->para_interrupt_cm
                 ? PARA_MD_QUOTE : PARA_LAZY;
             int ends_para = paragraph_interrupts(c0, cs0col, cs0_tab, d, c0_abs, le, dl, context);
+            if (math && paragraph.node && cs0col < 4 && starts_math(c0)) {
+                int target = matched;
+                while (target > 0 && stk[target - 1].kind == C_LIST) target--;
+                ends_para = math_block_close(input, nl, stk, target, c0_abs, le, dl) > le &&
+                            !math_open(&paragraph, &math_at, c0_abs, input, e, scratch, doc_sp, nl, wsnl, dl);
+            }
             if (paragraph.node && !ends_para) {
                 isize s0 = (isize)(c0.data - d);
                 paragraph.segments[paragraph.count++] = (Seg){(u32)s0, (u32)(le - s0)};
@@ -4314,7 +4535,47 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                 goto table;
             }
         }
-        if (!block_initial[f0]) goto ordinary_line;
+        if (!block_initial[f0]) {
+            if (!math || rcol >= 4 || !starts_math(content)) goto ordinary_line;
+            isize close = math_block_close(input, nl, stk, depth, abs_cs, le, dl);
+            // Inside a paragraph `$$` may close display math, and `$$x$$` is display math.
+            if (paragraph.node && (close < le ||
+                math_open(&paragraph, &math_at, abs_cs, input, e, scratch, doc_sp, nl, wsnl, dl)))
+                close = 0;
+            if (!close && paragraph.node && !depth) goto paragraph_line; // its loop checks for underlines
+            if (!close) goto ordinary_line;
+            FLUSH_PARA();
+            MmNode *node = node_create(e, MM_NODE_MATH_BLOCK);
+            if (node) {
+                node->text_off = (u32)abs_cs;
+                if (close < le) {
+                    emit_slice_node(e, (u32)(abs_cs + 2), (u32)(close - abs_cs - 2), MM_NODE_TEXT, MM_JOIN_NONE, 0);
+                    node->block_end = (u32)le;
+                    node_close(e, node);
+                    pos = adv;
+                    continue;
+                }
+                // In Markdown the padding after a list marker is not the opener's own.
+                b32 padded = !indent_cm && matched < depth && stk[depth - 1].kind == C_ITEM;
+                fence = (OpenFence){.node = node, .depth = depth, .count = 2,
+                                    .indent = padded ? 0 : rcol, .math_close = close};
+                String text = {(u8 *)d + abs_cs + 2, le - abs_cs - 2};
+                if (text.len && !is_blank(text)) emit_one(e, text, MM_NODE_TEXT, code_line_join(e, &fence.has_line, 0));
+                if (!depth && !rcol) {
+                    // The closing offset is known. No prefixes or indentation to strip.
+                    while (adv <= close && !a->oom) {
+                        isize end = block_line_end(nl, adv, n);
+                        String body = {(u8 *)d + adv, (end < close ? end : close) - adv};
+                        if (end < close || !is_blank(body))
+                            emit_one(e, body, MM_NODE_TEXT, code_line_join(e, &fence.has_line, 0));
+                        adv = end < n ? end + 1 : n;
+                        if (end > close) close_fence(e, &fence, (u32)end);
+                    }
+                }
+            }
+            pos = adv;
+            continue;
+        }
 
         if (paragraph.node && depth > 0 && dl->para_interrupt_cm) {
             if (rcol < 4 && (f0 == '=' || f0 == '-')) {
@@ -4354,6 +4615,7 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                     fence.count = (int)count;
                     fence.marker = fc ? fc : '}';
                     fence.indent = fc ? rcol : 0;
+                    fence.math_close = 0;
                     fence.has_line = 0;
                     if (fc) {
                         emit_link_field(e, MM_NODE_LABEL, (String){content.data + info_s, info_e - info_s}, 0);
@@ -4652,9 +4914,9 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                 }
             }
             while (pos < n) {
-                isize le2 = current_line_end(d, nl, pos, n);
+                isize le2 = d[pos] == '\n' ? pos : bits_next(nl, pos, n);
                 String l2 = {(u8 *)d + pos, le2 - pos};
-                if (is_blank(l2)) {
+                if (!l2.len || is_blank(l2)) {
                     FLUSH_PARA();
                     pos = le2 < n ? le2 + 1 : n;
                     break;
@@ -4720,6 +4982,7 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
                         break;
                     }
                 }
+                if (math && cs <= 3 && !lead_tab && starts_math(c2)) break; // decided above
                 if (paragraph_interrupts(c2, cs, lead_tab, d, s0, le2, dl, PARA_ROOT)) break;
                 if (!dl->indent_cm) {
                     paragraph_extend(&paragraph, le2);
@@ -4749,7 +5012,7 @@ static MmNode *parse_doc(Emit *e, String input, const u64 *nl, const u64 *stop,
     }
     if (fence.node || (html.node && html.type <= 5)) {
         raw_end = before_line_ending(d, (u32)n);
-        if (n && d[n - 1] == '\n' && !quote_count(stk, depth)) raw_end = (u32)n;
+        if (n && d[n - 1] == '\n' && next_quote(stk, 0, depth) == depth) raw_end = (u32)n;
     }
     if (html.node) {
         close_container_html(e, html.node, html.pending, html.type <= 5 && is_blank(html.pending));
@@ -4825,23 +5088,39 @@ MmDoc *mm_parse(String input, void *arena_buf, isize arena_size, MmParseMode par
     String source = input;
     EolMap eol = {0};
     u8 *scan_mark = arena->end;
-    NlStop ns = scan_nl_stop(input, arena);
+    int math = (parse_mode & MM_PARSE_MATH) != 0;
+    NlStop ns = scan_nl_stop(input, arena, math);
     if (ns.has_cr) {
         arena->end = scan_mark;
         input = eol_normalize(source, arena, &eol);
         if (!input.data) return NULL;
-        ns = scan_nl_stop(input, arena);
+        ns = scan_nl_stop(input, arena, math);
     }
     if (!ns.nl) return NULL;
 
     const ParseRules *rules = parse_mode & MM_PARSE_COMMONMARK ? &g_cm_rules : &g_md_rules;
+    ParseRules with_flags;
+    u8 escapee[256];
+    if (parse_mode & (MM_PARSE_WIKILINK | MM_PARSE_MATH)) {
+        with_flags = *rules;
+        if (parse_mode & MM_PARSE_WIKILINK) with_flags.inline_mask |= IM_WIKI;
+        if (math) {
+            with_flags.inline_mask |= IM_MATH;
+            if (!rules->escapee['$']) {
+                __builtin_memcpy(escapee, rules->escapee, sizeof(escapee));
+                escapee['$'] = 1;
+                with_flags.escapee = escapee;
+            }
+        }
+        rules = &with_flags;
+    }
     b32 tables = !(parse_mode & MM_PARSE_NO_TABLE);
 
     Emit em = {0};
     em.a = arena;
     em.doc = input.data;
     em.doc_len = input.len;
-    MmNode *root = parse_doc(&em, input, ns.nl, ns.stop, ns.sp, ns.wsnl, arena, scratch, rules, tables);
+    MmNode *root = parse_doc(&em, input, ns.breaks + 1, ns.nl, ns.stop, ns.sp, ns.wsnl, arena, scratch, rules, tables);
     if (!root || arena->oom || scratch->oom) return NULL;
     if (input.data != source.data) eol_remap((MmNode *)arena->base, em.n, &eol);
     arena->end = scan_mark;
@@ -4857,6 +5136,7 @@ MmDoc *mm_parse(String input, void *arena_buf, isize arena_size, MmParseMode par
     doc->esc_bits = NULL;
     doc->refs = NULL;
     doc->ref_def_count = em.ref_def_count;
+    doc->mode = parse_mode;
     return doc;
 }
 

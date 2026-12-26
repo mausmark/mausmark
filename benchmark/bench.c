@@ -390,7 +390,7 @@ int main(int argc, char **argv) {
         else for (long i = 0; i < reps; i++) { STMT; } } while (0)
             switch (prof[0]) {
             case 's': PROF_LOOP({ Arena *la = arena_init(arena, arena_size);
-                                  NlStop ns = scan_nl_stop(input, la);
+                                  NlStop ns = scan_nl_stop(input, la, (dialect & MM_PARSE_MATH) != 0);
                                   g_sink += ns.nl ? (u32)ns.nl[0] : 0u; }); break;
             case 'r': PROF_LOOP(bench_render(doc, out, out_cap, hmode)); break;
             case 'c': PROF_LOOP({ MmDoc *d = bench_parse(input, arena, arena_size, dialect);

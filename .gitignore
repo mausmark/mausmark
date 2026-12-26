@@ -28,6 +28,7 @@ benchmark/results/*
 test/spec-*.json
 
 # IDE/config
+/.research/
 .vibe/
 .claude/
 .idea/

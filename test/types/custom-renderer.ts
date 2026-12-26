@@ -43,6 +43,14 @@ export function renderNode(document: MausmarkDocument, index: number): string {
       const {url} = document.link(index);
       return `<a href="${url}">${children()}</a>`;
     }
+    case NodeType.MATH:
+      return `<span>${document.joinedText(index)}</span>`;
+    case NodeType.MATH_BLOCK:
+      return `<div>${document.joinedText(index)}</div>`;
+    case NodeType.WIKILINK: {
+      const {url: target} = document.link(index);
+      return `<a href="${encodeURIComponent(target)}">${children() || target}</a>`;
+    }
     default:
       return children();
   }

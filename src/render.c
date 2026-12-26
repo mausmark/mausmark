@@ -41,6 +41,7 @@ typedef struct {
     isize len;
     const u64 *esc; // NULL disables the bitmap path
     LinkRef *refs;  // link reference definitions, for resolving reference links
+    int math;       // '\$' is an escape in Markdown destinations too
 } RenderSrc;
 
 // Normalized multiline metadata can live in the arena, outside the input.
@@ -594,7 +595,8 @@ static void html_escape_destination(Buf *hb, String s, const RenderSrc *src) {
     // fresh range, so each does need its own scan.
     isize start = 0;
     for (isize i = 0; i < s.len; i += 1) {
-        if (s.data[i] != '\\' || i + 1 >= s.len || !md_html_escapee(s.data[i + 1])) continue;
+        if (s.data[i] != '\\' || i + 1 >= s.len) continue;
+        if (!md_html_escapee(s.data[i + 1]) && !(src->math && s.data[i + 1] == '$')) continue;
         String p = {s.data + start, i - start};
         href_write_at(hb, p, src, href_first_unsafe(p.data, p.len));
         start = ++i;
@@ -614,6 +616,20 @@ static void href_byte(Buf *hb, u8 c) {
     buf_byte(hb, '%');
     buf_byte(hb, (u8)hex[c >> 4]);
     buf_byte(hb, (u8)hex[c & 15]);
+}
+
+// A wikilink target is a note name, not a URL: no entity or backslash decoding,
+// and ':' and a leading "//" are encoded so the href is always relative.
+static void wiki_href(Buf *hb, String s) {
+    for (isize i = 0; i < s.len; i += 1) {
+        u8 c = s.data[i];
+        if (char_is_alnum(c) || c == '-' || c == '.' || c == '_' || c == '~' || c == '#' ||
+            (c == '/' && !(i == 1 && s.data[0] == '/'))) { html_byte(hb, c, 1, 1); continue; }
+        static const char hex[] = "0123456789ABCDEF";
+        buf_byte(hb, '%');
+        buf_byte(hb, (u8)hex[c >> 4]);
+        buf_byte(hb, (u8)hex[c & 15]);
+    }
 }
 
 // `raw` suppresses backslash-escape resolution: an autolink's destination is the
@@ -1296,6 +1312,14 @@ static void render_node(const MmDoc *da, isize i, Buf *hb, MmHtmlMode mode, cons
             break;
         }
 
+        case MM_NODE_MATH_BLOCK:
+            blk_cr(hb, cm, depth);
+            buf_write(hb, S("<div class=\"math display\">"));
+            if (nd.skip > i + 1) chunk_run(da, i, hb, src, cm);
+            buf_write(hb, S("</div>"));
+            if (cm) buf_byte(hb, '\n');
+            break;
+
         case MM_NODE_HTML_INLINE:
         case MM_NODE_HTML_BLOCK:
             // Either one raw input slice (top level) or per-line chunk children
@@ -1319,6 +1343,24 @@ static void render_node(const MmDoc *da, isize i, Buf *hb, MmHtmlMode mode, cons
             }
             buf_write(hb, S("<br />"));
             break;
+
+        case MM_NODE_MATH:
+            buf_write(hb, nd.level ? S("<span class=\"math display\">") : S("<span class=\"math inline\">"));
+            chunk_run(da, i, hb, src, cm);
+            buf_write(hb, S("</span>"));
+            break;
+
+        case MM_NODE_WIKILINK: {
+            isize content = 0;
+            String target = node_link(da, i, &content).url;
+            buf_write(hb, nd.level ? S("<a class=\"wikilink embed\" href=\"") : S("<a class=\"wikilink\" href=\""));
+            wiki_href(hb, target);
+            buf_write(hb, S("\">"));
+            if (content == nd.skip) html_escape(hb, target, src, cm, ENTITY_LITERAL);
+            else render_child_range(da, content, nd.skip, hb, mode, src, depth);
+            buf_write(hb, S("</a>"));
+            break;
+        }
 
         case MM_NODE_BRACE_SPAN:
             buf_byte(hb, '{');
@@ -1373,7 +1415,7 @@ isize mm_render_html(MmDoc *doc, char *output, isize output_len, MmHtmlMode mode
         }
     }
 
-    RenderSrc src = {doc->base, doc->len, doc->esc_bits, doc->refs};
+    RenderSrc src = {doc->base, doc->len, doc->esc_bits, doc->refs, (doc->mode & MM_PARSE_MATH) != 0};
     // Discontinuous inline fields are reconstructed only for this render. Keep
     // persistent escape/reference caches above, but reclaim all field scratch.
     u8 *scratch_mark = a ? a->end : NULL;

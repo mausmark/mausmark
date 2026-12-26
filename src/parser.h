@@ -32,6 +32,18 @@ typedef enum {
 //
 // `{...}` constructs exist only in MARKDOWN. Both dialects support pipe
 // tables by default; OR in MM_PARSE_NO_TABLE to disable recognition.
+//
+// MM_PARSE_WIKILINK adds `[[target|display]]` and `![[embed]]` to either
+// dialect. They end at the first `]]` on the line and win over links and
+// emphasis; against a code span the leftmost opener wins.
+//
+// MM_PARSE_MATH adds `$x$`, and `$$x$$` for display math, with the same
+// precedence. Both may span lines of a paragraph. The next unescaped `$` ends
+// `$x$`, or leaves it text: no blank may touch either `$` from inside, though a
+// line break may, and no digit may follow. `\$` is an escape in both dialects.
+// A line starting with `$$` opens a block, blank lines included, if the next `$$`
+// ends its line within the same container. Such a block can interrupt a paragraph
+// unless `$$` is already open there or both are on one line.
 typedef u32 MmParseMode;
 enum {
 #define MM_PARSE_ENTRY(name, value) MM_PARSE_##name = value,
@@ -133,6 +145,13 @@ typedef struct {
 // CUSTOM is a raw block with chunk children. BRACE_SPAN is a single-line inline
 // container: its own slice is the exact interior (excluding braces), overlapping
 // its parsed inline descendants. Interiors over 65535 bytes stay literal.
+// WIKILINK's own slice is likewise its exact interior; `level` is 1 for an
+// embed. A leading URL field holds the raw target. The display text follows:
+// parsed inlines after `|`, or the target as one LITERAL_TEXT without it.
+// `[[target|]]` has no display children; show the target instead.
+// MATH holds its source as TEXT chunks, untouched, one per line; `level` is 1
+// for display math. MATH_BLOCK holds its lines the same way, without a blank rest
+// of either `$$` line.
 typedef enum {
 #define MM_NODE_ENTRY(name, value) MM_NODE_##name = value,
     MM_NODE_KINDS(MM_NODE_ENTRY)
@@ -140,7 +159,7 @@ typedef enum {
 } MmNodeType;
 
 // Highest MmNodeType value for consumers validating a node's type.
-#define MM_NODE_TYPE_MAX MM_NODE_TABLE_CELL
+#define MM_NODE_TYPE_MAX MM_NODE_MATH_BLOCK
 
 // TABLE children are TABLE_ROW nodes, with the header row first. Each row's
 // TABLE_CELL children contain inline nodes; an empty cell has none.
@@ -248,7 +267,8 @@ enum {
 // may cross source lines with stripped continuation prefixes.
 typedef struct {
     u8  type;      // offset 0  - MmNodeType
-    u8  level;     // offset 1  - heading level / delim char / REF_* / list bullet,
+    u8  level;     // offset 1  - heading level / delim char / REF_* / list bullet /
+                   //             1 on a WIKILINK embed or display MATH,
                    //             or, on a MM_NODE_TEXT chunk, its JOIN_* code: the
                    //             byte to emit before this chunk when concatenating
                    //             a run. Only the first piece of a further-split
@@ -264,7 +284,7 @@ typedef struct {
 } MmNode;
 
 static inline int mm_has_block_range(u8 type) {
-    return (type >= MM_NODE_PARAGRAPH && type <= MM_NODE_REF_DEF) || type == MM_NODE_CUSTOM ||
+    return (type >= MM_NODE_PARAGRAPH && type <= MM_NODE_REF_DEF) || type == MM_NODE_CUSTOM || type == MM_NODE_MATH_BLOCK ||
            type == MM_NODE_TABLE || type == MM_NODE_TABLE_ROW || type == MM_NODE_TABLE_CELL;
 }
 
@@ -298,6 +318,7 @@ struct MmDoc {
     const u64 *esc_bits;             // HTML escape-candidate bitmap; built lazily
     struct LinkRef *refs;            // reference table; built lazily, cached here
     int ref_def_count;               // includes nested and duplicate definitions
+    MmParseMode mode;                // the syntax the renderers must escape
 };
 
 // Resolve a MmSlice against the document bytes it was carved from. The document
