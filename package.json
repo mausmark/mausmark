@@ -57,6 +57,13 @@
     "ast"
   ],
   "homepage": "https://myshkin.eu/mausmark",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mausmark/mausmark.git"
+  },
+  "bugs": {
+    "url": "https://github.com/mausmark/mausmark/issues"
+  },
   "license": "MIT",
   "sideEffects": false,
   "publishConfig": {

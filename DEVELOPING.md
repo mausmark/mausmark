@@ -627,6 +627,25 @@ the native and WASM suites, and 50 browser tests each in Chrome, Safari
 and Firefox. The second fetched the default benchmark dependencies and
 passed `./benchmark/bench.sh check --all` for all seven adapters.
 
+## Staging an npm release
+
+The [release workflow](.github/workflows/publish.yml) uses the `npm`
+GitHub environment. Restrict it to release tags matching `v*`. Configure
+the npm trusted publisher for `mausmark/mausmark`, `publish.yml` and
+environment `npm`. Leave direct publishing and dist-tag management
+disabled. No npm token is needed.
+
+1.  Update the version, lockfile and release notes. Push to `main` and
+    verify both CI jobs. Running **Stage npm release** manually builds
+    and tests the tarball without submitting it to npm.
+2.  Tag that commit `v` followed by the exact package version. Push the
+    tag explicitly, for example `git push origin refs/tags/v0.9.1`.
+    Only a newly created tag in the public repository can stage a
+    release. The tagged commit must be reachable from `main`.
+3.  Check the workflow result and review the version, source, dist-tag
+    and tarball checksum in npm’s **Staged Packages**. Approve with 2FA
+    to publish. Verify the published version and provenance on npm.
+
 ## Making a change
 
 1.  Identify its owner: foundation, document contract, producer,
