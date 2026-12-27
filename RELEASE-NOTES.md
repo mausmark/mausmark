@@ -1,5 +1,14 @@
 # Mausmark npm release notes
 
+## v0.9.1
+
+-   The [source repository](https://github.com/mausmark/mausmark) includes
+    the C parser, WebAssembly bindings, tests and benchmarks. The npm
+    package links to the repository and [issue tracker](https://github.com/mausmark/mausmark/issues).
+-   The README now shows how to extract headings, choose a dialect and
+    use source ranges. Parser behavior, the JavaScript API and ABI 10
+    are unchanged from 0.9.0.
+
 ## v0.9.0
 
 ### Migration

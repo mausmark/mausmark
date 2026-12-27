@@ -45,8 +45,8 @@ as possible finding it, and keep the parser usable when the host changes.
     Official Node 24 measured 34,099 gzip on the same binary. CI built
     a larger binary: 76,895 raw, 34,266 gzip and 29,976 Brotli.
 -   [x] Verify the new limits on CI.
--   [ ] Compare per-feature sizes with
-    the release toolchain. Further increases require explicit approval.
+-   [x] Compare [per-feature sizes](benchmark/README.md#090-comparison-with-npm-080)
+    with the release toolchain. Further increases require explicit approval.
 
 ### Investigate WASM size and math parsing (later 0.9.x)
 
@@ -77,7 +77,7 @@ as possible finding it, and keep the parser usable when the host changes.
 -   [x] Update README, PROJECT and DEVELOPING for public access. Add
     contribution and security policies and issue and pull request
     templates. Welcome issues; defer outside pull requests until 1.0.
--   [ ] Review open tasks, third-party references and ignored local files.
+-   [x] Review open tasks, third-party references and ignored local files.
 -   [ ] Keep a private backup. Audit all refs, history and author data
     for private material, secrets and redistribution rights. Rotate any
     exposed credentials. Prepare a clean clone with selected tags,
@@ -88,8 +88,10 @@ as possible finding it, and keep the parser usable when the host changes.
 -   [x] Verify `fd8567c` from fresh local clones with empty caches:
     generated data, native and WASM builds, full tests, all seven
     benchmark adapters and installation from the npm tarball.
--   [ ] Verify GitHub CI on the launch revision and configure repository
-    permissions and branch and tag rules.
+-   [x] Test the manual packaging workflow on `fb3d23c`. The package
+    job passed and uploaded an artifact; staging was skipped.
+-   [ ] Verify GitHub CI on the launch revision, review access and confirm
+    branch and tag rules are enforced once public.
 -   [ ] Make the repository public, enable private vulnerability reporting
     and verify the reporting instructions. Update website links. Publish
     0.9.1 with npm repository and issue links, a tested tag workflow,

@@ -220,8 +220,7 @@ build policy.
 ## WASM build experiments
 
 The [package performance table](../README.md#performance) uses the
-December 26 run with WASM SHA-256 prefix `bffa00b81cbd`
-(`benchmark/results/wasm-bffa00b81cbd-readme.json`).
+December 26 run with WASM SHA-256 prefix `bffa00b81cbd`.
 After `npm run build`, the `wasm-build.mjs --measure` worker timed
 `dist/mausmark.wasm` in Node and Bun, alternating runtime order across
 three passes. Each pass used a fresh process per runtime and dialect,
@@ -251,12 +250,12 @@ These are local measurements; some runs overlapped other tests.
 
 Clang 23.1.7, AST-only SIMD build, bytes measured by `test/wasm_size.mjs`:
 
-| Revision | Raw | gzip 9 | Brotli 11 |
+| Build (cumulative) | Raw | gzip 9 | Brotli 11 |
 | --- | ---: | ---: | ---: |
 | 0.8.0 | 71,254 | 31,433 | 27,725 |
-| Wikilinks `68bf66b` | 72,804 | 32,153 | 28,377 |
-| Inline math `43430c5` | 73,810 | 32,718 | 28,897 |
-| Block math `2aaefee` | 76,278 | 33,851 | 29,807 |
+| With wikilinks | 72,804 | 32,153 | 28,377 |
+| With inline math | 73,810 | 32,718 | 28,897 |
+| With block math (0.9.0) | 76,278 | 33,851 | 29,807 |
 
 The build-matrix experiment is separate from the native comparison
 below:
@@ -411,8 +410,7 @@ performance table.
 ### Native results: curl and tldr
 
 The following native tables use the December 17, 2026 run on an Apple
-M3 Pro at `fabc02e`: nine rounds with all seven parsers across 13 workloads
-(`benchmark/results/2026-12-17T12-32-26.047Z.json`).
+M3 Pro at `fabc02e`: nine rounds with all seven parsers across 13 workloads.
 Stream throughput in median MiB/s. Percentages compare each parser with
 Mausmark in the same round. Brackets show the nominal 96% interval.
 
