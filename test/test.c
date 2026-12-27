@@ -3338,45 +3338,45 @@ TEST(ast_equal_shortcut_vs_full) { // shortcut [1] != full [1][1] (different sty
 TEST(fmt_hr_canonical) { return check_fmt("a\n\n- - -\n\nb", "a\n\n___\n\nb\n"); }
 
 // Inputs the node-for-node formatter got wrong or the canonical one first did:
-// CommonMark spec examples read as Markdown, and two corpus lines (a
-// Daring Fireball article, curl's wcurl.md).
+// CommonMark 0.31.2 examples read as Markdown (see NOTICE.md), followed
+// by two cases for bracketed paths and escaped angle brackets.
 TEST(rt_former_failures) {
     static const char *const in[] = {
-        "-\t\tfoo\n", // #6
-        "- Foo\n- * * *\n", // #60
-        "   ```\n   aaa\n    aaa\n  aaa\n   ```\n", // #132
-        "   [foo]: \n      /url  \n           'the title'  \n\n[foo]\n", // #192
-        "[Foo bar]:\n<my url>\n'title'\n\n[Foo bar]\n", // #194
-        "[foo]: /url '\ntitle\nline1\nline2\n'\n\n[foo]\n", // #195
-        "[foo]:\n/url\n\n[foo]\n", // #197
-        "[foo]: <>\n\n[foo]\n", // #199
-        ">\n", // #238
-        ">\n>  \n> \n", // #239
-        "   > > 1.  one\n>>\n>>     two\n", // #258
-        "1.     indented code\n\n   paragraph\n\n       more code\n", // #272
-        "1.      indented code\n\n   paragraph\n\n       more code\n", // #273
-        "-\n  foo\n-\n  ```\n  bar\n  ```\n-\n      baz\n", // #277
-        "- foo\n-   \n- bar\n", // #281
-        "- a\n  - b\n\n    c\n- d\n", // #318
-        "* foo\n  * bar\n\n  baz\n", // #324
-        "`  ``  `\n", // #330
-        "` `\n`  `\n", // #333
-        "[link](</my uri>)\n", // #488
-        "[a](<b)c>)\n", // #491
-        "[link](<foo\\>)\n", // #492
-        "[link](<foo(and(bar)>)\n", // #498
-        "[link [foo [bar]]](/uri)\n", // #511
-        "[foo [bar](/uri)](/uri)\n", // #517
-        "[foo *[bar [baz](/uri)](/uri)*](/uri)\n", // #518
-        "*foo [bar* baz]\n", // #522
-        "[link [foo [bar]]][ref]\n\n[ref]: /uri\n", // #527
-        "[foo [bar](/uri)][ref]\n\n[ref]: /uri\n", // #531
-        "[foo] \n[]\n\n[foo]: /url \"title\"\n", // #555
-        "[foo*]: /url\n\n*[foo*]\n", // #563
-        "![foo] \n[]\n\n[foo]: /url \"title\"\n", // #586
-        "\\![foo]\n\n[foo]: /url \"title\"\n", // #592
-        "Windows (\"[C:\\ONGRTLNS.W95]\"), while", // df b9
-        "**wcurl [--curl-options \\<CURL_OPTIONS\\>]... [--dry-run] [--] \\<URL\\>...**", // curl wcurl.md
+        "-\t\tfoo\n", // #7
+        "- Foo\n- * * *\n", // #61
+        "   ```\n   aaa\n    aaa\n  aaa\n   ```\n", // #133
+        "   [foo]: \n      /url  \n           'the title'  \n\n[foo]\n", // #193
+        "[Foo bar]:\n<my url>\n'title'\n\n[Foo bar]\n", // #195
+        "[foo]: /url '\ntitle\nline1\nline2\n'\n\n[foo]\n", // #196
+        "[foo]:\n/url\n\n[foo]\n", // #198
+        "[foo]: <>\n\n[foo]\n", // #200
+        ">\n", // #239
+        ">\n>  \n> \n", // #240
+        "   > > 1.  one\n>>\n>>     two\n", // #259
+        "1.     indented code\n\n   paragraph\n\n       more code\n", // #273
+        "1.      indented code\n\n   paragraph\n\n       more code\n", // #274
+        "-\n  foo\n-\n  ```\n  bar\n  ```\n-\n      baz\n", // #278
+        "- foo\n-   \n- bar\n", // #282
+        "- a\n  - b\n\n    c\n- d\n", // #319
+        "* foo\n  * bar\n\n  baz\n", // #325
+        "`  ``  `\n", // #331
+        "` `\n`  `\n", // #334 with an ASCII space instead of NBSP
+        "[link](</my uri>)\n", // #489
+        "[a](<b)c>)\n", // #492
+        "[link](<foo\\>)\n", // #493
+        "[link](<foo(and(bar)>)\n", // #499
+        "[link [foo [bar]]](/uri)\n", // #512
+        "[foo [bar](/uri)](/uri)\n", // #518
+        "[foo *[bar [baz](/uri)](/uri)*](/uri)\n", // #519
+        "*foo [bar* baz]\n", // #523
+        "[link [foo [bar]]][ref]\n\n[ref]: /uri\n", // #528
+        "[foo [bar](/uri)][ref]\n\n[ref]: /uri\n", // #532
+        "[foo] \n[]\n\n[foo]: /url \"title\"\n", // #556
+        "[foo*]: /url\n\n*[foo*]\n", // #564
+        "![foo] \n[]\n\n[foo]: /url \"title\"\n", // #587
+        "\\![foo]\n\n[foo]: /url \"title\"\n", // #593
+        "Open (\"[D:\\NOTES.TXT]\"), then save",
+        "**index [--tag \\<NAME\\>]... [--quiet] [--] \\<FILE\\>...**",
     };
     for (isize i = 0; i < countof(in); i += 1) if (check_roundtrip(in[i])) return 1;
     return 0;
@@ -5035,12 +5035,7 @@ TEST(href_safe_set) {
 // =============================================================================
 // Conformance check (informational, north-star)
 //
-// Feeds the official Markdown source through the engine and compares against a
-// curated snapshot of the rendered daringfireball page. Expected to FAIL until
-// the parser is built out; it does NOT contribute to the pass/fail count yet.
-// Fixtures are read relative to CWD, which is the repo root (build.sh runs
-// ./markdown_test from there).
-// TODO: flip to required (count toward `failed`) once it reaches green.
+// Optional local comparisons only. No external page snapshots are bundled.
 // =============================================================================
 
 static char g_md_input[1 << 16];     // 64 KB  (source is ~28 KB)
@@ -5157,7 +5152,6 @@ static void run_conformance(String name, String text_path, String expected_path)
 }
 
 static void conformance_check(void) {
-    // Copyrighted golden fixtures removed; add non-copyrighted fixtures here.
     // Harness retained: run_conformance(name, text_path, expected_path).
     (void)run_conformance;
 }

@@ -45,6 +45,7 @@ See [SECURITY.md](SECURITY.md) for private vulnerability reports.
 
 ## Further reading
 
+-   [Test fixture sources and licenses](test/NOTICE.md)
 -   [Benchmark workloads and measurement methods](benchmark/README.md)
 -   [Markdown syntax coverage](test/markdown-syntax.md)
 -   [Roadmap and open dialect decisions](ROADMAP.md)

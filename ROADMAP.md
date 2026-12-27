@@ -68,9 +68,9 @@ as possible finding it, and keep the parser usable when the host changes.
 
 ### Make the repository public (0.9.1)
 
--   [ ] Verify licence and redistribution terms for the implementation,
-    generated data, test excerpts, Bible and Moby-Dick fixtures. Replace
-    or remove material we cannot redistribute.
+-   [x] Review implementation, generated data and fixture redistribution.
+    Record [test notices](test/NOTICE.md) and [benchmark terms](benchmark/README.md#licenses).
+    Keep the iA Bible and Pro Git downloads out of the repository and npm.
 -   [ ] Fuzz parsing, HTML, formatting and tree dumps across modes with
     libFuzzer, ASan and UBSan. Allocate two CPU-hours per target. Require
     a final hour per target without a new crash, sanitizer finding or
