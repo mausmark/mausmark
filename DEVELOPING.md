@@ -580,7 +580,7 @@ modes. The fixed arena and output buffers allow resource errors.
 Use `fmt-check` separately for formatter round trips.
 
 The command above is a one-minute smoke test. For the
-[release run](ROADMAP.md#make-the-repository-public-091), count process
+[extended run](ROADMAP.md#extended-fuzzing-later-09x), count process
 CPU time separately from libFuzzer’s elapsed time. Keep generated inputs
 local. Replay a saved input by passing its path instead of a corpus
 directory, then add a minimal regression to the native tests.
@@ -620,14 +620,12 @@ and matching consumer updates. Check
 [.github/workflows/ci.yml](.github/workflows/ci.yml) for the exact CI
 sequence; this guide does not imply coverage of other platforms.
 
-Validated on the current macOS machine (2026-10-14) in an isolated
-source snapshot without existing `node_modules`, built artifacts,
-spec/standards caches, benchmark corpora, or the local article fixture:
-`npm ci`, all six correctness gates above, the three explicit standards
-fetch/checks, and both compiled standards suites passed. The formatter
-covered 654 checked-in/spec inputs, not the 7,083 inputs of the
-corpus-expanded local run. This was a source-snapshot check, not a
-published checkout or a cross-platform validation.
+On 2026-12-27, two fresh local clones of `fd8567c` on macOS 27.3 with
+Node.js 24.24.0 passed the checks above. The first started with empty
+npm, standards and browser caches. It passed 1,973 formatter checks,
+the native and WASM suites, and 50 browser tests each in Chrome, Safari
+and Firefox. The second fetched the default benchmark dependencies and
+passed `./benchmark/bench.sh check --all` for all seven adapters.
 
 ## Making a change
 

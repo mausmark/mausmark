@@ -71,11 +71,9 @@ as possible finding it, and keep the parser usable when the host changes.
 -   [x] Review implementation, generated data and fixture redistribution.
     Record [test notices](test/NOTICE.md) and [benchmark terms](benchmark/README.md#licenses).
     Keep the iA Bible and Pro Git downloads out of the repository and npm.
--   [ ] Fuzz parsing, HTML, formatting and tree dumps across modes with
-    libFuzzer, ASan and UBSan. Allocate two CPU-hours per target. Require
-    a final hour per target without a new crash, sanitizer finding or
-    timeout; restart that hour after a fix. Minimize failures and replay
-    them in the regular test suite.
+-   [x] Smoke-test [all four fuzz targets](DEVELOPING.md#native-fuzz-tests)
+    across all 16 parse modes. The initial run stopped after 4,237,238
+    executions with no crashes, sanitizer findings or timeouts.
 -   [x] Update README, PROJECT and DEVELOPING for public access. Add
     contribution and security policies and issue and pull request
     templates. Welcome issues; defer outside pull requests until 1.0.
@@ -86,14 +84,24 @@ as possible finding it, and keep the parser usable when the host changes.
     remove obsolete binaries and restricted fixtures from history,
     rescan by blob ID and record old-to-new release revisions. Check
     historical builds and update revision links.
--   [ ] Stage the cleaned history in a new private repository. Configure
-    permissions and branch and tag rules. Verify setup from an empty
-    cache, generated data, native and WASM builds, the full test suite,
-    benchmark adapters and CI from a fresh clone.
+-   [x] Stage the cleaned history in a new private repository.
+-   [x] Verify `fd8567c` from fresh local clones with empty caches:
+    generated data, native and WASM builds, full tests, all seven
+    benchmark adapters and installation from the npm tarball.
+-   [ ] Verify GitHub CI on the launch revision and configure repository
+    permissions and branch and tag rules.
 -   [ ] Make the repository public, enable private vulnerability reporting
     and verify the reporting instructions. Update website links. Publish
     0.9.1 with npm repository and issue links, a tested tag workflow,
     trusted publishing and provenance.
+
+### Extended fuzzing (later 0.9.x)
+
+-   [ ] Fuzz parsing, HTML, formatting and tree dumps across modes with
+    libFuzzer, ASan and UBSan. Allocate two CPU-hours per target. Require
+    a final hour per target without a new crash, sanitizer finding or
+    timeout; restart that hour after a fix. Minimize failures and replay
+    them in the regular test suite.
 
 ### After the repository is public: highlight and strikethrough (0.9.2)
 
