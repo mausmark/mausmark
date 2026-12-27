@@ -556,6 +556,35 @@ paragraph close; renderers resolve the labels but cannot change bracket
 or emphasis precedence. `./build.sh spec -- --failures` lists the
 current differences.
 
+## Native fuzz tests
+
+Use Clang with libFuzzer, ASan and UBSan. On macOS, set
+`CC="$(brew --prefix llvm)/bin/clang"` if Apple Clang lacks libFuzzer.
+Choose `PARSE`, `HTML`, `FMT` or `DUMP` and use a separate writable
+corpus for each target. For example:
+
+    target=PARSE
+    dir="build/fuzz/$target"
+    mkdir -p "$dir/corpus"
+    cp benchmark/fixtures/browser.md "$dir/corpus/"
+    "${CC:-clang}" -g -O1 -ffreestanding -fno-omit-frame-pointer \
+        -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all \
+        -Isrc -D"FUZZ_$target" test/fuzz.c -o "$dir/run"
+    "$dir/run" -max_len=65536 -timeout=15 -max_total_time=60 \
+        -artifact_prefix="$dir/" "$dir/corpus"
+
+Each input runs through all 16 parse modes. The parser target checks
+subtree bounds and source ranges. The other targets check output lengths
+and exercise the consumers under sanitizers, including all four HTML
+modes. The fixed arena and output buffers allow resource errors.
+Use `fmt-check` separately for formatter round trips.
+
+The command above is a one-minute smoke test. For the
+[release run](ROADMAP.md#make-the-repository-public-091), count process
+CPU time separately from libFuzzer’s elapsed time. Keep generated inputs
+local. Replay a saved input by passing its path instead of a corpus
+directory, then add a minimal regression to the native tests.
+
 ## Generated data and explicit network setup
 
 Ordinary builds use checked-in generated files and need no standards
