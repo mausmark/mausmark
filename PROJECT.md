@@ -12,7 +12,7 @@ Run commands from the repository root. See
 
 | Target                                      | Build                     | Entry point                                                                        |
 | ------------------------------------------- | ------------------------- | ---------------------------------------------------------------------------------- |
-| Node.js and browsers                        | `npm run build`           | [JS API and examples](README.md)                                                   |
+| Node.js, Bun, Deno and browsers             | `npm run build`           | [JS API and examples](README.md)                                                   |
 | Native HTML renderer and Markdown formatter | `./build.sh cli`          | `./mausmark README.md` or `./mausmark format README.md`                            |
 | Vim folding and highlighting                | `./build.sh vim-helper`   | [Vim plugin setup](vim/README.md)                                                  |
 | Swift on macOS                              | `./build.sh macos-bridge` | [C bridge API](src/mausmark_bridge.h) and `build/macos-bridge/libMausmarkBridge.a` |
@@ -39,8 +39,9 @@ independent snapshot so the next parse can reuse WebAssembly memory.
 ## Releases
 
 Versions and [release notes](RELEASE-NOTES.md) track the `mausmark` npm
-package. Include core changes when they affect package users. Identify
-native builds and integrations by Git revision.
+package. For native builds and editor integrations, include the Git
+revision (`git rev-parse HEAD`) when [reporting an issue](CONTRIBUTING.md).
+See [SECURITY.md](SECURITY.md) for private vulnerability reports.
 
 ## Further reading
 

@@ -1,155 +1,131 @@
 # Mausmark
 
-Mausmark is a renderer-agnostic Markdown parser compiled to WebAssembly.
-It parses source into a syntax tree you can inspect or render yourself.
+Mausmark parses Markdown into a syntax tree with source ranges. Use it
+to extract headings and links, highlight text in an editor, or build
+your own renderer.
 
-[Project page and demo](https://myshkin.eu/mausmark) · [Release
-notes](RELEASE-NOTES.md)
+It runs in Node.js, Bun, Deno and browsers using WebAssembly. The
+package includes TypeScript declarations and has no runtime
+dependencies.
 
-Pre-1.0: minor versions may change the API.
+[Try the demo](https://myshkin.eu/mausmark) · [Release
+notes](https://github.com/mausmark/mausmark/blob/main/RELEASE-NOTES.md)
 
 ## Install
 
     npm install mausmark
 
-Requires Node.js 22.14+ or a modern browser with WebAssembly SIMD.
-Browser bundlers must emit the package-relative `.wasm` asset.
+Mausmark requires WebAssembly SIMD.
 
-## Usage
+-   **Node.js:** use 22.14 or newer.
+-   **Deno:** grant read access to the bundled `mausmark.wasm` file.
+-   **Browsers:** make sure your bundler includes `mausmark.wasm` as an
+    asset and preserves the URL used to load it.
 
-    import {createParser, Dialect, NodeType, ParseMode} from "mausmark";
-    
+## Quick start
+
+To print an outline, save this as `outline.mjs` and run
+`node outline.mjs`:
+
+    import {createParser, NodeType} from "mausmark";
+
     const parser = await createParser();
-    const doc = parser.parse("# Hello\n\nThis is **Mausmark**.");
-    
+    const doc = parser.parse("# Notes\n\n## Reading\n\n## Writing");
+
     for (let i = 0; i < doc.nodeCount; i++) {
         if (doc.type(i) === NodeType.HEADING) {
-            console.log(doc.joinedText(i)); // "Hello"
+            console.log(doc.level(i), doc.joinedText(i));
         }
     }
+    // 1 Notes
+    // 2 Reading
+    // 2 Writing
 
-Initialize the parser once. Each `parse()` call is synchronous and
-returns an independent snapshot. Input is limited to 64 MiB, and the
-parser arena is capped at 512 MiB.
+`createParser()` loads the WebAssembly module asynchronously. Reuse the
+parser across documents. `parse()` takes a Markdown string and returns a
+document synchronously. Earlier documents stay valid after the next
+call. The input limit is 64 MiB in UTF-8.
 
-## Dialects
+## Dialects and extensions
 
-Pipe tables are enabled by default in both Markdown and CommonMark.
-Disable them with the `ParseMode.NO_TABLE` flag. Other GFM features such
-as task lists and strikethrough are not supported.
+The default dialect is Markdown with brace spans and custom blocks. Pass
+`Dialect.COMMONMARK` as the second argument to `parse()` for
+CommonMark 0.31.2.
 
-The default Markdown dialect also supports brace syntax. A single-line
-`BRACE_SPAN` such as `{text **bold**}` exposes both its raw interior and
-parsed inline children. A `{` alone on a line opens a raw custom block,
-closed by a `}` line.
+Both dialects enable pipe tables by default. Use `ParseMode.NO_TABLE` to
+disable them. Wikilinks (including embeds) and math (inline and display)
+are opt-in. Here’s how to combine options with `|` using the parser from
+the quick start:
 
-Pass `Dialect.COMMONMARK` as the second argument to `parse()` for
-CommonMark 0.31.2. Braces are ordinary text in this dialect. Mausmark
-matches 649 of 652 spec examples; the remaining three depend on
-resolving reference links during parsing.
-
-Wikilinks and math are off by default in both dialects. Combine flags
-with `|` to enable either or both for a single parse:
+    import {Dialect, ParseMode} from "mausmark";
 
     const mode = Dialect.COMMONMARK | ParseMode.WIKILINK | ParseMode.MATH;
-    const doc = parser.parse("See [[Notes|the proof]] for $x^2$.", mode);
+    const notes = parser.parse("See [[Notes|the proof]] for $x^2$.", mode);
 
-### Wikilinks
+Mausmark matches [649 of 652 CommonMark
+examples](https://github.com/mausmark/mausmark/blob/main/DEVELOPING.md#commonmark-coverage).
+The remaining three depend on reference link resolution, which is left
+to the renderer. GitHub-style task lists and strikethrough are unsupported.
+See the [wikilink and math syntax
+rules](https://github.com/mausmark/mausmark/blob/main/DEVELOPING.md#opt-in-syntax).
 
-Pass `ParseMode.WIKILINK`, alone or combined with a dialect, to parse
-`[[target]]`, `[[target|display *text*]]`, and `![[embed]]`:
+## Reading the tree
 
-    const doc = parser.parse(markdown, Dialect.COMMONMARK | ParseMode.WIKILINK);
+Each node has an integer index from `0` (the root) to
+`doc.nodeCount - 1`. Parents come before their descendants. Scan all
+nodes as above, or use `doc.children(0)` to visit just the top-level
+blocks.
 
-On a `WIKILINK` node, `link(index).url` is the target as written: a note
-name for your app to resolve, not a URL. `level(index)` is `1` for an
-embed. The children hold the display text, and `text(index)` the whole
-raw interior. `[[target|]]` has no children, so show its target.
+-   `doc.type(i)` identifies the node. For `NodeType.HEADING`,
+    `doc.level(i)` gives the heading depth.
+-   `doc.children(i)` iterates direct content children, skipping link
+    metadata. `doc.subtreeEnd(i)` gives the first index past the
+    subtree.
+-   `doc.text(i)` reads the node’s own source text. `doc.joinedText(i)`
+    joins its immediate text chunks. For a heading like `# Read *this*`,
+    walk the children to include the emphasized word.
+-   `doc.link(i)` returns raw fields such as the URL, title and
+    reference label for links and images. For wikilinks, `url` holds the
+    target name.
+-   `doc.offset(i)` and `doc.length(i)` locate the node’s text.
+    `doc.blockRange(i)` returns `{start, end}` for the whole block,
+    including Markdown syntax, or `undefined` if the node has no block
+    range.
 
-A wikilink ends at the first `]]` on the same line. Inside a table cell,
-write the separator as `\|`. Escape the opening bracket (`\[[Notes]]`)
-to keep literal brackets. With the flag on, `array[[0]]` contains a link.
+Offsets and lengths count UTF-8 bytes. Range ends are exclusive. For
+example, `# Café` spans bytes `0` to `7` because `é` takes two bytes. To
+[extract a source
+range](https://github.com/mausmark/mausmark/blob/main/DEVELOPING.md#javascript-source-ranges),
+slice the UTF-8 bytes before decoding them.
 
-### Math
-
-Pass `ParseMode.MATH` to parse `$inline$` and `$$display$$` math. A
-`MATH` node keeps its source untouched: `joinedText(index)` returns it
-without the dollar signs, and `level(index)` is `1` for display math.
-Pass both to a library such as KaTeX or MathJax.
-
-`$5 and $10` stays text: a space or tab just inside either single `$`
-prevents a match, as does a digit after the closer. Write `\$` for a
-literal dollar sign. Math can span several lines of a paragraph, but
-not a blank line.
-
-A line starting with `$$` opens a `MATH_BLOCK` if the next unescaped `$$`
-ends its line in the same list item or quote:
-
-```md
-$$
-a = b
-
-- c
-$$
-```
-
-`joinedText(index)` returns the formula with its internal blank lines.
-Inside a paragraph, `$$x$$` stays inline, and an open display formula gets
-the next `$$`. A multiline block can otherwise interrupt a paragraph.
-Without a matching closer, normal Markdown parsing continues.
-
-## AST
-
-The root is node `0`. In index order, each node is followed by all its
-descendants before the next sibling. Source offsets and lengths are
-measured in UTF-8 bytes. The package includes TypeScript declarations
-and named constants; use the constants rather than relying on their
-numeric values.
-
--   `type(index)` returns a `NodeType`.
--   `children(index)` iterates direct content children, skipping link
-    metadata.
--   `subtreeEnd(index)` gives the first index after a node and its
-    descendants.
--   `text(index)` decodes the node’s own source slice. `offset(index)`
-    and `length(index)` locate that slice.
--   `joinedText(index)` assembles immediate text chunks, including line
-    breaks. For nested markup, walk the children instead.
--   `blockRange(index)` gives the source range of the whole block,
-    including its Markdown syntax. The end is exclusive. Nodes without a
-    block range return `undefined`. Table cell ranges exclude delimiter
-    pipes and surrounding whitespace but include inline Markdown syntax.
--   `link(index)` returns the raw URL, title, label, and reference style
-    for a link, image, or reference definition, and the target of a
-    wikilink.
--   `level(index)` carries type-specific values such as heading depth,
-    text join codes, or header cell alignment.
--   `flags(index)` reports list properties such as `ListFlags.ORDERED`
-    and `ListFlags.LOOSE`. On a reference such as `[a] [b]` it counts the
-    blanks between the brackets; put them back when the label is
-    undefined.
+See the [TypeScript
+API](https://github.com/mausmark/mausmark/blob/main/js/core.ts) for
+node-specific values such as list flags and table alignment.
 
 ## Writing a renderer
 
-The package includes [dom-example.js](dom-example.js), a DOM renderer
-you can copy and adapt. After copying it into your project:
+The npm package leaves rendering to you. For a browser example, copy
+[dom-example.js](https://github.com/mausmark/mausmark/blob/main/dom-example.js)
+from `node_modules/mausmark/` into your project. With an `<article>`
+element on the page, render the document from the first example:
 
     import {renderToDom} from "./dom-example.js";
 
-    renderToDom(parser.parse(source), document.querySelector("article"));
+    renderToDom(doc, document.querySelector("article"));
 
-When adapting the example, use `normalizeReferenceLabel` from
-`mausmark/references` to match reference links against definitions. The
-parser leaves these links unresolved. CommonMark reference matching uses
-the JavaScript runtime's Unicode version, so labels with newer case
-mappings can resolve differently across runtimes. For untrusted input,
-check URL schemes and sanitize any raw HTML you choose to emit.
+The parser leaves reference links unresolved. Your renderer can use
+`normalizeReferenceLabel` from `mausmark/references` to match labels to
+definitions.
+
+**The example passes URLs through unchecked.** Before rendering
+untrusted input, restrict URL schemes and sanitize any raw HTML you
+emit.
 
 ## Performance
 
-Built with Clang 23.1.7, the 0.9.0 WebAssembly module is 74.5
-KiB (33.1 KiB with gzip, 29.1 KiB with Brotli). On an Apple M3 Pro with
-Node.js 26.14.0 and Bun 1.4.5, warmed source-to-AST throughput was:
+The WebAssembly module is 74.5 KiB (33.1 KiB gzip, 29.1 KiB Brotli) with
+Clang 23.1.7. The table shows parsing throughput after warmup on an
+Apple M3 Pro with Node.js 26.14.0 and Bun 1.4.5.
 
 | Input                    | Node (GB/s) | Bun (GB/s) |
 | ------------------------ | ----------: | ---------: |
@@ -161,12 +137,22 @@ Node.js 26.14.0 and Bun 1.4.5, warmed source-to-AST throughput was:
 
 The two Moby-Dick inputs and Pro Git use Markdown; curl and tldr use
 CommonMark. Each figure is the median of three runs, each reporting the
-median of five samples with preloaded UTF-8 input and a reused parser
-arena. These timings exclude initialization, input encoding and copying,
-snapshot copying, and rendering.
+median of five samples with preloaded UTF-8 input and reused parser
+memory. These timings exclude initialization, input encoding and
+copying, snapshot copying, and rendering. See the [benchmark
+methodology](https://github.com/mausmark/mausmark/blob/main/benchmark/README.md#wasm-build-experiments).
+
+## Support
+
+Before 1.0, minor releases may change the API. [Report a bug or request
+a feature](https://github.com/mausmark/mausmark/issues) · [Report a
+vulnerability
+privately](https://github.com/mausmark/mausmark/blob/main/SECURITY.md)
 
 ## License
 
-The npm package is licensed under [MIT](LICENSE). The implementation
-source is currently private. Separate notices apply to [Unicode
-data](UNICODE-LICENSE.txt) and [HTML entities](HTML-LICENSE.txt).
+[MIT](https://github.com/mausmark/mausmark/blob/main/LICENSE). Separate
+notices apply to [Unicode
+data](https://github.com/mausmark/mausmark/blob/main/UNICODE-LICENSE.txt)
+and [HTML
+entities](https://github.com/mausmark/mausmark/blob/main/HTML-LICENSE.txt).

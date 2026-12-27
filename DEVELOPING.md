@@ -110,7 +110,8 @@ server are closed after the run.
 
 Safari Technology Preview is a separate, opt-in target:
 
-`sh npm run test:browser -- --browsers=stp --require-browser npm run bench:browser -- --browsers=stp `
+    npm run test:browser -- --browsers=stp --require-browser
+    npm run bench:browser -- --browsers=stp
 
 `stp` uses
 `/Applications/Safari Technology Preview.app/Contents/MacOS/safaridriver`
@@ -154,7 +155,12 @@ Benchmarks are opt-in and do not impose performance thresholds on
 
 Use **target + modifiers + `--` + driver arguments**:
 
-`sh ./build.sh cli --debug ./build.sh test --sanitize --strict ./build.sh bench --profile -- --cm README.md ./build.sh bench-ast-batch --stats -- --stats --list=files.txt ./build.sh spec --strict -- --failures ./build.sh wasm --ast-only --strict `
+    ./build.sh cli --debug
+    ./build.sh test --sanitize --strict
+    ./build.sh bench --profile -- --cm README.md
+    ./build.sh bench-ast-batch --stats -- --stats --list=files.txt
+    ./build.sh spec --strict -- --failures
+    ./build.sh wasm --ast-only --strict
 
 | Modifier     | Meaning                                                                          |
 | ------------ | -------------------------------------------------------------------------------- |
@@ -213,7 +219,13 @@ Consumers need neither the parser implementation nor another consumer.
 A native unity root includes just the implementations it needs, in
 order:
 
-`c #include "base.h" #include "parser.h" #include "document.c" #include "parser.c"     // omit for a consumer of an existing document #include "render.c"     // optional; formatter.c is independent too #include "os.h"         // only for roots using OS services #include "os.c" `
+    #include "base.h"
+    #include "parser.h"
+    #include "document.c"
+    #include "parser.c"     // omit for a consumer of an existing document
+    #include "render.c"     // optional; formatter.c is independent too
+    #include "os.h"         // only for roots using OS services
+    #include "os.c"
 
 Compile the root once, not each included `.c` file separately. Internal
 helpers remain `static`. `npm run test:layers` links minimal unity roots
@@ -251,17 +263,32 @@ builds remain future work; there is no dialect-disable switch today.
 emits Markdown: CommonMark input conversion can be lossy, such as losing
 fence info.
 
+## JavaScript source ranges
+
+The [document API](js/core.ts) uses UTF-8 byte offsets. To extract a
+block from a JavaScript string, encode the source with `TextEncoder` and
+slice the bytes from `start` up to `end` (exclusive). `blockRange(i)`
+returns `undefined` for nodes without a block range. Table cell ranges
+include inline syntax but exclude delimiter pipes and surrounding
+whitespace. The parser arena is capped at 512 MiB.
+
+In the default dialect, a single-line brace span such as `{a *word*}`
+exposes both the raw interior via `text(i)` and parsed inline children
+via `children(i)`. Choose one view to avoid duplicating content. A `{`
+on its own line opens a raw custom block closed by a `}` line.
+CommonMark treats these braces as ordinary text.
+
 ## Opt-in syntax
 
-ABI 10 adds `WIKILINK`, `MATH` and `MATH_BLOCK`. The 16-byte node
-layout and existing kind numbers are unchanged. Rebuild native consumers
-and deploy the JS bindings and WASM together. Update exhaustive switches
-and any tables indexed by node kind through `MM_NODE_TYPE_MAX`.
+ABI 10 adds `WIKILINK`, `MATH` and `MATH_BLOCK`. The 16-byte node layout
+and existing kind numbers are unchanged. Rebuild native consumers and
+deploy the JS bindings and WASM together. Update exhaustive switches and
+any tables indexed by node kind through `MM_NODE_TYPE_MAX`.
 
-| Syntax | Native | JS | CLI |
-| --- | --- | --- | --- |
-| Wikilinks and embeds | `MM_PARSE_WIKILINK` | `ParseMode.WIKILINK` | `--wikilink` |
-| Inline and display math | `MM_PARSE_MATH` | `ParseMode.MATH` | `--math` |
+| Syntax                  | Native              | JS                   | CLI          |
+| ----------------------- | ------------------- | -------------------- | ------------ |
+| Wikilinks and embeds    | `MM_PARSE_WIKILINK` | `ParseMode.WIKILINK` | `--wikilink` |
+| Inline and display math | `MM_PARSE_MATH`     | `ParseMode.MATH`     | `--math`     |
 
 Both flags default to off. Combine them with either dialect and with
 `NO_TABLE`. For example, `./mausmark --cm --wikilink --math notes.md`
@@ -270,13 +297,16 @@ for CommonMark input. Its output is Markdown; retain the extension and
 table flags when parsing that output again.
 
 -   `[[target|alias]]` needs a nonblank target and closes at the first
-    `]]` on the line. `\[[` escapes the opener. The target is raw URL
-    metadata for the application to resolve. `![[target]]` sets level 1.
-    Render the alias children if present, otherwise the target.
--   `$x$` and `$$x$$` inside a paragraph produce `MATH` with level 0
-    and 1 respectively. A soft break is allowed. Single dollars reject
+    `]]` on the line. Even `array[[0]]` contains a link; `\[[` escapes
+    the opener. `link(i).url` holds the target name for your application
+    to resolve. `text(i)` gives the raw interior. `![[target]]` sets
+    level 1. Render the children or, for `[[target|]]`, the target.
+-   `$x$` and `$$x$$` inside a paragraph produce `MATH` with level 0 and
+    1 respectively. A soft break is allowed. Single dollars reject
     adjacent interior spaces or tabs and a digit following the closer.
-    An odd run of backslashes escapes a dollar. Leave TeX untouched.
+    Thus `$5 and $10` stays text. An odd run of backslashes escapes a
+    dollar. `joinedText(i)` returns the original formula without its
+    delimiters for both spans and blocks.
 -   At a block boundary `$$` produces `MATH_BLOCK` when the next
     unescaped `$$` ends its line within the same container. Blank lines
     and list markers inside the block are formula text. An unmatched
@@ -325,16 +355,11 @@ public JS API.
 Standing decisions and their reasons. Change one deliberately, not as a
 side effect of other work.
 
-### Source availability
-
-The [roadmap](ROADMAP.md) schedules public source access during 0.9
-and production readiness for 1.0.
-
 ### Parser scope
 
 Each dialect defines its special characters. Named flags opt into
-additional syntax. The parser identifies the boundaries of embedded
-HTML and math; consumers handle validation, rendering and repair.
+additional syntax. The parser identifies the boundaries of embedded HTML
+and math; consumers handle validation, rendering and repair.
 
 For a conformance gap, ask what the parser must recognise versus what a
 consumer must process. Entity resolution is a consumer's job; fields are
@@ -470,16 +495,22 @@ row).
 
 ### README audience
 
-The README serves package users. Its performance table measures the
-shipping WASM parser from preloaded UTF-8 input to AST in Node and Bun.
-Native HTML throughput, `memcpy` comparisons, and build details belong
-in benchmark docs.
+The README serves package users. Summarize supported syntax there and
+keep delimiter rules and node contracts in this guide and the API
+reference. The performance table measures the shipping WASM parser from
+preloaded UTF-8 input to AST in Node and Bun. Native HTML throughput,
+`memcpy` comparisons, and build details belong in benchmark docs.
 
 ## Correctness gates
 
 Run builds **sequentially**: ABI generation and output paths are shared.
 
-`sh ./build.sh test --sanitize --strict ./build.sh spec --strict ./build.sh golden --strict ./build.sh fmt-check --strict ./build.sh wasm-check --strict npm test `
+    ./build.sh test --sanitize --strict
+    ./build.sh spec --strict
+    ./build.sh golden --strict
+    ./build.sh fmt-check --strict
+    ./build.sh wasm-check --strict
+    npm test
 
 | Gate         | What it establishes                                                                                           |
 | ------------ | ------------------------------------------------------------------------------------------------------------- |
@@ -516,7 +547,9 @@ fetch the reference archive from
 into scratch when doing differential work. When comparing against the
 cmark CLI, use `cmark --unsafe` so raw HTML is not silently suppressed.
 
-CommonMark currently matches **649/652** suite examples. In #523, #569
+### CommonMark coverage
+
+Mausmark matches **649/652** CommonMark 0.31.2 examples. In #523, #569
 and #571, the required inline tree depends on whether a reference is
 defined later in the document. The parser emits inline children at
 paragraph close; renderers resolve the labels but cannot change bracket
@@ -530,7 +563,13 @@ downloads. Full CI additionally checks regeneration and compiled lookups
 against primary standards inputs. Fetch/cache those inputs explicitly
 before the offline tests:
 
-`sh node tools/unicode.mjs --fetch --check node tools/case-fold.mjs --fetch --check node tools/entities.mjs --fetch --check npm run check:unicode npm run test:unicode npm run check:entities npm run test:entities `
+    node tools/unicode.mjs --fetch --check
+    node tools/case-fold.mjs --fetch --check
+    node tools/entities.mjs --fetch --check
+    npm run check:unicode
+    npm run test:unicode
+    npm run check:entities
+    npm run test:entities
 
 The generators pin inputs by SHA-256 and cache them in ignored
 `.unicode-cache/` and `.html-cache/`. No cmark tables/code are generator
@@ -544,7 +583,8 @@ rerun its checks/tests. Downloads during setup, `npm ci`, and initial
 `src/abi.h` and `src/parser.h` are the source for `js/abi.ts` and
 `web/abi.js`:
 
-`sh ./build.sh codegen ./build.sh codegen-check `
+    ./build.sh codegen
+    ./build.sh codegen-check
 
 Incompatible wire layout/export changes require an `MM_ABI_VERSION` bump
 and matching consumer updates. Check

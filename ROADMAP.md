@@ -44,7 +44,8 @@ as possible finding it, and keep the parser usable when the host changes.
     The release build measured 76,278 raw, 33,851 gzip and 29,807 Brotli.
     Official Node 24 measured 34,099 gzip on the same binary. CI built
     a larger binary: 76,895 raw, 34,266 gzip and 29,976 Brotli.
--   [ ] Verify the new limits on CI and compare per-feature sizes with
+-   [x] Verify the new limits on CI.
+-   [ ] Compare per-feature sizes with
     the release toolchain. Further increases require explicit approval.
 
 ### Investigate WASM size and math parsing (later 0.9.x)
@@ -65,7 +66,7 @@ as possible finding it, and keep the parser usable when the host changes.
     changed trees, formatter round trips, throughput and compressed
     sizes with the current implementation before adopting the rule.
 
-### Make the repository public during 0.9
+### Make the repository public (0.9.1)
 
 -   [ ] Verify licence and redistribution terms for the implementation,
     generated data, test excerpts, Bible and Moby-Dick fixtures. Replace
@@ -75,10 +76,10 @@ as possible finding it, and keep the parser usable when the host changes.
     a final hour per target without a new crash, sanitizer finding or
     timeout; restart that hour after a fix. Minimize failures and replay
     them in the regular test suite.
--   [ ] Update README, PROJECT and DEVELOPING for public access. Add
+-   [x] Update README, PROJECT and DEVELOPING for public access. Add
     contribution and security policies and issue and pull request
     templates. Welcome issues; defer outside pull requests until 1.0.
-    Review open tasks, third-party references and ignored local files.
+-   [ ] Review open tasks, third-party references and ignored local files.
 -   [ ] Keep a private backup. Audit all refs, history and author data
     for private material, secrets and redistribution rights. Rotate any
     exposed credentials. Prepare a clean clone with selected tags,
