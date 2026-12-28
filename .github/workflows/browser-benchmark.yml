@@ -15,11 +15,12 @@ jobs:
         with:
           node-version: '24'
           cache: npm
+          cache-dependency-path: npm/package-lock.json
       - run: sudo apt-get update
       - run: sudo apt-get install --yes clang lld
-      - run: npm ci
-      - run: npm run setup:chrome
-      - run: npm run bench:browser -- --browsers=chrome
+      - run: npm --prefix npm ci
+      - run: npm --prefix npm run setup:chrome
+      - run: npm --prefix npm run bench:browser -- --browsers=chrome
       - uses: actions/upload-artifact@v6
         if: always()
         with:

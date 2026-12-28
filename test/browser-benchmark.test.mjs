@@ -29,6 +29,7 @@ test('shared browser harness has unique explicit routes for runtime and regressi
   assert.equal(routes.get('/web/renderer.js'), 'web/renderer.js');
   assert.equal(routes.get('/test/browser/web-cases.js'), 'test/browser/web-cases.js');
   assert.equal(routes.has('/package.json'), false);
+  assert.equal(routes.has('/npm/package.json'), false);
 });
 
 test('STP is a distinct opt-in browser with its own bundled driver and capability', () => {

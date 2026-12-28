@@ -1,6 +1,6 @@
 import { ABI_VERSION, Join, ListFlags, NODE_SIZE, NodeLayout, NodeType as T, ReferenceStyle as REF } from './abi.js';
 import { referenceTable } from './refs.js';
-import { normalizeReferenceLabel } from '../reference-matching.js';
+import { normalizeReferenceLabel } from '../npm/reference-matching.js';
 
 // Documents borrow this instance's WASM memory and expire on the next parse.
 // Supplying editor elements enables the same update path used by the demo.

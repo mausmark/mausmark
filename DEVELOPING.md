@@ -1,7 +1,7 @@
 # Developing Mausmark
 
-See [PROJECT.md](PROJECT.md) for the project overview and
-[README.md](README.md) for the npm package API. Run commands from the
+See [README.md](README.md) for the project overview and
+[npm/README.md](npm/README.md) for the npm package API. Run commands from the
 repository root.
 
 ## First build
@@ -22,15 +22,15 @@ For example, `brew install llvm lld` supplies the WASM tools on macOS;
 `apt-get install clang lld` supplies them on Debian/Ubuntu. These are
 setup examples, not a promise of a tested OS/compiler support matrix.
 
-    npm ci
+    npm --prefix npm ci
     ./build.sh test --strict
     ./build.sh cli
     ./mausmark README.md
-    npm test
+    npm --prefix npm test
 
-`npm test` checks build commands and source layers, builds the AST-only
+`npm --prefix npm test` checks build commands and source layers, builds the AST-only
 WASM and JS bindings, enforces WASM size budgets, and runs package,
-type, and available-browser tests. `npm run prepack` uses that same
+type, and available-browser tests. `npm --prefix npm run prepack` uses that same
 gate. Native CLI usage also includes `./mausmark format file.md`;
 default HTML output is a fragment, and `--full` emits a complete
 document.
@@ -65,7 +65,7 @@ repository root:
 
 ## Browser tests
 
-After `npm run build`, run `npm run test:browser`. A small
+After `npm --prefix npm run build`, run `npm --prefix npm run test:browser`. A small
 dependency-free W3C WebDriver client serves the shipped browser
 bindings, WASM and DOM example over loopback HTTP and runs the
 regression suite in each available browser:
@@ -87,7 +87,7 @@ automation packages are used, and test runs never download browsers.
 
 ### Pinned Chrome for Testing
 
-Run `npm run setup:chrome` once, then `npm run test:browser`. Setup
+Run `npm --prefix npm run setup:chrome` once, then `npm --prefix npm run test:browser`. Setup
 downloads Chrome and ChromeDriver at the exact version in
 `test/browser/chrome-version.json` from Google's Chrome-for-Testing JSON
 API. Both binaries are verified with `--version` and cached together in
@@ -104,14 +104,14 @@ together.
 Missing drivers are reported as skips; installed drivers that cannot
 start a session and failing assertions fail the command. All discovered
 drivers are attempted, even after failures. With no drivers installed
-the default is a skip; use `npm run test:browser -- --require-browser`
+the default is a skip; use `npm --prefix npm run test:browser -- --require-browser`
 in CI to require at least one. Sessions, driver processes, and the HTTP
 server are closed after the run.
 
 Safari Technology Preview is a separate, opt-in target:
 
-    npm run test:browser -- --browsers=stp --require-browser
-    npm run bench:browser -- --browsers=stp
+    npm --prefix npm run test:browser -- --browsers=stp --require-browser
+    npm --prefix npm run bench:browser -- --browsers=stp
 
 `stp` uses
 `/Applications/Safari Technology Preview.app/Contents/MacOS/safaridriver`
@@ -137,19 +137,19 @@ runs.
 The browser suite exercises the starter renderer with the native DOM and
 simple Unicode input, plus the web renderer's entity/reference handling
 and demo caret preservation. Starter-renderer fixtures are shared with
-`test/dom-example.test.mjs`, and source-preservation fixtures with
-`test/text-decoding.test.mjs`.
+`npm/test/dom-example.test.mjs`, and source-preservation fixtures with
+`npm/test/text-decoding.test.mjs`.
 
 ### Browser benchmarks
 
-Run `npm run bench:browser -- --browsers=chrome` to build and measure
-the actual web renderer and `dom-example.js`. The harness reuses the
+Run `npm --prefix npm run bench:browser -- --browsers=chrome` to build and measure
+the actual web renderer and `npm/dom-example.js`. The harness reuses the
 browser setup above, but timing runs in the page, not across WebDriver
 requests. It reports parsing, detached DOM construction, attached
 output, forced layout, and full demo updates separately. See
 [methodology and options](benchmark/README.md#browser-benchmarks).
 Benchmarks are opt-in and do not impose performance thresholds on
-`npm test`.
+`npm --prefix npm test`.
 
 ## Build commands
 
@@ -176,7 +176,7 @@ for WASM and ABI-codegen targets. The default target is `test`; all
 builds are unity builds. Native release flags remain `-O2`; WASM remains
 `-Os` + LTO. `cli --debug` writes the ordinary `mausmark` path. `wasm`
 writes `web/mausmark.wasm`, and `wasm --ast-only` writes
-`dist/mausmark.wasm`. `wasm-check` builds scalar/SIMD variants and
+`npm/dist/mausmark.wasm`. `wasm-check` builds scalar/SIMD variants and
 checks correctness, not throughput.
 
 Clang is the default native compiler, including native test drivers.
@@ -209,7 +209,7 @@ boundaries, virtual dispatch, or additional public interfaces.
 | Producer              | `src/parser.c`                        | Source bytes → source-backed flat AST                        |
 | Independent consumers | `src/render.c`, `src/formatter.c`     | HTML rendering and canonical Markdown output                 |
 | Platform services     | `src/os.h`, `src/os.c`                | OS allocation, mappings, files, streams                      |
-| Adapters / roots      | `src/mausmark.c`, `src/wasm.c`, `js/` | Compose APIs and own invocation/resource lifetimes           |
+| Adapters / roots      | `src/mausmark.c`, `src/wasm.c`, `npm/src/` | Compose APIs and own invocation/resource lifetimes           |
 
 The core depends on the foundation and document contract/operations,
 never OS services. The OS branch depends only on the foundation.
@@ -228,7 +228,7 @@ order:
     #include "os.c"
 
 Compile the root once, not each included `.c` file separately. Internal
-helpers remain `static`. `npm run test:layers` links minimal unity roots
+helpers remain `static`. `npm --prefix npm run test:layers` links minimal unity roots
 and checks allowed includes, catching dependencies hidden by the
 complete application. Optional CommonMark dialect extraction/conditional
 builds remain future work; there is no dialect-disable switch today.
@@ -265,7 +265,7 @@ fence info.
 
 ## JavaScript source ranges
 
-The [document API](js/core.ts) uses UTF-8 byte offsets. To extract a
+The [document API](npm/src/core.ts) uses UTF-8 byte offsets. To extract a
 block from a JavaScript string, encode the source with `TextEncoder` and
 slice the bytes from `start` up to `end` (exclusive). `blockRange(i)`
 returns `undefined` for nodes without a block range. Table cell ranges
@@ -344,10 +344,10 @@ Explicit CommonMark lookup collapses ASCII whitespace and uses our small
 runtime-based Unicode folding implementation. Neither policy decodes
 label entities/escapes or applies NFC. Native Unicode folding uses
 pinned standards data; JS follows the runtime's Unicode version.
-`test/reference-matching.test.mjs` adjusts the native test oracle using
+`npm/test/reference-matching.test.mjs` adjusts the native test oracle using
 the known differences in `CaseFolding.txt` (C/F mappings). Review those
 differences when updating the native pin or testing a new Unicode
-version. See [Writing a renderer](README.md#writing-a-renderer) for the
+version. See [Writing a renderer](npm/README.md#writing-a-renderer) for the
 public JS API.
 
 ## Design decisions
@@ -495,7 +495,8 @@ row).
 
 ### README audience
 
-The README serves package users. Summarize supported syntax there and
+The root README introduces the parser and its integrations.
+`npm/README.md` serves package users. Summarize supported syntax there and
 keep delimiter rules and node contracts in this guide and the API
 reference. The performance table measures the shipping WASM parser from
 preloaded UTF-8 input to AST in Node and Bun. Native HTML throughput,
@@ -510,7 +511,7 @@ Run builds **sequentially**: ABI generation and output paths are shared.
     ./build.sh golden --strict
     ./build.sh fmt-check --strict
     ./build.sh wasm-check --strict
-    npm test
+    npm --prefix npm test
 
 | Gate         | What it establishes                                                                                           |
 | ------------ | ------------------------------------------------------------------------------------------------------------- |
@@ -519,7 +520,7 @@ Run builds **sequentially**: ABI generation and output paths are shared.
 | `golden`     | Per-example output stability, not proof that output is correct                                                |
 | `fmt-check`  | Canonical formatting round trips and stability                                                                |
 | `wasm-check` | Scalar/SIMD AST agreement and native-HTML/JS-consumer comparisons                                             |
-| `npm test`   | Build-command/layer checks, artifact size, owned JS API, package contents, DOM example, types                 |
+| `npm --prefix npm test`   | Build-command/layer checks, artifact size, owned JS API, package contents, DOM example, types                 |
 
 CI also builds `vim-helper --strict` and runs the headless Vim test on
 Linux. A separate macOS job runs `./benchmark/bench.sh setup` and
@@ -595,10 +596,10 @@ before the offline tests:
     node tools/unicode.mjs --fetch --check
     node tools/case-fold.mjs --fetch --check
     node tools/entities.mjs --fetch --check
-    npm run check:unicode
-    npm run test:unicode
-    npm run check:entities
-    npm run test:entities
+    npm --prefix npm run check:unicode
+    npm --prefix npm run test:unicode
+    npm --prefix npm run check:entities
+    npm --prefix npm run test:entities
 
 The generators pin inputs by SHA-256 and cache them in ignored
 `.unicode-cache/` and `.html-cache/`. No cmark tables/code are generator
@@ -606,10 +607,10 @@ inputs. Unicode classification belongs to the parser; Unicode folding
 and named HTML entities belong to the HTML renderer. Attribution is in
 `UNICODE-LICENSE.txt` and `HTML-LICENSE.txt`. For intentional generator
 changes, run the generator without `--check`, review the output, then
-rerun its checks/tests. Downloads during setup, `npm ci`, and initial
+rerun its checks/tests. Downloads during setup, `npm --prefix npm ci`, and initial
 `spec` fixture acquisition still require network access.
 
-`src/abi.h` and `src/parser.h` are the source for `js/abi.ts` and
+`src/abi.h` and `src/parser.h` are the source for `npm/src/abi.ts` and
 `web/abi.js`:
 
     ./build.sh codegen
@@ -635,7 +636,9 @@ the npm trusted publisher for `mausmark/mausmark`, `publish.yml` and
 environment `npm`. Leave direct publishing and dist-tag management
 disabled. No npm token is needed.
 
-1.  Update the version, lockfile and release notes. Push to `main` and
+1.  Update the version and lockfile in `npm/` and the root release
+    notes. The package build copies the notes and license files into
+    `npm/` before packing. Push to `main` and
     verify both CI jobs. Running **Stage npm release** manually builds
     and tests the tarball without submitting it to npm.
 2.  Tag that commit `v` followed by the exact package version. Push the

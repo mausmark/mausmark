@@ -117,11 +117,11 @@ generate_abi() (
     "$codegen_dir/generator" ts > "$codegen_dir/abi.ts"
     "$codegen_dir/generator" js > "$codegen_dir/abi.js"
     if [ "$cmd" = codegen-check ]; then
-        cmp -s "$codegen_dir/abi.ts" js/abi.ts && cmp -s "$codegen_dir/abi.js" web/abi.js || {
+        cmp -s "$codegen_dir/abi.ts" npm/src/abi.ts && cmp -s "$codegen_dir/abi.js" web/abi.js || {
             echo 'generated ABI files are stale; run ./build.sh codegen' >&2; exit 1;
         }
     else
-        if ! cmp -s "$codegen_dir/abi.ts" js/abi.ts; then mv "$codegen_dir/abi.ts" js/abi.ts; fi
+        if ! cmp -s "$codegen_dir/abi.ts" npm/src/abi.ts; then mv "$codegen_dir/abi.ts" npm/src/abi.ts; fi
         if ! cmp -s "$codegen_dir/abi.js" web/abi.js; then mv "$codegen_dir/abi.js" web/abi.js; fi
     fi
 )
@@ -180,8 +180,8 @@ case "$cmd" in
     wasm)
         generate_abi
         if [ "$ast_only" = 1 ]; then
-            mkdir -p dist
-            compile_wasm dist/mausmark.wasm -Os on -msimd128 -DMAUSMARK_AST_ONLY -Wl,--compress-relocations
+            mkdir -p npm/dist
+            compile_wasm npm/dist/mausmark.wasm -Os on -msimd128 -DMAUSMARK_AST_ONLY -Wl,--compress-relocations
         else
             compile_wasm web/mausmark.wasm -Os on -msimd128
         fi ;;

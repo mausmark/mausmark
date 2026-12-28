@@ -73,9 +73,9 @@ function close(server) {
 // Explicit routes keep the server limited to this harness and shipped runtime.
 export const runtimeFiles = [
   ['/','test/browser/index.html'],
-  ...['test/browser/suite.js', 'test/browser/source-cases.js', 'test/browser/dom-cases.js', 'test/browser/web-cases.js', 'dom-example.js',
+  ...['test/browser/suite.js', 'test/browser/source-cases.js', 'test/browser/dom-cases.js', 'test/browser/web-cases.js', 'npm/dom-example.js',
     'web/renderer.js', 'web/abi.js', 'web/refs.js',
-    'reference-matching.js', 'dist/browser.js', 'dist/core.js', 'dist/abi.js', 'dist/mausmark.wasm']
+    'npm/reference-matching.js', 'npm/dist/browser.js', 'npm/dist/core.js', 'npm/dist/abi.js', 'npm/dist/mausmark.wasm']
     .map(path => [`/${path}`, path]),
 ];
 const root = new URL('../../', import.meta.url);

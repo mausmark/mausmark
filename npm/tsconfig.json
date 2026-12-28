@@ -8,7 +8,7 @@
     ],
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
-    "rootDir": "js",
+    "rootDir": "src",
     "outDir": "dist",
     "declaration": true,
     "strict": true,
@@ -20,6 +20,6 @@
     ]
   },
   "include": [
-    "js/**/*.ts"
+    "src/**/*.ts"
   ]
 }

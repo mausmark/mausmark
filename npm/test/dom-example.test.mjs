@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {createParser} from '../dist/node.js';
-import {domCases} from './browser/dom-cases.js';
+import {domCases} from '../../test/browser/dom-cases.js';
 
 // Just the DOM calls the starter demonstrates. No HTML parsing, query engine,
 // entity emulation, append(), or innerHTML. The same cases also run in browsers.

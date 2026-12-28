@@ -7,7 +7,7 @@ export async function webCases(test, assert) {
   input.style.whiteSpace = 'pre-wrap';
   const output = document.createElement('div');
   document.body.append(input, output);
-  const renderer = await createWebRenderer({input, output, wasmURL: '/dist/mausmark.wasm'});
+  const renderer = await createWebRenderer({input, output, wasmURL: '/npm/dist/mausmark.wasm'});
   const html = source => {
     const parent = document.createElement('div');
     const doc = renderer.parse(source, 'commonmark', 1);

@@ -23,15 +23,15 @@ jobs:
       - name: Verify release tag and source
         if: github.event_name == 'push'
         run: |
-          test "$GITHUB_REF" = "refs/tags/v$(node -p "require('./package.json').version")"
+          test "$GITHUB_REF" = "refs/tags/v$(node -p "require('./npm/package.json').version")"
           git merge-base --is-ancestor HEAD origin/main
       - run: sudo apt-get update
       - run: sudo apt-get install --yes clang lld
       - run: npm install --global npm@11.21.3 --ignore-scripts
-      - run: npm ci
+      - run: npm --prefix npm ci
       - name: Run prepack tests and build tarball
         run: |
-          npm pack --foreground-scripts
+          (cd npm && npm pack --foreground-scripts --pack-destination ..)
           git diff --exit-code
           sha512sum mausmark-*.tgz
       - name: Check release eligibility with npm

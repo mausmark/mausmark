@@ -10,12 +10,12 @@ import test from 'node:test';
 async function fixture(t) {
   const dir = await mkdtemp(join(tmpdir(), 'mausmark-build-'));
   t.after(() => rm(dir, {recursive:true, force:true}));
-  for (const folder of ['bin','tools','benchmark','test','src','js','web']) await mkdir(join(dir,folder));
+  for (const folder of ['bin','tools','benchmark','test','src','npm','npm/src','web']) await mkdir(join(dir,folder));
   for (const file of ['build.sh','tools/build-wasm.sh','benchmark/wasm-build.sh','benchmark/bench-layout.sh']) {
     await copyFile(new URL(`../${file}`,import.meta.url),join(dir,file));
   }
   for (const file of ['tools/check-test-registration.awk','test/test.c','test/markdown-syntax.h']) await writeFile(join(dir,file),'');
-  await writeFile(join(dir,'js/abi.ts'),'old ts\n');
+  await writeFile(join(dir,'npm/src/abi.ts'),'old ts\n');
   await writeFile(join(dir,'web/abi.js'),'old js\n');
   const generator = `#!${process.execPath}
 import {appendFileSync} from 'node:fs';
@@ -166,11 +166,11 @@ test('codegen is staged, checked and cleaned up on success or failure', async t 
   const f=await fixture(t);
   assert.equal(f.run(['codegen-check']).status,1);
   assert.equal(f.run(['codegen'],{FAIL_GENERATOR:'js'}).status,1);
-  assert.equal(await readFile(join(f.dir,'js/abi.ts'),'utf8'),'old ts\n');
+  assert.equal(await readFile(join(f.dir,'npm/src/abi.ts'),'utf8'),'old ts\n');
   assert.equal(await readFile(join(f.dir,'web/abi.js'),'utf8'),'old js\n');
   assert.equal(f.run(['codegen']).status,0);
   assert.equal(f.run(['codegen-check']).status,0);
-  assert.equal(await readFile(join(f.dir,'js/abi.ts'),'utf8'),'generated ts\n');
+  assert.equal(await readFile(join(f.dir,'npm/src/abi.ts'),'utf8'),'generated ts\n');
   assert.deepEqual((await readdir(f.dir)).filter(name=>name.startsWith('.codegen.')),[]);
 });
 
@@ -206,7 +206,7 @@ test('shipping WASM defaults and strict mode are independent of native settings'
   assert.equal(result.status,0,result.stderr);
   const compile=(await f.calls()).find(call=>call.tool==='clang');
   for(const flag of ['-Os','-flto','-msimd128','-DMAUSMARK_AST_ONLY','-Werror','--target=wasm32','-nostdlib']) assert.ok(compile.args.includes(flag),flag);
-  assert.equal(compile.args.at(-1),'dist/mausmark.wasm');
+  assert.equal(compile.args.at(-1),'npm/dist/mausmark.wasm');
 });
 
 test('missing Homebrew formulas fall back to tools on PATH', async t => {

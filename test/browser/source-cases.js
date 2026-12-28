@@ -1,4 +1,4 @@
-import {Dialect, NodeType} from '../../dist/abi.js';
+import {Dialect, NodeType} from '../../npm/dist/abi.js';
 
 // Shared by node:test and the browser harness; expectations do not depend on a
 // particular decoder implementation.

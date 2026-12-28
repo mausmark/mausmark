@@ -2,11 +2,11 @@
 <meta charset="utf-8">
 <title>Mausmark browser tests</title>
 <script type="importmap">
-{"imports":{"mausmark":"/dist/browser.js","mausmark/references":"/reference-matching.js"}}
+{"imports":{"mausmark":"/npm/dist/browser.js","mausmark/references":"/npm/reference-matching.js"}}
 </script>
 <script>
 // Import in the page realm so every driver uses this document's import map.
 window.browserTests = import('/test/browser/suite.js').then(module => module.run())
   .then(results => ({results}), error => ({error: String(error)}));
 </script>
-<p>Browser regression tests, driven by <code>npm run test:browser</code>.</p>
+<p>Browser regression tests, driven by <code>npm --prefix npm run test:browser</code>.</p>

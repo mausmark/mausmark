@@ -1,5 +1,5 @@
-import {Dialect, NodeType, ParseMode} from '../../dist/abi.js';
-import {renderToDom} from '../../dom-example.js';
+import {Dialect, NodeType, ParseMode} from '../../npm/dist/abi.js';
+import {renderToDom} from '../../npm/dom-example.js';
 
 // Shared with the Node smoke tests; browser runs exercise the native DOM.
 export function domCases(test, assert, parser) {

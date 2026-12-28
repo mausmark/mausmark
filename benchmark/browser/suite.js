@@ -1,5 +1,5 @@
 import {createParser} from 'mausmark';
-import {renderToDom} from '/dom-example.js';
+import {renderToDom} from '/npm/dom-example.js';
 import {createWebRenderer} from '/web/renderer.js';
 
 const sharedHTML = '<h1>Browser rendering</h1><p>Ordinary paragraphs with <em>emphasis</em>, <strong>strong text</strong>, and <code>inline code</code>.\nAnother line with a <a href="https://example.invalid/docs" title="Documentation">link</a>.</p><h2>A small list</h2><ul><li>First item</li><li>Second item with <strong>bold text</strong></li><li>Third item</li></ul><blockquote><p>A quotation with a <a href="https://example.invalid/guide" title="Guide">reference</a>.</p></blockquote><pre><code>const answer = 42;\nconsole.log(answer);\n</code></pre><hr>';

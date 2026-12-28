@@ -7,7 +7,7 @@
 import { readFileSync } from 'node:fs';
 import { ABI_VERSION, Join, NODE_SIZE, NodeLayout, NodeType as T, ParseMode, ReferenceStyle as REF, TableAlignment } from '../web/abi.js';
 import { referenceTable as buildReferenceTable } from '../web/refs.js';
-import { normalizeReferenceLabel } from '../reference-matching.js';
+import { normalizeReferenceLabel } from '../npm/reference-matching.js';
 
 const referenceTable = d => buildReferenceTable(d, d.referenceMatching);
 

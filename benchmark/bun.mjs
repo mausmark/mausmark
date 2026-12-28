@@ -6,7 +6,7 @@ import { readFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { cpus, platform, release } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ParseMode, HtmlMode } from '../js/abi.ts';
+import { ParseMode, HtmlMode } from '../npm/src/abi.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const cache = process.env.MAUSMARK_BENCH_CACHE || join(root, '.benchmark-cache');

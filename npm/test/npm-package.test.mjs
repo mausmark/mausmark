@@ -6,8 +6,8 @@ import { runInNewContext } from 'node:vm';
 import {
   ABI_VERSION, Dialect, Join, ListFlags, NODE_SIZE, NODE_TYPE_MAX, NodeLayout, NodeType, ParseMode, ReferenceStyle, createParser,
 } from '../dist/node.js';
-import * as demoABI from '../web/abi.js';
-import { referenceTable } from '../web/refs.js';
+import * as demoABI from '../../web/abi.js';
+import { referenceTable } from '../../web/refs.js';
 
 const parser = await createParser();
 
@@ -28,12 +28,17 @@ test('CommonMark hard breaks have the same payload and structure across LF and C
   }
 });
 
-test('packed package includes the Unicode and HTML data notices', async () => {
+test('packed package includes the JavaScript guide, example, module and notices', async () => {
   const report = JSON.parse(execFileSync('npm', ['pack', '--dry-run', '--ignore-scripts', '--json'], {
     cwd: new URL('../', import.meta.url), encoding: 'utf8',
   }));
   // npm <=11 reports an array; npm 12 reports an object keyed by package name.
   const [artifact] = Array.isArray(report) ? report : Object.values(report);
+  for (const path of ['README.md', 'dom-example.js', 'dist/mausmark.wasm', 'LICENSE', 'RELEASE-NOTES.md']) {
+    assert.ok(artifact.files.some(file => file.path === path), path);
+  }
+  const guide = await readFile(new URL('../README.md', import.meta.url), 'utf8');
+  assert.match(guide, /npm install mausmark/);
   assert.ok(artifact.files.some(file => file.path === 'UNICODE-LICENSE.txt'));
   assert.ok(artifact.files.some(file => file.path === 'HTML-LICENSE.txt'));
   assert.ok(artifact.files.some(file => file.path === 'reference-matching.js'));
@@ -694,7 +699,7 @@ test('image alt joinedText keeps normalized code-span joins', () => {
 });
 
 test('web demo image alt resolves nested references and decodes whole text runs', async () => {
-  const page = await readFile(new URL('../web/renderer.js', import.meta.url), 'utf8');
+  const page = await readFile(new URL('../../web/renderer.js', import.meta.url), 'utf8');
   const webAlt = page.slice(page.indexOf('function altText(d, i) {'), page.indexOf('// Void elements:'));
   const long = 'a'.repeat(65534);
   for (const [source, want] of [

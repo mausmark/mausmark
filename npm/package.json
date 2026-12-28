@@ -27,22 +27,22 @@
     "HTML-LICENSE.txt"
   ],
   "scripts": {
-    "build": "npm run clean && npm run build:wasm && npm run build:js",
-    "build:js": "./build.sh codegen && tsc -p tsconfig.json",
-    "build:wasm": "./build.sh wasm --ast-only",
-    "bench:browser": "npm run build && ./build.sh wasm && node benchmark/browser/run.mjs",
-    "check:entities": "node tools/entities.mjs --check",
-    "check:unicode": "node tools/unicode.mjs --check && node tools/case-fold.mjs --check",
+    "build": "npm run clean && npm run build:wasm && npm run build:js && cp ../LICENSE ../UNICODE-LICENSE.txt ../HTML-LICENSE.txt ../RELEASE-NOTES.md .",
+    "build:js": "(cd .. && ./build.sh codegen) && tsc -p tsconfig.json",
+    "build:wasm": "cd .. && ./build.sh wasm --ast-only",
+    "bench:browser": "npm run build && (cd .. && ./build.sh wasm) && node ../benchmark/browser/run.mjs",
+    "check:entities": "node ../tools/entities.mjs --check",
+    "check:unicode": "node ../tools/unicode.mjs --check && node ../tools/case-fold.mjs --check",
     "check:wasm-size": "node test/wasm_size.mjs",
-    "setup:chrome": "node test/browser/setup-chrome.mjs",
+    "setup:chrome": "node ../test/browser/setup-chrome.mjs",
     "test": "npm run test:build && npm run test:layers && npm run build && npm run check:wasm-size && npm run test:package && npm run test:types && npm run test:browser",
-    "test:browser": "node test/browser/run.mjs",
-    "test:build": "node --test test/build.test.mjs",
-    "test:entities": "node --test test/entities.test.mjs",
-    "test:layers": "node --test test/layers.test.mjs",
-    "test:package": "node --test test/npm-package.test.mjs test/dom-example.test.mjs test/text-decoding.test.mjs test/webdriver.test.mjs test/browser-benchmark.test.mjs test/wasm-size.test.mjs test/source-retention.test.mjs test/test-registration.test.mjs test/reference-matching.test.mjs",
+    "test:browser": "node ../test/browser/run.mjs",
+    "test:build": "node --test ../test/build.test.mjs",
+    "test:entities": "node --test ../test/entities.test.mjs",
+    "test:layers": "node --test ../test/layers.test.mjs",
+    "test:package": "node --test test/npm-package.test.mjs test/dom-example.test.mjs test/text-decoding.test.mjs ../test/webdriver.test.mjs ../test/browser-benchmark.test.mjs test/wasm-size.test.mjs test/source-retention.test.mjs ../test/test-registration.test.mjs test/reference-matching.test.mjs",
     "test:types": "tsc -p tsconfig.test.json --noEmit && tsc -p tsconfig.references.json",
-    "test:unicode": "node --test test/unicode.test.mjs test/case-fold.test.mjs",
+    "test:unicode": "node --test ../test/unicode.test.mjs ../test/case-fold.test.mjs",
     "clean": "rm -rf dist",
     "prepack": "npm test"
   },
@@ -56,10 +56,11 @@
     "webassembly",
     "ast"
   ],
-  "homepage": "https://myshkin.eu/mausmark",
+  "homepage": "https://myshkin.eu/mausmark/parser",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/mausmark/mausmark.git"
+    "url": "git+https://github.com/mausmark/mausmark.git",
+    "directory": "npm"
   },
   "bugs": {
     "url": "https://github.com/mausmark/mausmark/issues"

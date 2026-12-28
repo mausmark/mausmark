@@ -78,7 +78,7 @@ as possible finding it, and keep the parser usable when the host changes.
     contribution and security policies and issue and pull request
     templates. Welcome issues; defer outside pull requests until 1.0.
 -   [x] Review open tasks, third-party references and ignored local files.
--   [ ] Keep a private backup. Audit all refs, history and author data
+-   [x] Keep a private backup. Audit all refs, history and author data
     for private material, secrets and redistribution rights. Rotate any
     exposed credentials. Prepare a clean clone with selected tags,
     remove obsolete binaries and restricted fixtures from history,
@@ -90,12 +90,14 @@ as possible finding it, and keep the parser usable when the host changes.
     benchmark adapters and installation from the npm tarball.
 -   [x] Test the manual packaging workflow on `fb3d23c`. The package
     job passed and uploaded an artifact; staging was skipped.
--   [ ] Verify GitHub CI on the launch revision, review access and confirm
-    branch and tag rules are enforced once public.
--   [ ] Make the repository public, enable private vulnerability reporting
-    and verify the reporting instructions. Update website links. Publish
-    0.9.1 with npm repository and issue links, a tested tag workflow,
-    trusted publishing and provenance.
+-   [x] Verify GitHub CI on `1577e41` and tag `v0.9.1`. Confirm anonymous
+    access, active branch and tag protections, and private vulnerability
+    reporting on the public repository.
+-   [x] Publish 0.9.1 through npm trusted publishing with manual approval.
+    Verify installation, registry signature and provenance against `1577e41`.
+-   [ ] Confirm the [project page](https://myshkin.eu/mausmark) and
+    [parser page](https://myshkin.eu/mausmark/parser) show the updated
+    repository and npm links. Check README rendering on npm.
 
 ### Extended fuzzing (later 0.9.x)
 
@@ -139,7 +141,8 @@ around before promising compatibility.
 
 ### Establish time and memory costs
 
--   [ ] Provide one command to reproduce the README measurements. Report
+-   [ ] Provide one command to reproduce the
+    [npm README measurements](npm/README.md#performance). Report
     compiler, runtime, hardware, corpus and units. Measure the public
     string-to-document API separately from the warmed parser core,
     including encoding, copies and snapshot allocation.
@@ -514,7 +517,7 @@ it to parity when the demo work starts (found in the 2026-11 review):
     a failed `memory.grow` is not caught, and the next `parse()`
     silently invalidates the previously returned document.
 -   [ ] Payload/aux decoding is hand-copied from `parser.h`; generate it
-    with the codegen like `js/core.ts` will be.
+    with the codegen like `npm/src/core.ts` will be.
 
 ### App syntax behind parser flags
 

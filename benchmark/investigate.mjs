@@ -34,7 +34,7 @@ async function worker(name, dialect, phase) {
     return { file, bytes, text: bytes.toString('utf8') };
   });
   if (phase === 'api') {
-    const { createParser } = await import('../dist/node.js');
+    const { createParser } = await import('../npm/dist/node.js');
     const start = performance.now();
     const parser = await createParser();
     const initializationMs = performance.now() - start;
@@ -47,8 +47,8 @@ async function worker(name, dialect, phase) {
     return { name, dialect, initializationMs, firstBatchMs, api };
   }
   if (phase !== 'core') throw new Error('expected api or core worker phase');
-  const { parserFromInstance } = await import('../dist/core.js');
-  const { instance } = await WebAssembly.instantiate(readFileSync('dist/mausmark.wasm'), {});
+  const { parserFromInstance } = await import('../npm/dist/core.js');
+  const { instance } = await WebAssembly.instantiate(readFileSync('npm/dist/mausmark.wasm'), {});
   const ex = instance.exports;
   const align = n => Math.ceil(n / 16) * 16;
   let cursor = align(ex.__heap_base.value);
@@ -146,7 +146,7 @@ if (process.argv[2] === '--worker') {
     handbook.push({ dialect, mibPerSecond });
     console.error(`${dialect ? 'CM' : 'MD'} ${mode} MiB/s: ${parts.map(r => `${r.name} ${r.mibPerSecond.toFixed(1)}`).join(', ')}, combined ${mibPerSecond.toFixed(1)}`);
   }
-  const artifacts = mode === '--wasm' ? ['js/core.ts', 'dist/mausmark.wasm'] : ['src/render.c', 'mausmark_bench_ast_batch'];
+  const artifacts = mode === '--wasm' ? ['npm/src/core.ts', 'npm/dist/mausmark.wasm'] : ['src/render.c', 'mausmark_bench_ast_batch'];
   const hashes = Object.fromEntries(['src/parser.c', 'src/base.h', ...artifacts].map(file =>
     [file, createHash('sha256').update(readFileSync(file)).digest('hex')]));
   const revision = spawnSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim();

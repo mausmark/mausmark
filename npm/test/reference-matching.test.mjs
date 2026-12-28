@@ -2,11 +2,11 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { normalizeReferenceLabel } from 'mausmark/references';
-import { referenceTable } from '../web/refs.js';
-import { NodeType } from '../web/abi.js';
+import { referenceTable } from '../../web/refs.js';
+import { NodeType } from '../../web/abi.js';
 
 test('CommonMark reference folding matches the runtime Unicode version for every scalar', async () => {
-  const source = await readFile(new URL('../src/unicode_fold.inc', import.meta.url), 'utf8');
+  const source = await readFile(new URL('../../src/unicode_fold.inc', import.meta.url), 'utf8');
   const rows = name => [...source.match(new RegExp(`${name}\\[\\] = \\{([\\s\\S]*?)\\};`))[1]
     .matchAll(/\{([^}]+)\}/g)].map(match=>match[1].split(',').map(value=>Number(value.trim())));
   const bytes = Uint8Array.from([...source.match(/unicode_fold_bytes\[\] = \{([\s\S]*?)\};/)[1]

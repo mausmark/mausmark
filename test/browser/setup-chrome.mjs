@@ -8,7 +8,7 @@ import {promisify} from 'node:util';
 import {chromeInstallation} from './chrome.mjs';
 
 const exec = promisify(execFile);
-if (process.argv.length !== 2) throw new Error('Usage: npm run setup:chrome (version is pinned in test/browser/chrome-version.json)');
+if (process.argv.length !== 2) throw new Error('Usage: npm --prefix npm run setup:chrome (version is pinned in test/browser/chrome-version.json)');
 const installation = await chromeInstallation();
 const {version, platform, directory, chrome, driver} = installation;
 

@@ -16,6 +16,10 @@ mausmark_codegen
 .codegen.*/
 web/*.wasm
 dist/
+npm/LICENSE
+npm/UNICODE-LICENSE.txt
+npm/HTML-LICENSE.txt
+npm/RELEASE-NOTES.md
 node_modules/
 .benchmark-cache/
 .unicode-cache/

@@ -16,17 +16,18 @@ jobs:
         with:
           node-version: '24'
           cache: npm
+          cache-dependency-path: npm/package-lock.json
       - run: sudo apt-get update
       - run: sudo apt-get install --yes clang lld vim-nox
       - run: clang --version && wasm-ld --version
-      - run: npm ci
+      - run: npm --prefix npm ci
       - run: node tools/unicode.mjs --fetch --check
       - run: node tools/case-fold.mjs --fetch --check
       - run: node tools/entities.mjs --fetch --check
-      - run: npm run test:entities
-      - run: npm run test:unicode
-      - run: npm test
-      - run: git diff --exit-code -- js/abi.ts web/abi.js
+      - run: npm --prefix npm run test:entities
+      - run: npm --prefix npm run test:unicode
+      - run: npm --prefix npm test
+      - run: git diff --exit-code -- npm/src/abi.ts web/abi.js
       - run: ./build.sh test --sanitize --strict
       - run: ./build.sh spec --strict
       - run: ./build.sh golden --strict

@@ -16,8 +16,8 @@ investigation](#parser-investigation). For cross-parser comparisons, see
 
 ## Browser benchmarks
 
-    npm run setup:chrome                       # once, if Chrome is not installed
-    npm run bench:browser -- --browsers=chrome   # builds both shipping WASM artifacts
+    npm --prefix npm run setup:chrome                       # once, if Chrome is not installed
+    npm --prefix npm run bench:browser -- --browsers=chrome   # builds both shipping WASM artifacts
     # Reuse existing builds, or select a short run:
     node benchmark/browser/run.mjs --browsers=chrome --workloads=small --samples=3
 
@@ -33,7 +33,7 @@ Safari.
 
 The primary target, `web`, is the actual renderer and editor-update
 implementation imported by `web/index.html`. `example` uses the public
-browser API and `dom-example.js`. Select with `--targets=web,example`.
+browser API and `npm/dom-example.js`. Select with `--targets=web,example`.
 Both input dialects run, with Markdown reference matching for the web
 renderer. The full demo update uses the demo's fixed Markdown dialect
 only.
@@ -87,13 +87,13 @@ candidate order before drawing conclusions. Results from different
 engines, headless/headed modes, machines or viewport sizes are not
 interchangeable. The manual **Browser benchmark** GitHub Actions
 workflow publishes Chrome results as an artifact; it deliberately has no
-performance threshold and is not part of `npm test`.
+performance threshold and is not part of `npm --prefix npm test`.
 
 ## Parser investigation
 
 `investigate.mjs` and the paired comparisons run both dialects on the
 two checked-in Moby Dick fixtures by default. Native runs need Node and
-the native binary; only `--wasm` investigations need `npm run build`.
+the native binary; only `--wasm` investigations need `npm --prefix npm run build`.
 Run from the repository root. Build and measure sequentially:
 
     ./build.sh bench-ast-batch --strict -- --hash test/cases/mobydick.md
@@ -103,7 +103,7 @@ Run from the repository root. Build and measure sequentially:
     node benchmark/investigate.mjs --render-repeat > benchmark/results/investigation-render-repeat.json
     ./build.sh bench-ast-batch --stats --strict -- --stats test/cases/mobydick.md
     node benchmark/investigate.mjs --stats > benchmark/results/investigation-counters.json
-    npm run build
+    npm --prefix npm run build
     node benchmark/investigate.mjs --wasm > benchmark/results/investigation-wasm-node.json
     bun benchmark/investigate.mjs --wasm > benchmark/results/investigation-wasm-bun.json
 
@@ -219,10 +219,10 @@ build policy.
 
 ## WASM build experiments
 
-The [package performance table](../README.md#performance) uses the
+The [package performance table](../npm/README.md#performance) uses the
 December 26 run with WASM SHA-256 prefix `bffa00b81cbd`.
-After `npm run build`, the `wasm-build.mjs --measure` worker timed
-`dist/mausmark.wasm` in Node and Bun, alternating runtime order across
+After `npm --prefix npm run build`, the `wasm-build.mjs --measure` worker timed
+`npm/dist/mausmark.wasm` in Node and Bun, alternating runtime order across
 three passes. Each pass used a fresh process per runtime and dialect,
 with Moby-Dick, line-wrapped Moby-Dick and the nine Pro Git English
 chapters in Markdown, then curl and tldr in CommonMark. Input and AST
@@ -248,7 +248,7 @@ paired Node check used 100 ms warmup and five 30 ms samples per row.
 No row lost a two-sided sign test at 5% or exceeded 1% median slowdown.
 These are local measurements; some runs overlapped other tests.
 
-Clang 23.1.7, AST-only SIMD build, bytes measured by `test/wasm_size.mjs`:
+Clang 23.1.7, AST-only SIMD build, bytes measured by `npm/test/wasm_size.mjs`:
 
 | Build (cumulative) | Raw | gzip 9 | Brotli 11 |
 | --- | ---: | ---: | ---: |

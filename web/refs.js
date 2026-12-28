@@ -1,5 +1,5 @@
 import { NodeType } from './abi.js';
-import { normalizeReferenceLabel } from '../reference-matching.js';
+import { normalizeReferenceLabel } from '../npm/reference-matching.js';
 
 // AST references retain their raw fields; first definition wins, including
 // definitions inside containers. The DOM consumer owns resolution policy.
