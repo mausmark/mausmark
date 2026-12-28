@@ -240,6 +240,12 @@ builds remain future work; there is no dialect-disable switch today.
     during the document's lifetime. Reusing that storage invalidates the
     old document. Source length is `0..INT32_MAX-64`; NULL is valid only
     for an empty source. Parse failure returns NULL.
+    `mm_parse` reserves one quarter of the buffer for scratch space.
+    Either region can fill up while the other still has room. To find
+    the smallest working buffer in 64-byte steps for a specific file,
+    run `./build.sh bench-ast-batch --stats -- --memory file.md`.
+    Allow additional space for rendering and for inputs with different
+    structure. See [native parser memory](benchmark/README.md#native-parser-memory).
 -   Nodes are packed **16-byte preorder records**, not pointers. The
     root is index zero; `skip` is the first index after a subtree.
     Fields remain original-source slices, potentially split into chunks

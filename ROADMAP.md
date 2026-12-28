@@ -117,6 +117,32 @@ as possible finding it, and keep the parser usable when the host changes.
 -   [ ] Expand the 0.9.0 correctness checks to all 64 mode combinations.
     Repeat the flags-off performance and WASM size checks after each feature.
 
+### Make Mausmark usable from other languages (later 0.9.x)
+
+Binding authors should be able to build, test and upgrade a wrapper
+from a release without reading parser internals or changing the C core.
+
+-   [ ] Start with the [Swift bridge](src/mausmark_bridge.h). Test it as
+    a portable C interface with an opaque document handle. Cover parse
+    modes, tree traversal, UTF-8 byte ranges and length-delimited text.
+    Specify who owns each buffer, when views expire, how to free results
+    and how to distinguish missing values from errors.
+-   [ ] Ship a public header and reproducible static and shared library
+    builds. Test linking from a clean checkout on each supported host.
+    Generate machine-readable declarations and constants from the public
+    header and [ABI definitions](src/abi.h). Check for drift in CI.
+-   [ ] Exercise the same example in Swift and a language that can load a
+    shared library directly, such as Python with `ctypes`. Publish fixtures
+    with expected trees, byte ranges and text for both dialects, optional
+    syntax and multibyte input. Check against JS/WASM, test cleanup on
+    failure and detect incompatible library versions before parsing.
+-   [ ] Follow [raylib’s bindings directory](https://github.com/raysan5/raylib/blob/master/BINDINGS.md):
+    link a guide and directory from the README. Give authors a minimal
+    example, the shared tests and an upgrade checklist. List each binding’s
+    maintainer, installation instructions, API coverage and last tested
+    Mausmark version. Distinguish project and community maintenance and
+    explain how to report a new or outdated entry.
+
 ## 1.0 — Declare production readiness
 
 Use the public 0.9.x releases to gather evidence and make the decisions
@@ -161,10 +187,12 @@ around before promising compatibility.
     reports of integration cost, missing structure and resource limits.
     Use the [migration checklist](#1-use-migrations-to-drive-development)
     to record output differences, adapter code and end-to-end costs.
--   [ ] Decide whether 1.0 guarantees a stable public C API or keeps
-    native consumers tied to a revision. Specify the WASM ABI policy
-    separately. Document supported hosts, toolchains, memory ownership,
-    version checks and what requires a rebuild.
+-   [ ] Run the [binding examples](#make-mausmark-usable-from-other-languages-later-09x)
+    through a 0.9.x upgrade using only published files and instructions.
+    Define separate compatibility guarantees for the public C API, native
+    ABI and WASM ABI. Document supported hosts and toolchains, version
+    checks and when bindings must regenerate declarations, rebuild or
+    pin a revision.
 -   [ ] Demonstrate the same document and mode through native and WASM
     consumers. Compare tree structure, ranges and text. Test the
     published package and documented build paths on supported platforms.

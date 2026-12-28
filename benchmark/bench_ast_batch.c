@@ -8,6 +8,10 @@
 //
 // The list contains one path per line (the pinned corpus files.txt files use
 // absolute paths). Each result is the median of five ~250-ms repetitions.
+#ifdef BENCH_STATS
+static void observe_arena(void);
+#define MM_ARENA_OBSERVE observe_arena
+#endif
 #include "base.h"
 #include "parser.h"
 #include "document.c"
@@ -51,6 +55,67 @@ static int cmp_double(const void *pa, const void *pb) {
     double a = *(const double *)pa, b = *(const double *)pb;
     return (a > b) - (a < b);
 }
+
+#ifdef BENCH_STATS
+static const Arena *observed;
+static isize peak;
+
+static isize occupied(const Arena *a) {
+    return (a->base - (const u8 *)a) + a->size - (a->end - a->ptr);
+}
+
+static void observe_arena(void) {
+    if (!observed) return;
+    // Both headers are aligned: the buffer starts on a 16-byte boundary
+    // and its size is a multiple of 64 before the 3:1 split.
+    const Arena *scratch = (const Arena *)(observed->base + observed->size);
+    isize used = occupied(observed) + occupied(scratch);
+    if (used > peak) peak = used;
+}
+
+static int memory_batch(const Input *in, isize count, void *arena, isize size, MmParseMode mode) {
+    if ((uintptr_t)arena % 16 || size % 64) return 1;
+    double *peaks = malloc((size_t)count * sizeof(double));
+    double *retained = malloc((size_t)count * sizeof(double));
+    if (!peaks || !retained) { free(peaks); free(retained); return 1; }
+    isize n = 0, capacity = 0;
+    for (isize j = 0; j < count; ++j) {
+        String input = {in[j].src, in[j].len};
+        observed = arena;
+        peak = 0;
+        MmDoc *doc = mm_parse(input, arena, size, mode);
+        observed = NULL;
+        if (!doc || peak < occupied(doc->arena)) {
+            fprintf(stderr, "memory probe failed on document %lld\n", (long long)j);
+            free(peaks); free(retained); return 1;
+        }
+        isize live = occupied(doc->arena);
+        if (input.len) {
+            peaks[n] = (double)peak / (double)input.len;
+            retained[n++] = (double)live / (double)input.len;
+        }
+        // Search in 64-byte steps so neither region loses space to alignment.
+        isize lo = 0, hi = size / 64;
+        while (hi - lo > 1) {
+            isize mid = lo + (hi - lo) / 2;
+            if (mm_parse(input, arena, mid * 64, mode)) hi = mid;
+            else lo = mid;
+        }
+        if (hi * 64 > capacity) capacity = hi * 64;
+        if (count == 1) printf("peak %lld bytes, retained %lld bytes\n", (long long)peak, (long long)live);
+    }
+    printf("%lld docs, largest minimum buffer %lld bytes\n", (long long)count, (long long)capacity);
+    if (n) {
+        qsort(peaks, (size_t)n, sizeof(double), cmp_double);
+        qsort(retained, (size_t)n, sizeof(double), cmp_double);
+        isize p50 = (n - 1) / 2, p95 = n - 1 - n / 20;
+        printf("%lld nonempty docs, p50/p95 peak %.3fx/%.3fx, retained %.3fx/%.3fx\n",
+               (long long)n, peaks[p50], peaks[p95], retained[p50], retained[p95]);
+    }
+    free(peaks); free(retained);
+    return 0;
+}
+#endif
 
 static int add_file(Input **in, isize *count, isize *cap, const char *path, isize *bytes, isize *largest) {
     FILE *f = fopen(path, "rb");
@@ -215,6 +280,7 @@ int main(int argc, char **argv) {
     MmParseMode dialect = MM_DIALECT_MARKDOWN;
     int hash_only = 0;
     int stats_only = 0;
+    int memory = 0;
     int html = 0;
     int print_samples = 0;
     int render_only = 0;
@@ -222,6 +288,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "--cm")) dialect = MM_DIALECT_COMMONMARK;
         else if (!strcmp(argv[i], "--hash")) hash_only = 1;
         else if (!strcmp(argv[i], "--stats")) stats_only = 1;
+        else if (!strcmp(argv[i], "--memory")) memory = 1;
         else if (!strcmp(argv[i], "--html")) html = 1;
         else if (!strcmp(argv[i], "--samples")) print_samples = 1;
         else if (!strcmp(argv[i], "--render-first")) render_only = 1;
@@ -234,6 +301,17 @@ int main(int argc, char **argv) {
     isize arena_size = largest * 128 + (1 << 20);
     void *arena = malloc((size_t)arena_size);
     if (!arena) return 1;
+    if (memory) {
+#ifdef BENCH_STATS
+        int result = memory_batch(in, count, arena, arena_size, dialect);
+        for (isize j = 0; j < count; ++j) { free(in[j].src); free(in[j].dst); }
+        free(in); free(arena);
+        return result;
+#else
+        fprintf(stderr, "--memory requires ./build.sh bench-ast-batch --stats -- --memory ...\n");
+        return 1;
+#endif
+    }
     if (hash_only) {
         printf("%lld docs, %lld bytes, AST hash %016llx\n", (long long)count,
                (long long)bytes, (unsigned long long)ast_hash(in, count, arena, arena_size, dialect));

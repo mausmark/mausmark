@@ -219,6 +219,19 @@ build policy.
 
 ## WASM build experiments
 
+The [main README](../README.md#performance) pairs the WASM results
+below with a separate native run on an Apple M3 Pro (Apple Clang 21).
+Both report the median of three runs of five samples each. For native
+throughput, divide the total input bytes by the document count and the
+median `AST` time in µs/document, then divide by 1,000 for decimal GB/s.
+After `./benchmark/bench.sh setup --with-progit`, run each workload three times:
+
+    ./build.sh bench-ast-batch -- --samples test/cases/mobydick.md
+    ./mausmark_bench_ast_batch --samples test/cases/mobydick-hard.md
+    ./mausmark_bench_ast_batch --samples --list=.benchmark-cache/corpora/progit/english-files.txt
+    ./mausmark_bench_ast_batch --samples --cm --list=.benchmark-cache/corpora/curl/files.txt
+    ./mausmark_bench_ast_batch --samples --cm --list=.benchmark-cache/corpora/tldr/files.txt
+
 The [package performance table](../npm/README.md#performance) uses the
 December 26 run with WASM SHA-256 prefix `bffa00b81cbd`.
 After `npm --prefix npm run build`, the `wasm-build.mjs --measure` worker timed
@@ -280,6 +293,34 @@ compiler recipe as shipping WASM, and cleans them up afterward.
 passes; `WASM_BENCH_JSON=path` saves hashes, sizes and timing samples.
 These timings cover the parser export with preloaded input, not
 public-JS-API latency.
+
+## Native parser memory
+
+Run the probe separately from timing. After `./benchmark/bench.sh setup --with-progit`:
+
+    ./build.sh bench-ast-batch --stats -- --memory test/cases/mobydick.md
+    ./mausmark_bench_ast_batch --memory test/cases/mobydick-hard.md
+    ./mausmark_bench_ast_batch --memory --list=.benchmark-cache/corpora/progit/english-files.txt
+    ./mausmark_bench_ast_batch --memory --cm --list=.benchmark-cache/corpora/curl/files.txt
+    ./mausmark_bench_ast_batch --memory --cm --list=.benchmark-cache/corpora/tldr/files.txt
+
+Rebuild without `--stats` before timing. The [README](../README.md#memory-use)
+uses the same 64-bit M3 Pro and dialects as the throughput runs.
+
+- **Peak:** maximum simultaneous occupancy of the main and scratch
+  arenas during `mm_parse`, sampled after each allocation. Includes
+  arena headers and alignment padding.
+- **Retained:** occupied main arena bytes when `mm_parse` returns,
+  including the nodes and document and arena headers. The caller still
+  owns the entire allocation. Both measures exclude unused capacity,
+  input, stack, rendering and benchmark allocations.
+- **Ratios:** divide each measurement by that file’s UTF-8 byte length,
+  then take nearest-rank p50 and p95 independently. Empty files count
+  toward buffer sizing only. With nine Pro Git chapters, p95 is the maximum.
+- **Buffer:** binary search for the smallest successful parse in 64-byte
+  increments per file, then take the maximum across files. The buffer
+  starts on a 16-byte boundary so both regions remain aligned. This
+  measures the requirements of these inputs only.
 
 ## WASM source to HTML: markdown-wasm suite
 
