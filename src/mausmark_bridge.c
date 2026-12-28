@@ -94,6 +94,10 @@ char *mb_text_run(const MB_Document *d, size_t i, size_t end, int join, int deco
     if (i >= mb_count(d)) return NULL;
     if (end > mb_count(d)) end = mb_count(d);
     MmNode first = ND(d->doc, i);
+    if (mm_has_block_range(first.type)) {
+        if (next) *next = i + 1;
+        return mb_text(d, i, 0, decode);
+    }
     size_t j = i + 1, size = (size_t)first.text_len * 3 + 2;
     for (; j < end; j++) {
         MmNode node = ND(d->doc, j);

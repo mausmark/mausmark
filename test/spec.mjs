@@ -46,8 +46,8 @@ const SPEC_PATH = new URL(`spec-${SPEC_VERSION}.json`, import.meta.url);
 // `render` and `cm` share CommonMark HTML serialization, so their gap isolates
 // parse behavior. The CommonMark floor is 649/652; #523/#569/#571 remain open.
 const BASELINE = {
-  'markdown.exact':  1, 'markdown.norm': 411,
-  'render.exact':  433, 'render.norm':   440,
+  'markdown.exact':  1, 'markdown.norm': 413,
+  'render.exact':  436, 'render.norm':   443,
   'cm.exact':      649, 'cm.norm':       649,
 };
 

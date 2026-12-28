@@ -25,6 +25,31 @@ Text nodes point into the original document. In C, you pass the source
 bytes and a working buffer to `mm_parse`. Keep both intact while you use
 the tree. You can reuse the buffer for the next document.
 
+For a minimal C example, save this as `example.c` in the repository root
+and compile it with `clang -Isrc example.c -o example`:
+
+    #include <stdio.h>
+    #include "base.h"
+    #include "parser.h"
+    #include "document.c"
+    #include "parser.c"
+
+    int main(void) {
+        static _Alignas(16) u8 arena[65536];
+        MmDoc *doc = mm_parse(S("# Notes\n"), arena, sizeof arena, MM_PARSE_MARKDOWN);
+        if (!doc) return 1;
+        for (isize i = 0; i < doc->node_count; i++) {
+            if (doc->nodes[i].type == MM_NODE_TEXT) {
+                String s = node_text(doc, i);
+                fwrite(s.data, 1, (size_t)s.len, stdout);
+            }
+        }
+        return 0;
+    }
+
+The buffer size here is for this example. `mm_parse` returns `NULL` if
+the document needs more space.
+
 ## Performance
 
 On an Apple M3 Pro, Mausmark built a 5,407-node AST from all 1.2 MB of
@@ -46,8 +71,8 @@ UTF-8 input in memory and reusable buffers. They exclude startup,
 encoding, input and tree copies, and rendering.
 
 The [npm package](npm/README.md) includes a WebAssembly build of
-Mausmark that weighs **29.1 KiB** with Brotli compression (33.1 KiB
-gzip, 74.5 KiB uncompressed).
+Mausmark that weighs **29.1 KiB** with Brotli compression (32.9 KiB
+gzip, 73.2 KiB uncompressed).
 
 ### Memory use
 
@@ -85,6 +110,11 @@ root to build the CLI and render this README as HTML:
     ./build.sh cli
     ./mausmark README.md
 
+**Untrusted Markdown:** The HTML renderer passes through raw HTML and
+allows URLs such as `javascript:`. Before displaying the output in a
+browser, sanitize the HTML and restrict allowed URL schemes. See
+[security guidance](SECURITY.md) for parsing limits.
+
 To print the same document as formatted Markdown:
 
     ./mausmark format README.md
@@ -99,10 +129,10 @@ them). You can enable wikilinks and math independently with `--wikilink`
 and `--math`.
 
 Mausmark matches 649 of 652 [CommonMark
-examples](test/spec-0.31.2.json). The other three depend on reference
-link resolution, which Mausmark leaves to the application. Applications
-also handle task lists and footnotes. See [how to implement both in the
-browser](https://myshkin.eu/mausmark/examples).
+examples](https://spec.commonmark.org/0.31.2/spec.json). The other three
+depend on reference link resolution, which Mausmark leaves to the
+application. Applications also handle task lists and footnotes. See [how
+to implement both in the browser](https://myshkin.eu/mausmark/examples).
 
 Please [report any issues](CONTRIBUTING.md).
 

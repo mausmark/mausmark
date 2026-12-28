@@ -39,6 +39,7 @@ size_t mb_end(const MB_Document *document, size_t index);
 // decode replaces CommonMark entities; field also handles backslash escapes.
 char *mb_text(const MB_Document *document, size_t index, int join, int decode);
 // Concatenates a run of same-type chunks from index (exclusive end in *next).
+// A block returns its own payload without a join and advances by one node.
 // lines: MB_LINES_NONE stops at a line join; MB_LINES_LITERAL joins lines with
 // '\n'; MB_LINES_SOFT treats line joins as CommonMark soft breaks (a space).
 enum { MB_LINES_NONE = 0, MB_LINES_LITERAL = 1, MB_LINES_SOFT = 2 };

@@ -1550,6 +1550,12 @@ TEST(html_block_closer_level) {
 
 TEST(cm_destination_boundaries) {
     int failed = 0;
+    // A missing outer delimiter must leave complete inner constructs intact.
+    failed += check_html_cm("[x](a[y](b)", "<p>[x](a<a href=\"b\">y</a></p>");
+    failed += check_html_cm("a <!-- x <?ok?>", "<p>a &lt;!-- x <?ok?></p>");
+    failed += check_html_cm("a <!-- x\ny --> b", "<p>a <!-- x\ny --> b</p>");
+    failed += check_html_cm("![*a* ![b](u)](v) [c](w)",
+                            "<p><img src=\"v\" alt=\"a b\" /> <a href=\"w\">c</a></p>");
     // No blank inside a bare destination, even within parentheses.
     failed += check_html_cm("[x](foo(a b))", "<p>[x](foo(a b))</p>");
     failed += check_html_cm("[x](foo(a\tb))", "<p>[x](foo(a\tb))</p>");
@@ -4158,7 +4164,7 @@ TEST(nested_inline_scratch_lifetime) {
         if (stage == 0) scratch->end = mark; // nested token allocation fails
         if (stage == 1) main->end = main->ptr; // child emission fails
         InlineTokens parent = {joined, 0, view.len, outer, count, view.len, specials};
-        int ok = resolve_link_label(&parser, link, parent, 1, 6, g_cm_rules.inline_mask);
+        int ok = resolve_link_label(&parser, link, parent, 1, 6, g_cm_rules.inline_mask, NULL, 0);
         ASSERT(ok == (stage == 2));
         ASSERT(scratch->ptr == mark && parser.no_inner_link == 0 && parser.nest_depth == 3);
         ASSERT(str_eq((String){joined, view.len}, view) && *specials == saved_specials);
@@ -5970,7 +5976,8 @@ TEST(app_syntax_linear_time) {
     static const char *parts[] = {"[[", "![[", "[[a", "[[ ", "[[a]", "[a [[b]] ", "[ `[[a]]` ", "[[a|", "[a][[b]]", "[[a|b]]", "[[<b ", "{[[a]] ",
                                   "$", "$a", "$a ", "$$a", "$$ $", "\\$$", "$a\n", "[$a$ ", "$[[a]]", "`$a$", "$<b ", "{$a$", "$$$a$ ", "$a$5",
                                   "$$\n", "$$ a\n", "a\n$$ b\n", "> $$\n", "> $$ a\n>\n", "- $$ a\n\n  ", "> a\n$$ b\n", "$5\n$$ a $\n", "> > $$ a\n",
-                                  "\\\n$$\n", "a|b\n-|-\n$$ a|b\n", "a `b` $$\nx\n$$\n"};
+                                  "\\\n$$\n", "a|b\n-|-\n$$ a|b\n", "a `b` $$\nx\n$$\n",
+                                  "a <!-- ", "a <![CDATA[", "a <?", "a <!D ", "[a](b", "[a](<b"};
     isize cap = 1 << 19, arena = 256 << 20;
     u8 *text = os_alloc(cap + 64);
     void *mem = os_alloc(arena);
@@ -5987,6 +5994,24 @@ TEST(app_syntax_linear_time) {
         }
     }
     os_free(text, cap + 64); os_free(mem, arena);
+    return 0;
+}
+
+TEST(nested_image_scratch) {
+    enum { depth = 16384, len = depth * 6 + 1, size = 128 * len };
+    u8 *text = os_alloc(len);
+    void *mem = os_alloc(size);
+    ASSERT(text && mem);
+    for (int i = 0; i < depth; i++) {
+        mem_copy(text + 2 * i, "![", 2);
+        mem_copy(text + 2 * depth + 1 + 4 * i, "](u)", 4);
+    }
+    text[2 * depth] = 'x';
+    MmDoc *doc = mm_parse((String){text, len}, mem, size, MM_PARSE_COMMONMARK);
+    ASSERT(doc && !check_arena_invariants(doc, len));
+    ASSERT(doc->node_count > 2 && doc->nodes[2].type == MM_NODE_IMAGE);
+    os_free(text, len);
+    os_free(mem, size);
     return 0;
 }
 
@@ -7270,6 +7295,7 @@ int run_all_tests(void) {
     failed += test_app_syntax_modes();
     failed += test_app_syntax_random_documents();
     failed += test_app_syntax_linear_time();
+    failed += test_nested_image_scratch();
     failed += test_da_custom_block();
     failed += test_da_copy_path_seam_link();
     failed += test_da_code_span_seam_is_chunked();

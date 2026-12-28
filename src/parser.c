@@ -182,8 +182,24 @@ static b32 cm_domain_ok(const u8 *s, isize n) {
     }
 }
 
+// Each pass visits openers in order. A line miss must not suppress a paragraph retry.
+typedef struct { isize comment, cdata, declaration, pi; } AngleMisses;
+
+static isize html_end(const u8 *d, isize i, isize end, u8 c, int width, isize *miss) {
+    if (end <= *miss) return -1;
+    isize bound = end - width + 1;
+    while (i < bound) {
+        i = find_any4(d, i, bound, c, c, c, c);
+        if (i == bound) break;
+        if ((width < 3 || d[i + 1] == c) && d[i + width - 1] == '>') return i + width;
+        i += 1;
+    }
+    *miss = end;
+    return -1;
+}
+
 // Only -1 (incomplete at the line boundary) warrants a multiline retry; 0 rejects.
-static isize scan_angle_cm(const u8 *d, isize i, isize le, u8 *kind) {
+static isize scan_angle_cm(const u8 *d, isize i, isize le, u8 *kind, AngleMisses *miss) {
     {
         isize j = find_any4(d, i + 1, le, '>', '<', ' ', '\t');
         if (j < le && d[j] == '>' && j > i + 1) {
@@ -222,50 +238,30 @@ static isize scan_angle_cm(const u8 *d, isize i, isize le, u8 *kind) {
                 *kind = (u8)TOK_HTML_INLINE;
                 return e + 2 - i;
             }
-            while (e + 2 < le) {
-                e = find_any4(d, e, le - 2, '-', '-', '-', '-');
-                if (e >= le - 2) break;
-                if (d[e + 1] == '-' && d[e + 2] == '>') {
-                    *kind = (u8)TOK_HTML_INLINE;
-                    return e + 3 - i;
-                }
-                e += 1;
-            }
-            return -1;
+            e = html_end(d, e, le, '-', 3, &miss->comment);
+            if (e < 0) return -1;
+            *kind = (u8)TOK_HTML_INLINE;
+            return e - i;
         }
         if (i + 8 < le && d[i + 2] == '[' && d[i + 3] == 'C' && d[i + 4] == 'D' &&
             d[i + 5] == 'A' && d[i + 6] == 'T' && d[i + 7] == 'A' && d[i + 8] == '[') {
-            isize e = i + 9;
-            while (e + 2 < le) {
-                e = find_any4(d, e, le - 2, ']', ']', ']', ']');
-                if (e >= le - 2) break;
-                if (d[e + 1] == ']' && d[e + 2] == '>') {
-                    *kind = (u8)TOK_HTML_INLINE;
-                    return e + 3 - i;
-                }
-                e += 1;
-            }
-            return -1;
+            isize e = html_end(d, i + 9, le, ']', 3, &miss->cdata);
+            if (e < 0) return -1;
+            *kind = (u8)TOK_HTML_INLINE;
+            return e - i;
         }
         if (i + 2 >= le) return -1;
         if (!char_is_alpha(d[i + 2])) return 0;
-        isize e = find_any4(d, i + 3, le, '>', '>', '>', '>');
-        if (e >= le) return -1;
+        isize e = html_end(d, i + 3, le, '>', 1, &miss->declaration);
+        if (e < 0) return -1;
         *kind = (u8)TOK_HTML_INLINE;
-        return e + 1 - i;
+        return e - i;
     }
     if (i + 1 < le && d[i + 1] == '?') {
-        isize e = i + 2;
-        while (e + 1 < le) {
-            e = find_any4(d, e, le - 1, '?', '?', '?', '?');
-            if (e >= le - 1) break;
-            if (d[e + 1] == '>') {
-                *kind = (u8)TOK_HTML_INLINE;
-                return e + 2 - i;
-            }
-            e += 1;
-        }
-        return -1;
+        isize e = html_end(d, i + 2, le, '?', 2, &miss->pi);
+        if (e < 0) return -1;
+        *kind = (u8)TOK_HTML_INLINE;
+        return e - i;
     }
 
     isize t = i + 1;
@@ -326,22 +322,14 @@ static isize scan_angle_cm(const u8 *d, isize i, isize le, u8 *kind) {
     }
 }
 
-static isize scan_angle(const u8 *d, isize i, isize le, u8 *kind, u8 cm) {
-    if (cm) return scan_angle_cm(d, i, le, kind);
+static isize scan_angle(const u8 *d, isize i, isize le, u8 *kind, u8 cm, AngleMisses *miss) {
+    if (cm) return scan_angle_cm(d, i, le, kind, miss);
 
     if (i + 3 < le && d[i + 1] == '!' && d[i + 2] == '-' && d[i + 3] == '-') {
-        isize e = i + 4;
-        isize bound = le - 2;
-        while (e < bound) {
-            e = find_any4(d, e, bound, '-', '-', '-', '-');
-            if (e >= bound || (d[e + 1] == '-' && d[e + 2] == '>')) break;
-            e += 1;
-        }
-        if (e + 2 < le) {
-            *kind = (u8)TOK_HTML_INLINE;
-            return e + 3 - i;
-        }
-        return 0;
+        isize e = html_end(d, i + 4, le, '-', 3, &miss->comment);
+        if (e < 0) return 0;
+        *kind = (u8)TOK_HTML_INLINE;
+        return e - i;
     }
     isize t = i + 1;
     if (t < le && d[t] == '/') {
@@ -660,7 +648,11 @@ static int parse_title_line(String line, String *title) {
 
 // The last search per delimiter. Without it, every unclosed title scans to the paragraph's end.
 typedef struct { const u8 *from, *close, *paren, *end; } TitleSeek;
-typedef struct TitleSeeks { TitleSeek by[3]; } TitleSeeks;
+typedef struct TitleSeeks {
+    TitleSeek by[3];
+    const u8 *no_paren_from, *no_paren_end;
+    const u8 *no_angle_from, *no_angle_end;
+} TitleSeeks;
 
 // Markdown inline titles end at the first delimiter that only blanks separate from `)`.
 static int md_title_close(String s, int i, u8 close, TitleSeeks *seeks) {
@@ -689,8 +681,13 @@ static int scan_destination(String s, int i, int require_close, String *url, Str
     *title = (String){0};
     if (i >= s.len) return 0;
     int inline_cm = require_close && dl->link_cm;
+    const u8 *limit = s.data + s.len;
+    if (seeks && seeks->no_paren_from && s.data + i >= seeks->no_paren_from &&
+        limit <= seeks->no_paren_end) return 0;
     if (s.data[i] == '<') {
         int start = ++i;
+        if (seeks && seeks->no_angle_from && s.data + start >= seeks->no_angle_from &&
+            limit <= seeks->no_angle_end) return 0;
         for (;;) {
             i = (int)find_any4(s.data, i, s.len, '>', '\\', inline_cm ? '\n' : '>', inline_cm ? '<' : '>');
             if (i >= s.len || s.data[i] == '>') break;
@@ -698,12 +695,25 @@ static int scan_destination(String s, int i, int require_close, String *url, Str
             // Markdown.pl ends the destination at `\>`, as in <C:\dir\>.
             i += (i + 1 < s.len && dl->escapee[s.data[i + 1]] && (dl->link_cm || s.data[i + 1] != '>')) ? 2 : 1;
         }
-        if (i >= s.len) return 0;
+        if (i >= s.len) {
+            if (seeks) {
+                seeks->no_angle_from = s.data + start;
+                seeks->no_angle_end = limit;
+            }
+            return 0;
+        }
         *url = str_slice(s, start, i - start);
         i += 1;
     } else {
         int start = i, depth = 0;
         isize term = find_any4(s.data, i, s.len, ' ', '\t', ')', inline_cm ? '\n' : ')');
+        // A failed balance check alone says nothing about inner links. Only
+        // cache a suffix that cannot close any inline destination.
+        if (term == s.len && seeks) {
+            seeks->no_paren_from = s.data + start;
+            seeks->no_paren_end = limit;
+            return 0;
+        }
         isize cplx = find_any4(s.data, i, term, '\\', '(', '\\', '(');
         if (cplx >= term) {
             i = (int)term;
@@ -1016,7 +1026,7 @@ static int html_block_type_cm(String first, int in_paragraph) {
 
     if (in_paragraph) return 0;
     u8 kind = 0;
-    isize alen = scan_angle_cm(first.data, 0, first.len, &kind);
+    isize alen = scan_angle_cm(first.data, 0, first.len, &kind, &(AngleMisses){0});
     if (alen <= 0 || kind != (u8)TOK_HTML_INLINE) return 0;
     for (isize j = alen; j < first.len; j += 1)
         if (first.data[j] != ' ' && first.data[j] != '\t') return 0;
@@ -1225,6 +1235,7 @@ static __attribute__((noinline)) int has_inner_link(const u8 *D, Token *tk, isiz
         if (outer_close <= cache->no_end) return 0;
         if (open < cache->witness && end >= cache->witness_end) return 1;
     }
+    TitleSeeks seeks = {0};
     for (isize j = open + 1; j < outer_close; j += 1) {
         if (tk[j].kind == (u8)TOK_CODE) {
             isize c = code_span_match(tk, n, j);
@@ -1256,7 +1267,7 @@ static __attribute__((noinline)) int has_inner_link(const u8 *D, Token *tk, isiz
                 String body = {(u8 *)D + after + 1, end - after - 1}, url, title;
                 int used = 0;
                 while (used < body.len && cm_tag_ws(body.data[used])) used += 1;
-                if (!scan_destination(body, used, 1, &url, &title, &used, dl, NULL)) continue;
+                if (!scan_destination(body, used, 1, &url, &title, &used, dl, &seeks)) continue;
                 until = after + 2 + used;
             }
             cache->witness = j;
@@ -1332,9 +1343,16 @@ static int inline_zero_copy_ok(const u8 *d, isize dlen, Token *tk, isize n, cons
     return 1;
 }
 
-static isize scan_inline(String input, isize off, isize len, const u64 *sp,
-                         Token *t, isize count, u32 mask,
-                         const ParseRules *dl, int seg_has_next, int seg_bounded);
+static isize scan_inline_into(String input, isize off, isize len, const u64 *sp,
+                              Token *t, isize count, u32 mask, const ParseRules *dl,
+                              int seg_has_next, int seg_bounded, isize capacity);
+
+static inline isize scan_inline(String input, isize off, isize len, const u64 *sp,
+                                Token *t, isize count, u32 mask,
+                                const ParseRules *dl, int seg_has_next, int seg_bounded) {
+    return scan_inline_into(input, off, len, sp, t, count, mask, dl, seg_has_next, seg_bounded,
+                            count + len);
+}
 
 typedef void (*SegRunFn)(void *ctx, u32 off, u32 len);
 
@@ -2042,7 +2060,7 @@ static void resolve_tokens(Parser *p, MmNode *out, InlineTokens g, u32 mask);
 #endif
 
 static int resolve_link_label(Parser *p, MmNode *link, InlineTokens parent,
-                              isize start, isize end, u32 mask) {
+                              isize start, isize end, u32 mask, Token *tokens, isize capacity) {
     Parser child = *p;
     if (link->type == (u8)MM_NODE_IMAGE) {
         child.nest_depth += 1;
@@ -2059,10 +2077,16 @@ static int resolve_link_label(Parser *p, MmNode *link, InlineTokens parent,
     }
     Arena *scratch = p->scratch;
     u8 *mark = scratch->ptr;
-    Token *tokens = arena_alloc_array_nozero(scratch, end - start + 1, (isize)sizeof(Token));
-    if (!tokens) return 0;
     String store = {(u8 *)parent.D, parent.dlen};
-    isize count = scan_inline(store, start, end - start, parent.sp, tokens, 0, mask, p->dl, 0, 0);
+    // The parent skips the whole link. Reuse its consumed tokens, but rescan
+    // because the label boundary and enabled syntax can change tokenization.
+    isize count = tokens ? scan_inline_into(store, start, end - start, parent.sp, tokens, 0,
+                                            mask, p->dl, 0, 0, capacity) : -1;
+    if (count < 0) {
+        tokens = arena_alloc_array_nozero(scratch, end - start, (isize)sizeof(Token));
+        if (!tokens) return 0;
+        count = scan_inline(store, start, end - start, parent.sp, tokens, 0, mask, p->dl, 0, 0);
+    }
     child.tk_end = tokens + count;
     InlineTokens label = {parent.D, start, end, tokens, count, parent.dlen, parent.sp};
     resolve_tokens(&child, link, label, mask);
@@ -2083,7 +2107,7 @@ static void resolve_wiki(Parser *p, InlineTokens g, Token t, u32 mask) {
     inner.len = pipe - start - (p->dl->table_cell && pipe < end);
     emit_link_field(p->e, MM_NODE_URL, inner, 0);
     if (pipe == end) emit_one(p->e, inner, MM_NODE_LITERAL_TEXT, MM_JOIN_NONE);
-    else if (pipe + 1 < end) resolve_link_label(p, node, g, pipe + 1, end, mask);
+    else if (pipe + 1 < end) resolve_link_label(p, node, g, pipe + 1, end, mask, NULL, 0);
     node_close(p->e, node);
 }
 
@@ -2103,6 +2127,7 @@ static void resolve_tokens(Parser *p, MmNode *out, InlineTokens g, u32 mask) {
 #define EMPH_RUNS (p->dl->emph_runs_cm)
     isize closer[2] = {0, 0};
     LinkProbe inline_probe = {0}, ref_probe = {0};
+    AngleMisses misses = {0};
     isize wiki = 0;
 
     isize ts = g.start;
@@ -2216,7 +2241,7 @@ static void resolve_tokens(Parser *p, MmNode *out, InlineTokens g, u32 mask) {
         }
         case TOK_ANGLE_OPEN: {
             u8 akind = 0;
-            isize alen = scan_angle(D, t.off, g.end, &akind, p->dl->angle_cm);
+            isize alen = scan_angle(D, t.off, g.end, &akind, p->dl->angle_cm, &misses);
             if (alen > 0) {
                 EMIT_TO(t.off);
                 if (akind == (u8)TOK_HTML_INLINE) {
@@ -2284,7 +2309,8 @@ static void resolve_tokens(Parser *p, MmNode *out, InlineTokens g, u32 mask) {
                         BSTAT(link_plain_bytes, b_off - a_off);
                         emit_text_run(p, D, a_off, b_off);
                     } else {
-                        if (!resolve_link_label(p, link, g, a_off, b_off, mask)) return;
+                        if (!resolve_link_label(p, link, g, a_off, b_off, mask,
+                                                tk + i, close_tok - i + 1)) return;
                     }
                 }
                 node_close(p->e, link);
@@ -3215,9 +3241,9 @@ static __attribute__((noinline)) isize math_end(const u8 *d, isize p, isize hi, 
     return s < c ? c + 1 + display : 0;
 }
 
-static isize scan_inline(String input, isize off, isize len, const u64 *sp,
-                           Token *t, isize count, u32 mask,
-                           const ParseRules *dl, int seg_has_next, int seg_bounded) {
+static isize scan_inline_into(String input, isize off, isize len, const u64 *sp,
+                              Token *t, isize count, u32 mask, const ParseRules *dl,
+                              int seg_has_next, int seg_bounded, isize capacity) {
     const u8 *d = input.data;
     isize n = input.len;
     isize hi = off + len;
@@ -3225,9 +3251,10 @@ static isize scan_inline(String input, isize off, isize len, const u64 *sp,
     int open_seen = 0;
     isize escaped_tick = -1;
     isize line_end = -1;
+    AngleMisses misses = {0};
     isize wiki_close = -1, math_close = -1;
     isize cover_end = off; // of every wikilink and math so far, live or not
-#define NLR_PUSH(TK) do { t[count++] = (TK); } while (0)
+#define NLR_PUSH(TK) do { if (count >= capacity) return -1; t[count++] = (TK); } while (0)
 #if defined(__aarch64__)
     InlineBitmapCursor cursor = inline_bits_init(sp, off, hi);
     for (isize p = inline_bits_next(&cursor); p < hi; p = inline_bits_next(&cursor)) {
@@ -3333,7 +3360,7 @@ static isize scan_inline(String input, isize off, isize len, const u64 *sp,
             }
             isize le = line_end;
             u8 akind = 0;
-            isize alen = scan_angle(d, p, le, &akind, dl->angle_cm);
+            isize alen = scan_angle(d, p, le, &akind, dl->angle_cm, &misses);
             if (alen > 0) {
                 NLR_PUSH(((Token){(u32)p, (u32)alen, akind, 0, {0}, 0}));
                 // A backtick inside a tag can close a code span opened before the tag.

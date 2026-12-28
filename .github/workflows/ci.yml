@@ -36,6 +36,19 @@ jobs:
       - run: ./build.sh vim-helper --strict
       - run: vim.nox -Nu NONE -i NONE -n -es -S test/vim_folds.vim
 
+  native-arm64:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - run: test "$(uname -m)" = arm64
+      - run: ./build.sh test --sanitize --strict
+      - run: ./build.sh spec --strict
+      - run: ./build.sh golden --strict
+      - run: ./build.sh fmt-check --strict
+
   native-adapters:
     runs-on: macos-15
     steps:

@@ -99,6 +99,15 @@ as possible finding it, and keep the parser usable when the host changes.
     [parser page](https://myshkin.eu/mausmark/parser) show the updated
     repository and npm links. Check README rendering on npm.
 
+### Parser and bridge fixes (0.9.2)
+
+-   [x] Cache failed inline HTML and link destination searches and reuse
+    tokens when parsing nested image descriptions.
+-   [x] Read block payloads safely in the Swift bridge. Include bridge
+    tests in native sanitizer runs.
+-   [x] Add ARM64 native checks to CI, raise the spec baselines and
+    document handling of untrusted input.
+
 ### Extended fuzzing (later 0.9.x)
 
 -   [ ] Fuzz parsing, HTML, formatting and tree dumps across modes with
@@ -107,7 +116,7 @@ as possible finding it, and keep the parser usable when the host changes.
     timeout; restart that hour after a fix. Minimize failures and replay
     them in the regular test suite.
 
-### After the repository is public: highlight and strikethrough (0.9.2)
+### Highlight and strikethrough (0.9.3)
 
 -   [ ] Check single versus double tildes in Obsidian and iA Writer and
     record the decision in the [syntax notes](#app-syntax-behind-parser-flags).
@@ -209,7 +218,7 @@ needs a demonstrated use case before it enters the release plan.
 
 ### Current baseline
 
--   The v0.8.0 package includes an AST-only WASM parser, JS/TS bindings, a
+-   The published v0.9.1 package includes an AST-only WASM parser, JS/TS bindings, a
     reference-label helper, and a DOM renderer example. Native HTML
     conversion and formatting exist through `build.sh cli`.
 -   Preserve the freestanding core, explicit memory ownership, unity
@@ -630,8 +639,8 @@ it to parity when the demo work starts (found in the 2026-11 review):
     not, and need a second set of SIMD tables chosen by flag. Bound the
     search for unclosed openers so it stays linear.
 
-    **Releases:** wikilinks and math in 0.9.0. Highlight and strikethrough
-    follow the public launch in 0.9.2. See [opt-in syntax](DEVELOPING.md#opt-in-syntax).
+    **Releases:** wikilinks and math in 0.9.0. Parser fixes in 0.9.2.
+    Highlight and strikethrough in 0.9.3. See [opt-in syntax](DEVELOPING.md#opt-in-syntax).
 
     **Empty wikilinks:** `[[|x]]` stays text. `[[Note|]]` keeps its
     target and has no display children; consumers can use the target.

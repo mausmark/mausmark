@@ -645,7 +645,7 @@ disabled. No npm token is needed.
 1.  Update the version and lockfile in `npm/` and the root release
     notes. The package build copies the notes and license files into
     `npm/` before packing. Push to `main` and
-    verify both CI jobs. Running **Stage npm release** manually builds
+    verify all CI jobs. Running **Stage npm release** manually builds
     and tests the tarball without submitting it to npm.
 2.  Tag that commit `v` followed by the exact package version. Push the
     tag explicitly, for example `git push origin refs/tags/v0.9.1`.

@@ -160,7 +160,10 @@ case "$cmd" in
         awk -f tools/check-test-registration.awk test/test.c test/markdown-syntax.h
         compile_native test/test.c mausmark_test
         check_nolibc mausmark_test
-        ./mausmark_test ;;
+        ./mausmark_test
+        mkdir -p build
+        "$CC" $native_flags test/bridge.c src/mausmark_bridge.c -o build/bridge_test
+        ./build/bridge_test ;;
     cli) build_cli ;;
     macos-bridge) build_macos_bridge "$@" ;;
     vim-helper)

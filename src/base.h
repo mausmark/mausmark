@@ -35,7 +35,6 @@ typedef size_t    usize;   // unsigned size: only at libc/sizeof boundaries
 // Macros
 // -----------------------------------------------------------------------------
 #define countof(a) ((isize)(sizeof(a) / sizeof((a)[0])))
-#define assert(c)  do { if (!(c)) __builtin_trap(); } while (0)
 // S("literal") -> String with the literal's compile-time length (no off-by-one).
 #define S(s)       ((String){(u8 *)(s), (isize)(sizeof(s) - 1)})
 
@@ -75,7 +74,13 @@ static inline void mem_zero(void *dest, isize n) {
 // far past clang's inlining budget, so at -O2 these stay calls from it. A PGO
 // build inlines them at the hot call sites; forcing the same without a profile
 // is the part of PGO's gain a source change can reproduce (2026-09-28).
-static inline __attribute__((always_inline)) isize bits_next(const u64 *bm, isize pos, isize limit) {
+#if defined(__wasm__) && defined(MAUSMARK_AST_ONLY)
+// Share the bitmap loop across the AST module's block and inline scanners.
+static __attribute__((noinline))
+#else
+static inline __attribute__((always_inline))
+#endif
+isize bits_next(const u64 *bm, isize pos, isize limit) {
     if (pos >= limit) return limit;
     isize start = pos & ~(isize)63;
     u64 m = bm[start >> 6] & (~0ULL << (pos & 63));

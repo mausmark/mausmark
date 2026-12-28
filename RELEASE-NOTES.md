@@ -1,5 +1,11 @@
 # Mausmark npm release notes
 
+## v0.9.2
+
+-   Reduce repeated work on incomplete inline HTML and link destinations.
+-   Reduce temporary memory use for nested CommonMark images.
+-   The JavaScript API and ABI 10 are unchanged.
+
 ## v0.9.1
 
 -   The [source repository](https://github.com/mausmark/mausmark) includes

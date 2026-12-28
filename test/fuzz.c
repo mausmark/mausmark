@@ -1,4 +1,5 @@
 // Build one libFuzzer entry point at a time; see DEVELOPING.md.
+#define assert(c) do { if (!(c)) __builtin_trap(); } while (0)
 #include "base.h"
 #include "parser.h"
 #include "document.c"
