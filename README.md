@@ -108,7 +108,7 @@ Please [report any issues](CONTRIBUTING.md).
 
 ## Credits
 
-Mausmark logo by [Dmitriy Sivukhin (@tranya)](https://www.behance.net/tranya).
+Mausmark logo by [Dmitry Sivukhin (@tranya)](https://www.behance.net/tranya).
 
 ## License
 
