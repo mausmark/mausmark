@@ -3,7 +3,7 @@
 ## v0.9.2
 
 -   Reduce repeated work on incomplete inline HTML, link destinations,
-    unmatched brackets before closing braces, labels with escaped backticks
+    brackets mixed with brace spans, labels with escaped backticks
     and invalid CommonMark reference definitions.
 -   Keep escaped backticks in CommonMark link labels from opening code spans.
 -   Reduce temporary memory use for nested CommonMark images.

@@ -97,6 +97,10 @@ check_nolibc() {
     [ "$sanitize" = 0 ] || return 0
     # Separate nm from filtering so a failed inspection cannot pass the gate.
     symbols=$(nm -u -j "$1") || { echo "symbol inspection failed: $1" >&2; exit 1; }
+    # Only the native test harness sets deadlines on individual parses.
+    if [ "$1" = mausmark_test ]; then
+        symbols=$(printf '%s\n' "$symbols" | sed -E '/^_?alarm(@.*)?$/d')
+    fi
     bad=$(printf '%s\n' "$symbols" | grep -vE '^$|^(_?(read|write|open|close|fstat|mmap|munmap|madvise|memcpy|memset|bzero)|___error|__errno_location|_{2,3}stack_chk_(fail|guard)|_ITM_(deregister|register)TMCloneTable|__cxa_finalize|__gmon_start__|__libc_start_main)(@.*)?$') || [ "$?" -eq 1 ]
     [ -z "$bad" ] || { echo "$1: unexpected libc symbols:" >&2; echo "$bad" >&2; exit 1; }
 }

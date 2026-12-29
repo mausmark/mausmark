@@ -53,15 +53,19 @@ enum {
 
 typedef struct {
     u32 off;  // byte offset in the current inline store
-    u32 len;
+    u32 len;  // '[' is always one byte; its slot holds the cached search boundary
     u8  kind;
     u8  flags;
-    u8  _pad[2];
+    struct { u8 mode; i8 budget; } probe;
     // Bracket scans thread the opener stack through match, then cache forward distances.
-    // TM_NONE marks a failed search up to that distance. For braces only the next } matters.
+    // TM_NONE marks a failed search. For braces only the next } matters.
     u32 match;
 } Token;
 #define TM_NONE 0x80000000u
+
+static inline isize token_end(Token t) {
+    return (isize)t.off + (t.kind == TOK_LINK_OPEN ? 1 : t.len);
+}
 
 enum {
     IM_EMPH  = 1,
@@ -1271,7 +1275,7 @@ static __attribute__((noinline)) int has_inner_link(const u8 *D, Token *tk, isiz
         } else if (tk[j].kind == (u8)TOK_AUTOLINK || tk[j].kind == (u8)TOK_HTML_INLINE) {
             isize endo = (isize)tk[j].off + tk[j].len;
             isize first = j + 1;
-            while (j + 1 < outer_close && (isize)tk[j + 1].off + (isize)tk[j + 1].len <= endo) j += 1;
+            while (j + 1 < outer_close && token_end(tk[j + 1]) <= endo) j += 1;
             probe_mark_skipped(tk, first, j + 1);
         } else if (tk[j].kind == (u8)TOK_LINK_OPEN) {
             if (tk[j - 1].kind == (u8)TOK_BANG &&
@@ -1319,7 +1323,7 @@ static int inline_zero_copy_ok(const u8 *d, isize dlen, Token *tk, isize n, cons
         if (t.kind == (u8)TOK_AUTOLINK || t.kind == (u8)TOK_HTML_INLINE) {
             isize endo = (isize)t.off + t.len;
             i += 1;
-            while (i < n && (isize)tk[i].off + (isize)tk[i].len <= endo) i += 1;
+            while (i < n && token_end(tk[i]) <= endo) i += 1;
             continue;
         }
         if (t.kind == (u8)TOK_CODE) {
@@ -1793,26 +1797,30 @@ static int curly_close_ahead(const Parser *p, Token *tk, isize i) {
     return found;
 }
 
-// Only cache matches independent of the caller's end bound and brace context.
-// Openers above tainted were pushed after the last context-dependent token.
+// The same '[' can be visited inside a brace, in the paragraph, or by
+// a plain link probe. Even a failed search depends on the exact boundary:
+// a later backtick can hide a closing bracket from the longer search.
+static inline u32 bracket_probe(Token *t, isize end, u8 mode, int budget) {
+    if (t->len == (u32)end && t->probe.mode == mode && t->probe.budget == budget)
+        return t->match;
+    t->len = (u32)end;
+    t->probe.mode = mode;
+    t->probe.budget = (i8)budget;
+    return 0;
+}
+
 static isize bracket_close(Parser *p, const u8 *D, Token *tk, isize n,
                            isize i, isize end, u32 mask, int budget, int in_brace) {
     int plain = p == NULL;
     isize base = tk[i].kind == (u8)TOK_BANG ? i + 1 : i;
-    if (base >= n) return n;
-    u32 known = tk[base].match;
-    if (known) {
-        if (!(known & TM_NONE)) {
-            isize c = base + (isize)known;
-            return c < n && (isize)tk[c].off < end ? c : n;
-        }
-        isize stop = base + (isize)(known & ~TM_NONE);
-        if (stop >= n || (isize)tk[stop].off >= end) return n;
-    }
-    int record = 1;      // cleared when a stored answer does not cover `end`
-    int depth = 0;       // nesting, once the stack is abandoned
+    if (base >= n || tk[base].kind != TOK_LINK_OPEN) return n;
+    enum { PROBE_PLAIN = 1, PROBE_BRACE, PROBE_LABEL };
+    u8 mode = plain ? PROBE_PLAIN : in_brace ? PROBE_BRACE : PROBE_LABEL;
+    if (!plain && p->brace_fuel && *p->brace_fuel <= 0) budget = -1;
+    u32 known = bracket_probe(&tk[base], end, mode, budget);
+    if (known) return known == TM_NONE ? n : base + (isize)known;
     int braced = 0;      // met a live '{': charge the remaining scan to the brace budget
-    isize top = base, tainted = -1, crossed = -1;
+    isize top = base;
     tk[base].match = 0;
     isize j = base + 1;
     for (; j < n && (isize)tk[j].off < end; j += 1) {
@@ -1821,32 +1829,16 @@ static isize bracket_close(Parser *p, const u8 *D, Token *tk, isize n,
         if (t.kind == (u8)TOK_CODE) {
             if (t.flags & TOKF_ESCAPED) continue;
             isize c = code_span_match(tk, n, j);
-            if (c < n) {
-                if ((isize)tk[c].off < end) j = c;
-                else {
-                    tainted = top;
-                    if (plain) j = c;
-                }
-            }
+            if (c < n && (plain || (isize)tk[c].off < end)) j = c;
         } else if (t.kind == (u8)TOK_AUTOLINK || t.kind == (u8)TOK_HTML_INLINE) {
             isize e = (isize)t.off + (isize)t.len;
-            while (j + 1 < n && (isize)tk[j + 1].off + (isize)tk[j + 1].len <= e) j += 1;
-            if (j + 1 < n && (isize)tk[j + 1].off < e) {
-                tainted = top;
-                if (!plain) while (j + 1 < n && (isize)tk[j + 1].off < e) j += 1;
-            }
+            while (j + 1 < n && (plain ? token_end(tk[j + 1]) <= e : (isize)tk[j + 1].off < e)) j += 1;
         } else if (t.kind >= (u8)TOK_WIKI) {
             j = cover_last(tk, n, j);
         } else if (t.kind == (u8)TOK_CURLY_CLOSE) {
             if (in_brace) break;
-            // A miss past '}' is also a miss inside a brace. A match past
-            // it cannot be reused there, since the brace would end first.
-            crossed = top;
         } else if (t.kind == (u8)TOK_CURLY_OPEN) {
-            if (!plain && p->brace_fuel && *p->brace_fuel <= 0) continue;
-            if (!plain && !curly_close_ahead(p, tk, j)) continue;
-            tainted = top;
-            if (plain) continue;
+            if (plain || !curly_close_ahead(p, tk, j)) continue;
             braced = 1;
             if (budget > 0) {
                 isize line_end = next_line_end(p, D, t.off, end);
@@ -1857,52 +1849,23 @@ static isize bracket_close(Parser *p, const u8 *D, Token *tk, isize n,
                 if (c < n) j = c;
             }
         } else if (t.kind == (u8)TOK_LINK_OPEN) {
-            if (record) {
-                u32 m = tk[j].match;
-                if (m && !(m & TM_NONE)) {
-                    isize c = j + (isize)m;
-                    if (c < n && (isize)tk[c].off < end) { j = c; continue; }
-                    record = 0;
-                } else if (m) {
-                    isize stop = j + (isize)(m & ~TM_NONE);
-                    if (stop >= n || (isize)tk[stop].off >= end) { j = stop; break; }
-                    record = 0;
-                }
-                if (record) {
-                    tk[j].match = (u32)(j - top);
-                    top = j;
-                    continue;
-                }
-                for (isize e = top; e != base;) {
-                    isize parent = e - (isize)tk[e].match;
-                    tk[e].match = 0;
-                    e = parent;
-                    depth += 1;
-                }
-            }
-            depth += 1;
+            u32 m = bracket_probe(&tk[j], end, mode, budget);
+            if (m == TM_NONE) break;
+            if (m) { j += (isize)m; continue; }
+            tk[j].match = (u32)(j - top);
+            top = j;
         } else if (t.kind == (u8)TOK_LINK_CLOSE) {
-            if (!record) {
-                if (depth == 0) return j;
-                depth -= 1;
-            } else if (top == base) {
-                tk[base].match = base > tainted && base > crossed ? (u32)(j - base) : 0;
-                return j;
-            } else {
-                isize parent = top - (isize)tk[top].match;
-                tk[top].match = top > tainted && top > crossed ? (u32)(j - top) : 0;
-                top = parent;
-            }
+            isize parent = top - (isize)tk[top].match;
+            tk[top].match = (u32)(j - top);
+            if (top == base) return j;
+            top = parent;
         }
     }
-    if (j < n && (isize)tk[j].off < end) tainted = top; // stopped at an owning '}'
-    if (record) {
-        for (isize e = top;;) {
-            isize parent = e - (isize)tk[e].match;
-            tk[e].match = e > tainted ? TM_NONE | (u32)(j - e) : 0;
-            if (e == base) break;
-            e = parent;
-        }
+    for (;;) {
+        isize parent = top - (isize)tk[top].match;
+        tk[top].match = TM_NONE;
+        if (top == base) break;
+        top = parent;
     }
     return n;
 }

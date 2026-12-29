@@ -59,11 +59,11 @@ On an Apple M3 Pro, Mausmark built a 5,407-node AST from all 1.2 MB of
 
 | Input                    |    Native | Node.js (WASM) | Bun (WASM) |
 | ------------------------ | --------: | -------------: | ---------: |
-| Moby-Dick                | 9.18 GB/s |      5.99 GB/s |  7.74 GB/s |
-| Moby-Dick, line-wrapped  | 7.21 GB/s |      3.55 GB/s |  4.55 GB/s |
-| Pro Git (9 chapters)     | 4.09 GB/s |      2.07 GB/s |  2.82 GB/s |
+| Moby-Dick                | 9.18 GB/s |      5.94 GB/s |  7.64 GB/s |
+| Moby-Dick, line-wrapped  | 7.21 GB/s |      3.62 GB/s |  4.77 GB/s |
+| Pro Git (9 chapters)     | 4.09 GB/s |      2.08 GB/s |  2.77 GB/s |
 | curl docs (910 files)    | 1.14 GB/s |      0.71 GB/s |  0.81 GB/s |
-| tldr pages (5,519 files) | 0.74 GB/s |      0.46 GB/s |  0.54 GB/s |
+| tldr pages (5,519 files) | 0.74 GB/s |      0.45 GB/s |  0.54 GB/s |
 
 Each file was parsed separately, using CommonMark for curl and tldr and
 the default dialect for the books. These are warm parser timings with
@@ -71,8 +71,8 @@ UTF-8 input in memory and reusable buffers. They exclude startup,
 encoding, input and tree copies, and rendering.
 
 The [npm package](npm/README.md) includes a WebAssembly build of
-Mausmark that weighs **29.2 KiB** with Brotli compression (33.2 KiB
-gzip, 74.9 KiB uncompressed).
+Mausmark that weighs **29.1 KiB** with Brotli compression (33.0 KiB
+gzip, 74.6 KiB uncompressed).
 
 ### Memory use
 

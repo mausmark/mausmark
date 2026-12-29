@@ -2659,6 +2659,9 @@ TEST(custom_span_protected_content) {
     if (check_html("{<span title=\"}\">hello</span>}", "<p>{<span title=\"}\">hello</span>}</p>")) return 1;
     if (check_html("[a} b](/u)", "<p><a href=\"/u\">a} b</a></p>")) return 1;
     if (check_html("[a [b}c](u)", "<p>[a <a href=\"u\">b}c</a></p>")) return 1;
+    // The line-bounded brace probe cannot reuse a paragraph's code span.
+    if (check_html("[{![[[`]]](})\n`}", "<p>[{![[[<code>]]](}) </code>}</p>")) return 1;
+    if (check_html("[{![[[`]]](})\n`", "<p>[{![[[<code>]]](}) </code></p>")) return 1;
     if (check_html("{[a} b](/u)", "<p>{[a} b](/u)</p>")) return 1;
     return check_html("{[hello {**world**}](/u)}", "<p>{<a href=\"/u\">hello {<strong>world</strong>}</a>}</p>");
 }
@@ -6016,13 +6019,22 @@ TEST(app_syntax_linear_time) {
             ASSERT(mm_parse((String){text, len + 1}, mem, arena, d));
         }
     }
-    static const char *before_brace[] = {"[", "a [b "};
-    for (isize k = 0; k < countof(before_brace); k++) {
-        String part = str_from_cstr(before_brace[k]);
+    // Stay within the brace span limit so the inner probe runs too.
+    static const struct { const char *prefix, *part, *middle; int close; } braces[] = {
+        {"", "[", "}", 0}, {"", "a [b ", "}", 0}, {"", "[", "}", 1},
+        {"", "[", "{a}", 1}, {"", "[", "{a}", 0}, {"{", "[", "}", 0}, {"{", "[", "}", 1},
+    };
+    for (isize k = 0; k < countof(braces); k++) {
+        String part = str_from_cstr(braces[k].part);
         isize len = 0;
-        while (len + part.len <= cap) { mem_copy(text + len, part.data, part.len); len += part.len; }
-        text[len++] = '}';
-        ASSERT(mm_parse((String){text, len}, mem, arena, MM_PARSE_MARKDOWN));
+        gen_put(text, &len, str_from_cstr(braces[k].prefix));
+        for (int j = 0; j < BRACE_SPAN_MAX; j++) gen_put(text, &len, part);
+        gen_put(text, &len, str_from_cstr(braces[k].middle));
+        if (braces[k].close) for (int j = 0; j < BRACE_SPAN_MAX; j++) text[len++] = ']';
+        alarm(1);
+        MmDoc *doc = mm_parse((String){text, len}, mem, arena, MM_PARSE_MARKDOWN);
+        alarm(0);
+        ASSERT(doc);
     }
     os_free(text, cap + 64); os_free(mem, arena);
     return 0;
