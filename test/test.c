@@ -1550,6 +1550,14 @@ TEST(html_block_closer_level) {
 
 TEST(cm_destination_boundaries) {
     int failed = 0;
+    failed += check_html("[a\\`](/u) `b`", "<p><a href=\"/u\">a`</a> <code>b</code></p>");
+    failed += check_html_cm("[a\\`](/u) `b`", "<p><a href=\"/u\">a`</a> <code>b</code></p>");
+    failed += check_html_cm("- [\n- [a]: /u\n\n[a]",
+        "<ul>\n  <li>[</li>\n  <li></li>\n</ul>\n\n<p><a href=\"/u\">a</a></p>");
+    failed += check_html("[a](b( c))", "<p><a href=\"b(%20c)\">a</a></p>");
+    failed += check_html("[x](a( [y](b)", "<p>[x](a( <a href=\"b\">y</a></p>");
+    failed += check_html_cm("> - [[\n> - [a\\[b]: u\n\n[a\\[b]",
+        "<blockquote>\n  <ul>\n    <li>[[</li>\n    <li></li>\n  </ul>\n</blockquote>\n\n<p><a href=\"u\">a[b</a></p>");
     // A missing outer delimiter must leave complete inner constructs intact.
     failed += check_html_cm("[x](a[y](b)", "<p>[x](a<a href=\"b\">y</a></p>");
     failed += check_html_cm("a <!-- x <?ok?>", "<p>a &lt;!-- x <?ok?></p>");
@@ -5993,7 +6001,38 @@ TEST(app_syntax_linear_time) {
                 ASSERT(mm_parse((String){text, len}, mem, arena, d | MM_PARSE_WIKILINK | MM_PARSE_MATH));
         }
     }
+    // Exercise both bracket probes without the wikilink scanner.
+    static const char *core[] = {"[[\\``", "[[\\`", "[\\`", "> - [[\n", "]( ![", "[a](b( ",
+                                 "- [\n", ")[a](b(", "[a](b)[a](b"};
+    for (isize k = 0; k < countof(core); k++) {
+        String part = str_from_cstr(core[k]);
+        isize len = 0;
+        while (len + part.len <= cap) { mem_copy(text + len, part.data, part.len); len += part.len; }
+        for (MmParseMode d = 0; d <= 1; d++) {
+            ASSERT(mm_parse((String){text, len}, mem, arena, d));
+            text[len] = ')';
+            ASSERT(mm_parse((String){text, len + 1}, mem, arena, d));
+        }
+    }
     os_free(text, cap + 64); os_free(mem, arena);
+    return 0;
+}
+
+TEST(destination_after_long_miss) {
+    // The failed outer destination contains valid links at different depths.
+    u8 text[512];
+    String prefix = S("[outer](("), suffix = S("[a](u(v))[b](x\\(y)[c](z \"(\")[d](<p>)");
+    mem_copy(text, prefix.data, prefix.len);
+    for (isize i = prefix.len; i < 320; i++) text[i] = 'x';
+    mem_copy(text + 320, suffix.data, suffix.len);
+    for (MmParseMode d = 0; d <= 1; d++) {
+        MmDoc *doc = mm_parse((String){text, 320 + suffix.len}, g_da_parse, sizeof g_da_parse, d);
+        ASSERT(doc);
+        int urls = 0;
+        for (isize i = 0; i < doc->node_count; i++)
+            if (doc->nodes[i].type == MM_NODE_URL) urls++;
+        ASSERT(urls == 4);
+    }
     return 0;
 }
 
@@ -7295,6 +7334,7 @@ int run_all_tests(void) {
     failed += test_app_syntax_modes();
     failed += test_app_syntax_random_documents();
     failed += test_app_syntax_linear_time();
+    failed += test_destination_after_long_miss();
     failed += test_nested_image_scratch();
     failed += test_da_custom_block();
     failed += test_da_copy_path_seam_link();

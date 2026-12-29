@@ -103,6 +103,9 @@ as possible finding it, and keep the parser usable when the host changes.
 
 -   [x] Cache failed inline HTML and link destination searches and reuse
     tokens when parsing nested image descriptions.
+-   [x] Reuse bracket matches across escaped backticks, index failed
+    destination searches and stop copying reference definitions at
+    container boundaries.
 -   [x] Read block payloads safely in the Swift bridge. Include bridge
     tests in native sanitizer runs.
 -   [x] Add ARM64 native checks to CI, raise the spec baselines and

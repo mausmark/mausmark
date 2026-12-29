@@ -123,17 +123,17 @@ emit.
 
 ## Performance
 
-The WebAssembly module is 73.2 KiB (32.9 KiB gzip, 29.1 KiB Brotli) with
+The WebAssembly module is 74.9 KiB (33.1 KiB gzip, 29.2 KiB Brotli) with
 Clang 23.1.7. The table shows parsing throughput after warmup on an
 Apple M3 Pro with Node.js 26.14.0 and Bun 1.4.5.
 
 | Input                    | Node (GB/s) | Bun (GB/s) |
 | ------------------------ | ----------: | ---------: |
-| Moby-Dick (1.2 MB)       |        5.80 |       7.58 |
-| Line-wrapped Moby-Dick   |        3.51 |       4.64 |
-| Pro Git (9 chapters)     |        2.05 |       2.70 |
-| curl docs (910 files)    |        0.70 |       0.80 |
-| tldr pages (5,519 files) |        0.45 |       0.54 |
+| Moby-Dick (1.2 MB)       |        5.99 |       7.74 |
+| Line-wrapped Moby-Dick   |        3.55 |       4.55 |
+| Pro Git (9 chapters)     |        2.07 |       2.82 |
+| curl docs (910 files)    |        0.71 |       0.81 |
+| tldr pages (5,519 files) |        0.46 |       0.54 |
 
 The two Moby-Dick inputs and Pro Git use Markdown; curl and tldr use
 CommonMark. Each figure is the median of three runs, each reporting the

@@ -650,7 +650,9 @@ static int parse_title_line(String line, String *title) {
 typedef struct { const u8 *from, *close, *paren, *end; } TitleSeek;
 typedef struct TitleSeeks {
     TitleSeek by[3];
-    const u8 *no_paren_from, *no_paren_end;
+    Arena *scratch;
+    String leaf;
+    u8 *bare_miss;
     const u8 *no_angle_from, *no_angle_end;
 } TitleSeeks;
 
@@ -676,14 +678,38 @@ static int md_title_close(String s, int i, u8 close, TitleSeeks *seeks) {
     return k->close && k->paren < end ? (int)(k->close - s.data) : (int)s.len;
 }
 
+// A destination can end at a close or at whitespace at depth zero. Walking
+// backwards, each ')' adds one available level and '(' consumes one. A
+// blank can end the innermost level but cannot close a surrounding pair.
+// Only index long failures; nested scans share the leaf's scratch tail.
+static void index_bare_misses(TitleSeeks *seeks, int cm) {
+    String s = seeks->leaf;
+    u8 *miss = arena_alloc_tail(seeks->scratch, (s.len + 7) >> 3);
+    if (!miss) return;
+    int levels = 0;
+    for (isize j = s.len; j-- > 0;) {
+        u8 c = s.data[j];
+        if (c == '(' || c == ')') {
+            isize k = j;
+            while (k && s.data[k - 1] == '\\') k--;
+            if (!((j - k) & 1)) {
+                if (c == ')') levels++;
+                else if (levels) levels--;
+            }
+        } else if (c == ' ' || c == '\t' || (cm && c == '\n')) {
+            if (cm || !levels) levels = 1;
+        }
+        if (!levels) miss[j >> 3] |= (u8)(1u << (j & 7));
+    }
+    seeks->bare_miss = miss;
+}
+
 static int scan_destination(String s, int i, int require_close, String *url, String *title, int *end,
                             const ParseRules *dl, TitleSeeks *seeks) {
     *title = (String){0};
     if (i >= s.len) return 0;
     int inline_cm = require_close && dl->link_cm;
     const u8 *limit = s.data + s.len;
-    if (seeks && seeks->no_paren_from && s.data + i >= seeks->no_paren_from &&
-        limit <= seeks->no_paren_end) return 0;
     if (s.data[i] == '<') {
         int start = ++i;
         if (seeks && seeks->no_angle_from && s.data + start >= seeks->no_angle_from &&
@@ -706,25 +732,19 @@ static int scan_destination(String s, int i, int require_close, String *url, Str
         i += 1;
     } else {
         int start = i, depth = 0;
-        isize term = find_any4(s.data, i, s.len, ' ', '\t', ')', inline_cm ? '\n' : ')');
-        // A failed balance check alone says nothing about inner links. Only
-        // cache a suffix that cannot close any inline destination.
-        if (term == s.len && seeks) {
-            seeks->no_paren_from = s.data + start;
-            seeks->no_paren_end = limit;
-            return 0;
+        if (seeks && seeks->bare_miss) {
+            isize at = s.data + i - seeks->leaf.data;
+            if (seeks->bare_miss[at >> 3] & (1u << (at & 7))) return 0;
         }
+        isize term = find_any4(s.data, i, s.len, ' ', '\t', ')', inline_cm ? '\n' : ')');
         isize cplx = find_any4(s.data, i, term, '\\', '(', '\\', '(');
-        if (cplx >= term) {
+        if (cplx >= term || (term == s.len && seeks)) {
             i = (int)term;
         } else {
             for (i = start; i < s.len; i += 1) {
                 u8 c = s.data[i];
                 if (c == '\\' && i + 1 < s.len && dl->escapee[s.data[i + 1]]) { i += 1; continue; }
-                if (inline_cm && c == '\n') {
-                    if (depth != 0) return 0;
-                    break;
-                }
+                if (inline_cm && c == '\n') break;
                 if (c == '(') { depth += 1; continue; }
                 if (c == ')') {
                     if (depth == 0) break;
@@ -733,6 +753,11 @@ static int scan_destination(String s, int i, int require_close, String *url, Str
                 }
                 if ((c == ' ' || c == '\t') && (depth == 0 || inline_cm)) break;
             }
+        }
+        if (seeks && (i == s.len || depth)) {
+            if (i - start >= 256 && seeks->scratch && !seeks->bare_miss)
+                index_bare_misses(seeks, inline_cm);
+            return 0;
         }
         if ((i == start && !(require_close && i < s.len && s.data[i] == ')')) || depth != 0) return 0;
         *url = str_slice(s, start, i - start);
@@ -1229,15 +1254,15 @@ typedef struct {
 
 static __attribute__((noinline)) int has_inner_link(const u8 *D, Token *tk, isize n,
                                   isize open, isize outer_close, const ParseRules *dl,
-                                  int reference, LinkProbe *cache) {
+                                  int reference, LinkProbe *cache, TitleSeeks *seeks) {
     isize end = (isize)tk[outer_close].off;
     if (dl->link_cm && !(tk[open].flags & TOKF_PROBE_SKIPPED)) {
         if (outer_close <= cache->no_end) return 0;
         if (open < cache->witness && end >= cache->witness_end) return 1;
     }
-    TitleSeeks seeks = {0};
     for (isize j = open + 1; j < outer_close; j += 1) {
         if (tk[j].kind == (u8)TOK_CODE) {
+            if (tk[j].flags & TOKF_ESCAPED) continue;
             isize c = code_span_match(tk, n, j);
             if (c < n) {
                 probe_mark_skipped(tk, j + 1, c < outer_close ? c : outer_close);
@@ -1267,7 +1292,7 @@ static __attribute__((noinline)) int has_inner_link(const u8 *D, Token *tk, isiz
                 String body = {(u8 *)D + after + 1, end - after - 1}, url, title;
                 int used = 0;
                 while (used < body.len && cm_tag_ws(body.data[used])) used += 1;
-                if (!scan_destination(body, used, 1, &url, &title, &used, dl, &seeks)) continue;
+                if (!scan_destination(body, used, 1, &url, &title, &used, dl, seeks)) continue;
                 until = after + 2 + used;
             }
             cache->witness = j;
@@ -1347,7 +1372,7 @@ static isize scan_inline_into(String input, isize off, isize len, const u64 *sp,
                               Token *t, isize count, u32 mask, const ParseRules *dl,
                               int seg_has_next, int seg_bounded, isize capacity);
 
-static inline isize scan_inline(String input, isize off, isize len, const u64 *sp,
+static MM_WASM_NOINLINE inline isize scan_inline(String input, isize off, isize len, const u64 *sp,
                                 Token *t, isize count, u32 mask,
                                 const ParseRules *dl, int seg_has_next, int seg_bounded) {
     return scan_inline_into(input, off, len, sp, t, count, mask, dl, seg_has_next, seg_bounded,
@@ -1530,7 +1555,7 @@ static void set_image_alt(Parser *p, String alt) {
     emit_text_lines(p, p->gd, off, off + alt.len);
 }
 
-static MmNode *parse_link_slice(Parser *p, String text, int *consumed, int *txt_start, int *txt_end,
+static MM_WASM_NOINLINE MmNode *parse_link_slice(Parser *p, String text, int *consumed, int *txt_start, int *txt_end,
                               int close_rel) {
     int i = 0;
     int is_image = 0;
@@ -1794,10 +1819,7 @@ static isize bracket_close(Parser *p, const u8 *D, Token *tk, isize n,
         Token t = tk[j];
         if (braced && p->brace_fuel) *p->brace_fuel -= 1;
         if (t.kind == (u8)TOK_CODE) {
-            if (t.flags & TOKF_ESCAPED) {
-                tainted = top;
-                if (!plain) continue;
-            }
+            if (t.flags & TOKF_ESCAPED) continue;
             isize c = code_span_match(tk, n, j);
             if (c < n) {
                 if ((isize)tk[c].off < end) j = c;
@@ -2289,9 +2311,9 @@ static void resolve_tokens(Parser *p, MmNode *out, InlineTokens g, u32 mask) {
                 }
             }
             if (t.kind == (u8)TOK_LINK_OPEN && close_tok > i + 2) {
-                if ((p->dl->link_cm && has_inner_link(D, tk, n, i, close_tok, p->dl, 0, &inline_probe)) ||
+                if ((p->dl->link_cm && has_inner_link(D, tk, n, i, close_tok, p->dl, 0, &inline_probe, p->titles)) ||
                     (ref_suffix_end(D, (isize)tk[close_tok].off + 1, lend, p->dl) &&
-                     has_inner_link(D, tk, n, i, close_tok, p->dl, 1, &ref_probe))) {
+                      has_inner_link(D, tk, n, i, close_tok, p->dl, 1, &ref_probe, p->titles))) {
                     i += 1;
                     break;
                 }
@@ -2724,7 +2746,7 @@ static isize cm_ref_source_offset(const CmRefLine *lines, isize count, isize at)
 typedef struct {
     u8 *view;
     CmRefLine *lines;
-    isize count, len, breakout, index;
+    isize count, len, index;
 } CmRefCache;
 
 static CmRefField cm_ref_locate(const CmRefLine *lines, isize count,
@@ -2770,9 +2792,17 @@ static int scan_ref_def_contained(String doc, isize start, isize first_off, cons
         isize le = block_line_end(nl, q, n);
         String line = {(u8 *)doc.data + q, le - q};
         IndentCursor cur = {0};
-        (void)match_prefix_cm(stk, depth, line, &cur);
+        int matched = match_prefix_cm(stk, depth, line, &cur);
         isize off = q == start ? first_off : cur.off;
         if (is_blank((String){line.data + off, line.len - off})) break;
+        // A block that interrupts lazy continuation ends this container's
+        // reference view. Stop before sizing or copying the next list item.
+        if (q != start && matched < depth) {
+            isize lead = off;
+            while (lead < line.len && (line.data[lead] == ' ' || line.data[lead] == '\t')) lead++;
+            if (paragraph_interrupts((String){line.data + lead, line.len - lead}, 0, 0,
+                                     doc.data, q + lead, le, dl, PARA_LAZY)) break;
+        }
         count += 1;
         q = le < n ? le + 1 : n;
     }
@@ -2786,19 +2816,13 @@ static int scan_ref_def_contained(String doc, isize start, isize first_off, cons
         scratch->oom = 1;
         return 0;
     }
-    isize p = start, v = 0, breakout = -1;
+    isize p = start, v = 0;
     for (isize k = 0; k < count; k += 1) {
         isize le = block_line_end(nl, p, n);
         String line = {(u8 *)doc.data + p, le - p};
         IndentCursor cur = {0};
-        int matched = match_prefix_cm(stk, depth, line, &cur);
+        (void)match_prefix_cm(stk, depth, line, &cur);
         isize off = p == start ? first_off : cur.off;
-        if (p != start && matched < depth && breakout < 0) {
-            isize lead = off;
-            while (lead < line.len && (line.data[lead] == ' ' || line.data[lead] == '\t')) lead += 1;
-            if (paragraph_interrupts((String){line.data + lead, le - (p + lead)}, 0, 0,
-                                     doc.data, p + lead, le, dl, PARA_LAZY)) breakout = v;
-        }
         isize len = line.len - off;
         lines[k] = (CmRefLine){v, p + off, len, le < n ? le + 1 : n};
         mem_copy(view + v, line.data + off, len);
@@ -2806,7 +2830,7 @@ static int scan_ref_def_contained(String doc, isize start, isize first_off, cons
         if (le < n) view[v++] = '\n';
         p = le < n ? le + 1 : n;
     }
-    *cache = (CmRefCache){view, lines, count, v, breakout, 0};
+    *cache = (CmRefCache){view, lines, count, v, 0};
 
 cached:;
     while (cache->index < cache->count && cache->lines[cache->index].next <= start)
@@ -2816,8 +2840,7 @@ cached:;
     isize at = line.view + start + first_off - line.off;
     CmRefDef cached_ref;
     if (at < line.view || at > line.view + line.len ||
-        !scan_ref_def_cm((String){cache->view, cache->len}, at, &cached_ref, dl) ||
-        (cache->breakout >= at && cached_ref.end > cache->breakout)) return 0;
+        !scan_ref_def_cm((String){cache->view, cache->len}, at, &cached_ref, dl)) return 0;
     result->id = cm_ref_locate(cache->lines, cache->count, cache->view, cached_ref.id);
     result->url = cm_ref_locate(cache->lines, cache->count, cache->view, cached_ref.url);
     result->title = cm_ref_locate(cache->lines, cache->count, cache->view, cached_ref.title);
@@ -3611,14 +3634,16 @@ static void resolve_segs(Emit *e, MmNode *node, String input, const Seg *segs, i
     pp.tk_end = g.t + g.n;
     isize brace_fuel = 64 * g.n + 1024;
     pp.brace_fuel = &brace_fuel;
-    TitleSeeks titles = {0};
+    u8 *tail = sa->end;
+    TitleSeeks titles = {.scratch = sa, .leaf = {(u8 *)g.D + g.start, g.end - g.start}};
     pp.titles = &titles;
     resolve_tokens(&pp, node, g, dl->inline_mask);
+    sa->end = tail;
 inline_done:
     sa->ptr = scratch_mark; // preserve sticky OOM while releasing transient bytes
 }
 
-static void table_cell_inline(Emit *e, MmNode *cell, String input, String content,
+static MM_WASM_NOINLINE void table_cell_inline(Emit *e, MmNode *cell, String input, String content,
                               Arena *a, Arena *scratch, const u64 *doc_sp,
                               const u64 *nl, const u64 *wsnl, const ParseRules *dl) {
     isize off = content.data - input.data;
@@ -4706,15 +4731,15 @@ static MmNode *parse_doc(Emit *e, String input, isize lines, const u64 *nl, cons
 
         if (dl->link_cm) {
             if (content.data[0] != '[') goto after_ref_defs;
-            isize close = find_any4(content.data, 1, content.len, ']', ']', ']', ']');
-            int maybe_ref = close >= content.len ||
-                (close + 1 < content.len && content.data[close + 1] == ':');
-            if (!maybe_ref && close > 0 && close < content.len && content.data[close - 1] == '\\') {
-                int end = ref_label_end(content, 1, dl);
-                maybe_ref = end >= content.len ||
-                    (end + 1 < content.len && content.data[end + 1] == ':');
+            // Reject invalid labels before copying container continuation lines.
+            for (isize at = 1; at < content.len;) {
+                at = find_any4(content.data, at, content.len, '[', ']', '\\', '\\');
+                if (at == content.len) break;
+                if (content.data[at] == '\\') { at += 2; continue; }
+                if (content.data[at] == '[' || at + 1 == content.len || content.data[at + 1] != ':')
+                    goto after_ref_defs;
+                break;
             }
-            if (!maybe_ref) goto after_ref_defs;
         }
         if (dl->link_cm) {
             CmRefLocated ref;
