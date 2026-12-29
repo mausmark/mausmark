@@ -93,21 +93,28 @@ compile_native() {
     "$CC" $native_flags -ffreestanding "$1" -o "$2"
 }
 
-check_nolibc() {
-    [ "$sanitize" = 0 ] || return 0
+# Inspect our object before linking: glibc's AArch64 _start calls abort.
+compile_checked() {
+    if [ "$sanitize" = 1 ]; then
+        compile_native "$1" "$2"
+        return
+    fi
+    mkdir -p build
+    obj="build/$2.o"
+    "$CC" $native_flags -ffreestanding -c "$1" -o "$obj"
     # Separate nm from filtering so a failed inspection cannot pass the gate.
-    symbols=$(nm -u -j "$1") || { echo "symbol inspection failed: $1" >&2; exit 1; }
+    symbols=$(nm -u -j "$obj") || { echo "symbol inspection failed: $obj" >&2; exit 1; }
     # Only the native test harness sets deadlines on individual parses.
-    if [ "$1" = mausmark_test ]; then
+    if [ "$2" = mausmark_test ]; then
         symbols=$(printf '%s\n' "$symbols" | sed -E '/^_?alarm(@.*)?$/d')
     fi
-    bad=$(printf '%s\n' "$symbols" | grep -vE '^$|^(_?(read|write|open|close|fstat|mmap|munmap|madvise|memcpy|memset|bzero)|___error|__errno_location|_{2,3}stack_chk_(fail|guard)|_ITM_(deregister|register)TMCloneTable|__cxa_finalize|__gmon_start__|__libc_start_main)(@.*)?$') || [ "$?" -eq 1 ]
-    [ -z "$bad" ] || { echo "$1: unexpected libc symbols:" >&2; echo "$bad" >&2; exit 1; }
+    bad=$(printf '%s\n' "$symbols" | grep -vE '^$|^(_?(read|write|open|close|fstat|mmap|munmap|madvise|memcpy|memset|bzero)|___error|__errno_location|_{2,3}stack_chk_(fail|guard))(@.*)?$') || [ "$?" -eq 1 ]
+    [ -z "$bad" ] || { echo "$2: unexpected libc symbols:" >&2; echo "$bad" >&2; exit 1; }
+    "$CC" "$obj" -o "$2"
 }
 
 build_cli() {
-    compile_native src/mausmark.c mausmark
-    check_nolibc mausmark
+    compile_checked src/mausmark.c mausmark
 }
 
 generate_abi() (
@@ -162,8 +169,7 @@ case "$cmd" in
     codegen|codegen-check) generate_abi ;;
     test)
         awk -f tools/check-test-registration.awk test/test.c test/markdown-syntax.h
-        compile_native test/test.c mausmark_test
-        check_nolibc mausmark_test
+        compile_checked test/test.c mausmark_test
         ./mausmark_test
         mkdir -p build
         "$CC" $native_flags test/bridge.c src/mausmark_bridge.c -o build/bridge_test
@@ -171,8 +177,7 @@ case "$cmd" in
     cli) build_cli ;;
     macos-bridge) build_macos_bridge "$@" ;;
     vim-helper)
-        compile_native src/vim_helper.c mausmark_vim
-        check_nolibc mausmark_vim ;;
+        compile_checked src/vim_helper.c mausmark_vim ;;
     spec|golden|fmt-check)
         build_cli
         [ "$cmd" != fmt-check ] || compile_native test/fmt_check.c mausmark_fmt_check

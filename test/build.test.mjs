@@ -158,8 +158,21 @@ test('symbol inspection failures and unexpected symbols cannot pass the gate', a
   const f=await fixture(t);
   assert.equal(f.run(['cli'],{FAIL_NM:'1'}).status,1);
   assert.equal(f.run(['cli'],{SYMBOLS:'_malloc\n'}).status,1);
-  assert.equal(f.run(['cli'],{SYMBOLS:'read@GLIBC_2.2.5\n__libc_start_main@GLIBC_2.34\n'}).status,0);
+  assert.equal(f.run(['cli'],{SYMBOLS:'abort\n'}).status,1);
+  assert.equal(f.run(['cli'],{SYMBOLS:'read@GLIBC_2.2.5\n'}).status,0);
   assert.equal(f.run(['cli'],{SYMBOLS:''}).status,0);
+});
+
+test('native symbol checks inspect the object before startup code is linked', async t => {
+  const f=await fixture(t);
+  assert.equal(f.run(['spec','--strict']).status,0);
+  const [compile,inspect,link]=await f.calls();
+  assert.ok(compile.args.includes('-c'));
+  const object=compile.args.at(-1);
+  assert.equal(inspect.tool,'nm');
+  assert.equal(inspect.args.at(-1),object);
+  assert.ok(link.args.includes(object));
+  assert.equal(link.args.at(-1),'mausmark');
 });
 
 test('codegen is staged, checked and cleaned up on success or failure', async t => {
