@@ -2657,6 +2657,8 @@ TEST(custom_span_protected_content) {
     if (check_html("{[hello](/u \"}\")}", "<p>{<a href=\"/u\" title=\"}\">hello</a>}</p>")) return 1;
     if (check_html("[hello {my **dudes**}](/u)", "<p><a href=\"/u\">hello {my <strong>dudes</strong>}</a></p>")) return 1;
     if (check_html("{<span title=\"}\">hello</span>}", "<p>{<span title=\"}\">hello</span>}</p>")) return 1;
+    if (check_html("[a} b](/u)", "<p><a href=\"/u\">a} b</a></p>")) return 1;
+    if (check_html("[a [b}c](u)", "<p>[a <a href=\"u\">b}c</a></p>")) return 1;
     if (check_html("{[a} b](/u)", "<p>{[a} b](/u)</p>")) return 1;
     return check_html("{[hello {**world**}](/u)}", "<p>{<a href=\"/u\">hello {<strong>world</strong>}</a>}</p>");
 }
@@ -6013,6 +6015,14 @@ TEST(app_syntax_linear_time) {
             text[len] = ')';
             ASSERT(mm_parse((String){text, len + 1}, mem, arena, d));
         }
+    }
+    static const char *before_brace[] = {"[", "a [b "};
+    for (isize k = 0; k < countof(before_brace); k++) {
+        String part = str_from_cstr(before_brace[k]);
+        isize len = 0;
+        while (len + part.len <= cap) { mem_copy(text + len, part.data, part.len); len += part.len; }
+        text[len++] = '}';
+        ASSERT(mm_parse((String){text, len}, mem, arena, MM_PARSE_MARKDOWN));
     }
     os_free(text, cap + 64); os_free(mem, arena);
     return 0;

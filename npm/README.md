@@ -123,7 +123,7 @@ emit.
 
 ## Performance
 
-The WebAssembly module is 74.9 KiB (33.1 KiB gzip, 29.2 KiB Brotli) with
+The WebAssembly module is 74.9 KiB (33.2 KiB gzip, 29.2 KiB Brotli) with
 Clang 23.1.7. The table shows parsing throughput after warmup on an
 Apple M3 Pro with Node.js 26.14.0 and Bun 1.4.5.
 

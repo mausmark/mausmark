@@ -1811,8 +1811,8 @@ static isize bracket_close(Parser *p, const u8 *D, Token *tk, isize n,
     }
     int record = 1;      // cleared when a stored answer does not cover `end`
     int depth = 0;       // nesting, once the stack is abandoned
-    int braced = 0;      // met a live '{' or '}': this scan's work is unrecorded
-    isize top = base, tainted = -1;
+    int braced = 0;      // met a live '{': charge the remaining scan to the brace budget
+    isize top = base, tainted = -1, crossed = -1;
     tk[base].match = 0;
     isize j = base + 1;
     for (; j < n && (isize)tk[j].off < end; j += 1) {
@@ -1837,21 +1837,24 @@ static isize bracket_close(Parser *p, const u8 *D, Token *tk, isize n,
             }
         } else if (t.kind >= (u8)TOK_WIKI) {
             j = cover_last(tk, n, j);
-        } else if (t.kind == (u8)TOK_CURLY_OPEN || t.kind == (u8)TOK_CURLY_CLOSE) {
+        } else if (t.kind == (u8)TOK_CURLY_CLOSE) {
+            if (in_brace) break;
+            // A miss past '}' is also a miss inside a brace. A match past
+            // it cannot be reused there, since the brace would end first.
+            crossed = top;
+        } else if (t.kind == (u8)TOK_CURLY_OPEN) {
             if (!plain && p->brace_fuel && *p->brace_fuel <= 0) continue;
-            if (!plain && t.kind == (u8)TOK_CURLY_OPEN && !curly_close_ahead(p, tk, j)) continue;
+            if (!plain && !curly_close_ahead(p, tk, j)) continue;
             tainted = top;
             if (plain) continue;
             braced = 1;
-            if (t.kind == (u8)TOK_CURLY_OPEN && budget > 0) {
+            if (budget > 0) {
                 isize line_end = next_line_end(p, D, t.off, end);
                 int saved_no_link = p->no_inner_link;
                 p->no_inner_link = 1; // the brace would be inside this link's label
                 isize c = brace_close_match(p, D, tk, n, j, line_end, mask, budget);
                 p->no_inner_link = saved_no_link;
                 if (c < n) j = c;
-            } else if (t.kind == (u8)TOK_CURLY_CLOSE && in_brace) {
-                break;
             }
         } else if (t.kind == (u8)TOK_LINK_OPEN) {
             if (record) {
@@ -1883,11 +1886,11 @@ static isize bracket_close(Parser *p, const u8 *D, Token *tk, isize n,
                 if (depth == 0) return j;
                 depth -= 1;
             } else if (top == base) {
-                tk[base].match = base > tainted ? (u32)(j - base) : 0;
+                tk[base].match = base > tainted && base > crossed ? (u32)(j - base) : 0;
                 return j;
             } else {
                 isize parent = top - (isize)tk[top].match;
-                tk[top].match = top > tainted ? (u32)(j - top) : 0;
+                tk[top].match = top > tainted && top > crossed ? (u32)(j - top) : 0;
                 top = parent;
             }
         }

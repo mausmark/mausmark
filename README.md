@@ -71,7 +71,7 @@ UTF-8 input in memory and reusable buffers. They exclude startup,
 encoding, input and tree copies, and rendering.
 
 The [npm package](npm/README.md) includes a WebAssembly build of
-Mausmark that weighs **29.2 KiB** with Brotli compression (33.1 KiB
+Mausmark that weighs **29.2 KiB** with Brotli compression (33.2 KiB
 gzip, 74.9 KiB uncompressed).
 
 ### Memory use
