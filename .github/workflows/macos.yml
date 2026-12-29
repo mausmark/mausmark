@@ -1,0 +1,28 @@
+name: macOS native checks
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  darwin:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - run: test "$(uname -m)" = arm64
+      - run: ./build.sh test --sanitize --strict
+      - run: ./build.sh spec --strict
+      - run: ./build.sh golden --strict
+      - run: ./build.sh fmt-check --strict
+      - run: ./build.sh macos-bridge --strict
+      - uses: actions/cache@v5
+        with:
+          path: .benchmark-cache/downloads
+          key: adapter-downloads-${{ hashFiles('benchmark/manifest.json', 'benchmark/native/*/Cargo.lock') }}
+      - run: ./benchmark/bench.sh setup
+      - run: ./benchmark/bench.sh check --all

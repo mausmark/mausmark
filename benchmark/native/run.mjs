@@ -44,7 +44,12 @@ async function buildNative(setup) {
   await writeFile(join(buildDir, "generated/cmark_version.h"), "#ifndef CMARK_VERSION_H\n#define CMARK_VERSION_H\n#define CMARK_VERSION ((0 << 16) | (31 << 8) | 2)\n#define CMARK_VERSION_STRING \"0.31.2\"\n#endif\n");
 
   const cc = process.env.CC || "clang";
-  const common = ["-std=c11", ...manifest.build.cFlags, "-DCMARK_STATIC_DEFINE", "-D_DARWIN_C_SOURCE",
+  const c11 = ["-std=c11", platform() === "linux" ? "-D_DEFAULT_SOURCE" : "-D_DARWIN_C_SOURCE"];
+  // Linux's Rust linker needs native objects in libbenchcmark.a. Keep
+  // the manifest's LTO settings for timed runs.
+  const flags = platform() === "linux" && command === "check"
+    ? manifest.build.cFlags.filter(flag => flag !== "-flto") : manifest.build.cFlags;
+  const common = [...c11, ...flags, "-DCMARK_STATIC_DEFINE",
     `-I${join(root, "src")}`, `-I${join(benchmarkDir, "native")}`,
     `-I${join(setup.sourcePaths.cmark, "src")}`, `-I${join(buildDir, "generated")}`,
     `-I${join(setup.sourcePaths.md4c, "src")}`];
@@ -71,7 +76,7 @@ async function buildNative(setup) {
     objects.push(object);
   }
   const binary = join(buildDir, "native-runner");
-  await execute(cc, [...manifest.build.cFlags, ...objects, "-o", binary]);
+  await execute(cc, [...flags, ...objects, "-o", binary]);
   // Keep allocation tracking out of the timed binary, including its code layout.
   const memory = join(buildDir, "arena-probe");
   await execute(cc, [...common, "-DMM_BENCH_ARENA", ...manifest.build.mausmarkCFlags,
@@ -85,7 +90,7 @@ async function buildNative(setup) {
   await execute(process.env.AR || "ar", ["rcs", archive,
     ...objects.filter((path) => basename(path).startsWith("cmark-") || rustLinked.has(basename(path)))]);
   const clockProbe = join(buildDir, "clock-probe");
-  await execute(cc, ["-std=c11", "-O3", "-march=native", join(benchmarkDir, "native/clock_probe.c"), "-o", clockProbe]);
+  await execute(cc, [...c11, "-O3", "-march=native", join(benchmarkDir, "native/clock_probe.c"), "-o", clockProbe]);
   return { binary, archive, cc, flags: common, clockProbe, memory };
 }
 
