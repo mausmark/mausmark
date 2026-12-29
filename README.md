@@ -53,17 +53,17 @@ the document needs more space.
 ## Performance
 
 On an Apple M3 Pro, Mausmark built a 5,407-node AST from all 1.2 MB of
-*Moby-Dick* in **131 µs**.
+*Moby-Dick* in **137 µs**.
 
 ### Markdown to AST throughput
 
 | Input                    |    Native | Node.js (WASM) | Bun (WASM) |
 | ------------------------ | --------: | -------------: | ---------: |
-| Moby-Dick                | 9.18 GB/s |      5.94 GB/s |  7.64 GB/s |
-| Moby-Dick, line-wrapped  | 7.21 GB/s |      3.62 GB/s |  4.77 GB/s |
-| Pro Git (9 chapters)     | 4.09 GB/s |      2.08 GB/s |  2.77 GB/s |
-| curl docs (910 files)    | 1.14 GB/s |      0.71 GB/s |  0.81 GB/s |
-| tldr pages (5,519 files) | 0.74 GB/s |      0.45 GB/s |  0.54 GB/s |
+| Moby-Dick                | 8.79 GB/s |      5.97 GB/s |  7.62 GB/s |
+| Moby-Dick, line-wrapped  | 6.96 GB/s |      3.63 GB/s |  4.80 GB/s |
+| Pro Git (9 chapters)     | 3.88 GB/s |      2.07 GB/s |  2.79 GB/s |
+| curl docs (910 files)    | 1.13 GB/s |      0.72 GB/s |  0.82 GB/s |
+| tldr pages (5,519 files) | 0.74 GB/s |      0.46 GB/s |  0.55 GB/s |
 
 Each file was parsed separately, using CommonMark for curl and tldr and
 the default dialect for the books. These are warm parser timings with

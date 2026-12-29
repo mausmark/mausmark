@@ -129,11 +129,11 @@ Apple M3 Pro with Node.js 26.14.0 and Bun 1.4.5.
 
 | Input                    | Node (GB/s) | Bun (GB/s) |
 | ------------------------ | ----------: | ---------: |
-| Moby-Dick (1.2 MB)       |        5.94 |       7.64 |
-| Line-wrapped Moby-Dick   |        3.62 |       4.77 |
-| Pro Git (9 chapters)     |        2.08 |       2.77 |
-| curl docs (910 files)    |        0.71 |       0.81 |
-| tldr pages (5,519 files) |        0.45 |       0.54 |
+| Moby-Dick (1.2 MB)       |        5.97 |       7.62 |
+| Line-wrapped Moby-Dick   |        3.63 |       4.80 |
+| Pro Git (9 chapters)     |        2.07 |       2.79 |
+| curl docs (910 files)    |        0.72 |       0.82 |
+| tldr pages (5,519 files) |        0.46 |       0.55 |
 
 The two Moby-Dick inputs and Pro Git use Markdown; curl and tldr use
 CommonMark. Each figure is the median of three runs, each reporting the

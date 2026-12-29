@@ -233,7 +233,7 @@ After `./benchmark/bench.sh setup --with-progit`, run each workload three times:
     ./mausmark_bench_ast_batch --samples --cm --list=.benchmark-cache/corpora/tldr/files.txt
 
 The [package performance table](../npm/README.md#performance) uses the
-December 26 run with WASM SHA-256 prefix `bffa00b81cbd`.
+December 29, 2026 run on AC power with 0.9.2 WASM SHA-256 prefix `3bcd519ffa8b`.
 After `npm --prefix npm run build`, the `wasm-build.mjs --measure` worker timed
 `npm/dist/mausmark.wasm` in Node and Bun, alternating runtime order across
 three passes. Each pass used a fresh process per runtime and dialect,
