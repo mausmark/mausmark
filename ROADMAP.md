@@ -562,6 +562,17 @@ it to parity when the demo work starts (found in the 2026-11 review):
 
 ### App syntax behind parser flags
 
+-   [ ] **iA Writer Content Blocks.** Try a renderer convention for a
+    standalone paragraph containing a path and optional caption, e.g.
+    `/images/a_b_c.jpg "Caption"`. Use the raw `blockRange()` source
+    because inline parsing can turn underscores into emphasis.
+    See the [original spec](https://github.com/iainc/Markdown/blob/baf805fed1/README.md)
+    and [current iA Markdown spec](https://iainc.github.io/Markdown/#content-blocks).
+    If a project needs consecutive blocks without blank lines, paragraph
+    interruption or block metadata, evaluate an opt-in `CONTENT_BLOCK`
+    node exposing destination, title and metadata. The host resolves
+    paths, reads files and embeds their contents.
+
 -   **Wikilinks, math, highlight and strikethrough.**
     Design notes from 2026-12-23. Goal: adoption in existing
     environments (Obsidian, iA Writer, math-heavy sites). A renderer
@@ -675,6 +686,28 @@ it to parity when the demo work starts (found in the 2026-11 review):
         standalone paragraphs.
 
 ### Performance research
+
+-   [ ] **Native x86-64 SIMD.** Native x86 builds use the scalar scan;
+    only ARM64 and WASM have SIMD paths. Forcing the scalar code on an
+    M3 Pro (2027-01-01) made parsing 1.8–2.3× slower on README,
+    DEVELOPING and ROADMAP and 5.6× slower on Moby-Dick. The scan took
+    48–61% and 90% of parse time. x86 ratios are unmeasured. This would
+    help the Linux and Intel Mac CLI and the Quick Look bridge; npm
+    users already get WASM SIMD. Start with one SSE2 version of
+    `scan_word`, `find_any4` and the HTML escape scan, without runtime
+    dispatch. Compare its masks with the scalar ones for all byte values
+    and at block and tail boundaries. No local x86 machine: time scalar
+    and SSE2 builds alternately in one manual job on GitHub's x86-64
+    runners, and merge only a clear win.
+
+-   [ ] **String input with `encodeInto`.** `parse()` in
+    `npm/src/core.ts` encodes to a JS array, then copies it into WASM
+    memory. Try encoding straight into WASM memory and copying out the
+    source the document keeps. In a quick check (2027-01-01) this changed
+    encode plus parse time by −3% to +1% in Node and −1% to −6% in Bun;
+    Moby-Dick in Node was the 1% loss. Reserving three bytes per UTF-16
+    unit raises peak WASM memory, so measure that too. Confirm with
+    paired runs through the public API before adopting.
 
 -   [ ] **Inline code-span performance in Markdown and CommonMark.**
     Profile recognition and shared resolution/node emission separately.

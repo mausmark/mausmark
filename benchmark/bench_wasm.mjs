@@ -12,6 +12,9 @@
 //
 //   ./build.sh bench-wasm -- ~/projects/mausmark-corpora/df
 //
+// --input measures JS string preparation and UTF-8 parsing separately.
+// Add --input-kib=100 for synthetic text, --quick for exploratory runs.
+//
 // Output mirrors benchmark/bench.c: per fixture, rows source -> AST (mm_parse_dom)
 // and source -> HTML (mm_to_html, parse plus render), each with p50 first, then
 // min, mean, p99, max of microseconds per call over SAMPLES batches of
@@ -42,11 +45,12 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const enc = new TextEncoder();
 const align = n => (n + 15) & ~15;
 
-const SAMPLES = 200;
-const BATCH_SEC = 0.005;
-const WARM_CALIBRATE = 0.25;
+const quick = process.argv.includes('--quick');
+const SAMPLES = quick ? 100 : 200;
+const BATCH_SEC = quick ? 0.001 : 0.005;
+const WARM_CALIBRATE = quick ? 0.025 : 0.25;
 const WARMUP_MIN = 20;
-const WARM_SEC = 0.3;
+const WARM_SEC = quick ? 0.05 : 0.3;
 const HTML_FRAGMENT = 1, HTML_COMMONMARK = 2; // MmHtmlMode
 
 const argv = process.argv.slice(2);
@@ -70,7 +74,8 @@ function expand(p) {
     }
     return [abs];
 }
-const files = paths.length ? paths.flatMap(expand) : expand(resolve(__dirname, '../test/cases'));
+const inputSizes = argv.filter(a => a.startsWith('--input-kib=')).map(a => Number(a.split('=')[1]));
+const files = paths.length || inputSizes.length ? paths.flatMap(expand) : expand(resolve(__dirname, '../test/cases'));
 
 const MODULES = { scalar: '../web/mausmark-nosimd.wasm', simd: '../web/mausmark-simd.wasm' };
 
@@ -140,10 +145,75 @@ function timeStage(call) {
     };
 }
 
+function measureInput(mod, name, text) {
+    const bytes = enc.encode(text);
+    const s = setup(mod, bytes);
+    const parse = STAGES['source -> AST'](mod, s);
+    if (parse() < 0) throw Error(`parse failed: ${name}`);
+    const parser = timeStage(parse);
+    // Reuse views for every method. The parser arena is idle during copies,
+    // so its first bytes can accommodate the worst-case UTF-8 destination.
+    const u8 = new Uint8Array(mod.memory.buffer, s.inPtr, text.length * 3);
+    const u16 = new Uint16Array(mod.memory.buffer, s.inPtr, text.length);
+    const current = () => u8.set(enc.encode(text));
+    const into = () => enc.encodeInto(text, u8);
+    const copy = () => {
+        for (let i = 0; i < text.length; i++) u16[i] = text.charCodeAt(i);
+    };
+    for (const prepare of [current, into]) {
+        u8.fill(0);
+        const result = prepare();
+        if ((result && (result.read !== text.length || result.written !== bytes.length)) ||
+            bytes.some((b, i) => b !== u8[i])) throw Error(`UTF-8 mismatch: ${name}`);
+    }
+    const buffer = Buffer.from(mod.memory.buffer, s.inPtr, u16.byteLength);
+    const nativeCopy = () => buffer.write(text, 'utf16le');
+    for (const prepare of [copy, nativeCopy]) {
+        u16.fill(0);
+        const written = prepare();
+        if ((written !== undefined && written !== u16.byteLength) ||
+            u16.some((c, i) => c !== text.charCodeAt(i))) throw Error(`UTF-16 mismatch: ${name}`);
+    }
+    const stages = {current: timeStage(current), into: timeStage(into), copy: timeStage(copy),
+                    nativeCopy: timeStage(nativeCopy), parser};
+    const fastest = Math.min(stages.current.p50, stages.into.p50);
+    const budget = t => +(100 * (fastest - t.p50) / parser.p50).toFixed(2);
+    const times = p => Object.fromEntries(Object.entries(stages).map(([k, t]) => [k, +t[p].toFixed(3)]));
+    console.log(JSON.stringify({
+        name, runtime, variant: want[0], dialect, bytes: bytes.length, units: text.length, samples: SAMPLES,
+        p50_us: times('p50'), p99_us: times('p99'),
+        budget_pct: {copy: budget(stages.copy), nativeCopy: budget(stages.nativeCopy)},
+    }));
+}
+
+const dialectName = dialect ? 'CommonMark' : 'Markdown';
+const htmlName = htmlMode & HTML_COMMONMARK ? 'CommonMark HTML' : 'Markdown HTML';
+function benchmarkInput(mod) {
+    console.error('budget_pct: affordable UTF-16 parser slowdown vs fastest UTF-8 preparation');
+    for (const f of files) measureInput(mod, basename(f), readFileSync(f, 'utf8'));
+    for (const kib of inputSizes) {
+        if (!Number.isSafeInteger(kib) || kib < 1) throw Error('Expected positive integer KiB');
+        for (const [label, word] of Object.entries({
+            ascii: 'summer', latin1: 'résumé', cyrillic: 'привет', cjk: '日本語の文章',
+            emoji: '🌿🌱🌳', mixed: 'aé日б🌿',
+        })) {
+            const line = `A **${word}** and ${word} [link](url) ${word}.\n\n`;
+            const text = line.repeat(Math.ceil(kib * 1024 / enc.encode(line).length));
+            measureInput(mod, `${label}-${kib}KiB`, text);
+        }
+    }
+}
+
+const input = argv.includes('--input') || inputSizes.length > 0;
+if (input && (want.length !== 1 || svgPath)) throw Error('Input benchmark requires one variant and no SVG');
 // One module at a time, all fixtures, then drop it before loading the next.
 const res = new Map();   // file -> { bytes, nodes, rows: Map(stage -> Map(variant -> timing)) }
 for (const k of want) {
     const mod = await load(MODULES[k]);
+    if (input) {
+        benchmarkInput(mod);
+        continue;
+    }
     for (const f of files) {
         const bytes = enc.encode(readFileSync(f, 'utf8'));
         const s = setup(mod, bytes);
@@ -162,8 +232,6 @@ for (const k of want) {
     }
 }
 
-const dialectName = dialect ? 'CommonMark' : 'Markdown';
-const htmlName = htmlMode & HTML_COMMONMARK ? 'CommonMark HTML' : 'Markdown HTML';
 const col = (v, w, d = 2) => v.toFixed(d).padStart(w);
 const svgRows = [];
 for (const [f, r] of res) {
